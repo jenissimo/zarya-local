@@ -155,11 +155,14 @@ impl Screen {
         false
     }
 
-    /// Remembers the letters before an effect plays with them. `effect` draws it.
+    /// Remembers the letters before an effect plays with them. `effect` draws it. Of several ones in a frame the first one
+    /// has seen the text.
     pub fn over(&mut self, effect: impl FnOnce(&mut Screen)) {
         let mut plain = std::mem::take(&mut self.plain);
-        plain.clear();
-        plain.extend(self.cells.iter().map(|cell| cell.ch));
+        plain.resize(self.cells.len(), NONE);
+        for (ch, cell) in plain.iter_mut().zip(&self.cells) {
+            if *ch == NONE { *ch = cell.ch; }
+        }
         effect(self);
         for (ch, cell) in plain.iter_mut().zip(&self.cells) {
             if *ch == cell.ch { *ch = NONE; }
@@ -338,6 +341,9 @@ mod tests {
         let mut s = Screen::new(6, 1);
         s.text(0, 0, "привет", Style::new(1));
         s.over(|s| s.cells[1].ch = 'Ξ' as u32);
+        // Another one moves what it finds, also the sign of the first one.
+        s.over(|s| s.cells.copy_within(0..5, 1));
+        assert_eq!(s.cells[2].ch, 'Ξ' as u32);
         s.frame();
         assert!(!s.mouse(Press { x: 0, y: 0 }, false));
         assert!(!s.mouse(Release { x: 5, y: 0 }, false));

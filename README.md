@@ -48,6 +48,8 @@ New letters arrive at a steady pace with an effect of your choice, see `/fx text
 
 Open `/theme` to preview 17 palettes. Use the arrow keys to browse, Enter to save and Esc to restore your previous colors. Try `/theme arcade` for neon or `/theme folio` for a warm paper background. Colors cascade across the screen unless you switch to `/fx calm`, which applies them instantly.
 
+The rest of the screen answers too. Typed letters glow and get hotter with speed, a sent message flies off, a bar of light follows the choice in menus, errors shake their card, `/new` melts the old conversation, and a long task ends with fireworks. Effects never cover text, and the input field and questions never move. `/fx juice soft` keeps only the light, `/fx juice off` turns this part off.
+
 On Windows the optional [radio](plugins/radio/README.md) composes music for the same states in 16 live styles. It is built and installed separately.
 
 ### Charts

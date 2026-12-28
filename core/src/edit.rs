@@ -15,6 +15,9 @@ impl Edit {
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
 
     /// The name of the command in the field.
     pub fn command(&self) -> Option<String> {

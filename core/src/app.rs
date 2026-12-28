@@ -590,7 +590,8 @@ impl App {
             Event::Input(Input::Mouse(mouse)) => {
                 let reading = self.reads();
                 let click = self.screen.mouse(mouse, reading);
-                if let reader::Mouse::Release { y, .. } = mouse && click && !reading && !self.screen.bare {
+                if let reader::Mouse::Release { x, y } = mouse && click && !reading && !self.screen.bare {
+                    self.ext.emit("click", serde_json::json!({ "x": x, "y": y }));
                     self.click(y as isize);
                 }
                 if reading {
@@ -1092,6 +1093,10 @@ impl App {
 
     fn scroll(&mut self, rows: isize) {
         self.hold = None;
+        let edge = if rows > 0 { self.back >= self.history.bottom } else { self.back == 0 };
+        if edge {
+            self.ext.emit("edge", (rows.signum() as i64).into());
+        }
         self.back = self.back.saturating_add_signed(rows);
     }
 
@@ -1661,6 +1666,7 @@ impl App {
         self.moves = false;
         self.seen.clear();
         if self.reads() {
+            ext.place(None);
             self.screen.clear();
             let cursor = self.desk.reader.borrow_mut().draw(&mut self.screen);
             if active && self.notice.is_none() && self.screen.h > 1
@@ -1808,6 +1814,11 @@ impl App {
         }
         screen.cursor = ((2 + column).min(w - 1), (low + 2 + row - from).min(h - 1));
         ext.draw("footer", screen, low as isize + 3 + field as isize, 1, h);
+        let (asks, menu) = (self.question.is_some(), self.menu.is_some());
+        ext.place(Some(&[
+            ("view", view), ("low", low), ("field", field), ("x", screen.cursor.0), ("y", screen.cursor.1), ("length", self.edit.len()),
+            ("question", asks as usize), ("menu", (menu && !asks) as usize),
+        ]));
         self.put_out(false);
     }
 
@@ -1816,6 +1827,10 @@ impl App {
         let reading = self.reads();
         let (screen, ext) = (&mut self.screen, &self.ext);
         screen.bare = ext.show(screen);
+        if !screen.bare {
+            let h = screen.h;
+            screen.over(|screen| ext.draw("screen", screen, 0, h, h));
+        }
         if screen.bare && let Some(question) = self.question.as_mut().filter(|q| !q.free) {
             question.shown = None;
         }

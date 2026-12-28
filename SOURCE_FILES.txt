@@ -35,6 +35,7 @@ core/lua/effects.lua
 core/lua/fold.lua
 core/lua/goal.lua
 core/lua/guard.lua
+core/lua/juice.lua
 core/lua/keeper.lua
 core/lua/look.lua
 core/lua/motion.lua
@@ -102,6 +103,8 @@ core/test/chart.py
 core/test/console.py
 core/test/download.lua
 core/test/guard.lua
+core/test/juice.lua
+core/test/juice.py
 core/test/keeper.lua
 core/test/network.py
 core/test/private_switch.py

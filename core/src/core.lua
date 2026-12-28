@@ -306,7 +306,8 @@ local function api(module)
   -- `dir` is the folder of the extension.
   local z = setmetatable({ dir = module.dir }, { __index = lib })
   --- Events: "open" at the start, with true if a new conversation begins, "new" after /new, "task", "call", "result", "finish", "settled", and "crew" when a subagent begins, with its role, and when it
-  --- ends, with false. What the function returns goes to the model:
+  --- ends, with false. "click" comes with the place { x, y }, and "edge" with 1 or -1 when there is nothing more to scroll to
+  --- above or below. What the function returns goes to the model:
   --- after "call" as the reason why it is refused, after "result" as a note, after "finish" as something to go on with.
   function z.on(event, fn) module.events[event] = fn end
   --- A line in the rules for the model.
@@ -345,6 +346,8 @@ local function api(module)
   --- slot: "header", "status" or "footer". `height` is a number or a function of the width.
   --- "rule" is the line above the field, "chat" lies over the conversation that is drawn already, and "last" over the whole
   --- finished picture. Their heights do not count. In "chat" there are c:fresh(), c:pen() and app.marks, see lua/motion.lua.
+  --- "screen" lies over all of these parts, before the theme gets its colors, and app.place tells where they are: `view` rows of
+  --- conversation, then the menu or the question, the status in the row `low`, a line, `field` rows and so on. See lua/juice.lua.
   function z.slot(name, height, draw) module.slots[name] = { height = height, draw = draw } end
   --- `tube` is a list of colors from dark to bright: everything is shown in them then, by its brightness.
   function z.theme(colors)

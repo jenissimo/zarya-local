@@ -1,5 +1,5 @@
 """Zarya in a hidden console: what is on the screen, how fast, at what cost. Only the standard library."""
-import atexit, codecs, ctypes as C, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import atexit, codecs, ctypes as C, json, os, re, shutil, subprocess, sys, tempfile, threading, time, unicodedata
 from ctypes import wintypes as W
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -75,7 +75,11 @@ class Grid:
             elif c == "\b": s.x = max(0, s.x - 1)
             elif c >= " ":
                 if s.x >= s.cols: s.x = 0; s.y = min(s.rows - 1, s.y + 1)
-                s.g[s.y][s.x] = (c, *s.style); s.x += 1
+                # A wide character takes two cells, the second one is empty. Half of one that is written over goes away.
+                row = s.g[s.y]; n = min(2 if unicodedata.east_asian_width(c) in "WF" else 1, s.cols - s.x)
+                if row[s.x][0] == "" and s.x > 0: row[s.x - 1] = (" ", *row[s.x - 1][1:])
+                if s.x + n < s.cols and row[s.x + n][0] == "": row[s.x + n] = (" ", *row[s.x + n][1:])
+                row[s.x:s.x + n] = [(c, *s.style), ("", *s.style)][:n]; s.x += n
 
 
 class Zarya:

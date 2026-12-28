@@ -285,9 +285,11 @@ local function gallery()
   }
 end
 
-zarya.command("fx", "effects: a gallery of intros, /fx text how letters arrive, /fx calm takes the motion away, /fx full brings it back", function(name)
+zarya.command("fx", "effects: a gallery of intros, /fx text how letters arrive, /fx juice how the screen answers, /fx calm takes the motion away, /fx full brings it back", function(name)
   local style = (name .. " "):match "^text (.*)$"
   if style and share.text_style then return share.text_style((style:gsub("%s+", ""))) end
+  local juice = (name .. " "):match "^juice (.*)$"
+  if juice and share.juice then return share.juice((juice:gsub("%s+", ""))) end
   if name == "off" then name = "calm" end
   if ABOUT[name] then
     zarya.setting("fx", name)

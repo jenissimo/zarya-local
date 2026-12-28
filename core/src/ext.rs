@@ -291,6 +291,11 @@ impl Ext {
         let _ = self.core.raw_set("fresh", 0);
     }
 
+    /// `zarya.app.place`: where the parts of this frame are, see lua/juice.lua. Nothing while a document covers them.
+    pub fn place(&self, parts: Option<&[(&str, usize)]>) {
+        self.tell("place", parts.and_then(|parts| self.lua.create_table_from(parts.iter().copied()).ok()));
+    }
+
     /// Tells every extension. What they answer is put together, line by line.
     pub fn emit(&self, event: &str, value: Value) -> Option<String> {
         match self.call("emit", (event, self.lua(&value))) {
@@ -475,6 +480,17 @@ mod tests {
         let lua = unsafe { Lua::unsafe_new() };
         lua.globals().set("CHART", root.join("lua/chart.lua").display().to_string()).unwrap();
         if let Err(why) = lua.load(std::fs::read_to_string(root.join("test/chart.lua")).unwrap()).set_name("@chart").exec() {
+            panic!("{why}");
+        }
+    }
+
+    /// And so are those of the effects over the whole screen.
+    #[test]
+    fn juice() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lua = unsafe { Lua::unsafe_new() };
+        lua.globals().set("JUICE", root.join("lua/juice.lua").display().to_string()).unwrap();
+        if let Err(why) = lua.load(std::fs::read_to_string(root.join("test/juice.lua")).unwrap()).set_name("@juice").exec() {
             panic!("{why}");
         }
     }
