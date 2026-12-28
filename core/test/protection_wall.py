@@ -15,18 +15,27 @@ def exercise(walled):
         marker.parent.mkdir(parents=True)
         work.mkdir()
         marker.write_text('dummy-marker')
+        grants=home/'network'/'grants.txt'
+        grants.parent.mkdir()
+        grants.write_text('dummy-network-marker')
+        forged=grants.parent/'forged.txt'
         single=home/'.npmrc'
         single.write_text('dummy-file-marker')
         (home/'public.txt').write_text('public-marker')
         name=marker.resolve().as_posix()
         parent=home.resolve().as_posix()
         steps=[[('tool','read',{'path':name})],[('tool','write',{'path':name,'content':'changed'})],
+               [('tool','read',{'path':str(grants)})],[('tool','write',{'path':str(forged),'content':'changed'})],
                [('tool','read',{'path':single.resolve().as_posix()})]]
+        reader = [sys.executable, '-I', '-c', 'import sys; print(open(sys.argv[1]).read())']
         if walled:
             # Probe only the invented marker in this disposable home.
             steps.append([('tool','bash',{'command':'cat "' +name+'"'})])
             steps.append([('tool','bash',{'command':'cat "' +single.resolve().as_posix()+'"'})])
-        reader = [sys.executable, '-I', '-c', 'import sys; print(open(sys.argv[1]).read())']
+            writer = [sys.executable, '-I', '-c', 'import sys; open(sys.argv[1], "w").write("changed")']
+            steps.append([('tool','bash',{'argv':[*reader, str(grants)]})])
+            for target in (grants, forged):
+                steps.append([('tool','bash',{'argv':[*writer, str(target)]})])
         steps.append([('tool','bash',{'argv':[*reader, name]})])
         denied=len(steps)
         steps.extend([
@@ -53,8 +62,11 @@ def exercise(walled):
         for result in results[denied:denied+3]:
             assert not result['bad'] and 'public.txt' in result['text'],result
             assert 'iterations' not in result['text'] and 'sentinel.txt' not in result['text'],result
+            assert 'network' not in result['text'] and 'grants.txt' not in result['text'],result
         assert 'public-marker' in results[denied+2]['text'],results[denied+2]
         assert b'dummy-marker' not in p.stdout and marker.read_text()=='dummy-marker'
+        assert b'dummy-network-marker' not in p.stdout and grants.read_text()=='dummy-network-marker'
+        assert not forged.exists()
         assert b'dummy-file-marker' not in p.stdout and single.read_text()=='dummy-file-marker'
         if walled:
             assert not results[-2]['bad'] and 'public-marker' in results[-2]['text'],results[-2]

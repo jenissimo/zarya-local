@@ -528,7 +528,7 @@ fn local_review(enabled: bool, address: &str, model: &str, e: &Value) -> Result<
         return Err("invalid_model");
     }
     let op = e["operation"].as_str().ok_or(INVALID)?;
-    if !matches!(op, "bash" | "write" | "edit" | "job") || e["backup"] != true {
+    if !matches!(op, "bash" | "write" | "edit" | "job" | "fetch") || e["backup"] != true {
         return Err(INVALID);
     }
     let removed = e["removed"].as_u64().ok_or(INVALID)?;

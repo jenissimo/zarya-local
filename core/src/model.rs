@@ -411,6 +411,9 @@ pub fn validate_batch(calls: &[Call], advertised: &str) -> Result<(), Trouble> {
             return Err(Trouble::Unread(format!("{}: expected an object", call.name)));
         }
         shape(&args, params, &call.name).map_err(Trouble::Unread)?;
+        if call.name == "fetch" && params["properties"].get("url").is_some() {
+            crate::network::validate(&args).map_err(Trouble::Unread)?;
+        }
         if call.name == "bash" {
             let fields = &params["properties"];
             if fields.get("argv").is_some() {

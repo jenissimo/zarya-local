@@ -147,6 +147,7 @@ fn sensitive_paths(home: &Path) -> Vec<PathBuf> {
         "Library/Application Support/Firefox/Profiles", "Library/Application Support/BraveSoftware/Brave-Browser",
         "Library/Application Support/Microsoft Edge", "Library/Application Support/Chromium"].map(|name| home.join(name)));
     paths.push(crate::state::home().join("iterations"));
+    paths.push(crate::state::home().join("network"));
     paths.sort();
     paths.dedup();
     for path in &mut paths {
@@ -462,12 +463,14 @@ mod win {
             }
             point(&mut out, root.1[slot], at);
         }
-        // The network stays open in both directions, or no server could be reached from the next command.
+        // PSEC FilterAction: deny = 0, allow = 1. Deny external traffic in
+        // both directions, retaining host_loopback for local dev servers.
+        // Approved downloads run on the host, never by widening this wall.
         let net = table(&mut out, &[(1, &[0; 4]), (3, &[0; 4])]);
         point(&mut out, root.1[7], net.0);
-        let outward = table(&mut out, &[(0, &[1])]);
+        let outward = table(&mut out, &[(0, &[0])]);
         point(&mut out, net.1[1], outward.0);
-        let inward = table(&mut out, &[(0, &[1]), (1, &[1])]);
+        let inward = table(&mut out, &[(0, &[0]), (1, &[1])]);
         point(&mut out, net.1[3], inward.0);
         out
     }

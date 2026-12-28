@@ -329,7 +329,7 @@ impl Protection {
         let trustworthy = suite.is_some() && checks::trustworthy(command);
         let reporter = if name == "bash" && suite.is_none() { checks::reporter(command) } else { None };
         let risky = matches!(risk, Risk::Ambiguous | Risk::Destructive);
-        if name == "write" || name == "edit" {
+        if matches!(name, "write" | "edit" | "fetch") {
             let p = tools::place(&self.root, &self.access.temp(), tools::text(args, name, "path")?);
             if !self.access.may_change(&p) || !self.access.may_read(&p) {
                 return Err(self.access.refusal(&p));

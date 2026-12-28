@@ -13,6 +13,14 @@ The experimental macOS client has no Windows process isolation. Its shell runs w
 * The server can receive the task, conversation, local instructions, file content, images and command output. Server operators control forwarding, logs and caches. A local relay can also forward data.
 * Review Lua extensions, agent instructions and skills before enabling them. Check `ZARYA_LUA` and the Lua directory under `ZARYA_HOME`. Keep the client and its configuration outside the project. Zarya loads `AGENTS.md` or `CLAUDE.md` from its own state directory. Project instructions require `--trust-project` or explicit consent in the Windows wizard. The client skips ancestor directories. Untrusted text in guides, files and tool results can influence the model.
 
+## Network access
+
+The `fetch` permission covers anonymous HTTPS GET requests to one exact DNS name on port 443, including all paths and queries on that host. An approved URL can still disclose data or trigger a side effect. Review the full initial URL and prefer one-time grants. A redirect is checked before contact. The prompt omits long signed redirect queries. Approved responses are untrusted input. Never treat downloaded instructions as permission to execute commands, upload files or install software.
+
+The host launches the system curl with a fixed argument list, cleared environment, configuration and proxies disabled, and one pinned IPv4 address per hop. It rejects literal IPs, local names, loopback, private and link-local addresses. VPN addresses in 198.18/15 remain supported. The downloader uses the system TLS trust store. It has no upload, arbitrary method, authentication or cookie interface. Project grants live under `ZARYA_HOME/network`. Clear them with `/network clear` before reusing an approved directory for an unrelated checkout.
+
+On Windows, the PSEC policy requests denial of external traffic for agent commands and allows host loopback for development. Local services, including local proxies, may still be reachable. The downloader runs separately. Its grants never open network access for shell commands, package managers or installed software. If PSEC is unavailable, or you run a command yourself with `!`, this policy does not apply to that command. Use an external boundary when isolation is essential.
+
 ## What limits an agent
 
 [Native access checks](core/src/wall.rs) permit broad reads with specific exceptions. Writes normally cover the project, temporary storage and additional granted directories. Review saved permissions and every `--allow` grant. Existing processes can retain earlier permissions. Treat credentials in files, environment variables and service connections as exposed to any process that can access them.

@@ -42,6 +42,13 @@ end
 local DENIED = { "Permission denied", "Access is denied", "Отказано в доступе", "WinError 5", "EPERM", "EACCES" }
 zarya.on("result", function(r)
   if r.name ~= "bash" or not r.bad or not zarya.app.walled then return end
+  if zarya.app.attended and not zarya.app.private and not zarya.app.crew then
+    local out = r.text:lower()
+    if out:find("could not resolve host", 1, true) or out:find("failed to connect to", 1, true)
+        or out:find("getaddrinfo failed", 1, true) or out:find("temporary failure in name resolution", 1, true) then
+      return "[zarya: Shell programs have limited network access. Use fetch with a public HTTPS URL and a short reason for a download. Respect a refusal.]"
+    end
+  end
   for _, sign in ipairs(DENIED) do
     if r.text:find(sign, 1, true) then
       return "[zarya: something was refused. If the path is outside " .. zarya.app.folders .. ", that is the sandbox: trying again or another tool will not help. "

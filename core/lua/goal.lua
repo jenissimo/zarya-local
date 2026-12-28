@@ -99,7 +99,8 @@ zarya.on("result", function(r)
   if not judge(r) then
     s.calls = (s.calls or 0) + 1
     -- Even an unsuccessful shell command may have changed the checked files.
-    if r.name == "bash" or r.name == "job" or (not r.bad and (r.name == "edit" or r.name == "write")) then
+    if r.name == "bash" or r.name == "job" or (not r.bad and (r.name == "edit" or r.name == "write"
+        or r.name == "fetch" and r.args and r.args.path)) then
       s.reached, s.waiting, s.repeated = false, false, false
     end
     return

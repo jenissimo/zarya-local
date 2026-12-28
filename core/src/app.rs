@@ -38,7 +38,7 @@ const FIELD: usize = 10;
 const PAUSE: Duration = Duration::from_millis(500);
 
 /// What we can do ourselves. The rest comes from the extensions.
-const COMMANDS: [(&str, &str); 20] = [
+const COMMANDS: [(&str, &str); 21] = [
     ("model", "another model, off unloads it"),
     ("effort", "how long the model thinks"),
     ("thoughts", "fold the thoughts when they end, or leave them open"),
@@ -46,6 +46,7 @@ const COMMANDS: [(&str, &str); 20] = [
     ("private", "start a fresh chat without local history until exit"),
     ("incognito", "same as /private"),
     ("resume", "open an earlier conversation"),
+    ("network", "show HTTPS download permissions or clear them with /network clear"),
     ("compact", "fold the memory now, you can say what matters in it"),
     ("diff", "what the last task has changed"),
     ("undo", "put the files back as they were before the task"),
@@ -1181,6 +1182,12 @@ impl App {
                     self.blocks.push(Block::new(Kind::Note, format!("{list}\n{}", tr::word(KEYS))));
                 }
                 "access" => self.access(args.trim()),
+                "network" => {
+                    if self.running {
+                        return self.note(tr!("Commands wait for the end of the answer, Esc stops it"), false);
+                    }
+                    self.agent.order(Order::Network(args.trim().into()));
+                }
                 "start" | "spec" | "interview" => self.workflow(args.trim(), name),
                 "cancel-spec" => {
                     if self.drafting() && !self.running {

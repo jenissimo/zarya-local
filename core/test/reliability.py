@@ -42,7 +42,7 @@ class Reliability(unittest.TestCase):
     def test_batch_runs_have_no_interview_or_workflow_menu(self):
         _, req, _ = self.run_client([])
         names = {tool["function"]["name"] for tool in req[0]["tools"]}
-        self.assertTrue(names.isdisjoint({"ask_user", "choose_workflow", "show_document"}))
+        self.assertTrue(names.isdisjoint({"ask_user", "choose_workflow", "show_document", "fetch"}))
         self.assertNotIn("choose_workflow", req[0]["messages"][0]["content"])
 
     def test_project_trust_is_explicit_and_never_includes_ancestors(self):

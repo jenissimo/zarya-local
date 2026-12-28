@@ -22,10 +22,12 @@ mod ext;
 mod flow;
 mod head;
 mod hooks;
+mod https;
 mod menu;
 mod model;
 #[cfg(windows)]
 mod msvc;
+mod network;
 mod proc;
 mod screen;
 mod search;
@@ -200,6 +202,8 @@ fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
     if !(private && chat) {
         more.extend(state::folders(&cwd).into_iter().filter(|dir| !wall::never(dir)));
     }
+    // PSEC needs an existing directory to exclude grants from child processes.
+    if !private { let _ = std::fs::create_dir_all(state::home().join("network")); }
     let mut access = wall::Access::new(&cwd, &more, &looks, Some(state::home().join("cache")).filter(|_| !private), task.is_none());
     let protection = match safety.prepare(&cwd, &mut access, private.then_some(&secret), chat, task.is_some() || unload || last || pick) {
         Ok(protection::Mode::Run(value)) => value,

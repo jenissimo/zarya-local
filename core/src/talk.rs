@@ -221,7 +221,7 @@ impl Talk {
     }
 
     fn take(&mut self, message: &Value, asked: Option<String>, seen: Option<&Seen>) {
-        if let Some(seen) = seen.filter(|seen| !seen.bad && matches!(&seen.name[..], "write" | "edit")) {
+        if let Some(seen) = seen.filter(|seen| !seen.bad && matches!(&seen.name[..], "write" | "edit" | "fetch")) {
             self.changed.extend(seen.args["path"].as_str().map(String::from));
         }
         // Those of a subagent.

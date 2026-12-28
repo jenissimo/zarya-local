@@ -109,7 +109,7 @@ impl AdaptiveEffort {
 
     fn observe(&mut self, seen: &Seen, text: &str, cwd: &std::path::Path) {
         match seen.name.as_str() {
-            "edit" | "write" if !seen.bad && seen.args["path"].as_str().is_some_and(|p| Self::source(p, cwd)) => self.changes = true,
+            "edit" | "write" | "fetch" if !seen.bad && seen.args["path"].as_str().is_some_and(|p| Self::source(p, cwd)) => self.changes = true,
             "bash" if self.changes && seen.bad && !text.contains("still runs in the background")
                 && text.lines().any(|s| s.starts_with("Command exited with code ") || s.starts_with("Command timed out after "))
                 && (seen.args["command"].as_str().is_some_and(Self::validation)
@@ -311,6 +311,7 @@ pub enum Order {
     Next(String),
     /// A command that the user has typed.
     Shell(String),
+    Network(String),
     /// With the place where it is kept.
     New(Option<PathBuf>),
 }
@@ -398,7 +399,7 @@ impl Agent {
         let tell = send.clone();
         let shell = Shell::new(&setup.cwd, &setup.access, move |trouble| tell(Step::Guard(trouble)));
         let talk = Talk::new(setup.session.clone(), &setup.cwd);
-        let mut work = Work { setup, how: How::default(), talk, shell, control: control.clone(), wishes: 0, orders: receive, send, hired: false, read_only: false, service_notes: Vec::new(), answer: String::new(), handed: Vec::new(), print: 0, met: false, losses: 0 };
+        let mut work = Work { setup, how: How::default(), talk, shell, network: Default::default(), control: control.clone(), wishes: 0, orders: receive, send, hired: false, read_only: false, service_notes: Vec::new(), answer: String::new(), handed: Vec::new(), print: 0, met: false, losses: 0 };
         std::thread::spawn(move || work.run());
         Agent { control, orders }
     }
@@ -463,6 +464,7 @@ impl Agent {
 }
 
 struct Work {
+    network: crate::network::Permissions,
     setup: Setup,
     how: How,
     talk: Talk,
@@ -505,7 +507,12 @@ impl Work {
     fn run(&mut self) {
         while let Ok(order) = self.orders.recv() {
             match order {
+                Order::Network(arg) => match self.network.manage(&self.setup.cwd, &arg) {
+                    Ok(text) => (self.send)(Step::Notice(text, false)),
+                    Err(text) => (self.send)(Step::Notice(text, true)),
+                },
                 Order::Task { text, asked, how } => {
+                    self.network.task();
                     self.control.spec.lock().unwrap().task();
                     self.account_jobs();
                     if let Some(safety) = self.setup.protection.as_mut()
@@ -577,6 +584,7 @@ impl Work {
                 }
                 Order::Open(path) => match Talk::open(&path) {
                     Ok((talk, old)) => {
+                        self.network = Default::default();
                         self.shell.stop_all();
                         tools::forget_reads();
                         self.talk = talk;
@@ -585,6 +593,7 @@ impl Work {
                     Err(why) => (self.send)(Step::Notice(why, true)),
                 },
                 Order::New(session) => {
+                    self.network = Default::default();
                     self.shell.stop_all();
                     tools::forget_reads();
                     self.talk = Talk::new(session, &self.setup.cwd);
@@ -938,7 +947,8 @@ impl Work {
                 if let (Some(adaptive), Some(seen)) = (&mut adaptive, &seen) {
                     adaptive.observe(seen, &text, &self.setup.cwd);
                 }
-                changed |= seen.as_ref().is_some_and(|s| !s.bad && matches!(s.name.as_str(), "write" | "edit" | "job"));
+                changed |= seen.as_ref().is_some_and(|s| !s.bad && (matches!(s.name.as_str(), "write" | "edit" | "job")
+                    || s.name == "fetch" && s.args["path"].is_string()));
                 pictures.extend(picture.map(|url| json!({ "type": "image_url", "image_url": { "url": url } })));
                 self.talk.push(json!({ "role": "tool", "content": text, "tool_call_id": id }), None, seen);
             }
@@ -1328,7 +1338,16 @@ impl Work {
             }).as_deref() == Some(&allow);
             if !accepted { return Err("Not run: a protected command needs explicit operator approval.".into()); }
         }
-        let ticket = if matches!(name, "bash" | "write" | "edit")
+        if name == "fetch" {
+            if self.hired || !self.setup.attended || crate::state::private() {
+                return Err("Downloads require the interactive lead agent in a non-private session.".into());
+            }
+            crate::network::validate(args)?;
+            if let Some(file) = args["path"].as_str() {
+                crate::network::destination(&self.setup.cwd, &self.setup.access, file)?;
+            }
+        }
+        let ticket = if (matches!(name, "bash" | "write" | "edit") || name == "fetch" && args["path"].is_string())
             && let Some(safety) = self.setup.protection.as_mut()
         {
             Some(safety.begin(name, args)?)
@@ -1357,7 +1376,7 @@ impl Work {
         self.shell.ready()?;
         let send = &self.send;
         let tell = |text: String| send(Step::Output(text));
-        if let Some(snaps) = self.setup.snaps.as_ref().filter(|_| matches!(name, "write" | "edit" | "bash"))
+        if let Some(snaps) = self.setup.snaps.as_ref().filter(|_| matches!(name, "write" | "edit" | "bash") || name == "fetch" && args["path"].is_string())
             && !snaps.wait(Duration::from_millis(300))
         {
             tell(tr!("waiting for the snapshot of the project, so that /undo can bring everything back…"));
@@ -1384,6 +1403,23 @@ impl Work {
             return tools::run_checked(name, args, &self.setup.cwd, &self.setup.access, &self.control, Some(&check));
         }
         match name {
+            "fetch" => {
+                let control = &self.control;
+                let bytes = self.network.download(&self.setup.cwd, args, |text, options| {
+                    if control.stopped() || control.hurried() { return None; }
+                    let (answer, wait) = channel();
+                    send(Step::Ask { text, options: options.clone(), free: false, answer });
+                    let picked = wait.recv().ok().flatten()?;
+                    options.iter().position(|s| *s == picked).filter(|_| !control.stopped() && !control.hurried())
+                }, |url, limit| crate::https::get(url, limit, control, &tell))?;
+                if control.stopped() || control.hurried() { return Err("Download cancelled".into()); }
+                let Some(file) = args["path"].as_str() else { return crate::network::preview(&bytes) };
+                let path = crate::network::destination(&self.setup.cwd, &self.setup.access, file)?;
+                if let (Some(safety), Some(t)) = (&self.setup.protection, ticket) {
+                    safety.check(t, Some(&path))?;
+                }
+                tools::save_download(&path, file, &bytes)
+            }
             "facts" => {
                 let (asked, changed) = self.talk.facts(self.talk.len());
                 Ok(Done { view: Some(changed.join("\n")), ..Done::text(asked.join("\0")) })

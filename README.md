@@ -66,6 +66,14 @@ The agent's `bash` tool accepts either a `command` string for Bash syntax or an 
 
 On Windows x64, Zarya looks for the installed Visual Studio C++ tools and Windows SDK when running `cl.exe`. It sets the compiler environment for that process only. Use `./hello world.exe` to run a project executable, or give its full path. Use `command` for pipes, redirection and shell scripts.
 
+## Download permissions
+
+In the Windows terminal, ask Zarya to read a public HTTPS page or download a file. The main agent uses `fetch`. Review the exact hostname, URL, reason and optional new filename. Choose **Deny**, **Allow once**, **Allow for this session** or **Always allow for this project**. No option is selected initially. A redirect to another hostname needs its own grant. A single download can follow up to five redirects.
+
+Use `/network` to list domains and `/network clear` to revoke this session's and this project's grants. Starting or resuming another conversation clears session grants. Permanent grants are stored outside the checkout. The downloader is unavailable in private chats, headless runs, draft mode and subagents.
+
+Only anonymous GET requests are supported. Keep secrets out of URLs. With no path the tool previews up to 50 KiB of text from a response up to 4 MiB. Files up to 256 MiB can be saved under new names in existing project directories. Verify downloaded code before running it. Files over 8 MiB exceed the recovery journal's per-file limit. See [network boundaries](SECURITY.md#network-access).
+
 ## Starting a project in the Windows terminal
 
 For a substantial new build with open decisions, the model is prompted to offer three choices. It can skip the menu for small fixes. Use `/start <task>` to guarantee a choice before the first model request. Number keys select a mode. Nothing is selected by default.

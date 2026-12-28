@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MIB: u64 = 1 << 20;
-const MAX_FILE: u64 = 8 * MIB;
+pub(crate) const MAX_FILE: u64 = 8 * MIB;
 const MAX_TREE: u64 = 48 * MIB;
 const MAX_STORE: u64 = 512 * MIB;
 const MAX_LOG: u64 = 16 * MIB;

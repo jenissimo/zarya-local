@@ -118,7 +118,7 @@ impl Draft {
             if name == "workflow" && self.mode != Mode::Open {
                 return Err("The workflow is already decided or work has begun. Continue implementing without asking for a mode again.".into());
             }
-            if matches!(name, "workflow" | "write" | "edit" | "agent" | "bash" | "job") {
+            if matches!(name, "workflow" | "write" | "edit" | "agent" | "bash" | "job" | "fetch") {
                 self.mode = Mode::Direct;
             }
             return Ok(());
@@ -260,7 +260,7 @@ mod tests {
         let root = project("paths");
         let mut d = Draft::default();
         d.start(false);
-        for name in ["workflow", "agent", "bash", "job", "allow", "unknown"] {
+        for name in ["workflow", "agent", "bash", "job", "allow", "fetch", "unknown"] {
             assert!(d.permit(name, &json!({}), &root, &root).is_err());
         }
         for path in ["app.rs", "../SPEC.md", "sub/SPEC.md", "sub/../SPEC.md", "SPEC.md:stream", "SPEC.md."] {

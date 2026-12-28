@@ -300,7 +300,7 @@ local function flat(value)
 end
 local function again(r)
   s.seen = s.seen or {}
-  if not r.bad and (r.name == "edit" or r.name == "write") then
+  if not r.bad and (r.name == "edit" or r.name == "write" or r.name == "fetch" and r.args and r.args.path) then
     s.seen = {}
     return
   end
@@ -356,7 +356,7 @@ zarya.on("result", function(r)
   if r.bad or r.name == "job" or r.name == "subagent" then
     s.passed = false
   end
-  if r.name == "edit" or r.name == "write" then
+  if r.name == "edit" or r.name == "write" or r.name == "fetch" and r.args and r.args.path then
     local path = tostring(r.args and r.args.path or "")
     if not r.bad and path ~= "" and not aside(path) and not PROSE[(path:match("%.[^./\\]*$") or ""):lower()] then
       s.did, s.passed, s.revision = true, false, s.revision + 1

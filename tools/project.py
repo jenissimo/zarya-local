@@ -162,7 +162,7 @@ def check(args):
     for suite in ('protection','protection_jobs','protection_judge','verification','reliability'):
         run([sys.executable,'-B','-X','utf8',CORE/'test'/(suite+'.py')],cwd=ROOT,env=env,timeout=180)
     if os.name=='nt':
-        for suite in ('private_switch','tool_progress','spec_flow','thoughts'):
+        for suite in ('private_switch','tool_progress','spec_flow','thoughts','network'):
             run([sys.executable,'-B','-X','utf8',CORE/'test'/(suite+'.py')],cwd=ROOT,env=env,timeout=90)
     if args.wall:
         if os.name!='nt':

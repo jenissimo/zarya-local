@@ -432,6 +432,13 @@ impl Drop for Staged {
     }
 }
 
+pub(crate) fn save_download(path: &Path, name: &str, data: &[u8]) -> Result<Done, String> {
+    if path.symlink_metadata().is_ok() { return Err(conflict(name)); }
+    publish(path, name, None, data)?;
+    let large = if data.len() as u64 > crate::iterations::MAX_FILE { " Too large for the recovery journal." } else { "" };
+    Ok(Done::text(format!("Downloaded {} bytes to {name}.{large} Verify the source and checksum before using it.", data.len())))
+}
+
 fn publish(path: &Path, name: &str, old: Option<&[u8]>, new: &[u8]) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -805,6 +812,17 @@ mod tests {
         assert_eq!(go(&dir, "read", json!({ "path": "p.png" })).unwrap().image.unwrap(), "data:image/png;base64,iVBORw==");
         assert_eq!(said(&dir, "read", json!({})), "ERR read needs the argument \"path\", a string.");
         assert_eq!(said(&dir, "ls", json!({ "limit": 2 })), "a.txt\nbin\n\n[2 entries limit reached. Use limit=4 for more]");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn downloads_create_new_files_and_preserve_their_bytes() {
+        let dir = room("download");
+        let file = dir.join("a file.bin");
+        let data = b"binary\0\xff\r\n";
+        assert!(save_download(&file, "a file.bin", data).is_ok());
+        assert!(save_download(&file, "a file.bin", b"second").is_err());
+        assert_eq!(std::fs::read(file).unwrap(), data);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
