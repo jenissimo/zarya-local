@@ -48,6 +48,12 @@ New letters arrive at a steady pace with an effect of your choice, see `/fx text
 
 On Windows the optional [radio](plugins/radio/README.md) composes music for the same states in 16 live styles. It is built and installed separately.
 
+### Charts
+
+The agent can draw a chart of data it already has, such as the output of the last command. There are lines, columns, bars, sparklines and shares of a whole. Ask for one in your own words. You see the picture, the model gets a short text about it, and `Ctrl+O` or a click on the card shows that text to you too.
+
+Charts are drawn again when the window changes. Every line has a sign of its own, so they work without color as well, see `NO_COLOR`. With a context of 8192 tokens or less the tool is off to save room. All of it is one Lua file, [chart.lua](core/lua/chart.lua). Tools of your own can draw into their cards the same way with `paint`, see [tools.lua](core/lua/tools.lua).
+
 ## Tool activity
 
 The Windows status line distinguishes tool preparation from execution. When available it shows tool argument tokens, serialized argument bytes, elapsed time and a rate. During execution it can show output preview size. After three seconds without an update the rate gives way to the time since the last data. Counts are independent of the final file size. External servers that buffer an entire call may only reveal the tool name at the end.

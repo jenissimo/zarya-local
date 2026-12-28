@@ -53,6 +53,9 @@ pub struct Theme {
 
 type Line = Vec<(char, Style)>;
 
+/// Draws the result of a tool for a width, folded or open. Nothing if the card has to show the text itself.
+pub type Paint = Box<dyn Fn(&str, usize, bool) -> Option<Vec<Line>>>;
+
 /// Rows of a thought that is still going on. All of it is one key away.
 pub const PEEK: usize = 4;
 /// The last rows may still wait for their turn, so more of them are laid out than are shown.
@@ -103,6 +106,7 @@ pub struct Block {
     pub kind: Kind,
     pub text: String,
     pub card: Option<Box<Card>>,
+    paint: Option<Paint>,
     /// What the user wants with this one alone. Without it the theme decides.
     open: Option<bool>,
     thought: Option<Thought>,
@@ -132,13 +136,23 @@ pub struct Block {
 impl Block {
     pub fn new(kind: Kind, text: impl Into<String>) -> Block {
         Block {
-            kind, text: text.into(), card: None, open: None, thought: None, born: None, ended: None, height: None, lines: None, shown: 0, note: None,
+            kind, text: text.into(), card: None, paint: None, open: None, thought: None, born: None, ended: None, height: None, lines: None, shown: 0, note: None,
             grows: false, peek: false, answer: None, flow: None, fed: 0, cells: 0, turn: None,
         }
     }
 
     pub fn call(card: Card) -> Block {
         Block { card: Some(Box::new(card)), ..Block::new(Kind::Call, "") }
+    }
+
+    /// The tool draws its result itself.
+    pub fn painted(self, paint: Option<Paint>) -> Block {
+        Block { paint, ..self }
+    }
+
+    /// Whether what it shows is a picture.
+    fn picture(&self) -> bool {
+        self.paint.is_some() && self.card.as_ref().is_some_and(|card| card.state == State::Good && !card.body.is_empty())
     }
 
     /// A thought begins. `base` and `tokens` are what the engine had counted before its first word and with it.
@@ -394,7 +408,7 @@ impl Block {
             mark(if state.is_some() { "card" } else { "said" }, born, false);
         }
         if let Some(ended) = self.ended.filter(|ended| now - ended < 1200.0) {
-            mark(if state.is_some() { "done" } else { "answered" }, ended, state == Some(State::Bad));
+            mark(if self.picture() { "picture" } else if state.is_some() { "done" } else { "answered" }, ended, state == Some(State::Bad));
         }
     }
 
@@ -445,7 +459,8 @@ impl Block {
         let open = self.opened(theme);
         self.peek = self.kind == Kind::Think && self.grows && !open;
         if let Some(card) = &self.card {
-            let (lines, note) = card.layout(w, theme, open);
+            let picture = self.paint.as_ref().filter(|_| self.picture()).and_then(|paint| paint(&card.body, w.saturating_sub(3).max(1), open));
+            let (lines, note) = card.layout(w, theme, open, picture);
             self.note = note;
             return lines;
         }
@@ -546,7 +561,7 @@ pub fn spent(seconds: f64) -> String {
 
 impl Card {
     /// Its lines, and which of them tells how much is hidden.
-    fn layout(&self, w: usize, theme: &Theme, open: bool) -> (Vec<Line>, Option<usize>) {
+    fn layout(&self, w: usize, theme: &Theme, open: bool, picture: Option<Vec<Line>>) -> (Vec<Line>, Option<usize>) {
         let color = match self.state {
             State::Runs => theme.head,
             State::Good => theme.rule,
@@ -589,7 +604,9 @@ impl Card {
         let most = if open { usize::MAX } else { self.rows.unsigned_abs() };
         let mut rows: Vec<Line> = Vec::new();
         let mut left = 0;
-        if !body.is_empty() && most > 0 {
+        if let Some(picture) = picture {
+            rows = picture;
+        } else if !body.is_empty() && most > 0 {
             let total = body.split('\n').count();
             let mut used = 0;
             let mut add = |raw: &str, rows: &mut Vec<Line>| {

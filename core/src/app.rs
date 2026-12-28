@@ -1026,7 +1026,7 @@ impl App {
                 Old::Call(seen) => {
                     let (title, what, rows) = self.ext.card(&seen.name, &seen.args);
                     let state = if seen.bad { State::Bad } else { State::Good };
-                    Block::call(Card { title, what, body: seen.view.unwrap_or_default(), state, side: spent(seen.seconds), rows: rows as isize })
+                    Block::call(Card { title, what, body: seen.view.unwrap_or_default(), state, side: spent(seen.seconds), rows: rows as isize }).painted(self.ext.paint(&seen.name))
                 }
             };
             self.blocks.push(block);
@@ -1337,7 +1337,8 @@ impl App {
             Step::Call { call, args, answer } => {
                 self.phase = "act";
                 let (title, what, rows) = self.ext.card(&call.name, &args);
-                self.add(Block::call(Card { title, what, body: String::new(), state: State::Runs, side: String::new(), rows: rows as isize }));
+                let paint = self.ext.paint(&call.name);
+                self.add(Block::call(Card { title, what, body: String::new(), state: State::Runs, side: String::new(), rows: rows as isize }).painted(paint));
                 let _ = answer.send(hooks::call(&self.ext, &call, &args));
             }
             Step::Act { name, args, answer } => drop(answer.send(self.ext.act(&name, &args))),

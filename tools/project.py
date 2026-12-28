@@ -162,7 +162,7 @@ def check(args):
     for suite in ('protection','protection_jobs','protection_judge','verification','reliability'):
         run([sys.executable,'-B','-X','utf8',CORE/'test'/(suite+'.py')],cwd=ROOT,env=env,timeout=180)
     if os.name=='nt':
-        for suite in ('private_switch','tool_progress','spec_flow','thoughts','network'):
+        for suite in ('private_switch','tool_progress','spec_flow','thoughts','network','chart'):
             run([sys.executable,'-B','-X','utf8',CORE/'test'/(suite+'.py')],cwd=ROOT,env=env,timeout=90)
     if args.wall:
         if os.name!='nt':
@@ -171,6 +171,7 @@ def check(args):
     if args.lua:
         for suite in ('keeper','guard'):
             run([args.lua,CORE/'test'/(suite+'.lua')],cwd=ROOT,env=env,timeout=60)
+        run([args.lua,CORE/'test/chart.lua'],cwd=CORE,env=env,timeout=60)
 
 
 def main():

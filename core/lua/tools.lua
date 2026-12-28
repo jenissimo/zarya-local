@@ -7,6 +7,9 @@
 -- zarya.read, .bash, .edit, .write, .grep, .find, .ls and .job do the real work and return such a table. They take their
 -- time without holding up the screen, and stay inside the sandbox.
 -- title, what, rows: the card on the screen. Rows below zero are the last ones.
+-- paint: draws the result into the card instead of the text. It gets a canvas like a slot, the text or the view of the result
+-- and whether the card is open, and returns how many rows it needs: with more than c.h it is called again on a higher canvas,
+-- with nothing the card shows the text. It is called again for every new width, see lua/chart.lua.
 
 -- Optional terse schemas for short repair sessions. Keep the arguments and rules intact.
 local focus = os.getenv("ZARYA_COMPACT") == "1" and os.getenv("ZARYA_FOCUS") == "1"

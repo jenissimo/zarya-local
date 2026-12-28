@@ -17,6 +17,11 @@ pub struct Cell {
     pub attr: u32,
 }
 const BLANK: Cell = Cell { ch: 32, fg: NONE, bg: NONE, attr: 0 };
+impl Default for Cell {
+    fn default() -> Cell {
+        BLANK
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Style {

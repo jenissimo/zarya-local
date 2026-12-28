@@ -287,6 +287,17 @@ local EVENTS = {
       if cell then cell.fg = mix(color, cell.fg, k * k) end
     end
   end,
+  --- What a tool has drawn into its card comes from the left to the right, behind a bright edge.
+  picture = function(c, mark)
+    local far = 2 + ease_out(mark.age / 800) * (c.w + 6)
+    if mark.age < 800 then
+      rows(c, mark, 1, function(cell, x)
+        if x < 2 or cell.ch == 32 then return end
+        if x > far then cell.ch = 32 elseif x > far - 6 and cell.fg < NONE then cell.fg = mix(WHITE, cell.fg, (far - x) / 6) end
+      end)
+    end
+    rows(c, mark, 0, function(cell, x) if x == 0 then cell.fg = mix(MINT, cell.fg, clamp(mark.age / 1100) ^ 2) end end)
+  end,
   said = function(c, mark) if mark.age < 620 then gleam(c, mark, 620, 22, PINK, 0.4, 0.34) end end,
   answered = function(c, mark) if mark.age < 900 then gleam(c, mark, 900, 16, GOLD, 0.7, 0.1) end end,
   --- What folds crumbles to dust, and only its head is left.
