@@ -53,7 +53,7 @@ class Formatter:
         self.effort = body["reasoning_effort"]
         return self.prompt.copy()
 
-    def events(self, record, spec):
+    def events(self, record, spec, *, progress=False):
         for _ in record:
             yield self.content
 

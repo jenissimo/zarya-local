@@ -123,9 +123,9 @@ class Glimmer:
                                       bos_token="<|begin_of_text|>", add_generation_prompt=True)
         return self.tok.encode(prompt, add_special_tokens=False).ids
 
-    def events(self, stream, spec):
+    def events(self, stream, spec, *, progress=False):
         to, header, text, i = None, [], [], 0
-        for token in stream:
+        for total, token in enumerate(stream, 1):
             tag = self.markers.get(token)
             if tag is None:
                 if to is None:
@@ -134,6 +134,12 @@ class Glimmer:
                         raise ValueError("Missing recipient")
                 else:
                     text.append(token)
+                    # Report counts only. The recipient has already been checked
+                    # against the advertised tools. Wait for the message boundary
+                    # and parse_call before publishing any arguments.
+                    if progress and to not in RESERVED and (len(text) == 1 or len(text) % 16 == 0):
+                        yield {"tool_progress": {"name": to, "index": i, "tokens": total,
+                                                 "draft_tokens": len(text)}}
                     if to in RESERVED and len(text) >= 8:
                         value = self.tok.decode(text, skip_special_tokens=False)
                         if not value.endswith("\ufffd"):

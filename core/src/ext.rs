@@ -301,7 +301,7 @@ impl Ext {
         }
     }
 
-    fn lua(&self, value: &Value) -> mlua::Value {
+    pub(crate) fn lua(&self, value: &Value) -> mlua::Value {
         into(&self.lua, value).unwrap_or(mlua::Value::Nil)
     }
 

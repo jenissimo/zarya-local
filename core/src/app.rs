@@ -1,6 +1,8 @@
 //! The screen. The loop sleeps until something happens and draws once after it.
 #[path = "read.rs"]
 mod read;
+#[path = "activity.rs"]
+mod activity;
 use read::Desk;
 
 use crate::agent::{How, Agent, Order, Setup, Step};
@@ -184,6 +186,7 @@ struct App {
     turn: u32,
     /// Pieces of the answer that is being written, and tokens of the ones before it.
     pieces: u64,
+    activity: activity::Activity,
     written: u64,
     rate: f64,
     context: u64,
@@ -289,6 +292,7 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
         first: None,
         turn: 0,
         pieces: 0,
+        activity: activity::Activity::default(),
         written: 0,
         rate: 0.0,
         context: 0,
@@ -925,6 +929,7 @@ impl App {
             self.agent.order(Order::Shell(command.into()));
             self.works();
             self.phase = "act";
+            self.activity.shell();
             return;
         }
         if let Some(command) = text.strip_prefix('/') {
@@ -1012,6 +1017,7 @@ impl App {
     }
 
     fn works(&mut self) {
+        self.activity = activity::Activity::default();
         self.running = true;
         self.task = false;
         self.asked = Instant::now();
@@ -1032,6 +1038,7 @@ impl App {
     }
 
     fn step(&mut self, step: Step) {
+        self.activity.observe(&step);
         self.desk.hear(&step);
         if self.desk.open && matches!(step, Step::End(_)) {
             // The agent may have written another one.
@@ -1055,8 +1062,8 @@ impl App {
             }
             Step::Think(text) => self.piece(Kind::Think, "think", text),
             Step::Text(text) => self.piece(Kind::Answer, "write", text),
-            Step::Draft(tool) => {
-                self.ext.tell("draft", tool);
+            Step::Draft(progress) => {
+                self.ext.tell("draft", progress.name);
                 self.count("draft");
             }
             Step::Reply { context, written, .. } => {
@@ -1184,6 +1191,11 @@ impl App {
 
     /// A subagent has one card for everything it does. Whatever else it needs it gets like the agent itself.
     fn inner(&mut self, step: Step) {
+        // Only the variants consumed here. Others are forwarded to step().
+        if matches!(step, Step::Call { .. } | Step::Output(_) | Step::Result { .. }
+            | Step::Turn | Step::Cut | Step::Reply { .. }) {
+            self.activity.observe(&step);
+        }
         let mut crew = self.crew.take().unwrap_or_default();
         match step {
             Step::Turn => {
@@ -1317,7 +1329,7 @@ impl App {
         ext.tell("phase", self.phase);
         ext.tell("active", active);
         ext.tell("elapsed", if active { self.asked.elapsed() } else { self.took }.as_millis() as f64);
-        ext.tell("written", self.written + self.pieces);
+        self.activity.publish(ext, self.written, self.pieces);
         ext.tell("turn", self.turn);
         let waiting = self.agent.waiting();
         ext.tell("queued", waiting.len());
@@ -1330,6 +1342,12 @@ impl App {
         if self.reads() {
             self.screen.clear();
             let cursor = self.desk.reader.borrow_mut().draw(&mut self.screen);
+            if active && self.notice.is_none() && self.screen.h > 1
+                && cursor.is_none_or(|(_, y)| y < self.screen.h - 1) {
+                let (h, w) = (self.screen.h, self.screen.w);
+                self.screen.text(0, h - 1, &" ".repeat(w), Style::new(self.theme.text));
+                ext.draw("status", &mut self.screen, h as isize - 1, 1, h);
+            }
             if let Some((text, bad, _)) = &self.notice {
                 let (low, room) = (self.screen.h - 1, self.screen.w);
                 self.screen.text(0, low, &format!(" {text:room$}"), Style::new(if *bad { self.theme.fail } else { self.theme.code }));

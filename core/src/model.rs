@@ -9,8 +9,37 @@ use std::time::{Duration, Instant};
 pub enum Piece<'a> {
     Think(&'a str),
     Text(&'a str),
-    /// A call of this tool is being written.
-    Call(&'a str),
+    /// Progress only. This never creates an executable tool call.
+    Call(Draft),
+}
+
+#[derive(Default, Debug)]
+pub struct Draft {
+    pub name: String,
+    pub index: u64,
+    pub bytes: u64,
+    pub tokens: u64,
+    pub draft_tokens: u64,
+}
+
+fn tool_name(s: &str) -> String {
+    if (1..=64).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)) {
+        s.to_owned()
+    } else {
+        "tool".to_owned()
+    }
+}
+
+impl Draft {
+    fn from_event(value: &Value) -> Option<Self> {
+        let index = value.get("index")?.as_u64()?;
+        let count = |key: &str| value[key].as_u64().filter(|&n| n <= 1 << 30).unwrap_or(0);
+        let (bytes,tokens,draft_tokens) = (count("bytes"),count("tokens"),count("draft_tokens"));
+        if index > 4096 || bytes + tokens + draft_tokens == 0 || (tokens > 0 && draft_tokens > tokens) {
+            return None;
+        }
+        Some(Self { name: tool_name(value["name"].as_str()?), index, bytes, tokens, draft_tokens })
+    }
 }
 
 #[derive(Default)]
@@ -262,7 +291,8 @@ fn read_stream(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Pi
 fn send(mut stream: TcpStream, host: &str, route: &str, body: Option<&str>) -> io::Result<(u32, Answer)> {
     let method = if body.is_some() { "POST" } else { "GET" };
     let body = body.unwrap_or_default();
-    write!(stream, "{method} /{route} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: text/event-stream, application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len())?;
+    let progress = if method == "POST" && route.ends_with("/chat/completions") { "X-Zarya-Progress: 1\r\n" } else { "" };
+    write!(stream, "{method} /{route} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: text/event-stream, application/json\r\n{progress}Connection: close\r\nContent-Length: {}\r\n\r\n", body.len())?;
     stream.write_all(body.as_bytes())?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -426,9 +456,15 @@ fn take(event: &Value, reply: &mut Reply, piece: &mut dyn FnMut(Piece)) -> Resul
         reply.text.push_str(text);
         piece(Piece::Text(text));
     }
+    if let Some(progress) = Draft::from_event(&delta["tool_progress"]) {
+        piece(Piece::Call(progress));
+    }
     if let Some(text) = delta["tool_draft"]["text"].as_str().filter(|s| !s.is_empty()) {
         reply.draft.push_str(text);
-        piece(Piece::Call(delta["tool_draft"]["name"].as_str().unwrap_or("")));
+        piece(Piece::Call(Draft {
+            name: tool_name(delta["tool_draft"]["name"].as_str().unwrap_or("")),
+            bytes: reply.draft.len() as u64, ..Draft::default()
+        }));
     }
     if !delta["tool_calls"].is_null() && !delta["tool_calls"].is_array() {
         return Err(Trouble::Unread("Invalid tool call batch".into()));
@@ -452,7 +488,9 @@ fn take(event: &Value, reply: &mut Reply, piece: &mut dyn FnMut(Piece)) -> Resul
         }
         call.name.push_str(part["function"]["name"].as_str().unwrap_or(""));
         call.args.push_str(part["function"]["arguments"].as_str().unwrap_or(""));
-        piece(Piece::Call(&call.name));
+        piece(Piece::Call(Draft {
+            name: tool_name(&call.name), index: at as u64, bytes: call.args.len() as u64, ..Draft::default()
+        }));
     }
     if let Some(finish) = choice["finish_reason"].as_str() {
         reply.finish = finish.into();
@@ -510,6 +548,38 @@ mod tests {
     }
     fn finish() -> Value {
         json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+    }
+
+    #[test]
+    fn progress_does_not_execute_or_append_arguments() {
+        let progress = json!({"choices":[{"delta":{"tool_progress":{
+            "name":"write","index":0,"tokens":189,"draft_tokens":95,"bytes":983,
+            "arguments":"never forward this"
+        }}}]});
+        let mut reply = Reply::default();
+        let mut values = vec![];
+        let on_piece = &mut |piece: Piece<'_>| if let Piece::Call(d) = piece {
+            values.push((d.name,d.index,d.bytes,d.tokens,d.draft_tokens));
+        };
+        assert!(take(&progress,&mut reply,on_piece).is_ok());
+        assert_eq!(values, [("write".into(),0,983,189,95)]);
+        assert!(reply.calls.is_empty() && reply.draft.is_empty() && reply.written == 0);
+        let (partial,_) = read(&[progress.clone(),finish()],DONE);
+        assert!(partial.trouble.is_some() && partial.calls.is_empty());
+        let (complete,_) = read(&[progress,call(0,"one","{}"),finish()],DONE);
+        assert!(complete.trouble.is_none());
+        assert_eq!(complete.calls.len(),1);
+        assert_eq!(complete.calls[0].args,"{}");
+    }
+
+    #[test]
+    fn tool_status_only_accepts_bounded_counters_and_plain_names() {
+        let invalid = json!({"index":0,"name":"write","tokens":1,"draft_tokens":5});
+        assert!(Draft::from_event(&invalid).is_none());
+        let huge = json!({"index":0,"name":"write","tokens":u64::MAX});
+        assert!(Draft::from_event(&huge).is_none());
+        let item = json!({"index":0,"name":"write\nother","bytes":5});
+        assert_eq!(Draft::from_event(&item).unwrap().name,"tool");
     }
 
     #[test]

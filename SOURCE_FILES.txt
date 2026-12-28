@@ -54,6 +54,7 @@ core/prompts/spec-review.md
 core/prompts/spec.md
 core/skills/fix-bug/SKILL.md
 core/skills/review-code/SKILL.md
+core/src/activity.rs
 core/src/agent.rs
 core/src/app.rs
 core/src/chat.rs
@@ -94,6 +95,7 @@ core/test/protection.py
 core/test/protection_jobs.py
 core/test/protection_judge.py
 core/test/protection_wall.py
+core/test/tool_progress.py
 core/test/tools.json
 core/test/verification.py
 docs/CACHE.md

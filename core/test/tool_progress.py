@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: Apache-2.0
+"""ConPTY regression checks for a real client and a gated local SSE stream."""
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+import console
+
+
+def bash_time(screen):
+    for line in screen.splitlines():
+        if "BASH" in line and (match := re.search(r"\b(\d+):(\d{2})\b", line)):
+            return 60 * int(match[1]) + int(match[2])
+    return None
+
+
+@unittest.skipUnless(os.name == "nt", "ConPTY needs Windows")
+class ToolProgress(unittest.TestCase):
+    def test_draft_tokens_then_bash(self):
+        self.exercise({"tokens":128, "draft_tokens":95}, "95 tok", bash=True)
+
+    def test_draft_bytes(self):
+        self.exercise({"bytes":8192}, "8.0 KiB", bash=False)
+
+    def test_reply_counter_and_argument_size(self):
+        self.exercise({"tokens":1024, "bytes":8192}, "8.0 KiB · 1024 tok", bash=False)
+
+    def exercise(self, counters, label, *, bash):
+        send_args, args_sent, finish = Event(), Event(), Event()
+        name = "dispatch-marker.md" if bash else "dispatch-marker.txt"
+        content = "ARGUMENT_CANARY\n"
+        args = {"path":name, "content":content}
+
+        def reply(number, body):
+            if number == 1:
+                if "tokens" in counters and "bytes" in counters:
+                    yield "tool_progress", {"index":0,"name":"write","tokens":978,"bytes":7800}
+                    yield 0.55
+                yield "tool_progress", {"index":0, "name":"write", **counters}
+                if not send_args.wait(15):
+                    return
+                # A complete JSON object can arrive before the model commits to the call.
+                yield "tool_calls", [{"index":0, "id":"write_once", "type":"function",
+                                      "function":{"name":"write", "arguments":json.dumps(args)}}]
+                args_sent.set()
+                if finish.wait(15):
+                    yield "finish", "tool_calls"
+            elif number == 2 and bash:
+                yield "tool", "bash", {"command":"echo run >> runs.txt; sleep 2.5; echo check_complete"}
+            else:
+                yield "content", "Completed the fixture."
+
+        # Keep a handle so the HTTP listener also closes when the test fails.
+        factory = console.ThreadingHTTPServer
+
+        def server(*args):
+            instance = factory(*args)
+            self.addCleanup(instance.server_close)
+            self.addCleanup(instance.shutdown)
+            return instance
+
+        with patch.object(console, "ThreadingHTTPServer", server):
+            url, requests = console.serve(reply)
+        with tempfile.TemporaryDirectory(prefix="zarya-progress-") as directory:
+            base = Path(directory).resolve()
+            work = base/"Workshop"
+            work.mkdir()
+            target = work/name
+            env = {k:v for k,v in os.environ.items()
+                   if not k.startswith("ZARYA_") or k in ("ZARYA_LUA", "ZARYA_BASH")}
+            env.update({k:str(base) for k in ("USERPROFILE","HOME","TMP","TEMP","TMPDIR")})
+            env.update(ZARYA_HOME=str(base/"state"), ZARYA_LANG="en", ZARYA_URL=url,
+                       ZARYA_FX="calm", ZARYA_MODEL="Muse Glimmer", ZARYA_CONTEXT="32768")
+            with patch.dict(os.environ, env, clear=True):
+                app = console.Zarya(cols=120, rows=22, cwd=work)
+            try:
+                app.ready()
+                app.key("Write the release notes and verify them.\r")
+                self.assertTrue(app.until(lambda s: any("WRITE" in row and label in row
+                                                          for row in s.splitlines()),10), app.screen())
+                if "tokens" in counters and "bytes" in counters:
+                    self.assertIn("tok/s",app.screen())
+                    self.assertTrue(app.until("no data for",6),app.screen())
+                    self.assertNotIn("tok/s",app.screen())
+                self.assertNotIn(name, app.screen())
+                self.assertNotIn(content.strip(), app.screen())
+                self.assertFalse(target.exists())
+                send_args.set()
+                self.assertTrue(args_sent.wait(4))
+                self.assertFalse(app.until(lambda s: name in s or content.strip() in s, .25), app.screen())
+                self.assertFalse(target.exists(), "Tool ran before finish_reason")
+                self.assertEqual(len(requests),1)
+                finish.set()
+                if bash:
+                    self.assertTrue(app.until(lambda s: bash_time(s) is not None,10),app.screen())
+                    first = bash_time(app.screen())
+                    self.assertTrue(app.until(lambda s: (now := bash_time(s)) is not None
+                                              and now > first,5),app.screen())
+                    # The Markdown reader opens on settlement and replaces the status row.
+                    self.assertTrue(app.until(lambda s: "Esc close" in s and name in s
+                                              and "Completed the fixture." in s, 15), app.screen())
+                    app.key("\x1b")
+                self.assertTrue(app.until(lambda s: "DONE" in s and "Completed the fixture." in s,15),
+                                app.screen())
+                self.assertEqual(target.read_text(encoding="utf-8"),content)
+                self.assertEqual(len(requests),3 if bash else 2)
+                messages = requests[-1]["messages"]
+                calls = [call for m in messages for call in m.get("tool_calls", [])]
+                self.assertEqual([call["function"]["name"] for call in calls],
+                                 ["write","bash"] if bash else ["write"])
+                self.assertEqual(json.loads(calls[0]["function"]["arguments"]),args)
+                results = [m for m in messages if m["role"] == "tool"]
+                self.assertEqual([m["tool_call_id"] for m in results],[c["id"] for c in calls])
+                self.assertNotIn("tool_progress",json.dumps(messages))
+                if bash:
+                    self.assertIn("check_complete",results[-1]["content"])
+                    self.assertEqual((work/"runs.txt").read_text().splitlines(),["run"])
+                app.key("/exit\r")
+                self.assertTrue(app.ended(8000), app.screen())
+            finally:
+                send_args.set()
+                finish.set()
+                if app.alive():
+                    app.close()
+                    app.ended()
+                app.shut()
+
+
+if __name__ == "__main__":
+    unittest.main()

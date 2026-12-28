@@ -162,7 +162,8 @@ def check(args):
     for suite in ('protection','protection_jobs','protection_judge','verification'):
         run([sys.executable,'-B','-X','utf8',CORE/'test'/(suite+'.py')],cwd=ROOT,env=env,timeout=180)
     if os.name=='nt':
-        run([sys.executable,'-B','-X','utf8',CORE/'test/private_switch.py'],cwd=ROOT,env=env,timeout=90)
+        for suite in ('private_switch','tool_progress'):
+            run([sys.executable,'-B','-X','utf8',CORE/'test'/(suite+'.py')],cwd=ROOT,env=env,timeout=90)
     if args.wall:
         if os.name!='nt':
             raise ValueError('--wall requires Windows and compatible Git Bash')

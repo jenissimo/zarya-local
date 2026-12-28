@@ -38,6 +38,12 @@ python /path/to/zarya-local/zarya.py run -- --protect -p "List the test commands
 
 This launches the engine on loopback and stops it when the client exits. The agent can run commands with your permissions. [Recovery](docs/RECOVERY.md) provides limited undo and does not isolate processes.
 
+## Tool activity
+
+The Windows status line distinguishes tool preparation from execution. When available it shows tool argument tokens, serialized argument bytes, elapsed time and a rate. During execution it can show output preview size. After three seconds without an update the rate gives way to the time since the last data. Counts are independent of the final file size. External servers that buffer an entire call may only reveal the tool name at the end.
+
+The native backend supports the optional `X-Zarya-Progress: 1` header on streaming chat requests. Its `delta.tool_progress` objects contain the tool name, call index, total generated tokens for this reply and argument tokens for this call. They carry no argument text and cannot trigger a tool. The regular validated call still controls execution.
+
 ## Private chat
 
 In the Windows terminal, send `/private` or `/incognito` on its own after a response. A fresh chat opens without the previous project or its conversation. Existing history is preserved. The new conversation stays in memory until you leave with `/exit` or clear it with `/new`. Repeating the command keeps privacy on. To start in this mode, use `zarya --chat --private`. See [privacy limits](SECURITY.md) for files, external model servers and other programs.

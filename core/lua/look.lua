@@ -125,10 +125,75 @@ local function loading(c, app)
   end
 end
 
+local function size(n)
+  if n >= 1048576 then return tr("{} MiB", ("%.1f"):format(n / 1048576)) end
+  if n >= 1024 then return tr("{} KiB", ("%.1f"):format(n / 1024)) end
+  return tr("{} B", ("%.0f"):format(n))
+end
+
+-- Drafts count generated tool tokens when available, otherwise argument bytes.
+-- A running command counts output bytes. Neither number is a percentage.
+local TOOL = { draft = { "drafting", GOLD }, run = { "running", PINK },
+               done = { "done", MINT }, fail = { "error", ALERT } }
+local function tool_status(c, app, t)
+  local mode = TOOL[t.mode]
+  local drafting = t.mode == "draft"
+  local active = drafting or t.mode == "run"
+  local tokens = drafting and t.draft_tokens > 0
+  local amount = tokens and tr("{} tok", t.draft_tokens) or size(t.bytes)
+  local quiet = active and t.quiet > 3000
+  local elapsed = clock(t.ms)
+  local name = t.name:upper()
+  if #name > 18 then name = name:sub(1,17) .. "…" end
+  local pad = c.w >= 24 and " " or ""
+  local gap = c.w >= 42 and "  " or " "
+  local left = len(pad)
+  -- Some backends know only the byte size and the reply-wide token count.
+  if drafting and not tokens and t.tokens > 0 then
+    local both = amount .. " · " .. tr("{} tok", t.tokens)
+    if len(both) + len(name) + 4 * left + 2 * len(gap) + len(elapsed) <= c.w then amount = both end
+  end
+  local room = c.w - 4 * left - len(gap) - len(amount)
+  if len(name) > room then name = name:sub(1, math.max(1, room - 1)) .. "…" end
+  local label = pad .. name .. pad
+  local x = c:text(left, 0, label, 0x07060f, true, mode[2])
+  local right = c.w - left
+  local function metric(value, color)
+    local at = right - len(value)
+    if at < x + len(gap) + len(amount) + len(gap) then return false end
+    c:text(at, 0, value, color)
+    right = at - len(gap)
+    return true
+  end
+  if quiet then
+    local age = math.floor(t.quiet / 1000)
+    if not metric(tr("no data for {}s", age), AMBER) then metric(tr("…{}s", age), AMBER) end
+    metric(elapsed, MUTED)
+  else
+    metric(elapsed, MUTED)
+    if active and t.quiet < 1000 and t.speed >= 1 then
+      metric((tokens or t.token_rate) and tr("{} tok/s", ("%.0f"):format(t.speed)) or tr("{}/s", size(t.speed)), MINT)
+    end
+  end
+  right = right - len(amount)
+  if right <= x then return end
+  c:text(right, 0, amount, CREAM, true)
+  local state = tr(mode[1])
+  if x + len(state) + 2 <= right then x = c:text(x + 1, 0, state, mode[2]) end
+  if not app.private and t.file ~= "" and right - x >= 9 then
+    c:text(x + 1, 0, zarya.tail(base(t.file), right - x - 3), TEXT)
+  end
+  if active then zarya.animate(280, 200) end
+end
+
 local shown = zarya.state("shown", { at = 0 })
 zarya.slot("status", 1, function(c, app)
   if app.loading then return loading(c, app) end
   if shown.phase ~= app.phase then shown.phase, shown.at = app.phase, app.now end
+  local tool = app.tool
+  if tool and ((app.phase == "draft" and tool.mode == "draft") or (app.phase == "act" and tool.mode ~= "draft")) then
+    return tool_status(c, app, tool)
+  end
   local solved = app.fx == "full" and (app.now - shown.at) / 320 or 1
   if solved < 1 then zarya.animate(50, 33) end
   local phase = PHASE[app.phase]
@@ -136,22 +201,30 @@ zarya.slot("status", 1, function(c, app)
   local color = phase[2]
   if app.active then
     zarya.animate(120, 50)
-    color = mix(color, 0xffffff, (math.sin(app.now / 260) + 1) * 0.18)
+    if app.fx == "full" then color = mix(color, 0xffffff, (math.sin(app.now / 260) + 1) * 0.18) end
   end
   local label = " " .. tr(app.phase == "draft" and DRAFT[app.draft] or phase[1]) .. " "
   local x = c:reveal(1, 0, label, solved, 2, app.active and 0x07060f or color, true, app.active and color or nil)
-  if app.crew then x = c:text(x + 1, 0, app.crew, TEXT) end
-  local turn = app.turn > 1 and tr(" · turn {}", app.turn) or ""
-  local queue = app.queued > 0 and tr(" · {} waiting", app.queued) or ""
-  local right = clock(app.elapsed) .. turn .. queue .. " · " .. tr("{} tok", app.written) .. (app.rate > 0 and " · " .. tr("{} tok/s", ("%.0f"):format(app.rate)) or "")
-  c:text(math.max(x + 1, c.w - len(right) - 1), 0, right, MUTED)
+  local right = clock(app.elapsed)
+  local function add(text)
+    if x + len(right) + len(text) + 5 <= c.w then right = right .. " · " .. text end
+  end
+  if (app.tool_failed or 0) > 0 then add(tr("errors {}", app.tool_failed)) end
+  if (app.tool_count or 0) > 0 then add(tr("calls {}", app.tool_count)) end
+  if app.queued > 0 then add(tr("{} waiting", app.queued)) end
+  if app.active and (app.pieces or 0) > 0 then add(tr("{} chunk|{} chunks", app.pieces))
+  elseif (app.tokens or 0) > 0 then add(tr("{} tok", app.tokens)) end
+  if app.turn > 1 then add(tr("turn {}", app.turn)) end
+  local at = c.w - len(right) - 1
+  if app.crew and at - x > 5 then c:text(x + 1, 0, zarya.tail(app.crew, at - x - 2), TEXT) end
+  if at > x then c:text(at, 0, right, MUTED) end
 end)
 
 --- How fast the model has been writing, on the line above the field. A light runs along it while nothing comes.
 local pulse = zarya.state("pulse", { list = {}, at = 0, before = 0 })
 local BARS = zarya.glyphs "▁▂▃▄▅▆▇█"
 zarya.slot("rule", 1, function(c, app)
-  if not app.active or app.fx ~= "full" then return end
+  if c.w < 2 or not app.active or app.fx ~= "full" then return end
   zarya.animate(120, 33)
   local list = pulse.list
   if app.now - pulse.at >= 120 then
@@ -171,7 +244,9 @@ zarya.slot("rule", 1, function(c, app)
   for x = 0, c.w - 1 do
     local v, place = list[#list - c.w + 1 + x] or 0, x / c.w
     local tone = v > 0 and mix(RULE, ramp(DAWN, place), 0.25 + 0.75 * place) or RULE
-    if still then tone = mix(tone, color, zarya.clamp(1 - math.abs(x - comet) / 9)) end
+    if still and app.phase ~= "draft" and app.phase ~= "act" then
+      tone = mix(tone, color, zarya.clamp(1 - math.abs(x - comet) / 9))
+    end
     c:put(x, 0, BARS[v > 0 and math.max(2, math.floor(math.min(1, v / peak) * 7 + 0.5) + 1) or 1], tone)
   end
 end)

@@ -86,7 +86,7 @@ class Session:
                                       dflash2=bool(self.plan.draft), tools=True, video=False),
                     fallback=list(self.plan.reasons), requests=len(self.stats))
 
-    def run(self, body):
+    def run(self, body, *, progress=False):
         started = time.perf_counter()
         data = normalize(body)
         native, engine = self.native, self.backend
@@ -127,7 +127,7 @@ class Session:
                     reply.append(token)
                     yield token
             with closing(stream):
-                yield from self._native(record(),spec)
+                yield from self._native(record(),spec,progress=progress and data.get("stream",False))
             st = dict(engine.last)
             if st["reused"] > match:
                 # The native backend may retain older conversations. Only the last
@@ -177,14 +177,14 @@ class Session:
         if len(self.stats)>2048:
             del self.stats[:1024]
 
-    def _native(self, record, spec):
+    def _native(self, record, spec, *, progress=False):
         request_id = "chatcmpl-" + uuid.uuid4().hex
         common = {"id":request_id,"model":MODEL,"created":int(time.time()),"object":"chat.completion.chunk"}
         def chunk(delta, finish=None):
             return dict(common,choices=[dict(index=0, delta=delta,finish_reason=finish)])
         seen = False
         yield chunk({"role":"assistant"})
-        for delta in self.fmt.events(record,spec):
+        for delta in self.fmt.events(record,spec,progress=progress):
             seen |= "tool_calls" in delta
             yield chunk(delta)
         info = self.backend.last

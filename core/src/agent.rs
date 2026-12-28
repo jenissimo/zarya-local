@@ -296,7 +296,7 @@ pub enum Step {
     Think(String),
     Text(String),
     /// A call of this tool is being written.
-    Draft(String),
+    Draft(model::Draft),
     /// One attempt, even if no Reply will follow (retry, fold or early disconnect).
     Inference(Value),
     Reply { text: String, finish: String, context: u64, written: u64 },
@@ -756,7 +756,7 @@ impl Work {
                 send(match piece {
                     Piece::Think(text) => Step::Think(text.into()),
                     Piece::Text(text) => Step::Text(text.into()),
-                    Piece::Call(name) => Step::Draft(name.into()),
+                    Piece::Call(progress) => Step::Draft(progress),
                 })
             };
             self.control.open.store(true, Ordering::SeqCst);

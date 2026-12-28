@@ -8,9 +8,9 @@ import json
 from types import SimpleNamespace
 import threading
 import unittest
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
-from ze import MODEL, glimmer, server, vision
+from ze import MODEL, glimmer, server, session, vision
 
 
 def tool(name="save"):
@@ -51,6 +51,32 @@ class Chat(unittest.TestCase):
         self.assertNotEqual(calls[0]["id"], calls[1]["id"])
         self.assertEqual(calls[0]["function"]["name"], "save")
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"content": "17", "count": 4})
+
+    def test_progress_counts_reply_and_current_call_without_previewing_arguments(self):
+        before, after = invoke(("content","@")).split("@")
+        self.pieces.update({10: before, 11: "private text", 12: after})
+        intro = [100, 2, 101, 7, 102]
+        draft = [100, 3, 101, 10] + [11] * 33 + [12]
+        stream = iter(intro + draft + [102, 100, 3, 101, 5, 103])
+        events = self.fmt.events(stream, self.spec, progress=True)
+        self.assertEqual(next(events), {"reasoning_content":"thought"})
+        for n in (1, 16, 32):
+            self.assertEqual(next(events), {"tool_progress":dict(name="save",index=0,
+                                                              tokens=len(intro)+3+n,draft_tokens=n)})
+        call = next(events)["tool_calls"][0]
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"content":"private text" * 33})
+        self.assertEqual(next(events), {"tool_progress":dict(name="save",index=1,
+                                                         tokens=len(intro)+len(draft)+5,draft_tokens=1)})
+        self.assertEqual(next(events)["tool_calls"][0]["index"],1)
+        self.assertEqual(list(events),[])
+
+    def test_progress_is_not_a_tool_call(self):
+        # Even a complete ATEM payload cannot be committed without its end marker.
+        self.assertEqual(list(self.fmt.events([3,101,5], self.spec, progress=True)),
+                         [{"tool_progress":dict(name="save",index=0,tokens=3,draft_tokens=1)}])
+        invalid = self.fmt.events([4,101,5,103],self.spec,progress=True)
+        with self.assertRaisesRegex(ValueError, "Invalid recipient"):
+            next(invalid)
 
     def test_missing_boundary_never_submits(self):
         for ids in ([3], [3, 101], [3, 101, 5]):
@@ -221,6 +247,41 @@ class Transport(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(raw, b'data: {"choices":[]}\n\ndata: [DONE]\n\n')
         self.assertEqual(closed, [True])
+
+    def test_native_progress_requires_header_and_stream_and_preserves_accounting(self):
+        # Exercise the real SSE, native session and ATEM parser with a CPU token source.
+        fmt = object.__new__(glimmer.Glimmer)
+        fmt.markers = {101:"message", 103:"eot"}
+        pieces = {1:"assistant to=save", 2:invoke(("content","hidden"))}
+        fmt.tok = SimpleNamespace(decode=lambda ids, **_: "".join(pieces[t] for t in ids))
+        fmt.encode = lambda body: [4,5]
+        backend = Mock(fingerprint="test",cfg=SimpleNamespace(vision=False,model=None))
+        backend.generate.side_effect = lambda *a,**kw: (t for t in (1,101,2,103))
+        backend.last = dict(finish="stop",prompt=2,completion=4,reused=0,first_s=.1,elapsed_s=.2,
+                            drafted=3,accepted=1)
+        with patch.object(session,"Glimmer",return_value=fmt):
+            native = session.Session(backend,SimpleNamespace(backend="native",context=128))
+        self.http.session = native
+        body = dict(model=MODEL,messages=[dict(role="user",content="go")],tools=[tool()])
+        for header in ("1", "0", None):
+            headers = {"X-Zarya-Progress":header} if header else {}
+            status, raw = self.request(body=json.dumps(dict(body,stream=True)), **headers)
+            self.assertEqual(status,200)
+            self.assertTrue(raw.endswith(b"data: [DONE]\n\n"))
+            chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: {")]
+            choices = [item["choices"][0] for item in chunks[:-1]]
+            updates = [c["delta"] for c in choices if "tool_progress" in c["delta"]]
+            self.assertEqual(updates, [{"tool_progress":dict(name="save",index=0,tokens=3,draft_tokens=1)}]
+                             if header == "1" else [])
+            self.assertEqual(choices[-1]["finish_reason"],"tool_calls")
+            self.assertEqual(len(choices[-2]["delta"]["tool_calls"]),1)
+            self.assertEqual(chunks[-1]["usage"]["completion_tokens"],4)
+            self.assertEqual(native.stats[-1]["completion"],4)
+            self.assertEqual(native.prefix.previous,(4,5,1,101,2,103))
+        status, raw = self.request(body=json.dumps(body), **{"X-Zarya-Progress":"1"})
+        self.assertEqual(status,200)
+        self.assertNotIn(b"tool_progress",raw)
+        self.assertEqual(len(json.loads(raw)["choices"][0]["message"]["tool_calls"]),1)
 
     def test_stream_failure_not_completed_or_reflected(self):
         def broken(_):

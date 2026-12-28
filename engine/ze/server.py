@@ -70,7 +70,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("Expected request object")
             if not body.get("stream"):
                 return self.respond(200,s.complete(body))
-            with contextlib.closing(s.run(body)) as stream:
+            progress = self.headers.get_all("X-Zarya-Progress") == ["1"] and getattr(s,"native",False)
+            with contextlib.closing(s.run(body,progress=True) if progress else s.run(body)) as stream:
                 for obj in stream:
                     if not streaming:
                         self.head(200,"text/event-stream")
