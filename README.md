@@ -42,6 +42,8 @@ This launches the engine on loopback and stops it when the client exits. The age
 
 In the Windows terminal, send `/private` or `/incognito` on its own after a response. A fresh chat opens without the previous project or its conversation. Existing history is preserved. The new conversation stays in memory until you leave with `/exit` or clear it with `/new`. Repeating the command keeps privacy on. To start in this mode, use `zarya --chat --private`. See [privacy limits](SECURITY.md) for files, external model servers and other programs.
 
+Private chats start in the blue and teal `polar` theme. A **PRIVATE** badge stays in the footer even if you use `/theme` to change the colors. These changes leave the regular theme untouched.
+
 ## Connect to an existing server
 
 Start a trusted local server that supports the [streaming tool protocol](docs/MODELS.md). Set its address and model ID explicitly. Use a throwaway project first. The examples below assume a running server at `127.0.0.1:18089`. Substitute your settings.

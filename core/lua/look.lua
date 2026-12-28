@@ -64,10 +64,11 @@ zarya.slot("header", 8, function(c, app)
     if c.w - x > 34 then
       local guides = {}
       for i, one in ipairs(app.guides or {}) do guides[i] = base(one.path) end
-      c:text(c:reveal(x, 1, tr "LOCAL AGENT", age / 420, 1, CREAM, true), 1, " · " .. tr("own core {}", app.version), DIM)
+      local title = app.private and tr "PRIVATE CHAT" or tr "LOCAL AGENT"
+      c:text(c:reveal(x, 1, title, age / 420, 1, CREAM, true), 1, " · " .. tr("own core {}", app.version), DIM)
       local rows = {
         { app.chat and "chat" or "project", app.folder },
-        app.private and { "history", tr "is not written anywhere" } or guides[1] and { "rules", table.concat(guides, ", ") } or { "backups", tr "before every task" },
+        app.private and { "history", tr "local chat log off" } or guides[1] and { "rules", table.concat(guides, ", ") } or { "backups", tr "before every task" },
         KEYS[1], KEYS[2],
       }
       for i, row in ipairs(rows) do
@@ -93,6 +94,7 @@ share.phases = PHASE
 
 zarya.title(function(app)
   local name = app.chat and tr "chat" or base(app.folder)
+  if app.private then name = app.chat and tr "PRIVATE CHAT" or tr "PRIVATE" .. " · " .. name end
   if app.loading then return "◐ " .. tr("loading {}", app.loading.name) .. " · " .. name end
   local phase = PHASE[app.phase]
   if not phase then return tr "Zarya" .. " · " .. name end
@@ -194,13 +196,17 @@ zarya.slot("chat", 0, function(c, app)
 end)
 
 zarya.slot("footer", 1, function(c, app)
-  local x = c:text(1, 0, "ЗАРЯ", gradient(4), true)
+  local x = 1
+  if app.private then
+    x = c:text(x, 0, " " .. tr "PRIVATE" .. " ", 0x07060f, true, MINT) + 1
+  end
+  x = c:text(x, 0, "ЗАРЯ", gradient(4), true)
   x = c:text(x, 0, " │ ", DIM)
   x = c:text(x, 0, app.model, TEXT)
   if c.w >= 90 then x = c:text(x, 0, " " .. app.effort, MUTED) end
-  if app.private then x = c:text(c:text(x, 0, " │ ", DIM), 0, tr "private", PINK) end
   if app.walled ~= nil and c.w >= 80 then
-    x = c:text(c:text(x, 0, " │ ", DIM), 0, app.walled and tr "sandbox" or tr "no sandbox", app.walled and MINT or CORAL)
+    local warning = app.private and ALERT or CORAL
+    x = c:text(c:text(x, 0, " │ ", DIM), 0, app.walled and tr "sandbox" or tr "no sandbox", app.walled and MINT or warning)
     if (app.more or 0) > 0 then x = c:text(x, 0, tr(" +{} folder| +{} folders", app.more), MUTED) end
   end
   local goal = zarya.share.goal_text and zarya.share.goal_text()

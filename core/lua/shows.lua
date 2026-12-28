@@ -166,7 +166,7 @@ local function facts(app)
     { "project", app.chat and tr "just a chat" or app.folder },
     { "backups", tr "before every task, /undo brings the files back" },
   }
-  if app.private then out[#out + 1] = { "history", tr "is not written anywhere and goes with the window" } end
+  if app.private then out[#out + 1] = { "history", tr "local chat log off" } end
   return out
 end
 

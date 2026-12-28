@@ -33,7 +33,8 @@ class PrivateSwitch(unittest.TestCase):
                    if not k.startswith("ZARYA_") or k in ("ZARYA_LUA", "ZARYA_BASH")}
             env.update({k:str(base) for k in ("USERPROFILE","HOME","TMP","TEMP","TMPDIR")})
             env.update(ZARYA_HOME=str(home), ZARYA_TRACE=str(trace), ZARYA_LANG="en",
-                       ZARYA_FX="calm", ZARYA_PROTECT="1" if initial == "--protect" else "0")
+                       ZARYA_THEME="dawn", ZARYA_FX="calm",
+                       ZARYA_PROTECT="1" if initial == "--protect" else "0")
             server_type = console.ThreadingHTTPServer
 
             def server(*args):
@@ -64,10 +65,19 @@ class PrivateSwitch(unittest.TestCase):
 
             try:
                 app.ready()
+                self.assertNotIn(" PRIVATE ",app.screen().splitlines()[-1])
                 self.assertIn("old_marker", turn("old_marker", 1))
                 app.key(command + "\r")
                 self.assertTrue(app.until(lambda s: "Private chat" in s or
-                                          "is not written anywhere" in s, 15), app.screen())
+                                          "local chat log off" in s, 15), app.screen())
+                self.assertTrue(app.until("PRIVATE CHAT"),app.screen())
+                self.assertIn(" PRIVATE ",app.screen().splitlines()[-1])
+                # The label comes first, with a bright background separate from the footer.
+                badge = app.grid.g[-1][2]
+                self.assertNotEqual(badge[2],app.grid.g[-1][0][2])
+                footer = app.screen().splitlines()[-1]
+                if "no sandbox" in footer:
+                    self.assertEqual(app.grid.g[-1][footer.index("no sandbox")][1],"#ff3b4f")
                 before = recorded(base)
                 self.assertTrue(any(b"old_marker" in data for path,data in before.items()
                                     if "sessions" in path.parts), before.keys())
@@ -88,6 +98,10 @@ class PrivateSwitch(unittest.TestCase):
                 for fragment in ("A_private_canary", "fixture_reply_2", "B_private_canary"):
                     self.assertIn(fragment, second)
                 self.assertNotIn("old_marker", second)
+                app.key("/theme amber\r")
+                self.assertTrue(app.until("Theme: amber"),app.screen())
+                self.assertIn(" PRIVATE ",app.screen().splitlines()[-1])
+                self.assertNotEqual(badge[2],app.grid.g[-1][2][2])
                 self.assertEqual(before, recorded(base))
                 no_private_text()
                 app.key("/exit\r")
@@ -100,6 +114,8 @@ class PrivateSwitch(unittest.TestCase):
 
             self.assertEqual(before, recorded(base))
             self.assertEqual(timing, trace.read_bytes())
+            if (home/"settings.json").exists():
+                self.assertNotIn("private_theme",json.loads((home/"settings.json").read_bytes()))
             self.assertFalse(list(base.glob("zarya-private-*")))
             no_private_text()
 

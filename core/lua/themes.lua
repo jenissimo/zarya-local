@@ -11,6 +11,14 @@ local THEMES = {
   { name = "ice", about = "a blue tube", tube = { 0x050a10, 0x12304a, 0x3f86b8, 0x96d6ff, 0xf2fbff } },
 }
 
+-- Private tabs start in their own palette even when the regular theme was
+-- forced by ZARYA_THEME. A manual choice lasts only in this private process.
+local private = zarya.app.private
+if private then
+  table.insert(THEMES, 1, { name = "polar", about = "polar lights for private chats",
+    tube = { 0x040d19, 0x10253e, 0x284d72, 0x527fad, 0x63b9d1, 0x53e2cb, 0xa4fbe3, 0xeffff8 } })
+end
+
 local function find(name)
   for i, one in ipairs(THEMES) do
     if one.name == name then return one, i end
@@ -21,10 +29,12 @@ local function wear(one)
   worn = one
   zarya.theme { tube = one.tube }
 end
-wear(find(os.getenv "ZARYA_THEME" or zarya.setting "theme") or THEMES[1])
+local key = private and "private_theme" or "theme"
+local preferred = not private and os.getenv "ZARYA_THEME" or zarya.setting(key)
+wear(find(preferred) or THEMES[1])
 local function keep(one)
   wear(one)
-  zarya.setting("theme", one.name)
+  zarya.setting(key, one.name)
 end
 
 local SIGNS = zarya.glyphs ".:-=+*#%@█"
