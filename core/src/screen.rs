@@ -79,6 +79,8 @@ struct Drag {
     held: bool,
     moved: bool,
     reader: bool,
+    /// It only takes an older selection away.
+    closes: bool,
 }
 
 impl Drag {
@@ -99,6 +101,8 @@ pub struct Screen {
     pub cursor: (usize, usize),
     /// No cursor at all.
     pub bare: bool,
+    /// The letters that an effect has replaced for a moment, `NONE` where there is none.
+    plain: Vec<u32>,
     shown: Vec<Cell>,
     drag: Option<Drag>,
     shown_cursor: (usize, usize),
@@ -109,28 +113,48 @@ impl Screen {
     pub fn new(w: usize, h: usize) -> Screen {
         // The first frame differs from this everywhere.
         let unknown = Cell { ch: 1, ..BLANK };
-        Screen { w, h, cells: vec![BLANK; w * h], cursor: (0, 0), bare: false, shown: vec![unknown; w * h], drag: None, shown_cursor: (usize::MAX, 0), out: Vec::new() }
+        Screen { w, h, cells: vec![BLANK; w * h], cursor: (0, 0), bare: false, plain: Vec::new(), shown: vec![unknown; w * h], drag: None, shown_cursor: (usize::MAX, 0), out: Vec::new() }
     }
 
-    pub fn mouse(&mut self, mouse: reader::Mouse, reader: bool) {
+    /// Returns whether it was a click: down and up again in one place.
+    pub fn mouse(&mut self, mouse: reader::Mouse, reader: bool) -> bool {
         use reader::Mouse;
-        if self.w == 0 || self.h == 0 { return; }
+        if self.w == 0 || self.h == 0 { return false; }
         let at = |x: usize, y: usize| y.min(self.h - 1) * self.w + x.min(self.w - 1);
         match mouse {
             Mouse::Press { x, y } => {
                 let origin = at(x, y);
-                self.drag = Some(Drag { cells: self.shown.clone(), origin, tip: origin, held: true, moved: false, reader });
+                let mut cells = self.shown.clone();
+                // What gets copied is the text and not the effect over it.
+                for (cell, &ch) in cells.iter_mut().zip(&self.plain).filter(|&(_, &ch)| ch != NONE) {
+                    cell.ch = ch;
+                }
+                let closes = self.drag.as_ref().is_some_and(|drag| drag.moved);
+                self.drag = Some(Drag { cells, origin, tip: origin, held: true, moved: false, reader, closes });
             }
             Mouse::Drag { x, y } | Mouse::Release { x, y } => {
                 if let Some(drag) = self.drag.as_mut().filter(|d| d.held && d.reader == reader) {
                     drag.tip = at(x, y);
                     drag.moved |= drag.tip != drag.origin;
                     drag.held = !matches!(mouse, Mouse::Release { .. });
-                    if !drag.held && !drag.moved { self.drag = None; }
+                    if !drag.held && !drag.moved { return self.drag.take().is_some_and(|drag| !drag.closes); }
                 }
             }
             Mouse::Wheel(_) => self.drag = None,
         }
+        false
+    }
+
+    /// Remembers the letters before an effect plays with them. `effect` draws it.
+    pub fn over(&mut self, effect: impl FnOnce(&mut Screen)) {
+        let mut plain = std::mem::take(&mut self.plain);
+        plain.clear();
+        plain.extend(self.cells.iter().map(|cell| cell.ch));
+        effect(self);
+        for (ch, cell) in plain.iter_mut().zip(&self.cells) {
+            if *ch == cell.ch { *ch = NONE; }
+        }
+        self.plain = plain;
     }
 
     pub fn deselect(&mut self) -> bool {
@@ -165,6 +189,7 @@ impl Screen {
 
     pub fn clear(&mut self) {
         self.cells.fill(BLANK);
+        self.plain.clear();
     }
 
     pub fn put(&mut self, x: usize, y: usize, ch: char, style: Style) -> usize {
@@ -296,6 +321,22 @@ mod tests {
         assert_eq!(s.selected_text().as_deref(), Some("Привет\n  мир\nещё"));
         s.highlight(true);
         assert_eq!(s.selected_text(), None);
+    }
+
+    #[test]
+    fn an_effect_is_seen_but_not_copied_and_a_click_is_told_from_a_drag() {
+        let mut s = Screen::new(6, 1);
+        s.text(0, 0, "привет", Style::new(1));
+        s.over(|s| s.cells[1].ch = 'Ξ' as u32);
+        s.frame();
+        assert!(!s.mouse(Press { x: 0, y: 0 }, false));
+        assert!(!s.mouse(Release { x: 5, y: 0 }, false));
+        assert_eq!(s.selected_text().as_deref(), Some("привет"));
+        // This click takes the selection away and does nothing else.
+        s.mouse(Press { x: 2, y: 0 }, false);
+        assert!(!s.mouse(Release { x: 2, y: 0 }, false));
+        s.mouse(Press { x: 2, y: 0 }, false);
+        assert!(s.mouse(Release { x: 2, y: 0 }, false));
     }
 
     #[test]

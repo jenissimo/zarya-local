@@ -87,7 +87,7 @@ end)
 
 local PHASE = {
   wait = { "READING THE CONTEXT", ICE, "reading" }, think = { "THINKING", VIOLET, "thinking" }, write = { "ANSWERING", AMBER, "answering" },
-  draft = { "WRITING", GOLD, "writing" }, act = { "WORKING", PINK, "working" }, ask = { "WAITING FOR YOU", GOLD, "waiting for you" }, fold = { "FOLDING THE MEMORY", GOLD, "folding the memory" },
+  draft = { "WRITING", GOLD, "writing" }, act = { "WORKING", PINK, "working" }, ask = { "WAITING FOR YOU", CREAM, "waiting for you" }, fold = { "FOLDING THE MEMORY", GOLD, "folding the memory" },
   done = { "DONE", MINT, "done" }, stop = { "STOPPED", CORAL, "stopped" }, fail = { "ERROR", ALERT, "error" },
 }
 share.phases = PHASE
@@ -214,7 +214,7 @@ end
 local shown = zarya.state("shown", { at = 0 })
 zarya.slot("status", 1, function(c, app)
   if app.loading then return loading(c, app) end
-  if shown.phase ~= app.phase then shown.phase, shown.at = app.phase, app.now end
+  if shown.phase ~= app.phase then shown.from, shown.phase, shown.at = shown.color, app.phase, app.now end
   local tool = app.tool
   if tool and ((app.phase == "draft" and tool.mode == "draft") or (app.phase == "act" and tool.mode ~= "draft")) then
     return tool_status(c, app, tool)
@@ -223,7 +223,9 @@ zarya.slot("status", 1, function(c, app)
   if solved < 1 then zarya.animate(50, 33) end
   local phase = PHASE[app.phase]
   if not phase then return end
-  local color = phase[2]
+  -- One color flows into the next.
+  local color = solved < 1 and shown.from and mix(shown.from, phase[2], solved) or phase[2]
+  shown.color = color
   if app.active then
     zarya.animate(120, 50)
     if app.fx == "full" then color = mix(color, 0xffffff, (math.sin(app.now / 260) + 1) * 0.18) end
@@ -249,53 +251,76 @@ zarya.slot("status", 1, function(c, app)
   if at > x then c:text(at, 0, right, MUTED) end
 end)
 
---- How fast the model has been writing, on the line above the field. A light runs along it while nothing comes.
-local pulse = zarya.state("pulse", { list = {}, at = 0, before = 0 })
+--- The pulse of the agent, on the line above the field. Every phase moves in its own way and in its own color, one flows into
+--- the next, and the speed of the model drives them. They return the light at a place `p` from 0 to 1. `t` is a clock that
+--- runs faster with more tokens, `x` the column, `age` the milliseconds since the phase began.
+local sin, cos, abs, floor, min, max, clamp = math.sin, math.cos, math.abs, math.floor, math.min, math.max, zarya.clamp
+local MOTION = {
+  -- Reads: a light runs along the line, again and again.
+  wait = function(p, t) local d = (t * 0.5 - p) % 1.3; return d < 0.45 and (1 - d / 0.45) ^ 2 or 0 end,
+  -- Thinks: two slow waves go through each other.
+  think = function(p, t) return (0.5 + 0.5 * sin(p * 11 + t * 1.9)) * (0.5 + 0.5 * sin(p * 6.3 - t * 1.3)) end,
+  -- Answers: narrow crests hurry to the right.
+  write = function(p, t) return (0.5 + 0.5 * sin(p * 25 - t * 6)) ^ 4 end,
+  -- Writes a file or a command: dashes march in step.
+  draft = function(_, t, x) return (x - floor(t * 12)) % 10 < 5 and 0.85 or 0.08 end,
+  -- A tool runs: a light goes from edge to edge and back.
+  act = function(p, t) return max(0, 1 - abs(p - abs(t * 0.7 % 2 - 1)) * 5) ^ 1.5 end,
+  -- Waits for the user: all of it breathes, most of all in the middle.
+  ask = function(p, _, _, age) return (0.5 - 0.5 * cos(age * 0.0042)) * (1 - abs(p - 0.5) * 1.4) end,
+  -- Folds the memory: waves run from the edges to the middle.
+  fold = function(p, t) return (0.5 + 0.5 * sin(abs(p - 0.5) * 30 + t * 5)) ^ 3 end,
+  -- The ends: one ring runs outwards, one falls inwards, or it flashes.
+  done = function(p, _, _, age) return max(0, 1 - abs(abs(p - 0.5) * 2 - age / 620) * 4) * clamp(1.7 - age / 620) end,
+  stop = function(p, _, _, age) return max(0, 1 - abs(abs(p - 0.5) * 2 - 1 + age / 700) * 4) * clamp(1.3 - age / 700) end,
+  fail = function(_, _, _, age) return (0.5 + 0.5 * cos(age * 0.021)) * clamp(1 - age / 900) end,
+  -- Nothing to do: a slow breath, and after a while it sleeps.
+  rest = function(p, _, _, age) return max(0, 1 - abs(p - 0.5) * 2.6) * (0.5 - 0.5 * cos(age * 0.0021)) * 0.8 * clamp((45000 - age) / 3000) end,
+}
+local SPEAKS, ENDS = { think = true, write = true, draft = true }, { done = true, stop = true, fail = true }
 local BARS = zarya.glyphs "▁▂▃▄▅▆▇█"
+-- Other extensions can read `name`, `energy` from 0 to 1, and `clock`.
+local beat = zarya.state("beat", { list = {}, at = 0, before = 0, clock = 0, energy = 0, tick = 0, since = 0, name = "rest", last = "rest" })
+share.pulse = beat
+local function hue(name) return name == "rest" and mix(VIOLET, ICE, 0.3) or PHASE[name][2] end
+
 zarya.slot("rule", 1, function(c, app)
-  if c.w < 2 or not app.active or app.fx ~= "full" then return end
-  zarya.animate(120, 33)
-  local list = pulse.list
-  if app.now - pulse.at >= 120 then
-    if app.elapsed < 200 then list = {}; pulse.list = list end
-    list[#list + 1] = math.max(0, app.written - pulse.before)
-    pulse.at, pulse.before = app.now, app.written
+  if c.w < 2 or app.fx ~= "full" then return end
+  local now, phase = app.now, app.phase
+  local raw = app.active and (MOTION[phase] and not ENDS[phase] and phase or "wait") or ENDS[phase] and phase or "rest"
+  if beat.raw ~= raw then beat.raw, beat.turned = raw, now end
+  local name = ENDS[raw] and now - beat.turned > 1200 and "rest" or raw
+  if beat.name ~= name then beat.last, beat.name, beat.since = beat.name, name, now end
+  local age, passed = now - beat.since, min(100, now - beat.tick)
+  beat.tick = now
+  local wanted = not app.active and 0 or SPEAKS[name] and clamp(0.15 + (app.tps and app.tps / 180 or app.rate / 70)) or 0.3
+  beat.energy = beat.energy + (wanted - beat.energy) * (1 - math.exp(-passed / 350))
+  beat.clock = beat.clock + passed / 1000 * (0.6 + 1.6 * beat.energy)
+
+  -- What was written and in which phase, one bar for every 120 milliseconds. At the end the bars sink.
+  local list = beat.list
+  if app.active and now - beat.at >= 120 then
+    if app.elapsed < 200 then list = {}; beat.list = list end
+    list[#list + 1] = { SPEAKS[name] and max(0, app.written - beat.before) or 0, hue(name) }
+    beat.at, beat.before = now, app.written
     if #list > 1000 then table.remove(list, 1) end
   end
-  local peak, still = 2, true
-  for i = math.max(1, #list - c.w + 1), #list do
-    peak = math.max(peak, list[i])
-    if i > #list - 6 and list[i] > 0 then still = false end
-  end
-  local swing = c.w * 2 - 2
-  local at = math.floor(app.now / 16) % swing
-  local comet, color = at < c.w and at or swing - at, (PHASE[app.phase] or PHASE.wait)[2]
+  local sink = app.active and 1 or clamp(1 - (now - beat.turned) / 800)
+  if sink == 0 and name == "rest" and age > 45000 then return end
+  zarya.animate(150, name == "rest" and age > 1500 and 90 or 33)
+  local peak = 2
+  for i = max(1, #list - c.w + 1), #list do peak = max(peak, list[i][1]) end
+  local color, before, blend = hue(name), hue(beat.last), zarya.ease(age / 420)
+  local move, moved, power = MOTION[name], MOTION[beat.last], SPEAKS[name] and 0.5 + 0.5 * beat.energy or 0.9
   for x = 0, c.w - 1 do
-    local v, place = list[#list - c.w + 1 + x] or 0, x / c.w
-    local tone = v > 0 and mix(RULE, ramp(DAWN, place), 0.25 + 0.75 * place) or RULE
-    if still and app.phase ~= "draft" and app.phase ~= "act" then
-      tone = mix(tone, color, zarya.clamp(1 - math.abs(x - comet) / 9))
-    end
-    c:put(x, 0, BARS[v > 0 and math.max(2, math.floor(math.min(1, v / peak) * 7 + 0.5) + 1) or 1], tone)
-  end
-end)
-
---- The newest letters of an answer are a cipher for a moment.
-local fresh = zarya.state("fresh", { written = 0, at = 0 })
-zarya.slot("chat", 0, function(c, app)
-  if not app.active or app.fx ~= "full" or app.back > 0 or app.phase ~= "write" and app.phase ~= "think" then return end
-  if fresh.written ~= app.written then fresh.written, fresh.at = app.written, app.now end
-  local left = math.min(14, app.rate * 0.4) * (1 - (app.now - fresh.at) / 260)
-  local frame = math.floor(app.now / 55)
-  for y = c.h - 1, math.max(0, c.h - 5), -1 do
-    for x = c.w - 1, 0, -1 do
-      local cell = c:cell(x, y)
-      if left <= 0 or not cell then return end
-      if zarya.letter(cell.ch) then
-        if hash(x + y * 300, 3) < left / 12 then cell.ch = zarya.cipher(x + y * 300, frame) end
-        left = left - 1
-      end
-    end
+    local p, one = x / (c.w - 1), sink > 0 and list[#list - c.w + 1 + x]
+    local v = one and one[1] / peak * sink or 0
+    local tone = v > 0 and mix(RULE, one[2], (0.3 + 0.55 * p) * sink) or RULE
+    if blend < 1 then tone = mix(tone, before, moved(p, beat.clock, x, age + 9000) * (1 - blend) * 0.9) end
+    -- In steps, so that not every cell changes in every frame.
+    local light = floor(move(p, beat.clock, x, age) * power * blend * 14 + 0.5) / 14
+    tone = mix(mix(tone, color, light), 0xffffff, light ^ 4 * 0.35)
+    c:put(x, 0, sink == 0 and 0x2500 or BARS[v > 0 and max(2, floor(min(1, v) * 7 + 0.5) + 1) or 1], tone)
   end
 end)
 

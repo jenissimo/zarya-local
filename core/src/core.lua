@@ -1,9 +1,12 @@
 -- What an extension sees as `zarya`, and how one version of it takes the place of another while everything runs.
 local ffi = require("ffi")
-ffi.cdef [[ typedef struct { uint32_t ch, fg, bg, attr; } zarya_cell; ]]
+ffi.cdef [[
+  typedef struct { uint32_t ch, fg, bg, attr; } zarya_cell;
+  typedef struct { uint32_t at, n; float age; } zarya_letter;
+]]
 local floor, byte = math.floor, string.byte
 
-local core = { app = {}, awake = 0, rest = 16, now = 0 }
+local core = { app = {}, awake = 0, rest = 16, now = 0, fresh = 0 }
 local modules, order, states, reports, says, sends = {}, {}, {}, {}, {}, {}
 local theme = {}
 
@@ -92,6 +95,21 @@ function Canvas:cell(x, y)
   if x < 0 or x >= self.w or y < 0 or y >= self.h or row < self.top or row >= self.bottom then return end
   return self.cells[row * self.stride + self.x + x]
 end
+--- In "chat": the letters that have just come, the newest one first. Every step gives the cell, its column and row, the number
+--- of the letter in the text and its age in milliseconds.
+function Canvas:fresh()
+  local list, count, i = core.fresh > 0 and ffi.cast("zarya_letter*", core.letters), core.fresh, -1
+  local cells, stride = self.cells, self.stride
+  return function()
+    i = i + 1
+    if i >= count then return end
+    local one = list[i]
+    local at = one.at
+    return cells[at], at % stride, floor(at / stride), one.n, one.age
+  end
+end
+--- In "chat": the column and the row where the next letter will be, if one is expected.
+function Canvas:pen() return core.pen_x, core.pen_y end
 --- Like put, but what lies behind stays, and the place can be a fraction.
 function Canvas:over(x, y, ch, fg, bold, bg)
   local c = self:cell(x, y)
@@ -326,7 +344,7 @@ local function api(module)
   function z.next(how) module.next = how end
   --- slot: "header", "status" or "footer". `height` is a number or a function of the width.
   --- "rule" is the line above the field, "chat" lies over the conversation that is drawn already, and "last" over the whole
-  --- finished picture. Their heights do not count.
+  --- finished picture. Their heights do not count. In "chat" there are c:fresh(), c:pen() and app.marks, see lua/motion.lua.
   function z.slot(name, height, draw) module.slots[name] = { height = height, draw = draw } end
   --- `tube` is a list of colors from dark to bright: everything is shown in them then, by its brightness.
   function z.theme(colors)

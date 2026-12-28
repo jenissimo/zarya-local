@@ -19,6 +19,7 @@ mod clip;
 #[cfg(windows)]
 mod edit;
 mod ext;
+mod flow;
 mod head;
 mod hooks;
 mod menu;

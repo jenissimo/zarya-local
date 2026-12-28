@@ -12,6 +12,7 @@ local ABOUT = { full = "all animations", calm = "no motion, the colors and count
 --- "full" or "calm". Everybody can see it in zarya.app.
 local function level()
   local set = os.getenv "ZARYA_FX" or zarya.setting "fx"
+  if set == "off" then set = "calm" end
   zarya.app.fx = ABOUT[set] and set or "full"
 end
 level()
@@ -284,7 +285,10 @@ local function gallery()
   }
 end
 
-zarya.command("fx", "effects: a gallery of intros, /fx calm takes the motion away, /fx full brings it back", function(name)
+zarya.command("fx", "effects: a gallery of intros, /fx text how letters arrive, /fx calm takes the motion away, /fx full brings it back", function(name)
+  local style = (name .. " "):match "^text (.*)$"
+  if style and share.text_style then return share.text_style((style:gsub("%s+", ""))) end
+  if name == "off" then name = "calm" end
   if ABOUT[name] then
     zarya.setting("fx", name)
     level()

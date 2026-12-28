@@ -36,6 +36,7 @@ core/lua/goal.lua
 core/lua/guard.lua
 core/lua/keeper.lua
 core/lua/look.lua
+core/lua/motion.lua
 core/lua/next.lua
 core/lua/orbit.lua
 core/lua/prefer_edit.lua
@@ -65,6 +66,7 @@ core/src/core.lua
 core/src/direct.rs
 core/src/edit.rs
 core/src/ext.rs
+core/src/flow.rs
 core/src/head.rs
 core/src/hooks.rs
 core/src/iterations.rs
@@ -100,6 +102,7 @@ core/test/protection_judge.py
 core/test/protection_wall.py
 core/test/reliability.py
 core/test/spec_flow.py
+core/test/thoughts.py
 core/test/tool_progress.py
 core/test/tools.json
 core/test/verification.py

@@ -1,5 +1,6 @@
 //! The conversation as blocks of text. A block is laid out only while it is on the screen.
-use crate::screen::{Screen, Style, width};
+use crate::flow::{Flow, Letter};
+use crate::screen::{ITALIC, Screen, Style, width};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -46,35 +47,124 @@ pub struct Theme {
     pub back: u32,
     /// The cards are unfolded.
     pub open: bool,
+    /// The thoughts are unfolded.
+    pub thoughts: bool,
 }
 
 type Line = Vec<(char, Style)>;
+
+/// Rows of a thought that is still going on. All of it is one key away.
+pub const PEEK: usize = 4;
+/// The last rows may still wait for their turn, so more of them are laid out than are shown.
+const SPARE: usize = 12;
+/// How long a block takes to fold, in milliseconds, and how many of its rows take part in it.
+const TURN: f64 = 260.0;
+const SPAN: usize = 48;
+
+/// What is known of a thought. Nothing is of one from an earlier day.
+pub struct Thought {
+    since: f64,
+    took: Option<f64>,
+    /// What the engine had counted before it, and up to its last word.
+    base: u64,
+    tokens: u64,
+    /// A count that came after the last word. It may belong to what follows.
+    next: Option<(u64, f64)>,
+}
+
+/// On its way to another number of rows.
+struct Turn {
+    from: usize,
+    since: f64,
+    /// What it looked like before it began to fold.
+    old: Vec<Line>,
+}
+
+/// Which of its lines a block shows: the ones above `head`, then `from` to `to`, and `cut` letters of the last one.
+struct View {
+    head: usize,
+    from: usize,
+    to: usize,
+    cut: usize,
+}
+
+/// Something that goes on with a block right now, for the look. See lua/motion.lua.
+pub struct Mark {
+    pub what: &'static str,
+    pub y: isize,
+    pub rows: usize,
+    pub age: f64,
+    pub bad: bool,
+    /// There is more of it than these rows.
+    pub more: bool,
+}
 
 pub struct Block {
     pub kind: Kind,
     pub text: String,
     pub card: Option<Box<Card>>,
+    /// What the user wants with this one alone. Without it the theme decides.
+    open: Option<bool>,
+    thought: Option<Thought>,
+    /// When it came, and when the work on it ended. Nothing if nobody has to see that.
+    pub born: Option<f64>,
+    pub ended: Option<f64>,
     /// Width and theme it was measured for, and the rows it takes.
     height: Option<(usize, usize)>,
     lines: Option<Vec<Line>>,
+    /// The rows of the last frame.
+    shown: usize,
+    /// The row that tells how much of a card is hidden.
+    note: Option<usize>,
     /// More is still coming.
     grows: bool,
+    /// Only the end of a growing thought is laid out.
+    peek: bool,
     /// What is known of a growing answer, so that not all of it is laid out again.
     answer: Option<Box<reader::Answer>>,
+    flow: Option<Box<Flow>>,
+    /// Letters that have come since the last layout, and all of that layout.
+    fed: usize,
+    cells: usize,
+    turn: Option<Turn>,
 }
 
 impl Block {
     pub fn new(kind: Kind, text: impl Into<String>) -> Block {
-        Block { kind, text: text.into(), card: None, height: None, lines: None, grows: false, answer: None }
+        Block {
+            kind, text: text.into(), card: None, open: None, thought: None, born: None, ended: None, height: None, lines: None, shown: 0, note: None,
+            grows: false, peek: false, answer: None, flow: None, fed: 0, cells: 0, turn: None,
+        }
     }
 
     pub fn call(card: Card) -> Block {
         Block { card: Some(Box::new(card)), ..Block::new(Kind::Call, "") }
     }
 
+    /// A thought begins. `base` and `tokens` are what the engine had counted before its first word and with it.
+    pub fn think(now: f64, base: u64, tokens: u64) -> Block {
+        Block { grows: true, thought: Some(Thought { since: now, took: None, base, tokens, next: None }), ..Block::new(Kind::Think, "") }
+    }
+
+    /// Whether more text of this kind belongs to it.
+    pub fn takes(&self, kind: Kind) -> bool {
+        self.kind == kind && (kind != Kind::Think || self.grows)
+    }
+
     pub fn push(&mut self, text: &str) {
         self.text.push_str(text);
-        self.forget();
+        self.fed += text.chars().filter(|&c| c >= ' ').count();
+        if let Some(thought) = &mut self.thought {
+            thought.tokens = thought.next.take().map_or(thought.tokens, |(n, _)| n);
+        }
+        // The lines stay until the next frame: it may have to show how they fold.
+        self.height = None;
+    }
+
+    pub fn counted(&mut self, tokens: u64, now: f64) {
+        if let Some(thought) = self.thought.as_mut().filter(|thought| thought.took.is_none()) {
+            thought.tokens = thought.next.replace((tokens, now)).map_or(thought.tokens, |(n, _)| n);
+        }
     }
 
     pub fn forget(&mut self) {
@@ -88,31 +178,171 @@ impl Block {
         }
     }
 
-    pub fn height(&mut self, room: usize, theme: &Theme, look: &reader::Look) -> usize {
-        match self.height {
-            Some((w, rows)) if w == room => rows,
-            _ => {
-                let lines = self.layout(room, theme, look);
-                self.height = Some((room, lines.len()));
-                self.lines = Some(lines);
-                self.lines.as_ref().unwrap().len()
-            }
+    /// Its letters get a steady pace, and are fresh for `keep` milliseconds.
+    pub fn paces(&mut self, keep: f64) {
+        self.flow.get_or_insert_default().keep = keep;
+    }
+
+    /// Whether more letters come. What waits is shown at once when they do not.
+    pub fn flows(&mut self, on: bool) {
+        if let Some(flow) = &mut self.flow {
+            flow.live = on;
         }
     }
 
+    /// Whether the next frame differs from this one even if nothing happens.
+    pub fn moves(&self) -> bool {
+        self.turn.is_some() || self.flow.as_ref().is_some_and(|flow| flow.hidden() > 0)
+    }
+
+    pub fn growing(&self) -> bool {
+        self.grows
+    }
+
+    fn opened(&self, theme: &Theme) -> bool {
+        self.open.unwrap_or(if self.kind == Kind::Think { theme.thoughts } else { theme.open })
+    }
+
+    /// Unfolds it or folds it, whatever the theme says.
+    pub fn toggle(&mut self, theme: &Theme, now: f64, lively: bool) {
+        self.turn(now, lively);
+        self.open = Some(!self.opened(theme));
+    }
+
+    /// From now on it does what the theme says.
+    pub fn follow(&mut self) {
+        (self.open, self.turn) = (None, None);
+        self.forget();
+    }
+
+    fn turn(&mut self, now: f64, lively: bool) {
+        self.turn = (lively && self.shown > 0).then(|| {
+            let view = self.view();
+            let old = (0..self.shown.min(SPAN)).map(|row| self.row(row, &view).to_vec()).collect();
+            Turn { from: self.shown, since: now, old }
+        });
+        self.forget();
+    }
+
+    /// The thought has come to its end. It folds, unless it has to stay open.
+    pub fn over(&mut self, theme: &Theme, now: f64, lively: bool) {
+        if self.kind != Kind::Think || !self.grows {
+            return;
+        }
+        if let Some(thought) = &mut self.thought {
+            thought.took = Some(now - thought.since);
+            thought.tokens = thought.next.take().filter(|&(_, at)| now - at > 20.0).map_or(thought.tokens, |(n, _)| n);
+        }
+        if self.opened(theme) {
+            self.flows(false);
+        } else {
+            self.turn(now, lively);
+            self.flow = None;
+        }
+        self.grows = false;
+    }
+
+    /// Whether a click on this row of it folds and unfolds it.
+    pub fn handle(&self, row: isize) -> bool {
+        let folds = self.kind == Kind::Think || self.card.as_ref().is_some_and(|card| !card.body.trim().is_empty() || card.what.lines().count() > 4);
+        folds && (row == 0 || self.note.is_some_and(|note| note as isize == row))
+    }
+
+    /// Its rows in this frame.
+    pub fn height(&mut self, room: usize, theme: &Theme, look: &reader::Look, now: f64) -> usize {
+        let busy = self.turn.is_some() || self.flow.is_some() || self.peek;
+        if self.height.is_none_or(|(w, _)| w != room) || busy && self.lines.is_none() {
+            let lines = self.layout(room, theme, look);
+            self.height = Some((room, lines.len()));
+            let fed = std::mem::take(&mut self.fed);
+            if let Some(flow) = &mut self.flow {
+                // Signs of Markdown go away, and a table can get wider at once: only what is new in both counts.
+                let cells = if self.kind == Kind::Answer { lines.iter().map(Vec::len).sum() } else { self.cells + fed };
+                flow.feed(fed.min(cells.saturating_sub(self.cells)), now);
+                self.cells = cells;
+            }
+            self.lines = Some(lines);
+        }
+        if let Some(flow) = &mut self.flow {
+            flow.step(now);
+            if flow.over() {
+                self.flow = None;
+            }
+        }
+        let goal = if self.flow.is_some() || self.peek {
+            let view = self.view();
+            view.head + view.to - view.from + 1
+        } else {
+            self.height.unwrap().1
+        };
+        self.turn.take_if(|turn| now - turn.since >= TURN);
+        self.shown = match &mut self.turn {
+            Some(turn) => {
+                let left = (1.0 - (now - turn.since) / TURN).clamp(0.0, 1.0).powi(3);
+                if goal >= turn.from {
+                    turn.old.clear();
+                    let far = goal.min(turn.from + SPAN);
+                    far - ((far - turn.from) as f64 * left).round() as usize
+                } else {
+                    goal + ((turn.from.min(goal + SPAN) - goal) as f64 * left).round() as usize
+                }
+            }
+            None => goal,
+        };
+        self.shown
+    }
+
     pub fn hide(&mut self) {
+        if self.turn.is_some() || self.flow.is_some() || self.peek {
+            return;
+        }
         self.lines = None;
         if !self.grows {
             self.answer = None;
         }
     }
 
-    /// Draws the rows from `skip` on, starting at `y`, until `end`.
-    pub fn draw(&mut self, screen: &mut Screen, theme: &Theme, look: &reader::Look, skip: usize, y: usize, end: usize) {
+    fn view(&self) -> View {
+        let lines = self.lines.as_deref().unwrap_or_default();
+        let head = (self.kind == Kind::Think && !lines.is_empty()) as usize;
+        // The last one is the space to the next block.
+        let mut to = lines.len().saturating_sub(1).max(head);
+        let mut hidden = self.flow.as_ref().map_or(0, |flow| flow.hidden());
+        while to > head + 1 && hidden >= lines[to - 1].len() {
+            to -= 1;
+            hidden -= lines[to].len();
+        }
+        let cut = if to > head { lines[to - 1].len().saturating_sub(hidden) } else { 0 };
+        View { head, from: if self.peek { to.saturating_sub(PEEK).max(head) } else { head }, to, cut }
+    }
+
+    fn row(&self, row: usize, view: &View) -> &[(char, Style)] {
+        let lines = self.lines.as_deref().unwrap_or_default();
+        if row < view.head {
+            return &lines[row];
+        }
+        match view.from + row - view.head {
+            n if n + 1 == view.to => &lines[n][..view.cut],
+            n if n < view.to => &lines[n],
+            _ => &[],
+        }
+    }
+
+    /// Draws the rows from `skip` on, starting at `y`, until `end`. The height is known already.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, screen: &mut Screen, theme: &Theme, look: &reader::Look, skip: usize, y: usize, end: usize, now: f64) {
         if self.lines.is_none() {
             self.lines = Some(self.layout(screen.w, theme, look));
         }
-        for (line, y) in self.lines.as_ref().unwrap().iter().skip(skip).zip(y..end) {
+        let head = (self.kind == Kind::Think).then(|| self.headline(screen.w, theme, now));
+        let view = self.view();
+        let old = self.turn.as_ref().map(|turn| &turn.old).filter(|old| !old.is_empty());
+        for (row, y) in (skip..self.shown.saturating_sub(1)).zip(y..end) {
+            let line = match (&head, old) {
+                (Some(head), _) if row == 0 => &head[..],
+                (_, Some(old)) => old.get(row).map_or(&[][..], |line| &line[..]),
+                _ => self.row(row, &view),
+            };
             let mut x = 0;
             for &(ch, style) in line {
                 x += screen.put(x, y, ch, style);
@@ -120,9 +350,107 @@ impl Block {
         }
     }
 
+    /// The letters that have just come, from the newest one back, in a view of `w` columns and `h` rows. `y` is the first row of
+    /// the block there. Returns the place for the next letter.
+    pub fn fresh(&self, y: isize, (w, h): (usize, usize), now: f64, out: &mut Vec<Letter>) -> Option<(usize, usize)> {
+        let flow = self.flow.as_ref().filter(|_| self.turn.is_none())?;
+        let (view, lines) = (self.view(), self.lines.as_deref()?);
+        let mut pen = None;
+        let mut letters = flow.fresh(now);
+        'all: for n in (view.from..view.to).rev() {
+            let line = &lines[n][..if n + 1 == view.to { view.cut } else { lines[n].len() }];
+            let row = y + (view.head + n - view.from) as isize;
+            let mut x: usize = line.iter().map(|&(ch, _)| width(ch)).sum();
+            if n + 1 == view.to && (0..h as isize).contains(&row) && x < w {
+                pen = Some((x, row as usize));
+            }
+            // The margin has letters of its own, but nothing new in them.
+            let margin = line.iter().position(|&(ch, _)| ch != ' ').unwrap_or(line.len());
+            for (i, &(ch, _)) in line.iter().enumerate().rev() {
+                let Some((n, age)) = letters.next() else { break 'all };
+                x -= width(ch);
+                if i >= margin && width(ch) > 0 && x < w && (0..h as isize).contains(&row) {
+                    out.push(Letter { at: (row as usize * w + x) as u32, n, age });
+                }
+            }
+        }
+        pen.filter(|_| flow.live)
+    }
+
+    /// What goes on with it, for the look. `y` is its first row on the screen.
+    pub fn marks(&self, y: isize, now: f64, out: &mut Vec<Mark>) {
+        let mut mark = |what, since: f64, bad| out.push(Mark { what, y, rows: self.shown.saturating_sub(1), age: now - since, bad, more: self.lines.as_ref().is_some_and(|lines| lines.len() > PEEK + 2) });
+        let state = self.card.as_ref().map(|card| card.state);
+        if let Some(thought) = self.thought.as_ref().filter(|_| self.grows) {
+            mark(if self.peek { "peek" } else { "think" }, thought.since, false);
+        }
+        if state == Some(State::Runs) {
+            mark("run", 0.0, false);
+        }
+        if let Some(turn) = &self.turn {
+            mark(if turn.old.is_empty() { "unfold" } else { "fold" }, turn.since, false);
+        }
+        if let Some(born) = self.born.filter(|born| now - born < 900.0) {
+            mark(if state.is_some() { "card" } else { "said" }, born, false);
+        }
+        if let Some(ended) = self.ended.filter(|ended| now - ended < 1200.0) {
+            mark(if state.is_some() { "done" } else { "answered" }, ended, state == Some(State::Bad));
+        }
+    }
+
+    /// The row above a thought: what it took, and its last words while it is folded.
+    fn headline(&self, w: usize, theme: &Theme, now: f64) -> Line {
+        let (open, faint) = (self.opened(theme), Style::new(theme.think));
+        let put = |line: &mut Line, text: &str, style: Style| line.extend(text.chars().map(|ch| (ch, style)));
+        let used = |line: &Line| line.iter().map(|&(ch, _)| width(ch)).sum::<usize>();
+        let mut line = Line::new();
+        put(&mut line, if open { " ▾ " } else { " ▸ " }, faint);
+        let mut name = match &self.thought {
+            Some(Thought { took: Some(ms), .. }) => tr!("Thought for {}", spent(ms / 1000.0)),
+            Some(thought) => {
+                let seconds = ((now - thought.since) / 1000.0).max(0.0) as u64;
+                format!("{} · {}", tr!("Thinking"), if seconds < 60 { tr!("{} s", seconds) } else { tr!("{} min {} s", seconds / 60, seconds % 60) })
+            }
+            None => tr!("Thoughts"),
+        };
+        // Only what the engine has counted. Pieces of the stream are not tokens.
+        let tokens = self.thought.as_ref().map_or(0, |thought| thought.next.map_or(thought.tokens, |(n, _)| n).saturating_sub(thought.base));
+        if tokens > 0 {
+            name += &format!(" · {}", tr!("{} tok", tokens));
+        }
+        put(&mut line, &name, Style::new(theme.dim));
+        let left = w.saturating_sub(used(&line));
+        if self.grows {
+            let hint = "Ctrl+T ";
+            if left > hint.len() + 2 {
+                put(&mut line, &" ".repeat(left - hint.len()), faint);
+                put(&mut line, hint, faint);
+            }
+        } else if !open && left > 16 {
+            let (words, mut room) = (last_words(&self.text), left - 4);
+            put(&mut line, "  ", faint);
+            for ch in words.chars() {
+                if width(ch) > room {
+                    put(&mut line, "…", faint);
+                    break;
+                }
+                room -= width(ch);
+                line.push((ch, Style { attr: ITALIC, ..faint }));
+            }
+        }
+        line
+    }
+
     fn layout(&mut self, w: usize, theme: &Theme, look: &reader::Look) -> Vec<Line> {
+        let open = self.opened(theme);
+        self.peek = self.kind == Kind::Think && self.grows && !open;
         if let Some(card) = &self.card {
-            return card.layout(w, theme);
+            let (lines, note) = card.layout(w, theme, open);
+            self.note = note;
+            return lines;
+        }
+        if self.kind == Kind::Think {
+            return self.thinking(w, theme, open);
         }
         let base = Style::new(match self.kind {
             Kind::User | Kind::Answer => theme.text,
@@ -138,8 +466,7 @@ impl Block {
             lines.extend(rows.iter().map(|row| row.iter().filter(|cell| cell.ch != '\0').map(|cell| (cell.ch, Style { fg: cell.ink.fg, bg: cell.ink.bg, attr: cell.ink.attr })).collect::<Line>()));
         } else {
             for raw in text.split('\n') {
-                let line: Line = raw.trim_end_matches('\r').chars().map(|c| (if c == '\t' { ' ' } else { c }, base)).collect();
-                wrap(&line, room, 0, true, &mut lines);
+                wrap(&letters(raw, base), room, 0, true, &mut lines);
             }
         }
         if self.kind == Kind::User {
@@ -164,10 +491,62 @@ impl Block {
         lines.push(Vec::new());
         lines
     }
+
+    /// A thought: its head, which every frame makes anew, then all of it, or its last rows while it goes on.
+    fn thinking(&self, w: usize, theme: &Theme, open: bool) -> Vec<Line> {
+        let (style, room) = (Style::new(theme.think), w.saturating_sub(4).max(1));
+        let text = self.text.trim_matches('\n');
+        let mut lines = vec![Line::new()];
+        if open {
+            for raw in text.split('\n') {
+                wrap(&letters(raw, style), room, 0, true, &mut lines);
+            }
+        } else if self.peek {
+            let (mut parts, mut rows) = (Vec::new(), 0);
+            // Empty rows would take the place of words.
+            for raw in text.rsplit('\n').filter(|raw| !raw.trim().is_empty()) {
+                let mut some = Vec::new();
+                wrap(&letters(raw, style), room, 0, true, &mut some);
+                rows += some.len();
+                parts.push(some);
+                if rows >= PEEK + SPARE {
+                    break;
+                }
+            }
+            lines.extend(parts.into_iter().rev().flatten());
+        }
+        for line in &mut lines[1..] {
+            line.splice(0..0, [(' ', style); 3]);
+        }
+        lines.push(Line::new());
+        lines
+    }
+}
+
+fn letters(raw: &str, style: Style) -> Line {
+    raw.trim_end_matches('\r').chars().map(|c| (if c == '\t' { ' ' } else { c }, style)).collect()
+}
+
+/// The last sentence of a text.
+fn last_words(text: &str) -> &str {
+    let marks = |c: char| c.is_whitespace() || "*#>-_`".contains(c);
+    let line = text.lines().rev().map(|line| line.trim_matches(marks)).find(|line| !line.is_empty()).unwrap_or("");
+    let body = line.trim_end_matches(['.', '!', '?', '…', ':']);
+    let from = body.char_indices().filter(|&(i, c)| matches!(c, '.' | '!' | '?') && body[i + 1..].starts_with(' ')).last().map_or(0, |(i, _)| i + 2);
+    if line[from..].chars().count() < 12 { line } else { &line[from..] }
+}
+
+pub fn spent(seconds: f64) -> String {
+    match seconds {
+        ..1.0 => tr!("{} ms", format!("{:.0}", (seconds * 1000.0).max(1.0))),
+        1.0..60.0 => tr!("{} s", format!("{seconds:.1}")),
+        _ => tr!("{} min {} s", seconds as u64 / 60, seconds as u64 % 60),
+    }
 }
 
 impl Card {
-    fn layout(&self, w: usize, theme: &Theme) -> Vec<Line> {
+    /// Its lines, and which of them tells how much is hidden.
+    fn layout(&self, w: usize, theme: &Theme, open: bool) -> (Vec<Line>, Option<usize>) {
         let color = match self.state {
             State::Runs => theme.head,
             State::Good => theme.rule,
@@ -188,7 +567,7 @@ impl Card {
         if head.is_empty() {
             head.push(plain(&self.title, Style::new(theme.head).bold()));
         }
-        if !theme.open && head.len() > 4 {
+        if !open && head.len() > 4 {
             head.truncate(4);
             head.push(plain("…", Style::new(theme.dim)));
         }
@@ -207,7 +586,7 @@ impl Card {
             })
         };
         let body = self.body.trim_end();
-        let most = if theme.open { usize::MAX } else { self.rows.unsigned_abs() };
+        let most = if open { usize::MAX } else { self.rows.unsigned_abs() };
         let mut rows: Vec<Line> = Vec::new();
         let mut left = 0;
         if !body.is_empty() && most > 0 {
@@ -216,7 +595,7 @@ impl Card {
             let mut add = |raw: &str, rows: &mut Vec<Line>| {
                 let mut some = Vec::new();
                 // One endless line must not push out all the others.
-                let short: String = if theme.open { raw.into() } else { raw.chars().take(room * 3).collect() };
+                let short: String = if open { raw.into() } else { raw.chars().take(room * 3).collect() };
                 wrap(&plain(&short, style(raw)), room, 0, false, &mut some);
                 let fits = rows.len() + some.len() <= most || rows.is_empty();
                 if fits {
@@ -225,7 +604,7 @@ impl Card {
                 }
                 fits
             };
-            if self.rows < 0 && !theme.open {
+            if self.rows < 0 && !open {
                 let mut parts = Vec::new();
                 for raw in body.rsplit('\n') {
                     let mut some = vec![Vec::new(); parts.iter().map(Vec::len).sum()];
@@ -245,13 +624,16 @@ impl Card {
             }
             left = total - used;
         }
+        let mut place = None;
         if left > 0 {
             let note = plain(&tr!("… {} more line, Ctrl+O shows all|… {} more lines, Ctrl+O shows all", left), Style::new(theme.think));
-            rows.insert(if self.rows < 0 { 0 } else { rows.len() }, note);
+            let at = if self.rows < 0 { 0 } else { rows.len() };
+            rows.insert(at, note);
+            place = Some(head.len() + at);
         }
         let mut lines: Vec<Line> = head.into_iter().chain(rows).map(|line| bar.iter().copied().chain(line).collect()).collect();
         lines.push(Vec::new());
-        lines
+        (lines, place)
     }
 }
 
@@ -292,5 +674,108 @@ pub fn wrap(line: &[(char, Style)], room: usize, indent: usize, words: bool, out
             return;
         }
         (start, lead) = (next, indent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THEME: Theme = Theme { text: 1, dim: 2, head: 3, code: 4, user: 5, think: 6, fail: 7, accent: 8, rule: 9, back: 10, open: false, thoughts: false };
+
+    fn rows(block: &mut Block, theme: &Theme, w: usize, now: f64) -> Vec<String> {
+        let mut screen = Screen::new(w, 60);
+        let look = reader::Look::default();
+        let height = block.height(w, theme, &look, now);
+        block.draw(&mut screen, theme, &look, 0, 0, 60, now);
+        let row = |y: usize| screen.cells[y * w..(y + 1) * w].iter().filter(|cell| cell.ch != 0).filter_map(|cell| char::from_u32(cell.ch)).collect::<String>();
+        (0..height).map(|y| row(y).trim_end().to_string()).collect()
+    }
+
+    fn thinking(words: &str) -> Block {
+        let mut block = Block::think(1000.0, 10, 10);
+        block.push(words);
+        block
+    }
+
+    #[test]
+    fn a_thought_shows_its_end_and_folds_to_a_line() {
+        let mut block = thinking("one\n\ntwo\nthree\nfour\nfive\nFirst this. Мы берём 空中 второй путь.");
+        block.counted(52, 3000.0);
+        let live = rows(&mut block, &THEME, 70, 3400.0);
+        assert!(live[0].starts_with(" ▸ Thinking · 2 s · 42 tok") && live[0].ends_with("Ctrl+T"), "{live:?}");
+        assert_eq!(live[1..], ["   three", "   four", "   five", "   First this. Мы берём 空中 второй путь.", ""]);
+        block.over(&THEME, 4500.0, false);
+        assert_eq!(rows(&mut block, &THEME, 70, 9000.0), [" ▸ Thought for 3.5 s · 42 tok  Мы берём 空中 второй путь.", ""]);
+        assert_eq!(rows(&mut block, &THEME, 48, 9000.0)[0], " ▸ Thought for 3.5 s · 42 tok  Мы берём 空中 в…");
+        // One alone, whatever the others do.
+        block.toggle(&THEME, 9000.0, false);
+        assert_eq!(rows(&mut block, &THEME, 70, 9000.0)[..4], [" ▾ Thought for 3.5 s · 42 tok", "   one", "", "   two"]);
+        block.follow();
+        assert_eq!(rows(&mut block, &THEME, 70, 9000.0).len(), 2);
+        block.follow();
+        assert_eq!(rows(&mut block, &Theme { thoughts: true, ..THEME }, 70, 9000.0).len(), 9);
+    }
+
+    #[test]
+    fn an_old_thought_invents_no_numbers() {
+        let mut block = Block::new(Kind::Think, "**Plan**\nRead it, then write.\n");
+        assert_eq!(rows(&mut block, &THEME, 60, 0.0), [" ▸ Thoughts  Read it, then write.", ""]);
+        assert!(!block.takes(Kind::Think) && thinking("x").takes(Kind::Think));
+    }
+
+    #[test]
+    fn a_count_after_the_last_word_belongs_to_the_answer() {
+        let mut block = thinking("word");
+        block.counted(30, 2000.0);
+        block.push(" word");
+        block.counted(34, 2100.0);
+        block.over(&THEME, 2101.0, false);
+        assert!(rows(&mut block, &THEME, 60, 2200.0)[0].contains("1.1 s · 20 tok"));
+    }
+
+    #[test]
+    fn folding_goes_row_by_row_and_then_stands_still() {
+        let mut block = thinking(&(0..30).map(|i| format!("row {i}\n")).collect::<String>());
+        assert_eq!(rows(&mut block, &THEME, 40, 1100.0).len(), PEEK + 2);
+        block.over(&THEME, 2000.0, true);
+        let steps: Vec<usize> = (0..30).map(|i| rows(&mut block, &THEME, 40, 2000.0 + i as f64 * 10.0).len()).collect();
+        assert!(steps[0] == PEEK + 2 && steps[29] == 2 && steps.windows(2).all(|two| two[0] >= two[1]), "{steps:?}");
+        assert!(!block.moves());
+        block.toggle(&THEME, 3000.0, true);
+        let steps: Vec<usize> = (0..30).map(|i| rows(&mut block, &THEME, 40, 3000.0 + i as f64 * 10.0).len()).collect();
+        assert!(steps[0] == 2 && steps[29] == 32 && steps.windows(2).all(|two| two[0] <= two[1]), "{steps:?}");
+    }
+
+    #[test]
+    fn fresh_letters_know_their_cells() {
+        let mut block = Block::new(Kind::Answer, "");
+        block.grows(true);
+        block.paces(1000.0);
+        block.flows(true);
+        block.push("空中 мир");
+        rows(&mut block, &THEME, 20, 0.0);
+        // Nothing is seen in the first moment, and everything at the end.
+        let mut letters = Vec::new();
+        assert_eq!(block.fresh(5, (20, 9), 0.0, &mut letters), Some((1, 5)));
+        assert!(letters.is_empty());
+        rows(&mut block, &THEME, 20, 400.0);
+        assert_eq!(block.fresh(5, (20, 9), 450.0, &mut letters), Some((9, 5)));
+        assert_eq!(letters.iter().map(|letter| letter.at as usize - 100).collect::<Vec<_>>(), [8, 7, 6, 5, 3, 1]);
+        assert!(letters.iter().all(|letter| letter.age == 50.0));
+        block.flows(false);
+        assert_eq!(rows(&mut block, &THEME, 20, 500.0), [" 空中 мир", ""]);
+        assert_eq!(block.fresh(5, (20, 9), 500.0, &mut letters), None);
+    }
+
+    #[test]
+    fn one_card_unfolds_alone() {
+        let card = Card { title: "read".into(), what: "a.txt".into(), body: "1\n2\n3\n4\n5".into(), state: State::Good, side: String::new(), rows: 2 };
+        let mut block = Block::call(card);
+        assert_eq!(rows(&mut block, &THEME, 60, 0.0).len(), 5);
+        assert!(block.handle(0) && !block.handle(1) && block.handle(3) && !block.handle(4));
+        block.toggle(&THEME, 0.0, false);
+        assert_eq!(rows(&mut block, &THEME, 60, 0.0).len(), 7);
+        assert!(block.handle(0) && !block.handle(3));
     }
 }

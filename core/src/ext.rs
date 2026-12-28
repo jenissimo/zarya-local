@@ -1,6 +1,7 @@
 //! Extensions in Lua. A saved file takes effect at once; a broken one leaves the old version at work.
 use crate::agent::{Fold, How, Next};
-use crate::chat::Theme;
+use crate::chat::{Mark, Theme};
+use crate::flow::Letter;
 use crate::screen::Screen;
 use crate::tools::Done;
 use crate::wall::Access;
@@ -106,6 +107,7 @@ impl Ext {
             rule: color("rule", 0x404040),
             back: color("back", crate::screen::NONE),
             open: false,
+            thoughts: false,
         }
     }
 
@@ -180,6 +182,11 @@ impl Ext {
         let _ = self.app.raw_set(name, value);
     }
 
+    /// What the extensions tell us in the same place.
+    pub fn told<T: mlua::FromLua>(&self, name: &str) -> Option<T> {
+        self.app.raw_get::<Option<T>>(name).ok().flatten()
+    }
+
     /// Reads the instructions of the project again. Only when a conversation begins: a new text would make the model read everything again.
     pub fn guides(&self) {
         let folder: String = self.app.get("folder").unwrap_or_default();
@@ -242,6 +249,28 @@ impl Ext {
     pub fn draw(&self, slot: &str, screen: &mut Screen, y: isize, h: usize, bottom: usize) {
         let cells = LightUserData(screen.cells.as_mut_ptr().cast());
         let _ = self.draw.call::<()>((slot, cells, screen.w, 0, y as i64, screen.w, h, 0, bottom.min(screen.h)));
+    }
+
+    /// Draws over the conversation: its new letters, the place for the next one, and what goes on with its blocks.
+    pub fn overlay(&self, screen: &mut Screen, h: usize, letters: &[Letter], pen: Option<(usize, usize)>, marks: &[Mark]) {
+        let told = marks.iter().map(|mark| {
+            let one = self.lua.create_table_with_capacity(0, 7)?;
+            one.raw_set("what", mark.what)?;
+            one.raw_set("y", mark.y as i64)?;
+            one.raw_set("rows", mark.rows)?;
+            one.raw_set("age", mark.age)?;
+            one.raw_set("bad", mark.bad)?;
+            one.raw_set("more", mark.more)?;
+            Ok(one)
+        });
+        self.tell("marks", told.collect::<mlua::Result<Vec<_>>>().unwrap_or_default());
+        // Only for this call: the letters go away after it.
+        let _ = self.core.raw_set("letters", LightUserData(letters.as_ptr().cast_mut().cast()));
+        let _ = self.core.raw_set("fresh", letters.len());
+        let _ = self.core.raw_set("pen_x", pen.map(|(x, _)| x));
+        let _ = self.core.raw_set("pen_y", pen.map(|(_, y)| y));
+        self.draw("chat", screen, 0, h, h);
+        let _ = self.core.raw_set("fresh", 0);
     }
 
     /// Tells every extension. What they answer is put together, line by line.

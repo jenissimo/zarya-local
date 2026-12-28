@@ -6,9 +6,10 @@ mod activity;
 use read::Desk;
 
 use crate::agent::{How, Agent, Order, Setup, Step};
-use crate::chat::{Block, Card, Kind, State, Theme, wrap};
+use crate::chat::{Block, Card, Kind, Mark, State, Theme, spent, wrap};
 use crate::edit::Edit;
 use crate::ext::{self, Ext};
+use crate::flow::Letter;
 use crate::server::{self, Load, Model};
 use crate::clip;
 use crate::hooks;
@@ -28,6 +29,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 const NOTICE: Duration = Duration::from_secs(4);
+/// Between two frames while letters or rows are on their way.
+const FRAME: Duration = Duration::from_millis(16);
 /// The field never takes more of the screen than this many rows.
 const FIELD: usize = 10;
 
@@ -35,9 +38,10 @@ const FIELD: usize = 10;
 const PAUSE: Duration = Duration::from_millis(500);
 
 /// What we can do ourselves. The rest comes from the extensions.
-const COMMANDS: [(&str, &str); 19] = [
+const COMMANDS: [(&str, &str); 20] = [
     ("model", "another model, off unloads it"),
     ("effort", "how long the model thinks"),
+    ("thoughts", "fold the thoughts when they end, or leave them open"),
     ("new", "start a new conversation"),
     ("private", "start a fresh chat without local history until exit"),
     ("incognito", "same as /private"),
@@ -65,11 +69,13 @@ Ctrl+C        copy selection or exit Zarya if nothing is selected
 ↑ ↓           what you wrote before, or what still waits to be heard
 PgUp PgDn     scroll the conversation
 Ctrl+PgUp/Dn  previous or next user request
-Ctrl+O        open and close all cards
+Ctrl+O        open and close all cards and thoughts
+Ctrl+T        open and close the last thoughts on the screen
 /             commands, @ files: Tab completes
 !command      run it yourself, the agent sees the output. With !! it does not
 Alt+V         paste a picture or files from the clipboard
 Alt+1..3      send a suggestion
+Mouse click   on the first row of a card or of thoughts opens and closes it
 Mouse drag    select text, Ctrl+Shift+C or Ctrl+Insert copies";
 
 /// Chat row positions from the last painted frame. Keep a scrolled view
@@ -178,6 +184,18 @@ struct App {
     /// Rows between the end of the conversation and the bottom of the screen.
     back: usize,
     history: History,
+    /// The blocks of the last frame with their first rows, which may lie above the screen.
+    seen: Vec<(usize, isize)>,
+    /// A block that is being folded, and the row where it has to stay.
+    hold: Option<(usize, isize)>,
+    /// All animations are on, and how long a new letter stays fresh in them.
+    lively: bool,
+    pace: Option<f64>,
+    /// Something is on its way, so the next frame comes soon.
+    moves: bool,
+    letters: Vec<Letter>,
+    /// What the engine had counted before its last count, and with it.
+    counted: (u64, u64),
     model: Model,
     models: Vec<Model>,
     loading: Option<Load>,
@@ -296,6 +314,13 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
         edit: Edit::default(),
         back: 0,
         history: History::default(),
+        seen: Vec::new(),
+        hold: None,
+        lively: false,
+        pace: None,
+        moves: false,
+        letters: Vec::new(),
+        counted: (0, 0),
         agent,
         model,
         models,
@@ -345,6 +370,7 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
         session,
         ext,
     };
+    app.theme.thoughts = state::setting("thoughts") == "open";
     app.dress();
     app.folders();
     // Loads while the user is still typing.
@@ -446,14 +472,6 @@ fn mention(path: &str) -> String {
     if path.contains(' ') { format!("@\"{path}\"") } else { format!("@{path}") }
 }
 
-fn spent(seconds: f64) -> String {
-    match seconds {
-        ..1.0 => tr!("{} ms", format!("{:.0}", (seconds * 1000.0).max(1.0))),
-        1.0..60.0 => tr!("{} s", format!("{seconds:.1}")),
-        _ => tr!("{} min {} s", seconds as u64 / 60, seconds as u64 % 60),
-    }
-}
-
 impl Question {
     fn rows(&self, w: usize, theme: &Theme) -> Vec<Vec<(char, Style)>> {
         let room = w.saturating_sub(4).max(8);
@@ -494,6 +512,9 @@ impl App {
             }
             if self.reads() && let Some(soon) = self.desk.reader.borrow().wait() {
                 wait = Some(wait.map_or(soon, |wait| wait.min(soon)));
+            }
+            if self.moves {
+                wait = Some(wait.map_or(FRAME, |wait| wait.min(FRAME)));
             }
             let event = match wait {
                 Some(time) => match receive.recv_timeout(time) {
@@ -564,7 +585,10 @@ impl App {
             Event::Library(files) => self.desk.reader.borrow_mut().corpus(files),
             Event::Input(Input::Mouse(mouse)) => {
                 let reading = self.reads();
-                self.screen.mouse(mouse, reading);
+                let click = self.screen.mouse(mouse, reading);
+                if let reader::Mouse::Release { y, .. } = mouse && click && !reading && !self.screen.bare {
+                    self.click(y as isize);
+                }
                 if reading {
                     // Keep links, notes and the reader's exact source selection
                     // within one block. Across blocks use the visible grid.
@@ -613,7 +637,7 @@ impl App {
         if std::mem::replace(&mut self.looks, looks) == looks {
             return;
         }
-        self.theme = Theme { open: self.theme.open, ..self.ext.theme() };
+        self.theme = Theme { open: self.theme.open, thoughts: self.theme.thoughts, ..self.ext.theme() };
         self.tube = self.ext.tube(self.theme.fail);
         let shade = |color| self.tube.as_ref().map_or(color, |tube| tube.shade(color));
         term::paint(shade(self.theme.back), shade(self.theme.text));
@@ -756,12 +780,21 @@ impl App {
             }
             Code::Char(_) if (key.alt || key.ctrl) && key.vk == b'V' as u16 => self.paste(),
             Code::Char(_) if key.ctrl && key.vk == b'O' as u16 => {
-                self.theme.open = !self.theme.open;
-                self.blocks.iter_mut().for_each(Block::forget);
+                let open = !self.theme.open;
+                self.unfold(open, open || state::setting("thoughts") == "open");
+            }
+            Code::Char(_) if key.ctrl && !key.alt && key.vk == b'T' as u16 => {
+                // The last ones on the screen, or the nearest ones above it.
+                let below = self.seen.last().map_or(self.blocks.len(), |&(i, _)| (i + 1).min(self.blocks.len()));
+                match self.blocks[..below].iter().rposition(|block| block.kind == Kind::Think) {
+                    Some(i) => self.toggle(i, self.seen.iter().find(|seen| seen.0 == i).map_or(0, |seen| seen.1)),
+                    None => self.note(tr!("There are no thoughts here yet"), false),
+                }
             }
             Code::Esc if self.running => self.agent.stop(),
             Code::Esc => {}
             Code::PageUp | Code::PageDown if key.ctrl && !key.alt => {
+                self.hold = None;
                 self.back = self.history.jump(self.back, key.code == Code::PageUp);
             }
             Code::PageUp => self.scroll(self.screen.h as isize / 2),
@@ -925,7 +958,63 @@ impl App {
         self.choose(&tr!("How long should {} think?", self.model.name), options, all.into_iter().map(Event::Effort).collect());
     }
 
+    /// A moment on the clock of the frames, in milliseconds.
+    fn now(&self) -> f64 {
+        self.born.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// A block that the user sees coming.
+    fn add(&mut self, mut block: Block) {
+        block.born = self.lively.then(|| self.now());
+        self.blocks.push(block);
+    }
+
+    fn click(&mut self, y: isize) {
+        let hit = |&&(i, top): &&(usize, isize)| self.blocks.get(i).is_some_and(|block| block.handle(y - top));
+        if let Some(&(i, top)) = self.seen.iter().find(hit) {
+            self.toggle(i, top);
+        }
+    }
+
+    /// Folds or unfolds one block, whose first row is at `y`. This row stays in its place.
+    fn toggle(&mut self, i: usize, y: isize) {
+        let now = self.now();
+        self.blocks[i].toggle(&self.theme, now, self.lively);
+        // Thoughts that still go on are followed to their end.
+        self.hold = Some((i, y.max(0))).filter(|_| self.back > 0 || !self.blocks[i].growing());
+        self.moves |= self.lively;
+    }
+
+    /// Folds or unfolds all of them.
+    fn unfold(&mut self, cards: bool, thoughts: bool) {
+        (self.theme.open, self.theme.thoughts) = (cards, thoughts);
+        self.blocks.iter_mut().for_each(Block::follow);
+        self.hold = self.seen.first().copied().filter(|_| self.back > 0);
+    }
+
+    /// `/thoughts`: whether they stay open when they end.
+    fn thoughts(&mut self, how: &str) {
+        let open = match how {
+            "" => !self.theme.thoughts,
+            "open" => true,
+            "fold" => false,
+            _ => return self.note(tr!("It can be: {}", "open, fold"), true),
+        };
+        state::set("thoughts", if open { "open" } else { "fold" }.into());
+        self.unfold(self.theme.open, open);
+        self.note(if open { tr!("Thoughts stay open") } else { tr!("Thoughts fold when they end") }, false);
+    }
+
+    /// The model has gone over to something else.
+    fn thought(&mut self) {
+        let now = self.now();
+        if let Some(last) = self.blocks.last_mut() {
+            last.over(&self.theme, now, self.lively);
+        }
+    }
+
     fn restored(&mut self, old: Vec<Old>) {
+        self.hold = None;
         self.blocks.clear();
         for piece in old {
             let block = match piece {
@@ -994,6 +1083,7 @@ impl App {
     }
 
     fn scroll(&mut self, rows: isize) {
+        self.hold = None;
         self.back = self.back.saturating_add_signed(rows);
     }
 
@@ -1039,7 +1129,7 @@ impl App {
     }
 
     fn submit(&mut self) {
-        if self.running && self.edit.command().is_some_and(|name| !self.ext.always(&name)) {
+        if self.running && self.edit.command().is_some_and(|name| name != "thoughts" && !self.ext.always(&name)) {
             return self.note(tr!("Commands wait for the end of the answer, Esc stops it"), false);
         }
         let text = self.edit.take();
@@ -1051,7 +1141,7 @@ impl App {
             self.edit.put_first(text);
             return self.note(tr!("Wait, the files are still coming back"), false);
         }
-        self.back = 0;
+        (self.back, self.hold) = (0, None);
         self.steps.clear();
         if let Some(command) = text.strip_prefix('!').filter(|_| !self.running) {
             let secret = command.starts_with('!');
@@ -1060,7 +1150,7 @@ impl App {
                 return;
             }
             self.told = Some(command.to_string()).filter(|_| !secret);
-            self.blocks.push(Block::call(Card { title: tr!("you $"), what: command.into(), body: String::new(), state: State::Runs, side: String::new(), rows: -12 }));
+            self.add(Block::call(Card { title: tr!("you $"), what: command.into(), body: String::new(), state: State::Runs, side: String::new(), rows: -12 }));
             self.agent.order(Order::Shell(command.into()));
             self.works();
             self.phase = "act";
@@ -1104,6 +1194,7 @@ impl App {
                 "resume" => self.resume(),
                 "model" => self.models(args.trim()),
                 "effort" => self.efforts(args.trim()),
+                "thoughts" => self.thoughts(args.trim()),
                 "lang" => self.langs(args.trim()),
                 "compact" => {
                     let how = self.how(Some(args.trim()).filter(|hint| !hint.is_empty()));
@@ -1161,7 +1252,7 @@ impl App {
                 self.aside.push(format!("[{mode} mode. Work only on SPEC.md until the user approves in the reader. {}]", draft.reminder(&self.project)));
             }
         }
-        self.blocks.push(Block::new(Kind::User, &asked[..]));
+        self.add(Block::new(Kind::User, &asked[..]));
         self.ext.emit("task", asked.as_str().into());
         self.snaps.begin(if self.sessions.is_some() { &asked } else { "" }, self.access.open());
         self.aside.push(text);
@@ -1183,7 +1274,7 @@ impl App {
     fn turns(&mut self) {
         self.phase = "wait";
         self.turn += 1;
-        (self.first, self.pieces, self.rate) = (None, 0, 0.0);
+        (self.first, self.pieces, self.rate, self.counted) = (None, 0, 0.0, (0, 0));
     }
 
     fn says(&mut self) {
@@ -1195,13 +1286,23 @@ impl App {
     fn step(&mut self, step: Step) {
         self.activity.observe(&step);
         self.desk.hear(&step);
+        if matches!(step, Step::Text(_) | Step::Draft(_) | Step::Reply { .. } | Step::Call { .. } | Step::Turn | Step::Cut | Step::Fold | Step::Steered(_) | Step::End(_)) {
+            self.thought();
+        }
         if self.desk.open && matches!(step, Step::End(_)) {
             // The agent may have written another one.
             self.library();
         }
         match step {
             Step::Turn => self.turns(),
-            Step::Inference(_) | Step::Tokens(..) => {}
+            Step::Inference(_) => {}
+            Step::Tokens(n, _) => {
+                self.counted = (self.counted.1, n);
+                let now = self.now();
+                if let Some(last) = self.blocks.last_mut() {
+                    last.counted(n, now);
+                }
+            }
             Step::Loading(load) => self.loading = Some(load),
             Step::Loaded(end) => {
                 let load = self.loading.take();
@@ -1229,7 +1330,7 @@ impl App {
             Step::Call { call, args, answer } => {
                 self.phase = "act";
                 let (title, what, rows) = self.ext.card(&call.name, &args);
-                self.blocks.push(Block::call(Card { title, what, body: String::new(), state: State::Runs, side: String::new(), rows: rows as isize }));
+                self.add(Block::call(Card { title, what, body: String::new(), state: State::Runs, side: String::new(), rows: rows as isize }));
                 let _ = answer.send(hooks::call(&self.ext, &call, &args));
             }
             Step::Act { name, args, answer } => drop(answer.send(self.ext.act(&name, &args))),
@@ -1289,11 +1390,11 @@ impl App {
             }
             Step::Cut => self.written += std::mem::take(&mut self.pieces),
             Step::Show { title, what, body, rows } => {
-                self.blocks.push(Block::call(Card { title, what, body, state: State::Good, side: String::new(), rows: rows as isize }));
+                self.add(Block::call(Card { title, what, body, state: State::Good, side: String::new(), rows: rows as isize }));
             }
             Step::Fold => {
                 self.phase = "fold";
-                self.blocks.push(Block::call(Card { title: tr!("memory"), what: tr!("almost full, the model writes down what matters"), body: String::new(), state: State::Runs, side: String::new(), rows: -5 }));
+                self.add(Block::call(Card { title: tr!("memory"), what: tr!("almost full, the model writes down what matters"), body: String::new(), state: State::Runs, side: String::new(), rows: -5 }));
             }
             Step::Folding { asked, changed, notes, answer } => drop(answer.send(self.ext.folded(&asked, &changed, &notes))),
             Step::Folded { before, after, notes } => {
@@ -1336,7 +1437,7 @@ impl App {
                 self.says();
             }
             Step::Steered(text) => {
-                self.blocks.push(Block::new(Kind::User, text));
+                self.add(Block::new(Kind::User, text));
             }
             Step::Circle { steps, times, again, same, answer } => {
                 let _ = answer.send(hooks::circle(&self.ext, &steps, times, again, same));
@@ -1433,18 +1534,27 @@ impl App {
     }
 
     fn on_card(&mut self, change: impl FnOnce(&mut Card)) {
+        let now = self.lively.then(|| self.now());
         if let Some(block) = self.blocks.iter_mut().rev().find(|b| b.card.as_ref().is_some_and(|card| card.state == State::Runs)) {
-            change(block.card.as_mut().unwrap());
+            let card = block.card.as_mut().unwrap();
+            change(card);
+            if card.state != State::Runs {
+                block.ended = now;
+            }
             block.forget();
         }
     }
 
     fn piece(&mut self, kind: Kind, phase: &'static str, text: String) {
         self.count(phase);
-        match self.blocks.last_mut() {
-            Some(last) if last.kind == kind => last.push(&text),
-            _ => self.blocks.push(Block::new(kind, text)),
+        if self.blocks.last().is_none_or(|last| !last.takes(kind)) {
+            self.blocks.push(if kind == Kind::Think { Block::think(self.now(), self.counted.0, self.counted.1) } else { Block::new(kind, "") });
         }
+        let last = self.blocks.last_mut().unwrap();
+        if let Some(keep) = self.pace {
+            last.paces(keep);
+        }
+        last.push(&text);
     }
 
     fn count(&mut self, phase: &'static str) {
@@ -1470,6 +1580,10 @@ impl App {
                 card.state = State::Bad;
             }
         });
+        let now = self.lively.then(|| self.now());
+        if let Some(last) = self.blocks.last_mut().filter(|last| last.kind == Kind::Answer) {
+            last.ended = now;
+        }
         if let Err(why) = &end {
             self.blocks.push(Block::new(Kind::Fail, &why[..]));
         }
@@ -1522,6 +1636,10 @@ impl App {
         ext.tell("back", self.back);
         ext.load(self.loading.as_ref());
         ext.tell("reading", self.desk.open);
+        self.lively = ext.told::<String>("fx").is_some_and(|fx| fx == "full");
+        self.pace = ext.told::<f64>("flow").filter(|&keep| self.lively && keep > 0.0);
+        self.moves = false;
+        self.seen.clear();
         if self.reads() {
             self.screen.clear();
             let cursor = self.desk.reader.borrow_mut().draw(&mut self.screen);
@@ -1589,30 +1707,49 @@ impl App {
             }
         }
 
-        if let Some(last) = self.blocks.last_mut() {
+        if let Some((last, others)) = self.blocks.split_last_mut() {
             last.grows(active);
+            last.flows(active);
+            others.iter_mut().for_each(|block| block.flows(false));
         }
         let head = ext.height("header", w) + 1;
-        let total = head + self.blocks.iter_mut().map(|b| b.height(w, theme, &self.look)).sum::<usize>();
-        let top = self.history.layout(self.back, total.saturating_sub(view));
+        let total = head + self.blocks.iter_mut().map(|b| b.height(w, theme, &self.look, now)).sum::<usize>();
+        let bottom = total.saturating_sub(view);
+        if let Some((i, y)) = self.hold.filter(|&(i, _)| i < self.blocks.len()) {
+            let at = head + self.blocks[..i].iter_mut().map(|b| b.height(w, theme, &self.look, now)).sum::<usize>();
+            let rows = self.blocks[i].height(w, theme, &self.look, now);
+            let top = (at as isize - y.max(1 - rows as isize)).clamp(0, bottom as isize) as usize;
+            (self.back, self.history.bottom) = (bottom - top, bottom);
+            if !self.blocks[i].moves() {
+                self.hold = None;
+            }
+        }
+        let top = self.history.layout(self.back, bottom);
         self.back = self.history.bottom - top;
         if top < head {
             ext.draw("header", screen, -(top as isize), head - 1, view);
         }
         let mut at = head;
-        for block in &mut self.blocks {
+        let (mut pen, mut marks) = (None, Vec::<Mark>::new());
+        self.letters.clear();
+        for (i, block) in self.blocks.iter_mut().enumerate() {
             if block.kind == Kind::User {
                 self.history.prompts.push(at);
             }
-            let rows = block.height(w, theme, &self.look);
+            let rows = block.height(w, theme, &self.look, now);
+            self.moves |= block.moves();
             if at + rows > top && at < top + view {
-                block.draw(screen, theme, &self.look, top.saturating_sub(at), at.saturating_sub(top), view);
+                let y = at as isize - top as isize;
+                block.draw(screen, theme, &self.look, top.saturating_sub(at), at.saturating_sub(top), view, now);
+                pen = block.fresh(y, (w, view), now, &mut self.letters).or(pen);
+                block.marks(y, now, &mut marks);
+                self.seen.push((i, y));
             } else {
                 block.hide();
             }
             at += rows;
         }
-        ext.draw("chat", screen, 0, view, view);
+        screen.over(|screen| ext.overlay(screen, view, &self.letters, pen, &marks));
 
         ext.draw("status", screen, low as isize, 1, h);
         let rule = Style::new(theme.rule);
