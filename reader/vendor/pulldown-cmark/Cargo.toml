@@ -1,0 +1,24 @@
+# The released crate 0.13.6 without its HTML writer and its program. Ours are this file and src/entities.rs,
+# the same table in a fifth of the room.
+[package]
+name = "pulldown-cmark"
+version = "0.13.6"
+edition = "2021"
+license = "MIT"
+build = false
+
+[lib]
+name = "pulldown_cmark"
+
+[features]
+default = []
+html = []
+serde = []
+
+[dependencies]
+bitflags = "2"
+memchr = "2.5"
+unicase = { path = "../unicase" }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow" }

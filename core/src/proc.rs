@@ -1,0 +1,445 @@
+//! Runs a program so that a stop really ends everything it has started. Both outputs come through one pipe.
+use crate::wall::Wall;
+use std::fs::File;
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+/// What to call the programs that a command has left behind.
+fn telling(mut names: Vec<String>) -> Vec<String> {
+    // They end by themselves some time, so nobody has to hear about them.
+    const HELPERS: &[&str] = &["conhost", "mspdbsrv", "vctip", "vbcscompiler", "msbuild", "sccache", "git", "git-remote-https"];
+    let plain = |name: &String| name.to_lowercase().trim_end_matches(".exe").to_string();
+    names.retain(|name| !HELPERS.contains(&&plain(name)[..]));
+    names.sort();
+    names.dedup();
+    // The shell around a program says nothing, but it may also be a loop of its own.
+    let shell = |name: &String| ["bash", "sh"].contains(&&plain(name)[..]);
+    if !names.iter().all(shell) {
+        names.retain(|name| !shell(name));
+    }
+    names
+}
+
+#[cfg(windows)]
+pub use win::{Child, alive, end, is_program};
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::*;
+    use windows_sys::Win32::System::JobObjects::*;
+    use windows_sys::Win32::System::Threading::*;
+
+    pub struct Child {
+        process: HANDLE,
+        /// Everything the program starts is in here, also what has lost its parent.
+        job: HANDLE,
+    }
+    unsafe impl Send for Child {}
+    unsafe impl Sync for Child {}
+
+    fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+        text.as_ref().encode_wide().chain([0]).collect()
+    }
+
+    /// The way programs built with Microsoft's runtime take a command line apart.
+    fn quoted(word: &str) -> String {
+        if !word.is_empty() && !word.contains([' ', '\t', '\n', '"']) {
+            return word.to_string();
+        }
+        let (mut out, mut slashes) = (String::from("\""), 0);
+        for ch in word.chars() {
+            match ch {
+                '\\' => slashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat_n('\\', slashes + 1));
+                    slashes = 0;
+                }
+                _ => slashes = 0,
+            }
+            out.push(ch);
+        }
+        out.extend(std::iter::repeat_n('\\', slashes));
+        out + "\""
+    }
+
+    /// The program of a process.
+    fn path(pid: u32) -> Option<String> {
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let (mut name, mut size) = ([0u16; 1024], 1024);
+            let good = !process.is_null() && QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut size) != 0;
+            if !process.is_null() {
+                CloseHandle(process);
+            }
+            good.then(|| String::from_utf16_lossy(&name[..size as usize]))
+        }
+    }
+
+    /// Ends a program of that folder with everything it has started. False if this process is something else.
+    pub fn end(pid: u32, inside: &Path) -> bool {
+        let Some(path) = path(pid) else { return false };
+        let inside = format!("{}\\", inside.display()).to_lowercase();
+        use std::os::windows::process::CommandExt;
+        let Some(root) = std::env::var_os("SystemRoot") else { return false };
+        path.to_lowercase().starts_with(&inside) && std::process::Command::new(Path::new(&root).join("System32/taskkill.exe"))
+            .args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(CREATE_NO_WINDOW)
+            .output().is_ok_and(|out| out.status.success())
+    }
+
+    pub fn is_program(pid: u32, program: &Path) -> bool {
+        let Some(path) = path(pid) else { return false };
+        let (Ok(a), Ok(b)) = (std::fs::canonicalize(path), std::fs::canonicalize(program)) else { return false };
+        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    }
+
+    pub fn alive(pid: u32) -> bool {
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let mut code = 0;
+            let good = !process.is_null() && GetExitCodeProcess(process, &mut code) != 0 && code == STILL_ACTIVE as u32;
+            if !process.is_null() {
+                CloseHandle(process);
+            }
+            good
+        }
+    }
+
+    impl Child {
+        pub fn start(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], wall: Option<&Wall>) -> io::Result<(Child, File)> {
+            let (reader, writer) = io::pipe()?;
+            let child = Child::launch(program, args, cwd, vars, wall, writer.into(), true)?;
+            Ok((child, File::from(OwnedHandle::from(reader))))
+        }
+
+        /// A program that goes on without us. It writes into the file.
+        pub fn detach(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], log: File) -> io::Result<Child> {
+            Child::launch(program, args, cwd, vars, None, log.into(), false)
+        }
+
+        /// Own the launcher's entire process tree until it reports a successful load.
+        /// Closing the console during startup closes the job, including venv's Python child.
+        pub fn guarded(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], log: File) -> io::Result<Child> {
+            Child::launch(program, args, cwd, vars, None, log.into(), true)
+        }
+
+        pub fn id(&self) -> u32 {
+            unsafe { GetProcessId(self.process) }
+        }
+
+        fn launch(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], wall: Option<&Wall>, writer: OwnedHandle, ours: bool) -> io::Result<Child> {
+            let nothing = File::open("NUL")?;
+            let mut line = quoted(&program.display().to_string());
+            for arg in args {
+                line.push(' ');
+                line.push_str(&quoted(arg));
+            }
+            let mut whole: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+            whole.extend(vars.iter().map(|(name, value)| (name.into(), value.into())));
+            let mut block: Vec<u16> = Vec::new();
+            for (name, value) in whole {
+                block.extend(name.encode_wide().chain([b'=' as u16]).chain(value.encode_wide()).chain([0]));
+            }
+            block.push(0);
+            unsafe {
+                let mut child = Child { process: null_mut(), job: if ours { CreateJobObjectW(null(), null()) } else { null_mut() } };
+                if ours {
+                    child.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+                }
+                let mut given = [nothing.as_raw_handle() as HANDLE, writer.as_raw_handle() as HANDLE];
+                for handle in given {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                }
+                let mut size = 0;
+                InitializeProcThreadAttributeList(null_mut(), 3, 0, &mut size);
+                let mut room = vec![0usize; size.div_ceil(size_of::<usize>())];
+                let list: LPPROC_THREAD_ATTRIBUTE_LIST = room.as_mut_ptr().cast();
+                InitializeProcThreadAttributeList(list, 3, 0, &mut size);
+                UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, given.as_mut_ptr().cast(), size_of_val(&given), null_mut(), null());
+                // In the job from its first instruction on, so nothing can slip out.
+                if ours {
+                    UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, (&raw mut child.job).cast::<c_void>(), size_of::<HANDLE>(), null_mut(), null());
+                }
+                let rights = wall.map(Wall::handle);
+                if let Some(rights) = &rights {
+                    const SECURITY_ENVIRONMENT: usize = 35 | 0x20000;
+                    if UpdateProcThreadAttribute(list, 0, SECURITY_ENVIRONMENT, (&raw const *rights).cast(), size_of::<HANDLE>(), null_mut(), null()) == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                let mut info: STARTUPINFOEXW = std::mem::zeroed();
+                info.lpAttributeList = list;
+                info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+                info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                (info.StartupInfo.hStdInput, info.StartupInfo.hStdOutput, info.StartupInfo.hStdError) = (given[0], given[1], given[1]);
+                let mut made: PROCESS_INFORMATION = std::mem::zeroed();
+                let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | if ours { 0 } else { CREATE_NEW_PROCESS_GROUP };
+                let good = CreateProcessW(null(), wide(&line).as_mut_ptr(), null(), null(), 1, flags, block.as_ptr().cast(), wide(cwd).as_ptr(), &info.StartupInfo, &mut made);
+                let trouble = io::Error::last_os_error();
+                DeleteProcThreadAttributeList(list);
+                if good == 0 {
+                    return Err(trouble);
+                }
+                child.process = made.hProcess;
+                // Behind the wall Windows drops the job of the list without a word.
+                let mut inside = 0;
+                if ours {
+                    IsProcessInJob(child.process, child.job, &mut inside);
+                }
+                if ours && inside == 0 && AssignProcessToJobObject(child.job, child.process) == 0 {
+                    let trouble = io::Error::last_os_error();
+                    TerminateProcess(child.process, 1);
+                    CloseHandle(made.hThread);
+                    return Err(trouble);
+                }
+                ResumeThread(made.hThread);
+                CloseHandle(made.hThread);
+                Ok(child)
+            }
+        }
+
+        fn limit(&self, flags: u32) {
+            unsafe {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = flags;
+                SetInformationJobObject(self.job, JobObjectExtendedLimitInformation, (&raw const info).cast(), size_of_val(&info) as u32);
+            }
+        }
+
+        /// The exit code, or nothing if it is still running after that time.
+        pub fn wait(&self, time: Duration) -> Option<i32> {
+            unsafe {
+                if WaitForSingleObject(self.process, time.as_millis().min(u32::MAX as u128 - 1) as u32) != WAIT_OBJECT_0 {
+                    return None;
+                }
+                let mut code = 0;
+                GetExitCodeProcess(self.process, &mut code);
+                Some(code as i32)
+            }
+        }
+
+        pub fn kill(&self) {
+            unsafe { TerminateJobObject(self.job, 1) };
+        }
+
+        /// Unlike the display list, count every member, including unnamed helpers.
+        /// A failed query cannot confirm the end of a process group.
+        pub fn active_group(&self) -> bool {
+            unsafe {
+                let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                QueryInformationJobObject(self.job, JobObjectBasicAccountingInformation, (&raw mut info).cast(), size_of_val(&info) as u32, null_mut()) == 0
+                    || info.ActiveProcesses != 0
+            }
+        }
+
+        /// The names of the programs in it that still run. Not of those that end by themselves some time.
+        pub fn left(&self) -> Vec<String> {
+            #[repr(C)]
+            struct List {
+                all: u32,
+                here: u32,
+                ids: [usize; 256],
+            }
+            unsafe {
+                let mut list: List = std::mem::zeroed();
+                if QueryInformationJobObject(self.job, JobObjectBasicProcessIdList, (&raw mut list).cast(), size_of::<List>() as u32, null_mut()) == 0 {
+                    return Vec::new();
+                }
+                let names = list.ids[..list.here.min(256) as usize].iter().filter_map(|&pid| path(pid as u32)).map(|path| path.rsplit('\\').next().unwrap_or_default().to_string()).collect();
+                telling(names)
+            }
+        }
+
+        /// After a normal end: what the program has left running on purpose, such as a server, may go on.
+        pub fn release(&self) {
+            self.limit(0);
+        }
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.job.is_null() {
+                    CloseHandle(self.job);
+                }
+                if !self.process.is_null() {
+                    CloseHandle(self.process);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub struct Child {
+    pid: i32,
+    left: std::sync::atomic::AtomicBool,
+}
+#[cfg(unix)]
+pub fn end(_: u32, _: &Path) -> bool {
+    false
+}
+#[cfg(unix)]
+impl Child {
+    /// A program that goes on without us. It writes into the file.
+    pub fn detach(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], log: File) -> io::Result<Child> {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new(program);
+        command.args(args).current_dir(cwd).envs(vars.iter().copied()).process_group(0);
+        command.stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        Ok(Child { pid: command.spawn()?.id() as i32, left: true.into() })
+    }
+
+    pub fn id(&self) -> u32 {
+        self.pid as u32
+    }
+
+    pub fn start(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], _: Option<&Wall>) -> io::Result<(Child, File)> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::process::CommandExt;
+        let (reader, writer) = io::pipe()?;
+        let mut command = std::process::Command::new(program);
+        command.args(args).current_dir(cwd).envs(vars.iter().copied()).process_group(0);
+        command.stdin(std::process::Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
+        let pid = command.spawn()?.id() as i32;
+        Ok((Child { pid, left: false.into() }, File::from(OwnedFd::from(reader))))
+    }
+
+    pub fn wait(&self, time: Duration) -> Option<i32> {
+        let end = std::time::Instant::now() + time;
+        let mut pause = Duration::from_millis(1);
+        loop {
+            let mut status = 0;
+            if unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } != 0 {
+                return Some(if libc::WIFSIGNALED(status) { 128 + libc::WTERMSIG(status) } else { libc::WEXITSTATUS(status) });
+            }
+            if std::time::Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(20));
+        }
+    }
+
+    pub fn kill(&self) {
+        unsafe { libc::kill(-self.pid, libc::SIGKILL) };
+    }
+
+    /// Some containers never reap orphans. Zombies cannot change files.
+    #[cfg(not(target_os = "macos"))]
+    fn members(&self) -> io::Result<impl Iterator<Item = String> + '_> {
+        Ok(std::fs::read_dir("/proc")?.flatten().filter_map(move |one| {
+            // Like `17 (the name) S 1 17 ..`: state, parent, group.
+            let bytes = std::fs::read(one.path().join("stat")).ok()?;
+            let stat = String::from_utf8_lossy(&bytes);
+            let (name, rest) = stat.split_once('(')?.1.rsplit_once(')')?;
+            let mut rest = rest.split_whitespace();
+            let alive = !matches!(rest.next()?, "Z" | "X");
+            (alive && rest.nth(1)?.parse() == Ok(self.pid)).then(|| name.to_string())
+        }))
+    }
+
+    /// Darwin has no /proc. Query just the group created by Command::process_group.
+    #[cfg(target_os = "macos")]
+    fn members(&self) -> io::Result<impl Iterator<Item = String> + '_> {
+        let mut pids = [0i32; 256];
+        // libproc takes a buffer size in bytes but returns the number of PIDs.
+        let n = unsafe {
+            libc::proc_listpgrppids(self.pid, pids.as_mut_ptr().cast(), size_of_val(&pids) as i32)
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut names = Vec::new();
+        for &pid in pids.iter().take(n as usize).filter(|&&pid| pid > 0) {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::uninit();
+            let len = size_of_val(&info) as i32;
+            // Read only a complete struct and confirm group membership after enumeration.
+            let bytes = unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0, info.as_mut_ptr().cast(), len)
+            };
+            if bytes != len {
+                if unsafe { libc::getpgid(pid) } == self.pid {
+                    names.push(format!("pid {pid}"));
+                }
+                continue;
+            }
+            let info = unsafe { info.assume_init() };
+            if info.pbsi_pgid == self.pid as u32 && info.pbsi_status != libc::SZOMB {
+                let bytes = info.pbsi_comm.map(|b| b as u8);
+                let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+                names.push(String::from_utf8_lossy(&bytes[..end]).into_owned());
+            }
+        }
+        if names.is_empty() && (n == 0 || n as usize >= pids.len()) && self.group_exists() {
+            // No usable snapshot. A live or inaccessible group cannot attest to a check.
+            return Err(io::Error::other("Could not inspect process group"));
+        }
+        Ok(names.into_iter())
+    }
+
+    fn group_exists(&self) -> bool {
+        (unsafe { libc::kill(-self.pid, 0) } == 0)
+            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    /// Avoid enumeration in the usual case, when the group no longer exists.
+    pub fn active_group(&self) -> bool {
+        self.group_exists() && self.members().map_or(true, |mut group| group.next().is_some())
+    }
+
+    pub fn left(&self) -> Vec<String> {
+        if !self.group_exists() {
+            return Vec::new();
+        }
+        match self.members() {
+            Ok(names) => telling(names.collect()),
+            Err(_) => vec![format!("process group {}", self.pid)],
+        }
+    }
+
+    pub fn release(&self) {
+        self.left.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+#[cfg(unix)]
+impl Drop for Child {
+    fn drop(&mut self) {
+        if !self.left.load(std::sync::atomic::Ordering::Relaxed) {
+            self.kill();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_redirected_background_job_after_shell_exit() {
+        let (job, _pipe) = Child::start(
+            Path::new("/bin/bash"), &["-c", "sleep 15 >/dev/null 2>&1 &"],
+            &std::env::temp_dir(), &[], None,
+        ).unwrap();
+        assert_eq!(job.wait(Duration::from_secs(3)), Some(0));
+        assert!(job.active_group());
+        let start = std::time::Instant::now();
+        while !job.left().iter().any(|name| name == "sleep") {
+            assert!(start.elapsed() < Duration::from_secs(3), "{:?}", job.left());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        job.kill();
+        let start = std::time::Instant::now();
+        while job.active_group() {
+            assert!(start.elapsed() < Duration::from_secs(3), "{:?}", job.left());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        job.release();
+    }
+}

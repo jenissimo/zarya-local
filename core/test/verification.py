@@ -1,0 +1,221 @@
+"""Scripted completions against the real headless client, Lua hooks and Bash."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from console import CORE, EXE, serve
+
+
+def write(path, text):
+    return ("tool", "write", {"path": path, "content": text})
+
+
+def bash(command):
+    return ("tool", "bash", {"command": command})
+
+
+class Verification(unittest.TestCase):
+    def test_short_context_caps_the_actual_request(self):
+        def respond(i, body):
+            if i == 1:
+                return [("tool", "read", {"path": "readme.txt"}), ("context", 6200)]
+            return [("content", "Done.")]
+        url, requests = serve(respond)
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root) / "project"
+            work.mkdir()
+            (work / "readme.txt").write_text("hi")
+            env = {k:v for k,v in os.environ.items() if not k.startswith("ZARYA_") or k == "ZARYA_BASH"}
+            env.update(ZARYA_URL=url, ZARYA_CONTEXT="8192", ZARYA_LUA=str(CORE/"lua"),
+                       ZARYA_HOME=str(Path(root)/"home"))
+            proc = subprocess.run([str(EXE), "--json", "--private", "-p", "Read the file."],
+                                  cwd=work, env=env, capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+            self.assertEqual(len(requests), 2)
+            self.assertTrue(1 < requests[0]["max_tokens"] < 8192)
+            self.assertTrue(1 < requests[1]["max_tokens"] < 8192 - 6200)
+
+    def test_summary_for_large_read_in_a_short_window(self):
+        def respond(i, body):
+            if i == 1:
+                return [("tool", "read", {"path": "readme.txt"}), ("context", 6200)]
+            if i == 2:
+                return [("content", "Keep the last line."), ("context", 7400)]
+            return [("content", "Done.")]
+        url, requests = serve(respond)
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root) / "project"
+            work.mkdir()
+            (work / "readme.txt").write_text("first\n" + "word " * 2400 + "\nlast\n",encoding="utf8")
+            env = {k:v for k,v in os.environ.items() if not k.startswith("ZARYA_") or k == "ZARYA_BASH"}
+            env.update(ZARYA_URL=url, ZARYA_CONTEXT="8192", ZARYA_LUA=str(CORE/"lua"),
+                       ZARYA_HOME=str(Path(root)/"home"))
+            proc = subprocess.run([str(EXE), "--json", "--private", "-p", "Read the file."],
+                                  cwd=work, env=env, capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+            self.assertEqual(len(requests), 3)
+            fold = requests[1]
+            self.assertTrue(0 < fold["max_tokens"] < 1024)
+            tool = next(row["content"] for row in fold["messages"] if row["role"]=="tool")
+            self.assertIn("Output shortened", tool)
+            self.assertIn("first", tool)
+            self.assertIn("last", tool)
+            self.assertIn("Keep the last line.", requests[2]["messages"][1]["content"])
+
+    def run_case(self, prompt, files, turns):
+        def respond(i, _body):
+            # If a review unexpectedly loops, let it end and fail the count below.
+            return turns[i - 1] if i <= len(turns) else [("content", "Nothing changed.")]
+
+        with tempfile.TemporaryDirectory(prefix="zarya-verification-") as root:
+            work = Path(root) / "work"
+            work.mkdir()
+            for name, content in files.items():
+                path = work / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(content.encode("utf-8"))
+            url, requests = serve(respond)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("ZARYA_") or k == "ZARYA_BASH"}
+            env.update(ZARYA_URL=url, ZARYA_LUA=str(CORE / "lua"), ZARYA_HOME=str(Path(root) / "home"))
+            proc = subprocess.run([str(EXE), "--json", "--private", "-p", prompt],
+                                  cwd=work, env=env, capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
+            events = [json.loads(line) for line in proc.stdout.splitlines() if line]
+            self.assertEqual(events[-1]["type"], "end")
+            self.assertIsNone(events[-1]["trouble"])
+            messages = [req["messages"][-1] for req in requests]
+            self.assertEqual(len(messages), len(turns),
+                             [(m["role"], m["content"][:160]) for m in messages])
+            return messages, [event for event in events if event["type"] == "result"]
+
+    def test_unexpected_error_in_truncated_baseline_then_red_and_green(self):
+        # Head hides the exit status and the unittest summary, as in a real run.
+        runner = r"""if grep -q 'x = 1' x.py; then
+    printf '.\nRan 1 test in 0.01s\nOK\n'
+    exit 0
+elif grep -q 'x + 1' tests/test_x.py; then
+    printf 'E\nERROR: test_x (test_x.Test.test_x)\nTypeError\nRan 1 test in 0.01s\nFAILED (errors=1)\n'
+else
+    printf 'F\nFAIL: test_x (test_x.Test.test_x)\nAssertionError\nRan 1 test in 0.01s\nFAILED (failures=1)\n'
+fi
+exit 1
+"""
+        test = "import unittest\nfrom x import x\nclass Test(unittest.TestCase):\n    def test_x(self):\n"
+        messages, results = self.run_case(
+            "Исправь x, добавь регрессионный тест и проверь его на исходной и исправленной версии.",
+            {"x.py": "x = None\n", "test.sh": runner},
+            [
+                [write("tests/test_x.py", test + "        self.assertEqual(x + 1, 2)\n")],
+                [bash("bash test.sh 2>&1 | head -n 2")],
+                [write("tests/test_x.py", test + "        self.assertEqual(x, 1)\n")],
+                [bash("bash test.sh")],
+                [write("x.py", "x = 1\n")],
+                [bash("bash test.sh")],
+                [("content", "The regression failed on the original version and passes after the fix.")],
+            ],
+        )
+        self.assertEqual([r["bad"] for r in results], [False, False, False, True, False, False])
+        self.assertIn("ERROR: test_x", results[1]["text"])
+        self.assertNotIn("FAILED (errors=", results[1]["text"])
+        self.assertIn("unexpected error", messages[2]["content"].lower())
+        self.assertIn("FAILED (failures=1)", results[3]["text"])
+        self.assertIn("OK", results[5]["text"])
+        self.assertNotIn("unexpected error", messages[4]["content"].lower())
+        self.assertFalse(any(m["role"] == "user" for m in messages[1:]))
+
+    def test_persistent_failure_prompts_once(self):
+        messages, results = self.run_case(
+            "Fix x.py and run the tests.",
+            {"test.sh": r"printf 'F\nRan 1 test in 0.01s\nFAILED (failures=1)\n'; exit 1" + "\n"},
+            [
+                [write("x.py", "x = 0\n")],
+                [bash("bash test.sh")],
+                [("content", "Done.")],
+                [bash("bash test.sh")],
+                [("content", "The same test still fails. The fix is incomplete.")],
+            ],
+        )
+        self.assertEqual([r["bad"] for r in results], [False, True, True])
+        self.assertEqual([i for i, m in enumerate(messages) if m["role"] == "user"], [0, 3])
+
+    def test_text_is_not_executed_and_a_real_call_can_follow(self):
+        raw = ('<atem:function_calls>\n<atem:invoke name="write.path">ghost.txt'
+               '</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+        messages, results = self.run_case(
+            "Read expected.txt.",
+            {"expected.txt": "eleven"},
+            [[("content", raw)], [("tool", "read", {"path": "expected.txt"})], [("content", "eleven")]],
+        )
+        self.assertEqual(len(results), 1)
+        self.assertIn("eleven", results[0]["text"])
+        self.assertIn("No tool was run", messages[1]["content"])
+        self.assertEqual(messages[1]["role"], "user")
+        _, results = self.run_case("Quote literal XML.", {}, [[("content", raw)]])
+        self.assertFalse(results)
+
+    def test_clean_red_green_does_not_restart_general_review(self):
+        edits = [write("tests/test_a.py", "assert a == 1\n")]
+        edits.extend(("tool", "read", {"path": "a.py", "limit": n}) for n in range(1, 13))
+        messages, results = self.run_case(
+            "Repair a.py. Add a regression and run the tests.",
+            {"a.py": "a=0", "test.sh": "if grep -q 'a=0' a.py; then echo AssertionError; echo '1 failed'; exit 1; fi; echo '1 passed'\n"},
+            [edits, [bash("bash test.sh")], [write("a.py", "a=1")], [bash("bash test.sh")], [("content","Verified.")]],
+        )
+        self.assertTrue(results[-3]["bad"])
+        self.assertFalse(results[-1]["bad"])
+        self.assertEqual([i for i, m in enumerate(messages) if m["role"] == "user"], [0])
+
+    def test_long_task_gets_one_audit_after_a_successful_demo(self):
+        setup = [write("x.py", "x = 42\n")]
+        setup.extend(("tool", "read", {"path": "x.py", "limit": n}) for n in range(1, 14))
+        messages, results = self.run_case(
+            "Implement x.py and verify the example output with bash ./smoke.sh.",
+            {"smoke.sh": "grep -q 'x = 42' x.py && echo 'example output: 42'\n"},
+            [
+                setup,
+                [bash("bash ./smoke.sh")],
+                [("content", "Implemented x.py. The example prints 42.")],
+                [bash("bash ./smoke.sh")],
+                [("content", "Verified the example again. It prints 42.")],
+            ],
+        )
+        self.assertEqual(len(results), 16)
+        self.assertFalse(any(r["bad"] for r in results))
+        for index in (14, 15):
+            self.assertIn("example output: 42", results[index]["text"])
+        self.assertEqual([i for i, m in enumerate(messages) if m["role"] == "user"], [0, 3])
+
+    def test_length_cutoff_fails_only_after_retries_are_exhausted(self):
+        for partial, recovered in (("", False), ("Half", False), ("Half", True)):
+            with self.subTest(partial=partial, recovered=recovered), tempfile.TemporaryDirectory() as root:
+                def respond(i, _body):
+                    if recovered and i == 3:
+                        return [("content", "Complete.")]
+                    return [("content", partial), ("finish", "length")]
+
+                url, requests = serve(respond)
+                work = Path(root) / "project"
+                work.mkdir()
+                env = {k: v for k, v in os.environ.items() if not k.startswith("ZARYA_") or k == "ZARYA_BASH"}
+                env.update(ZARYA_URL=url, ZARYA_LUA=str(CORE / "lua"), ZARYA_CONTEXT="8192",
+                           ZARYA_HOME=str(Path(root) / "home"))
+                proc = subprocess.run([str(EXE), "--json", "--private", "-p", "Give a short answer."],
+                                      cwd=work, env=env, capture_output=True, timeout=30)
+                self.assertEqual(len(requests), 3, proc.stderr[-500:])
+                events = [json.loads(line) for line in proc.stdout.splitlines() if line]
+                self.assertEqual(events[-1]["type"], "end")
+                if recovered:
+                    self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+                    self.assertIsNone(events[-1]["trouble"])
+                    self.assertEqual([e["text"] for e in events if e["type"] == "answer"][-1], "Complete.")
+                else:
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertIn("max_tokens", events[-1]["trouble"])
+                    self.assertIn(b"max_tokens", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

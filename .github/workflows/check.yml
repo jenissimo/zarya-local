@@ -1,0 +1,43 @@
+name: Zarya client and engine
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  offline-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Show toolchain
+        run: |
+          rustc --version
+          cargo --version
+          python --version
+      - name: Check source inventory and engine notices
+        run: |
+          python -B tools/check_sources.py --index
+          python -B engine/tools/release.py
+      - name: Build locked client
+        run: python tools/project.py build --prefix "out/test install"
+      - name: Test launcher, client and recovery without a GPU
+        run: python tools/project.py check --offline --prefix "out/test install"
+      - name: Test engine and run the Rust client against a scripted model
+        working-directory: engine
+        env:
+          ZE_BENCH_PREFIX: ../out/test install
+        run: python -B -m unittest discover -s tests
+      - name: Test document reader
+        run: cargo test --locked --manifest-path reader/Cargo.toml -- --test-threads=2
+      - name: Test standalone Lua hooks
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.4
+          lua5.4 core/test/keeper.lua
+          lua5.4 core/test/guard.lua

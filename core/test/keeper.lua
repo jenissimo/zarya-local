@@ -1,0 +1,198 @@
+-- Pure event tests for keeper.lua. Run from the zarya directory with Lua 5.4 or LuaJIT.
+-- With --trace the input is tab-separated, hex-encoded data. No recorded command is executed.
+local events, messages = {}, {}
+zarya = {
+  app = {folder = "/tmp/project", attended = false}, share = {},
+  tr = function(k) return k end, rule = function() end, thoughts = function() end,
+  on = function(event, fn) events[event] = fn end, state = function(_, initial) return initial end,
+  say = function(msg) messages[#messages+1] = msg end,
+}
+dofile(arg[2] or "core/lua/keeper.lua")
+
+local function start(text)
+  messages = {}
+  events.task(text or "Implement and verify the requested change.")
+end
+local function tool(name, args, text, bad)
+  return events.result({ name = name, args = args, text = text or "", bad = bad or false, seconds = 0 })
+end
+local function stop(jobs, text)
+  return events.finish({ text = text or "Done.", think = "", finish = "stop", written = 5, running = jobs or {} })
+end
+local function write(path) return tool("write", {path=path or "src/a.lua"}) end
+local function shell(cmd, output, bad) return tool("bash", {command=cmd}, output, bad) end
+local function reads(n)
+  for i=1,n do tool("read", {path="a.lua", offset=i}) end
+end
+local function has(text, fragment) return text and text:find(fragment,1,true) end
+
+if arg[1] == "--trace" or arg[1] == "--compare" then
+  local function decode(text)
+    return (text:gsub("..", function(h) return string.char(tonumber(h,16)) end))
+  end
+  start()
+  for line in io.lines() do
+    if line=="stop" then
+      local note = stop()
+      print(not note and "finish" or has(note, "Go back to what") and "audit" or has(note, "Go through the request") and "repeat" or "check")
+    else
+      local name, bad, key, value, text = line:match("^(%w+)\t([01])\t(%w+)\t(%x*)\t(%x*)$")
+      assert(name, "invalid trace")
+      local note
+      if name=="finish" then note=stop(nil,decode(text))
+      else note=tool(name, {[key]=decode(value)}, decode(text), bad=="1") end
+      if arg[1]=="--compare" then
+        print(((note or ""):gsub(".", function(ch) return string.format("%02x",ch:byte()) end)))
+      end
+    end
+  end
+  return
+end
+
+local total = 0
+local function test(name, fn)
+  start()
+  fn()
+  total = total + 1
+  print("ok", name)
+end
+local function audit()
+  write()
+  reads(13)
+  shell("bash ./smoke.sh", "picture created")
+  assert(has(stop(), "Go back to what"))
+end
+local green = "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured"
+test("one audit across edits and checks", function()
+  audit()
+  for _=1,7 do write(); shell("cargo test",green); assert(not stop()) end
+end)
+test("read-only questions have no audit", function()
+  reads(20); shell("gcc --version"); assert(not stop())
+end)
+test("a later edit after the audit needs a new check", function()
+  audit(); write(); shell("git diff --stat"); assert(has(stop(), "changed after"))
+  shell("cargo test",green); assert(not stop())
+end)
+test("same gap cannot loop, fresh changes have a finite budget", function()
+  for i=1,4 do
+    write(); shell("pytest","1 failed", true)
+    assert((stop() ~= nil) == (i<=2)); assert(not stop())
+  end
+end)
+test("the next task has a fresh budget", function()
+  audit(); start(); audit()
+end)
+test("scratch code and failed edits do not count as work", function()
+  write("/tmp/project-other/test.py"); write("/tmp/temp.py")
+  zarya.app.scratch = "/private/var/folders/example/T"
+  write("/private/var/folders/example/T/temporary.py")
+  zarya.app.scratch = nil
+  tool("edit",{path="main.py"},"no match",true); reads(20); assert(not stop())
+end)
+test("project under tmp and truncated baseline", function()
+  write("/tmp/project/tests/test_a.py")
+  local note = shell("python -m unittest 2>&1 | head", "ERROR: test_a\n")
+  assert(has(note,"unexpected error"))
+  write("tests/test_a.py")
+  shell("python -m unittest","FAIL: test_a\nTraceback (most recent call last)\nAssertionError\nFAILED (failures=1)",true)
+  write("a.py"); reads(16); shell("python -m unittest","Ran 3 tests in 0.01s\n\nOK\n")
+  assert(not stop())
+end)
+test("do not skip a review on stale red evidence", function()
+  write("tests/test_a.py");shell("pytest","AssertionError\n1 failed", true)
+  write("tests/test_a.py");write("a.py");reads(16);shell("pytest","3 passed")
+  assert(has(stop(),"Go back to what"))
+end)
+test("a masked failure survives a build, a probe and a read", function()
+  write(); shell("pytest | tail","1 passed, 1 failed"); shell("cargo build"); shell("python -V"); reads(2)
+  assert(has(stop(),"check failed"))
+end)
+test("an empty test suite is not success", function()
+  write(); shell("python -m unittest","Ran 0 tests in 0s\n\nOK")
+  assert(has(stop(),"check failed"))
+end)
+test("Rust test summary including zero failures", function()
+  write();shell("cargo test 2>&1 | tail",green.."\ntest result: ok. 0 passed; 0 failed")
+  assert(not stop())
+end)
+test("a version flag and collection alone cannot validate a fix", function()
+  write();shell("pytest --collect-only");shell("gcc --version");assert(has(stop(),"changed after"))
+end)
+test("listing and compilation alone are not test evidence", function()
+  write(); shell("npm list"); shell("cargo test --offline --no-run"); shell("pytest -q --co")
+  assert(has(stop(), "changed after"))
+end)
+test("skipped, file-only and empty suites do not clear a change", function()
+  for _, pair in ipairs({
+    {"python -B -m unittest", "Ran 1 test in 0s\n\nOK (skipped=1)"},
+    {"node --test", "# tests 0\n# pass 0\n# fail 0"},
+    {"node --test", "ok 1 - empty.test.js\n# tests 1\n# pass 1\n# fail 0"},
+    {"node --test --test-reporter=spec", "✔ empty.js (1.01ms)\nℹ pass 1\nℹ fail 0"},
+    {"go test ./...", "?    pkg   [no test files]"},
+  }) do
+    start(); write(); shell(pair[1],pair[2]); assert(has(stop(), "check failed"),pair[1])
+  end
+end)
+test("actual case results can resolve a previous failure", function()
+  for _, text in ipairs({"ok 1 - example\n# tests 1\n# pass 1\n# fail 0",
+      "✔ example (1.2ms)\nℹ pass 1\nℹ fail 0", "Ran 3 tests in 0s\n\nOK (skipped=1)"}) do
+    start(); write(); shell("bash test.sh","1 failed",true); shell("bash test.sh","done")
+    assert(has(stop(),"check failed"))
+    write(); shell("bash test.sh",text); assert(not stop())
+  end
+end)
+test("a narrower green selection does not hide a failure", function()
+  write();shell("pytest test_a.py","1 failed",true);shell("pytest -k other","1 passed")
+  assert(has(stop(),"check failed"))
+  shell("pytest -q","3 passed")
+  assert(not stop() and #messages==1)
+end)
+test("a new output window is the same test selection", function()
+  write();shell("cargo test --offline 2>&1 | tail -20","test result: FAILED. 3 passed; 1 failed")
+  write();shell("cargo test --offline 2>&1 | tail -12",green)
+  assert(not stop())
+end)
+test("a changed test selection is still different through tail", function()
+  write();shell("pytest -k one 2>&1 | tail -20","1 failed")
+  shell("pytest -k two 2>&1 | tail -12","1 passed")
+  assert(has(stop(),"check failed"))
+end)
+test("stopping a background job gives no verification", function()
+  write();shell("cargo test", "[Still running after 2 s. This is job 9: wait]")
+  tool("job",{action="stop",id=9},"[program of job 9 was stopped.]")
+  assert(has(stop(),"changed after"))
+end)
+test("a new edit cannot reuse a background result", function()
+  write(); shell("pytest", "[Still running after 2 s. This is job 1: wait]")
+  assert(has(stop({{id=1,command="pytest"}}), "Still running"))
+  write(); tool("job",{id=1,action="wait"},"2 passed")
+  assert(has(stop(),"changed after"))
+end)
+test("a completed background suite counts", function()
+  write(); shell("cargo test", "[Still running after 2 s. This is job 5: wait]")
+  tool("job",{action="wait"},green);assert(not stop())
+end)
+test("a helper cannot consume a parent check", function()
+  write(); events.crew("reader");shell("pytest","12 passed");assert(not stop())
+  events.crew(false);assert(has(stop(),"changed after"))
+end)
+test("an explicit goal takes precedence over discretionary audit", function()
+  zarya.share.goal_text = function() return "goal" end
+  zarya.share.goal = function() return "judge", "look" end
+  write();reads(20);shell("cargo test",green);assert(has(stop(),"judge"))
+  zarya.share.goal=function() end
+  assert(not stop());zarya.share={}
+end)
+test("interactive work uses the same single audit", function()
+  zarya.app.attended = true; audit();shell("bash demo.sh");assert(not stop());zarya.app.attended=false
+end)
+test("a pure tool envelope requests one retry, quotes never do", function()
+  local raw = '<atem:function_calls>'.."\n"..'<atem:invoke name="ls.path">/tmp</atem:parameter></atem:invoke></atem:function_calls>'
+  assert(not stop(nil,"Example: "..raw))
+  assert(has(stop(nil,raw),"No tool was run"))
+  assert(not stop(nil,raw))
+  start("Show the exact function_calls XML")
+  assert(not stop(nil,raw))
+end)
+print(total.." checks passed")

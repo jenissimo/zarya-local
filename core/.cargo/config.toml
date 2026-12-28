@@ -1,0 +1,6 @@
+[build]
+target-dir = "../target"
+
+# One file without the C runtime of Visual Studio beside it. LuaJIT is built that way too.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=x86-64-v2"]

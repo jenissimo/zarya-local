@@ -1,0 +1,79 @@
+# Zarya
+
+Zarya is a terminal coding agent for a local model. It reads a project, edits files, runs commands, and checks its work. The Rust client owns file access, process tracking and recovery. LuaJIT extensions control the tools, prompts and reminders.
+
+**Source preview.** One checkout contains the Rust and LuaJIT client, the document reader and [Zarya Engine](engine/README.md). The 16 GiB NVIDIA and Apple Silicon profiles are experimental. The first exercise runs without weights or credentials.
+
+Start with `python zarya.py setup` to test the client without a GPU. On macOS use `python3` and install the Xcode Command Line Tools. Read the [unified setup guide](docs/UNIFIED.md) before downloading models or starting an agent in a trusted project.
+
+[Русская инструкция](README.ru.md) · [Security boundaries](SECURITY.md) · [Recovery](docs/RECOVERY.md) · [Model setup](docs/MODELS.md) · [Hardware](docs/HARDWARE.md) · [Evaluation](docs/EVALUATION.md)
+
+## Try the client in a temporary project
+
+Install Python 3.11 or newer, Rust 1.88 or newer with Cargo, Git and Bash. For Windows use the MSVC Rust toolchain and Visual Studio C++ build tools with the Windows SDK. On Linux install a C compiler and Make. LuaJIT builds with the Rust dependencies. The first build needs the crates in `core/Cargo.lock`, either in the Cargo cache or available for download.
+
+Run from the top of this checkout.
+
+~~~sh
+python zarya.py setup
+~~~
+
+Setup builds a **new** directory at `out/zarya`, reports hardware resources and runs a scripted demo. Repeating setup on this installation runs the checks again. Use `--prefix PATH` to choose another location. You can move that directory as a unit. Use `setup --offline` if the dependencies are cached. On systems with only `python3` use that executable throughout.
+
+For a hardware report without compilation, run `python tools/hardware.py`. The [16 GiB profiles](docs/HARDWARE.md) are experimental. No model is downloaded by default. The [optional model cache](docs/CACHE.md) can check existing files or fetch missing files where available. The native engine requires a local build.
+
+The demo runs the installed client against a scripted loopback server. It writes and reads a greeting, then extracts a saved version to another folder and compares the bytes. It reports whether Windows process isolation is active and removes the disposable workspace on exit. The demo does not measure a model's ability to solve tasks.
+
+## Run Glimmer locally
+
+On Windows x64 with NVIDIA or on Apple Silicon, run `python zarya.py plan` from this checkout to inspect the selected model and available memory. The portable profiles for 16 GiB laptops need about 13.35 GiB of downloads on Windows or 10.25 GiB on Mac. Review [model sources and requirements](engine/docs/PORTABLE.md) first. Linux users can connect to an existing local server below.
+
+If the plan fits, run `python zarya.py prepare --download` after setup. To build and provision in one step, use `python zarya.py setup --download`. From a trusted, disposable project, substitute the absolute path to your checkout and run
+
+~~~sh
+python /path/to/zarya-local/zarya.py run -- --protect -p "List the test commands for this project."
+~~~
+
+This launches the engine on loopback and stops it when the client exits. The agent can run commands with your permissions. [Recovery](docs/RECOVERY.md) provides limited undo and does not isolate processes.
+
+## Connect to an existing server
+
+Start a trusted local server that supports the [streaming tool protocol](docs/MODELS.md). Set its address and model ID explicitly. Use a throwaway project first. The examples below assume a running server at `127.0.0.1:18089`. Substitute your settings.
+
+For a loopback server with `/v1/models` use `python tools/project.py setup --connect 18089`. From a disposable project run the installed `start.py` with Python and your task. The script rechecks the server and applies the saved model ID and context cap to the client process. The following manual examples also work without a saved profile.
+
+**PowerShell**
+
+~~~powershell
+$client = (Resolve-Path .\out\zarya\zarya.exe).Path
+$env:ZARYA_URL = 'http://127.0.0.1:18089/v1'
+$env:ZARYA_MODEL = 'muse-sm86'
+Set-Location C:\path\to\disposable-project
+& $client --protect --effort xhigh -p 'Find a boundary case, add a regression test, fix the bug and run the tests.'
+~~~
+
+**Linux inside an isolated workspace**
+
+~~~sh
+client="$(pwd)/out/zarya/zarya"
+export ZARYA_URL=http://127.0.0.1:18089/v1
+export ZARYA_MODEL=muse-sm86
+cd /path/to/disposable-project
+"$client" --protect --effort xhigh -p 'Find a boundary case, add a regression test, fix the bug and run the tests.'
+~~~
+
+On Windows, omit `-p` for interactive mode. Use `--help` to list options. Headless mode takes a single task and supports `--json` for event output. Review the actual diff and test evidence before accepting a change. Use `--iterations` in the same directory to list recovery points.
+
+If the demo reports missing Windows process isolation, see [Security](SECURITY.md). A separate optional `core/get-git.ps1` downloads a pinned PortableGit release, checks its SHA-256 and extracts it under the user's home. Set `$env:ZARYA_BASH = Join-Path $HOME '.zarya\git\bin\bash.exe'` in that shell and repeat the demo. Check the reported isolation status before running commands.
+
+## Where the boundaries are
+
+* A model can execute shell commands. Use trusted tools and an isolated account or container for unfamiliar code. On Windows a compatible Git Bash and OS are required for process isolation. If unavailable, commands may still run. Linux relies on the surrounding environment.
+* The client uses plaintext HTTP. The endpoint receives the conversation and tool content. Keep it local and see [security guidance](SECURITY.md) before working with sensitive files.
+* `--protect` is opt-in and stores copies of eligible project files outside the project. A check is tied to a particular version. An unrecognized test report may require manual review. Keep an independent backup.
+
+## Develop
+
+Run `python tools/project.py check` after building. Use `--lua lua` to include the standalone Lua rule tests. On a Windows machine with compatible Git Bash, add `--wall` to require the native isolation test. See [Contributing](CONTRIBUTING.md) for the release checklist.
+
+Original Zarya code is licensed under [Apache-2.0](LICENSE). The [third-party inventory](THIRD_PARTY.md) describes included components and their separate terms.

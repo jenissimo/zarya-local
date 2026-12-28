@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.build/
+build/
+out/
+*.gguf
+*.safetensors
+*.dll
+*.exe
+*.log
+*.jsonl
+*.so
+*.dylib

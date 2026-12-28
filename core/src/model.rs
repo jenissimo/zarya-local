@@ -1,0 +1,635 @@
+//! Talks to the local server: one request, an answer that arrives in pieces.
+use crate::agent::Control;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+pub enum Piece<'a> {
+    Think(&'a str),
+    Text(&'a str),
+    /// A call of this tool is being written.
+    Call(&'a str),
+}
+
+#[derive(Default)]
+pub struct Call {
+    pub id: String,
+    pub name: String,
+    pub args: String,
+}
+
+/// The whole answer, or as much of it as came before the trouble.
+#[derive(Default)]
+pub struct Reply {
+    pub think: String,
+    pub text: String,
+    pub calls: Vec<Call>,
+    /// What there is of a call that the server gives only when it is complete.
+    pub draft: String,
+    pub finish: String,
+    pub context: u64,
+    pub written: u64,
+    pub trouble: Option<Trouble>,
+    /// The last words of an answer that went round in circles.
+    pub looped: String,
+}
+
+/// How an answer ends that was nothing but thinking for too long.
+pub const THOUGHTS: &str = "thoughts";
+/// How one ends that only repeats itself.
+pub const LOOP: &str = "loop";
+/// So much of the end is looked at, each time after so many new bytes.
+const WINDOW: usize = 16000;
+const STEP: usize = 2000;
+
+/// The pieces of 16 bytes that are in there. In 372 long thoughts, texts and calls the four that went round in circles had
+/// less than 9 different ones in 100 bytes, and everything else had more than 33, generated assembly too.
+fn grams(text: &[u8]) -> HashSet<&[u8]> {
+    text.windows(16).collect()
+}
+fn circles(text: &str) -> bool {
+    text.len() >= WINDOW && grams(&text.as_bytes()[text.len() - WINDOW..]).len() * 100 < WINDOW * 15
+}
+/// The start of the letter at this byte.
+fn letter(text: &str, mut at: usize) -> usize {
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+/// Where the circles begin.
+fn straight(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut start = bytes.len() - WINDOW;
+    let known = grams(&bytes[start..]);
+    while start >= 500 && bytes[start - 500..start].windows(16).filter(|gram| known.contains(gram)).count() > 240 {
+        start -= 500;
+    }
+    letter(text, start)
+}
+
+pub enum Trouble {
+    /// The server could not read what the model has written, mostly a tool call.
+    Unread(String),
+    /// Nobody answers, or the connection has broken off.
+    Link(String),
+    /// The server does not want this request.
+    Refused(String),
+}
+impl From<io::Error> for Trouble {
+    fn from(why: io::Error) -> Trouble {
+        Trouble::Link(why.to_string())
+    }
+}
+
+/// One HTTP attempt, including requests that never reached the final usage chunk.
+/// Keep server decode time separate from the time seen by the harness.
+#[derive(Default)]
+pub struct Metrics {
+    id: Option<String>,
+    first_delta_s: Option<f64>,
+    wall_s: f64,
+    prompt: Option<u64>,
+    completion: Option<u64>,
+    cached: Option<u64>,
+    timings: Value,
+}
+
+impl Metrics {
+    fn update(&mut self, event: &Value) {
+        if self.id.is_none() {
+            self.id = event["id"].as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        let usage = &event["usage"];
+        self.prompt = usage["prompt_tokens"].as_u64().or(self.prompt);
+        self.completion = usage["completion_tokens"].as_u64().or(self.completion);
+        self.cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64().or(self.cached);
+        // Do not pass a server's arbitrary strings, prompts or token arrays to the event log.
+        if let Some(timings) = event["timings"].as_object() {
+            for (key, value) in timings {
+                if value.is_number() || value.is_boolean() || (key == "mode" && value.is_string()) {
+                    self.timings[key] = value.clone();
+                }
+            }
+        }
+    }
+
+    pub fn event(self, kind: &str, reply: &Reply, cancelled: bool) -> Value {
+        let error = match &reply.trouble {
+            _ if cancelled => Some("cancelled"),
+            Some(Trouble::Link(_)) => Some("link"),
+            Some(Trouble::Unread(_)) => Some("unread"),
+            Some(Trouble::Refused(_)) => Some("refused"),
+            None => None,
+        };
+        let cached = self.cached.or_else(|| self.timings["cached_tokens"].as_u64()).or_else(|| self.timings["cache_n"].as_u64());
+        let new_input = self.prompt.zip(cached).and_then(|(prompt, reused)| prompt.checked_sub(reused));
+        json!({
+            "type": "inference", "kind": kind, "id": self.id, "wall_s": self.wall_s, "first_delta_s": self.first_delta_s,
+            "finish": (!reply.finish.is_empty()).then_some(&reply.finish), "error": error,
+            "prompt_tokens": self.prompt, "completion_tokens": self.completion, "cached_tokens": cached,
+            "new_input": new_input, "timings": self.timings,
+        })
+    }
+}
+
+/// `address` is like `localhost:8080/v1`. After `thoughts` tokens of nothing but thinking the answer ends there, zero lets it go on.
+pub fn ask(address: &str, body: &str, thoughts: u64, control: &Control, piece: &mut dyn FnMut(Piece)) -> (Reply, Metrics) {
+    let start = Instant::now();
+    let mut reply = Reply::default();
+    let mut metrics = Metrics::default();
+    let mut first = None;
+    let end = talk(address, body, thoughts, control, &mut |part| {
+        first.get_or_insert_with(|| start.elapsed().as_secs_f64());
+        piece(part);
+    }, &mut reply, &mut metrics);
+    control.keep(None);
+    metrics.first_delta_s = first;
+    metrics.wall_s = start.elapsed().as_secs_f64();
+    reply.trouble = end.err();
+    (reply, metrics)
+}
+
+/// Windows knocks at a closed port for two seconds, and the first address of `localhost` is mostly a closed one.
+fn connect(host: &str) -> io::Result<TcpStream> {
+    let mut places: Vec<SocketAddr> = host.to_socket_addrs()?.collect();
+    places.sort_by_key(SocketAddr::is_ipv6);
+    let mut trouble = io::ErrorKind::NotFound.into();
+    for place in places {
+        let time = if place.ip().is_loopback() { 100 } else { 10_000 };
+        match TcpStream::connect_timeout(&place, Duration::from_millis(time)) {
+            Ok(stream) => return stream.set_nodelay(true).map(|_| stream),
+            Err(why) => trouble = why,
+        }
+    }
+    Err(trouble)
+}
+
+/// One small question. Nothing means that nobody is there.
+pub fn call(host: &str, route: &str, body: Option<&str>, time: Duration) -> Option<Value> {
+    let stream = connect(host).ok()?;
+    stream.set_read_timeout(Some(time)).ok()?;
+    let (status, mut reader) = send(stream, host, route, body).ok()?;
+    let mut text = String::new();
+    let _ = reader.read_to_string(&mut text);
+    let said = serde_json::from_str(&text).unwrap_or(Value::Null);
+    // Some servers answer like this while they load.
+    Some(if status == 503 && body.is_none() { serde_json::json!({ "loaded": false }) } else { said })
+}
+
+type Answer = BufReader<Body<BufReader<TcpStream>>>;
+
+fn talk(address: &str, body: &str, thoughts: u64, control: &Control, piece: &mut dyn FnMut(Piece), reply: &mut Reply, metrics: &mut Metrics) -> Result<(), Trouble> {
+    let (host, path) = address.split_once('/').unwrap_or((address, "v1"));
+    let stream = connect(host).map_err(|_| io::Error::other(tr!("the server of the model does not answer: {}", host)))?;
+    control.keep(Some(stream.try_clone()?));
+    let (status, reader) = send(stream, host, &format!("{path}/chat/completions"), Some(body))?;
+    if status != 200 {
+        let mut text = String::new();
+        reader.take(2000).read_to_string(&mut text)?;
+        let why = tr!("the server has answered {}: {}", status, text.trim());
+        return Err(if text.contains("function call") || text.contains("tool parameter") {
+            Trouble::Unread(why)
+        } else if status == 0 || status >= 500 {
+            Trouble::Link(why)
+        } else {
+            Trouble::Refused(why)
+        });
+    }
+    read_stream(reader, thoughts, piece, reply, metrics)
+}
+
+fn read_stream(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Piece), reply: &mut Reply, metrics: &mut Metrics) -> Result<(), Trouble> {
+    let (mut line, mut look) = (String::new(), WINDOW);
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            // Some servers close after the finish reason. Never commit tools on that shortcut.
+            if !reply.finish.is_empty() && reply.calls.is_empty() && reply.draft.is_empty() {
+                return complete(reply);
+            }
+            return Err(Trouble::Link(tr!("the answer broke off")));
+        }
+        let Some(data) = line.trim().strip_prefix("data:") else { continue };
+        if data.trim() == "[DONE]" {
+            return complete(reply);
+        }
+        let event = serde_json::from_str::<Value>(data).map_err(|_| Trouble::Link(tr!("the answer broke off")))?;
+        if !event.is_object() {
+            return Err(Trouble::Unread("Invalid SSE event".into()));
+        }
+        metrics.update(&event);
+        if event["error"].is_null() && (!event["choices"][0]["error"].is_null()
+            || !event["choices"][0]["delta"]["error"].is_null()) {
+            return Err(Trouble::Unread("Error in streamed choice".into()));
+        }
+        if !event["error"].is_null() {
+            let why = event["error"]["message"].as_str().map_or(event["error"].to_string(), String::from);
+            return Err(if event["error"]["code"].as_u64().is_some_and(|code| code >= 500) { Trouble::Link(why) } else { Trouble::Unread(why) });
+        }
+        take(&event, reply, piece)?;
+        // Usage can arrive across several chunks. A completion count alone
+        // must not replace the estimate of the whole prompt in Talk.
+        if let Some(written) = metrics.completion {
+            reply.written = written;
+            reply.context = metrics.prompt.filter(|&n| n > 0).map_or(0, |n| n.saturating_add(written));
+        }
+        let size = reply.think.len() + reply.text.len() + reply.calls.iter().map(|call| call.args.len()).sum::<usize>() + reply.draft.len();
+        if size >= look && reply.finish.is_empty() {
+            look = size + STEP;
+            let draft = Some(&reply.draft).filter(|draft| !draft.is_empty());
+            let now = draft.or(reply.calls.last().map(|call| &call.args)).or(Some(&reply.text).filter(|text| !text.trim().is_empty())).unwrap_or(&reply.think);
+            if circles(now) {
+                reply.looped = now[letter(now, now.len() - 200)..].into();
+                if reply.calls.is_empty() && reply.draft.is_empty() && reply.text.trim().is_empty() {
+                    reply.think.truncate(straight(&reply.think));
+                }
+                reply.finish = LOOP.into();
+                return Ok(());
+            }
+        }
+        // Nobody says how many tokens there are before the end. Muse writes 3.4 letters with one.
+        if thoughts > 0 && reply.think.len() as u64 * 10 > thoughts * 34 && reply.text.trim().is_empty() && reply.calls.is_empty() && reply.draft.is_empty() && reply.finish.is_empty() {
+            reply.finish = THOUGHTS.into();
+            return Ok(());
+        }
+    }
+}
+
+/// Returns the status and what follows the head.
+fn send(mut stream: TcpStream, host: &str, route: &str, body: Option<&str>) -> io::Result<(u32, Answer)> {
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let body = body.unwrap_or_default();
+    write!(stream, "{method} /{route} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: text/event-stream, application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len())?;
+    stream.write_all(body.as_bytes())?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let status: u32 = line.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let (mut chunked, mut left) = (false, usize::MAX);
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+            break;
+        }
+        let line = line.to_ascii_lowercase();
+        chunked |= line.starts_with("transfer-encoding: chunked");
+        if let Some(size) = line.strip_prefix("content-length:").and_then(|size| size.trim().parse().ok()) {
+            left = size;
+        }
+    }
+    Ok((status, BufReader::new(Body { inner: reader, chunked, left: if chunked { 0 } else { left }, first: true })))
+}
+
+/// Validate every member before the first side effect. These are the shape
+/// checks used by Zarya's tools. Business rules still belong to each tool.
+pub fn validate_batch(calls: &[Call], advertised: &str) -> Result<(), Trouble> {
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let tools = serde_json::from_str::<Vec<Value>>(advertised)
+        .map_err(|_| Trouble::Unread("Invalid tool list".into()))?;
+    for call in calls {
+        let tool = tools.iter().find(|t| t["function"]["name"].as_str() == Some(call.name.as_str()))
+            .ok_or_else(|| Trouble::Unread(format!("Tool {} not found", call.name)))?;
+        let mut args = if call.args.trim().is_empty() { json!({}) } else {
+            serde_json::from_str(&call.args).map_err(|_| Trouble::Unread("Invalid argument JSON".into()))?
+        };
+        // Normalize only the validation copy of the built-in tools' documented
+        // compatibility forms. Do not coerce arbitrary extension arguments.
+        let params = &tool["function"]["parameters"];
+        if matches!(call.name.as_str(),"read"|"bash"|"job"|"grep"|"find"|"ls")
+            && let Some(fields) = args.as_object_mut() {
+            for (name, v) in fields {
+                if let Some(s) = v.as_str() {
+                    match params["properties"][name]["type"].as_str() {
+                        Some("number") => {
+                            if let Some(n) = s.trim().parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
+                                *v = Value::Number(n);
+                            }
+                        }
+                        Some("boolean") if matches!(s, "true" | "false") => *v = Value::Bool(s == "true"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if call.name == "edit" && args.is_object() {
+            if let Some(s) = args["edits"].as_str() {
+                args["edits"] = serde_json::from_str(s).map_err(|_| Trouble::Unread("Invalid edits list".into()))?;
+            }
+            if args["edits"].is_object() {
+                args["edits"] = json!([args["edits"]]);
+            }
+            if args.get("oldText").is_some() || args.get("newText").is_some() {
+                let one = json!({"oldText":args["oldText"],"newText":args["newText"]});
+                if args.get("edits").is_none() { args["edits"] = json!([]); }
+                if let Some(items) = args["edits"].as_array_mut() { items.push(one); }
+            }
+            if args["edits"].as_array().is_some_and(Vec::is_empty) {
+                return Err(Trouble::Unread("Empty edits list".into()));
+            }
+        }
+        if !args.is_object() || !shape(&args, &tool["function"]["parameters"]) {
+            return Err(Trouble::Unread(format!("Arguments do not match the schema of {}", call.name)));
+        }
+    }
+    Ok(())
+}
+
+fn shape(value: &Value, schema: &Value) -> bool {
+    if schema == &Value::Bool(false) {
+        return false;
+    }
+    let matches_type = |kind: &str| match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => true,
+    };
+    if schema["type"].as_str().is_some_and(|s| !matches_type(s))
+        || schema["type"].as_array().is_some_and(|types| !types.iter().filter_map(Value::as_str).any(matches_type))
+        || schema["enum"].as_array().is_some_and(|items| !items.contains(value))
+        || schema.get("const").is_some_and(|v| v != value)
+    {
+        return false;
+    }
+    if let Some(fields) = value.as_object() {
+        for name in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if !fields.contains_key(name) {
+                return false;
+            }
+        }
+        for (key, field) in fields {
+            let rule = schema["properties"].get(key).unwrap_or(&schema["additionalProperties"]);
+            if !shape(field, rule) {
+                return false;
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        if items.len() < schema["minItems"].as_u64().unwrap_or(0) as usize {
+            return false;
+        }
+        if !items.iter().all(|item| shape(item, &schema["items"])) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A failed batch must not run even its first, otherwise valid, write.
+fn complete(reply: &Reply) -> Result<(), Trouble> {
+    if reply.finish.is_empty() {
+        return Err(Trouble::Link(tr!("the answer broke off")));
+    }
+    if reply.finish == "length" {
+        // The agent discards all calls and the keeper handles the cut separately.
+        return Ok(());
+    }
+    if !reply.draft.is_empty() || reply.finish == "tool_calls" && reply.calls.is_empty() {
+        return Err(Trouble::Unread("Incomplete tool call".into()));
+    }
+    let mut ids = HashSet::new();
+    for call in &reply.calls {
+        if !matches!(reply.finish.as_str(), "tool_calls" | "stop") || call.name.trim().is_empty() {
+            return Err(Trouble::Unread("Incomplete tool call".into()));
+        }
+        if call.id.trim().is_empty() || !ids.insert(&call.id) {
+            return Err(Trouble::Unread("Missing or duplicate tool call ID".into()));
+        }
+        // A single bad call already gets a detailed error as its tool result.
+        if reply.calls.len() > 1 && !call.args.trim().is_empty() && !serde_json::from_str::<Value>(&call.args).is_ok_and(|v| v.is_object()) {
+            return Err(Trouble::Unread("Invalid arguments in a tool call batch".into()));
+        }
+    }
+    Ok(())
+}
+
+fn take(event: &Value, reply: &mut Reply, piece: &mut dyn FnMut(Piece)) -> Result<(), Trouble> {
+    let choice = &event["choices"][0];
+    let delta = &choice["delta"];
+    if !reply.finish.is_empty() && (!delta.is_null() && delta.as_object().is_none_or(|o| !o.is_empty()) || !choice["finish_reason"].is_null()) {
+        return Err(Trouble::Unread("Unexpected data after the finish reason".into()));
+    }
+    if let Some(text) = delta["reasoning_content"].as_str().filter(|t| !t.is_empty()) {
+        reply.think.push_str(text);
+        piece(Piece::Think(text));
+    }
+    if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+        reply.text.push_str(text);
+        piece(Piece::Text(text));
+    }
+    if let Some(text) = delta["tool_draft"]["text"].as_str().filter(|s| !s.is_empty()) {
+        reply.draft.push_str(text);
+        piece(Piece::Call(delta["tool_draft"]["name"].as_str().unwrap_or("")));
+    }
+    if !delta["tool_calls"].is_null() && !delta["tool_calls"].is_array() {
+        return Err(Trouble::Unread("Invalid tool call batch".into()));
+    }
+    for part in delta["tool_calls"].as_array().into_iter().flatten() {
+        reply.draft.clear();
+        let at = match (part.get("index"), part["index"].as_u64()) {
+            (None, _) => reply.calls.len(),
+            (_, Some(i)) if i <= reply.calls.len() as u64 => i as usize,
+            _ => return Err(Trouble::Unread("Invalid tool call index".into())),
+        };
+        if at == reply.calls.len() {
+            reply.calls.push(Call::default());
+        }
+        let call = &mut reply.calls[at];
+        if let Some(id) = part["id"].as_str().filter(|id| !id.is_empty()) {
+            if !call.id.is_empty() && call.id != id {
+                return Err(Trouble::Unread("Conflicting IDs for the same tool call".into()));
+            }
+            call.id = id.into();
+        }
+        call.name.push_str(part["function"]["name"].as_str().unwrap_or(""));
+        call.args.push_str(part["function"]["arguments"].as_str().unwrap_or(""));
+        piece(Piece::Call(&call.name));
+    }
+    if let Some(finish) = choice["finish_reason"].as_str() {
+        reply.finish = finish.into();
+    }
+    Ok(())
+}
+
+/// The body of an HTTP/1.1 answer without the sizes of its chunks.
+struct Body<R> {
+    inner: R,
+    chunked: bool,
+    left: usize,
+    first: bool,
+}
+impl<R: BufRead> Read for Body<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.chunked && self.left == 0 {
+            let mut line = String::new();
+            if !self.first {
+                self.inner.read_line(&mut line)?;
+                line.clear();
+            }
+            self.first = false;
+            self.inner.read_line(&mut line)?;
+            self.left = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16).unwrap_or(0);
+            if self.left == 0 {
+                return Ok(0);
+            }
+        }
+        let room = buf.len().min(self.left);
+        let n = self.inner.read(&mut buf[..room])?;
+        self.left -= n;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(events: &[Value], end: &str) -> (Reply, Value) {
+        let mut wire = String::new();
+        for event in events {
+            wire.push_str(&format!("data: {event}\n\n"));
+        }
+        wire.push_str(end);
+        let (mut reply, mut metrics) = (Reply::default(), Metrics::default());
+        reply.trouble = read_stream(wire.as_bytes(), 0, &mut |_| {}, &mut reply, &mut metrics).err();
+        let event = metrics.event("turn", &reply, false);
+        (reply, event)
+    }
+    const DONE: &str = "data: [DONE]\n\n";
+    fn call(index: usize, id: &str, args: &str) -> Value {
+        json!({"choices":[{"delta":{"tool_calls":[{"id":id, "index":index, "function":{"name":"read","arguments":args}}]}}]})
+    }
+    fn finish() -> Value {
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+    }
+
+    #[test]
+    fn context_requires_both_usage_counts() {
+        let answer = json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]});
+        let completion = json!({"choices":[],"usage":{"completion_tokens":9}});
+        let prompt = json!({"choices":[],"usage":{"prompt_tokens":6200}});
+        for usage in [completion.clone(), json!({"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":9}})] {
+            let (reply, _) = read(&[answer.clone(), usage], DONE);
+            assert!(reply.trouble.is_none());
+            assert_eq!((reply.written, reply.context), (9, 0));
+        }
+        let (reply, _) = read(&[answer.clone(), prompt.clone()], DONE);
+        assert_eq!((reply.written, reply.context), (0, 0));
+        let (reply, _) = read(&[answer, prompt, completion], DONE);
+        assert!(reply.trouble.is_none());
+        assert_eq!((reply.written, reply.context), (9, 6209));
+    }
+
+    #[test]
+    fn telemetry_is_numeric_and_missing_counts_stay_missing() {
+        let text = json!({"id":"r1","choices":[{"delta":{"content":"private"},"finish_reason":"stop"}]});
+        let stats = json!({"choices":[],"usage":{"prompt_tokens":70,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":52}},
+            "timings":{"mode":"graph","seconds":0.5,"rounds":2,"draft_skipped":false,"ids":[123],"message":"private"}});
+        let (_, event) = read(&[text.clone(), stats], DONE);
+        assert_eq!(event["id"], "r1");
+        assert_eq!(event["new_input"], 18);
+        assert_eq!(event["completion_tokens"], 9);
+        assert_eq!(event["timings"], json!({"mode":"graph","seconds":0.5,"rounds":2,"draft_skipped":false}));
+        assert!(!event.to_string().contains("private"));
+        let (_, event) = read(&[text], DONE);
+        for key in ["cached_tokens", "new_input", "prompt_tokens", "completion_tokens", "timings"] {
+            assert!(event[key].is_null());
+        }
+    }
+
+    #[test]
+    fn two_reads_in_order_even_if_the_second_finishes_first() {
+        let a = call(0, "a", "{\"key\":");
+        let b = call(1, "b", "{\"key\":\"B\"}");
+        let tail = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"A\"}"}}]}}]});
+        let (reply, _) = read(&[a, b, tail, finish()], DONE);
+        assert!(reply.trouble.is_none());
+        assert_eq!(reply.calls.len(), 2);
+        assert_eq!(reply.calls[0].args, "{\"key\":\"A\"}");
+        assert_eq!(reply.calls[1].id, "b");
+    }
+
+    #[test]
+    fn interrupted_or_ambiguous_batches_are_rejected() {
+        let a = || call(0, "a", "{}");
+        for other in [call(1, "a", "{}"), call(1, "", "{}"), call(2, "b", "{}"), call(0, "b", ""), call(1, "b", "{")] {
+            assert_eq!(read(&[a(), other, finish()], DONE).1["error"], "unread");
+        }
+        assert_eq!(read(&[a()], DONE).1["error"], "link");
+        assert_eq!(read(&[a(), finish()], "").1["error"], "link");
+        assert_eq!(read(&[a(), finish()], "data: {\n\ndata: [DONE]\n\n").1["error"], "link");
+        assert_eq!(read(&[a(), json!({"error":{"message":"failed","code":400}})], DONE).1["error"], "unread");
+        assert_eq!(read(&[finish()], DONE).1["error"], "unread");
+    }
+
+    #[test]
+    fn reject_a_bad_member_before_dispatch() {
+        let catalog = include_str!("../test/tools.json");
+        let first = || Call { id:"a".into(), name:"write".into(), args:r#"{"path":"out","content":"test"}"#.into() };
+        let second = |name:&str, args:&str| Call { id:"b".into(), name:name.into(), args:args.into() };
+        assert!(validate_batch(&[first(), second("read",r#"{"path":"b"}"#)],catalog).is_ok());
+        assert!(validate_batch(&[first(), second("job",r#"{"id":"1","action":"wait"}"#)],catalog).is_ok());
+        for args in [r#"{"path":"f","oldText":"a","newText":"b"}"#,
+                     r#"{"path":"f","edits":{"oldText":"a","newText":"b"}}"#,
+                     r#"{"path":"f","edits":"[{\"oldText\":\"a\",\"newText\":\"b\"}]"}"#] {
+            assert!(validate_batch(&[first(),second("edit",args)],catalog).is_ok());
+        }
+        for bad in [second("job",r#"{"id":"abc","action":"wait"}"#), second("unknown","{}"), second("read","{}"), second("read",r#"{"path":1}"#),
+                    second("edit",r#"{"path":"x","edits":[{"oldText":"x","newText":false}]}"#)] {
+            assert!(validate_batch(&[first(), bad],catalog).is_err());
+        }
+    }
+
+    #[test]
+    fn nested_stream_errors_do_not_commit_calls() {
+        let a = call(0,"a","{}");
+        for event in [json!({"choices":[{"error":{"message":"failure"}}]}),
+                      json!({"choices":[{"delta":{"error":{"message":"failure"}}}]})] {
+            assert_eq!(read(&[a.clone(),event,finish()],DONE).1["error"],"unread");
+        }
+        let text = json!({"choices":[{"delta":{"content":"<tool_call>write</tool_call>"},"finish_reason":"stop"}]});
+        let (reply,_) = read(&[text], DONE);
+        assert!(reply.trouble.is_none() && reply.calls.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires local Quick logs, never executes recorded commands"]
+    fn validate_saved_calls() {
+        use std::fs;
+        let root = std::path::PathBuf::from(std::env::var_os("ZARYA_TEST_QUICK_LOGS").unwrap());
+        let (mut batches, mut total, mut rejected) = (0,0,0);
+        for task in fs::read_dir(root).unwrap().flatten() {
+            let log = task.path().join("try01/talk.jsonl");
+            if !log.is_file() { continue; }
+            let mut tools = String::new();
+            for line in fs::read_to_string(log).unwrap().lines() {
+                let row: Value = serde_json::from_str(line).unwrap();
+                if row["tools"].is_array() { tools = row["tools"].to_string(); }
+                for message in row["new"].as_array().into_iter().flatten() {
+                    let Some(calls) = message["tool_calls"].as_array() else { continue };
+                    if calls.is_empty() { continue; }
+                    let calls: Vec<_> = calls.iter().map(|v| Call {
+                        name:v["function"]["name"].as_str().unwrap().into(),
+                        id:v["id"].as_str().unwrap().into(),
+                        args:v["function"]["arguments"].as_str().unwrap().into(),
+                    }).collect();
+                    batches += 1;
+                    total += calls.len();
+                    if validate_batch(&calls,&tools).is_err() { rejected += 1; }
+                }
+            }
+        }
+        println!("batches {batches}, calls {total}, rejected {rejected}");
+        assert!(total > 0);
+        assert_eq!(rejected,0);
+    }
+}

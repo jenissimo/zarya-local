@@ -1,0 +1,59 @@
+[package]
+name = "reader"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+pulldown-cmark = { path = "vendor/pulldown-cmark" }
+serde_json = "1"
+unicode-width = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+cc = "1"
+miniz_oxide = "0.8"
+
+[[test]]
+name = "look"
+path = "test/look.rs"
+
+[[test]]
+name = "screen"
+path = "test/screen.rs"
+
+[[test]]
+name = "draw"
+path = "test/draw.rs"
+
+[[test]]
+name = "speed"
+path = "test/speed.rs"
+
+[[test]]
+name = "many"
+path = "test/many.rs"
+
+[[test]]
+name = "words"
+path = "test/words.rs"
+
+[[test]]
+name = "wiki"
+path = "test/wiki.rs"
+
+[[test]]
+name = "rest"
+path = "test/rest.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

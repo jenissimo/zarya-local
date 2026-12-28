@@ -1,0 +1,4 @@
+# Native Glimmer front end only. The portable transport uses Python 3.11+ alone.
+tokenizers>=0.20.3,<0.24
+Jinja2>=3.1.6,<4
+Pillow>=12.2,<13

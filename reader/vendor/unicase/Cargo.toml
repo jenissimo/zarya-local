@@ -1,0 +1,6 @@
+# Ours, in place of the crate of the same name that pulldown-cmark asks for: its table takes 26 KB,
+# and std has the same knowledge already.
+[package]
+name = "unicase"
+version = "2.9.0"
+edition = "2024"

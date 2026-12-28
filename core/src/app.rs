@@ -1,0 +1,1419 @@
+//! The screen. The loop sleeps until something happens and draws once after it.
+#[path = "read.rs"]
+mod read;
+use read::Desk;
+
+use crate::agent::{How, Agent, Order, Setup, Step};
+use crate::chat::{Block, Card, Kind, State, Theme, wrap};
+use crate::edit::Edit;
+use crate::ext::{self, Ext};
+use crate::server::{self, Load, Model};
+use crate::clip;
+use crate::hooks;
+use crate::menu::{Item, Menu};
+use crate::search;
+use crate::snaps::{Snaps, Way};
+use crate::state;
+use crate::talk::{self, Old};
+use crate::tr;
+use crate::wall::{self, Access};
+use crate::screen::{Screen, Style, Tube};
+use crate::term::{self, Code, Input, Key};
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
+
+const NOTICE: Duration = Duration::from_secs(4);
+/// The field never takes more of the screen than this many rows.
+const FIELD: usize = 10;
+
+/// A key that comes sooner after a question, or after the key before it, belongs to what was being typed.
+const PAUSE: Duration = Duration::from_millis(500);
+
+/// What we can do ourselves. The rest comes from the extensions.
+const COMMANDS: [(&str, &str); 14] = [
+    ("model", "another model, off unloads it"),
+    ("effort", "how long the model thinks"),
+    ("new", "start a new conversation"),
+    ("resume", "open an earlier conversation"),
+    ("compact", "fold the memory now, you can say what matters in it"),
+    ("diff", "what the last task has changed"),
+    ("undo", "put the files back as they were before the task"),
+    ("redo", "take /undo back"),
+    ("gloss", "read a document or a whole folder, the agent answers your notes in the margin"),
+    ("access", "where the agent can change files, open one more folder"),
+    ("lang", "the language of the interface"),
+    ("help", "commands and keys"),
+    ("exit", "leave"),
+    ("quit", "leave"),
+];
+const KEYS: &str = "Enter         send, or tell the agent something while it works
+Enter twice   say it right now: the agent lets go of its step
+Tab           while a subagent works: who hears you
+Shift+Enter   new line
+Esc           stop the agent
+Ctrl+C        clear the field, stop, leave
+↑ ↓           what you wrote before, or what still waits to be heard
+PgUp PgDn     scroll the conversation
+Ctrl+O        open and close all cards
+/             commands, @ files: Tab completes
+!command      run it yourself, the agent sees the output. With !! it does not
+Alt+V         paste a picture or files from the clipboard
+Alt+1..3      send a suggestion
+Shift+mouse   mark text";
+
+/// What a subagent has done so far, for its card.
+#[derive(Default)]
+struct Crew {
+    log: Vec<String>,
+    /// What it writes or a command prints right now.
+    now: String,
+    turns: u32,
+}
+impl Crew {
+    fn body(&self) -> String {
+        let now = self.now.trim();
+        self.log.iter().map(|line| &line[..]).chain((!now.is_empty()).then_some(now)).collect::<Vec<_>>().join("\n")
+    }
+}
+
+struct Question {
+    text: String,
+    /// The first line is the answer, the others say what it leads to.
+    options: Vec<String>,
+    /// The one that Enter takes.
+    at: Option<usize>,
+    free: bool,
+    asked: Instant,
+    answer: Sender<Option<String>>,
+    /// The field and the state as they were, they come back afterwards.
+    draft: Edit,
+    phase: &'static str,
+}
+
+/// How the program was started.
+pub struct Start {
+    /// Where the conversations of this project are. Nothing for a private chat.
+    pub sessions: Option<PathBuf>,
+    pub resume: Option<PathBuf>,
+    /// Let the user pick one.
+    pub pick: bool,
+}
+
+enum Event {
+    Open(PathBuf),
+    /// Nothing frees the card.
+    Model(Option<Model>),
+    Effort(String),
+    Lang(String),
+    /// The files of the project.
+    Listed(Vec<(String, String)>),
+    Input(Input),
+    Agent(Step),
+    Files,
+    /// The reader has news.
+    Reader,
+    Read(PathBuf),
+    /// All documents that the reader can go to.
+    Library(Vec<PathBuf>),
+}
+
+struct App {
+    send: Sender<Event>,
+    sessions: Option<PathBuf>,
+    /// The file of this conversation.
+    session: Option<PathBuf>,
+    ext: Ext,
+    agent: Agent,
+    theme: Theme,
+    /// Which version of the colors that is.
+    looks: u32,
+    /// The same for documents and answers.
+    look: reader::Look,
+    desk: Desk,
+    tube: Option<Tube>,
+    screen: Screen,
+    blocks: Vec<Block>,
+    edit: Edit,
+    /// Rows between the end of the conversation and the bottom of the screen.
+    back: usize,
+    model: Model,
+    models: Vec<Model>,
+    loading: Option<Load>,
+    running: bool,
+    /// The subagent at work. It hears what the user says, or with `direct` the agent itself.
+    whom: Option<String>,
+    direct: bool,
+    question: Option<Question>,
+    menu: Option<Menu>,
+    /// The word whose menu the user has closed.
+    shut: Option<String>,
+    commands: Vec<Item>,
+    files: Vec<(String, String)>,
+    listed: Option<Instant>,
+    /// What the user may want to say next.
+    steps: Vec<String>,
+    /// A task runs, and not only a command of the user or the folding.
+    task: bool,
+    crew: Option<Crew>,
+    /// What the user runs with `!`, if the model gets to know it.
+    told: Option<String>,
+    typed: Instant,
+    project: PathBuf,
+    access: Access,
+    /// Folders that stay open in the next conversation.
+    stay: Vec<PathBuf>,
+    guard: Option<String>,
+    snaps: Snaps,
+    /// The snapshots know the folder already.
+    warm: bool,
+    /// Files are being brought back.
+    moving: bool,
+    /// What the model has to know with the next task.
+    aside: Vec<String>,
+    phase: &'static str,
+    /// What the window is called now.
+    title: String,
+    asked: Instant,
+    took: Duration,
+    first: Option<Instant>,
+    turn: u32,
+    /// Pieces of the answer that is being written, and tokens of the ones before it.
+    pieces: u64,
+    written: u64,
+    rate: f64,
+    context: u64,
+    notice: Option<(String, bool, Instant)>,
+    born: Instant,
+    over: bool,
+    /// The first key that is not on the screen yet, and the file that gets the time it took. Only for test/budget.py.
+    pressed: Option<Instant>,
+    trace: Option<File>,
+}
+
+pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>, born: Instant, start: Start) -> i32 {
+    if !term::open() {
+        eprintln!("{}", tr!("Zarya needs a terminal. Without one: zarya -p \"task\""));
+        return 1;
+    }
+    // A crash must not leave the terminal in our state.
+    std::panic::set_hook(Box::new(|info| {
+        term::close();
+        eprintln!("{}", tr!("Zarya has crashed: {}", info));
+    }));
+    let (send, receive) = channel();
+    let keys = send.clone();
+    term::listen(move |input| keys.send(Event::Input(input)).is_ok());
+    for dir in &looks {
+        let files = send.clone();
+        ext::watch(dir, move || files.send(Event::Files).is_ok());
+        let files = send.clone();
+        ext::watch(&dir.with_file_name("lang"), move || files.send(Event::Files).is_ok());
+    }
+    ext.tell("look", looks.last().map(|dir| dir.display().to_string()));
+    let steps = send.clone();
+    let (project, access) = (setup.cwd.clone(), setup.access.clone());
+    // Of a private chat nothing stays.
+    let secret = std::env::temp_dir().join(format!("zarya-private-{}", std::process::id()));
+    let private = start.sessions.is_none();
+    std::thread::spawn(sweep);
+    let (model, models) = (setup.model.clone(), setup.models.clone());
+    setup.session = start.sessions.as_ref().map(|dir| dir.join(fresh(&ext)));
+    let session = start.resume.clone().or(setup.session.clone());
+    let shots = send.clone();
+    let snaps = Snaps::new(&project, if private { secret.clone() } else { state::home().join("snapshots") }, move |step| {
+        let _ = shots.send(Event::Agent(step));
+    });
+    setup.snaps = Some(snaps.clone());
+    let agent = Agent::start(setup, move |step| {
+        let _ = steps.send(Event::Agent(step));
+    });
+    if private {
+        let (secret, models, snaps, control) = (secret.clone(), models.clone(), snaps.clone(), agent.control());
+        // A closed window ends us without a word, but Windows gives this a few seconds.
+        term::on_close(move || {
+            control.stop();
+            std::thread::scope(|both| {
+                both.spawn(|| server::forget(&models));
+                snaps.clone().close(Duration::from_secs(2));
+                wipe(&secret);
+            });
+        });
+    }
+    let (w, h) = term::size();
+    let mut app = App {
+        theme: ext.theme(),
+        looks: 0,
+        look: reader::Look::default(),
+        desk: Desk::new(&project, private, &ext, send.clone()),
+        tube: None,
+        screen: Screen::new(w, h),
+        blocks: Vec::new(),
+        edit: Edit::default(),
+        back: 0,
+        agent,
+        model,
+        models,
+        loading: None,
+        running: false,
+        whom: None,
+        direct: false,
+        question: None,
+        menu: None,
+        shut: None,
+        commands: Vec::new(),
+        files: Vec::new(),
+        listed: None,
+        steps: Vec::new(),
+        task: false,
+        crew: None,
+        told: None,
+        typed: born,
+        project,
+        stay: access.open(),
+        access,
+        guard: None,
+        snaps,
+        warm: false,
+        moving: false,
+        aside: Vec::new(),
+        phase: "",
+        title: String::new(),
+        asked: born,
+        took: Duration::ZERO,
+        first: None,
+        turn: 0,
+        pieces: 0,
+        written: 0,
+        rate: 0.0,
+        context: 0,
+        notice: None,
+        born,
+        over: false,
+        pressed: None,
+        trace: std::env::var_os("ZARYA_TRACE").filter(|_| !private).and_then(|path| File::create(path).ok()),
+        send,
+        sessions: start.sessions,
+        session,
+        ext,
+    };
+    app.dress();
+    app.folders();
+    // Loads while the user is still typing.
+    app.agent.order(Order::Use(None, app.models.clone()));
+    for text in trouble {
+        app.note(text, true);
+    }
+    app.ext.tell("branch", state::branch(&app.project));
+    app.ext.emit("open", (start.resume.is_none() && !start.pick).into());
+    match start.resume {
+        Some(path) => app.agent.order(Order::Open(path)),
+        None if start.pick => app.resume(),
+        None => {}
+    }
+    app.run(receive);
+    term::close();
+    app.question = None;
+    app.agent.stop();
+    app.snaps.close(Duration::from_secs(5));
+    if private {
+        wipe(&secret);
+        if !server::forget(&app.models) {
+            eprintln!("{}", tr!("The private server did not confirm shutdown"));
+        }
+    }
+    0
+}
+
+/// Removes what private chats have left that were killed, and outputs that nobody will ask for any more.
+fn sweep() {
+    const LONG: Duration = Duration::from_secs(3 * 24 * 3600);
+    for entry in std::fs::read_dir(std::env::temp_dir().join("zarya")).into_iter().flatten().flatten() {
+        if entry.metadata().and_then(|data| data.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LONG)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    for entry in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if let Some(pid) = name.to_string_lossy().strip_prefix("zarya-private-").and_then(|pid| pid.parse::<u32>().ok()) && !crate::proc::alive(pid) {
+            wipe(&entry.path());
+        }
+    }
+}
+
+/// The name for the file of a new conversation.
+fn fresh(ext: &Ext) -> String {
+    ext.date("%Y-%m-%d %H-%M-%S.jsonl")
+}
+
+/// Removes a folder of ours. Git leaves its files read-only.
+fn wipe(dir: &std::path::Path) {
+    // A program that is just ending may still hold a file.
+    for _ in 0..10 {
+        clean(dir);
+        if !dir.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+fn clean(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            clean(&path);
+        } else if let Ok(mut rights) = entry.metadata().map(|meta| meta.permissions()) {
+            #[allow(clippy::permissions_set_readonly_false)]
+            rights.set_readonly(false);
+            let _ = std::fs::set_permissions(&path, rights).and_then(|_| std::fs::remove_file(&path));
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+fn mention(path: &str) -> String {
+    if path.contains(' ') { format!("@\"{path}\"") } else { format!("@{path}") }
+}
+
+fn spent(seconds: f64) -> String {
+    match seconds {
+        ..1.0 => tr!("{} ms", format!("{:.0}", (seconds * 1000.0).max(1.0))),
+        1.0..60.0 => tr!("{} s", format!("{seconds:.1}")),
+        _ => tr!("{} min {} s", seconds as u64 / 60, seconds as u64 % 60),
+    }
+}
+
+impl Question {
+    fn rows(&self, w: usize, theme: &Theme) -> Vec<Vec<(char, Style)>> {
+        let room = w.saturating_sub(4).max(8);
+        let bar = [('▌', Style::new(theme.accent)), (' ', Style::new(theme.accent))];
+        let mut out: Vec<Vec<(char, Style)>> = Vec::new();
+        let mut add = |lead: &str, text: &str, style: Style| {
+            let line: Vec<(char, Style)> = lead.chars().map(|ch| (ch, Style::new(theme.accent).bold())).chain(text.chars().map(|ch| (ch, style))).collect();
+            let mut rows = Vec::new();
+            wrap(&line, room, lead.chars().count(), true, &mut rows);
+            out.extend(rows.into_iter().map(|row| bar.iter().copied().chain(row).collect()));
+        };
+        for (i, line) in self.text.lines().enumerate() {
+            add("", line, if i == 0 { Style::new(theme.head).bold() } else { Style::new(theme.text) });
+        }
+        for (i, option) in self.options.iter().take(9).enumerate() {
+            let here = self.at == Some(i);
+            for (k, line) in option.lines().enumerate() {
+                let lead = if k > 0 { "     ".into() } else { format!("{} {}  ", if here { '▸' } else { ' ' }, i + 1) };
+                add(&lead, line, if k > 0 { Style::new(theme.dim) } else if here { Style::new(theme.head).bold() } else { Style::new(theme.text) });
+            }
+        }
+        out.push(Vec::new());
+        out
+    }
+}
+
+impl App {
+    fn run(&mut self, receive: Receiver<Event>) {
+        while !self.over {
+            self.draw();
+            let now = self.born.elapsed().as_secs_f64() * 1000.0;
+            let mut wait = None;
+            let awake = self.ext.awake() - now;
+            if awake > 0.0 {
+                wait = Some(Duration::from_secs_f64(self.ext.rest().min(awake).max(1.0) / 1000.0));
+            } else if let Some((.., at)) = &self.notice {
+                wait = Some(NOTICE.saturating_sub(at.elapsed()));
+            }
+            if self.reads() && let Some(soon) = self.desk.reader.borrow().wait() {
+                wait = Some(wait.map_or(soon, |wait| wait.min(soon)));
+            }
+            let event = match wait {
+                Some(time) => match receive.recv_timeout(time) {
+                    Ok(event) => event,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+                None => match receive.recv() {
+                    Ok(event) => event,
+                    Err(_) => return,
+                },
+            };
+            self.take(event);
+            // Whatever has come meanwhile goes into the same frame.
+            while !self.over && let Ok(event) = receive.try_recv() {
+                self.take(event);
+            }
+            self.notes();
+            self.desk.save();
+        }
+    }
+
+    fn take(&mut self, event: Event) {
+        match event {
+            Event::Open(path) => {
+                self.session = Some(path.clone());
+                self.agent.order(Order::Open(path));
+            }
+            Event::Model(Some(model)) => {
+                state::set("model", model.names[0].clone().into());
+                self.ext.uses(&model);
+                self.model = model.clone();
+                self.agent.order(Order::Use(Some(model), self.models.clone()));
+            }
+            Event::Model(None) => self.agent.order(Order::Unload),
+            Event::Listed(files) => {
+                self.files = files;
+                self.complete();
+            }
+            Event::Effort(effort) => {
+                let mut all = state::setting("effort");
+                if !all.is_object() {
+                    all = serde_json::json!({});
+                }
+                all[&self.model.names[0]] = effort.clone().into();
+                state::set("effort", all);
+                self.models.iter_mut().filter(|m| m.id == self.model.id).for_each(|m| m.effort = effort.clone());
+                self.model.effort = effort;
+                self.ext.uses(&self.model);
+                self.agent.order(Order::Use(Some(self.model.clone()), self.models.clone()));
+            }
+            Event::Lang(code) => {
+                state::set("lang", code.clone().into());
+                let trouble = tr::speak(&code);
+                self.looks = 0;
+                self.commands.clear();
+                self.blocks.iter_mut().for_each(Block::forget);
+                self.note(trouble.clone().unwrap_or(tr!("The interface speaks English now")), trouble.is_some());
+            }
+            Event::Input(Input::Key(key)) => {
+                self.pressed.get_or_insert(key.came);
+                self.key(key);
+            }
+            Event::Reader => self.page_news(),
+            Event::Read(path) => self.read(path),
+            Event::Library(files) => self.desk.reader.borrow_mut().corpus(files),
+            Event::Input(Input::Mouse(mouse)) => if self.reads() { self.page_mouse(mouse) },
+            Event::Input(Input::Wheel(steps)) if self.reads() => self.page_mouse(reader::Mouse::Wheel(-steps * 3)),
+            Event::Input(Input::Wheel(steps)) => self.scroll(steps as isize * 3),
+            Event::Input(Input::Resize) => {
+                let (w, h) = term::size();
+                if (w, h) != (self.screen.w, self.screen.h) {
+                    self.screen = Screen::new(w, h);
+                    term::write(b"\x1b[0m\x1b[2J");
+                }
+            }
+            Event::Agent(step) => self.step(step),
+            Event::Files => {
+                self.commands.clear();
+                self.looks = 0;
+                if let Some(why) = tr::speak(&tr::now()) {
+                    self.note(why, true);
+                }
+                for (text, bad) in self.ext.sync() {
+                    self.note(text, bad);
+                }
+                if self.model.server.is_some() {
+                    self.models = server::models(self.ext.servers());
+                }
+            }
+        }
+    }
+
+    /// Takes the colors of the extensions when they have changed.
+    fn dress(&mut self) {
+        let looks = self.ext.looks();
+        if std::mem::replace(&mut self.looks, looks) == looks {
+            return;
+        }
+        self.theme = Theme { open: self.theme.open, ..self.ext.theme() };
+        self.tube = self.ext.tube(self.theme.fail);
+        let shade = |color| self.tube.as_ref().map_or(color, |tube| tube.shade(color));
+        term::paint(shade(self.theme.back), shade(self.theme.text));
+        self.blocks.iter_mut().for_each(Block::forget);
+        self.look = self.ext.look();
+        self.desk.reader.borrow_mut().look(self.look.clone());
+    }
+
+    fn note(&mut self, text: String, bad: bool) {
+        self.notice = Some((text.replace('\n', " "), bad, Instant::now()));
+    }
+
+    fn key(&mut self, key: Key) {
+        let name = match key.code {
+            _ if key.ctrl || key.alt => "other",
+            Code::Char(_) => "char",
+            Code::Enter => "enter",
+            Code::Esc => "esc",
+            Code::Tab => "tab",
+            Code::Left => "left",
+            Code::Right => "right",
+            Code::Up => "up",
+            Code::Down => "down",
+            _ => "rest",
+        };
+        if self.ext.key(name, &if let Code::Char(ch) = key.code { ch.to_string() } else { String::new() }) {
+            self.says();
+            return;
+        }
+        if self.reads() {
+            return self.page_key(key);
+        }
+        let room = self.screen.w.saturating_sub(4).max(1);
+        let pause = std::mem::replace(&mut self.typed, Instant::now()).elapsed() > PAUSE;
+        if !std::mem::replace(&mut self.warm, true) {
+            self.snaps.warm(self.access.open());
+        }
+        if let Some(question) = &mut self.question && !(key.ctrl && key.vk == b'C' as u16) {
+            let early = !pause || question.asked.elapsed() < PAUSE;
+            match key.code {
+                Code::Esc => return self.reply(None),
+                Code::Char(ch @ '1'..='9') if self.edit.is_empty() && !early && ch as usize - '1' as usize != question.options.len() => {
+                    if let Some(option) = question.options.get(ch as usize - '1' as usize).cloned() {
+                        self.reply(Some(option));
+                    }
+                    return;
+                }
+                Code::Up | Code::Down if self.edit.is_empty() => {
+                    let n = question.options.len().max(1);
+                    question.at = Some(question.at.map_or(if key.code == Code::Up { n - 1 } else { 0 }, |at| (at + if key.code == Code::Up { n - 1 } else { 1 }) % n));
+                    return;
+                }
+                Code::Enter if self.edit.is_empty() && !early && question.at.is_some() => {
+                    let option = question.at.and_then(|at| question.options.get(at)).cloned();
+                    return self.reply(option);
+                }
+                Code::Enter if question.free && !self.edit.is_empty() => {
+                    let text = self.edit.take();
+                    return self.reply(Some(text.trim().into()));
+                }
+                Code::PageUp | Code::PageDown => {}
+                _ if question.free && !(early && self.edit.is_empty()) => return self.edit.key(key, room),
+                Code::Char(_) | Code::Enter if early => return question.draft.key(key, room),
+                _ => return,
+            }
+        }
+        if let Some(menu) = &mut self.menu {
+            match key.code {
+                Code::Up | Code::Down => return menu.step(key.code == Code::Down),
+                Code::Tab => return self.fill(false),
+                Code::Enter if !key.shift && !key.alt && !key.more => return self.fill(true),
+                Code::Esc => {
+                    self.shut = self.menu.take().map(|menu| menu.word);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.running && key.code == Code::Up && self.edit.is_empty() && let Some(text) = self.agent.take_back(None) {
+            return self.edit.put_first(&text);
+        }
+        match key.code {
+            Code::Char(ch @ '1'..='9') if key.alt && self.running => {
+                if let Some(text) = self.agent.take_back(Some(ch as usize - '1' as usize)) {
+                    self.edit.put_first(&text);
+                }
+            }
+            Code::Tab if self.whom.is_some() => self.direct = !self.direct,
+            Code::Char(ch @ '1'..='3') if key.alt && !self.running => {
+                if let Some(step) = self.steps.get(ch as usize - '1' as usize).cloned() {
+                    self.begin(step.clone(), step);
+                }
+            }
+            Code::Char(_) if (key.alt || key.ctrl) && key.vk == b'V' as u16 => self.paste(),
+            // The key itself, so that it works in the Russian layout too.
+            Code::Char(_) if key.ctrl && key.vk == b'C' as u16 => {
+                if self.running && (self.edit.is_empty() || self.question.is_some()) {
+                    self.agent.stop();
+                    if let Some(question) = self.question.take() {
+                        self.edit = question.draft;
+                    }
+                } else if self.edit.is_empty() {
+                    self.over = true;
+                } else {
+                    self.edit.take();
+                }
+            }
+            Code::Char(_) if key.ctrl && key.vk == b'O' as u16 => {
+                self.theme.open = !self.theme.open;
+                self.blocks.iter_mut().for_each(Block::forget);
+            }
+            Code::Esc if self.running => self.agent.stop(),
+            Code::Esc => {}
+            Code::PageUp => self.scroll(self.screen.h as isize / 2),
+            Code::PageDown => self.scroll(-(self.screen.h as isize / 2)),
+            Code::Enter if !key.shift && !key.alt && !key.more => {
+                let now = key.ctrl || self.edit.is_empty();
+                self.submit();
+                if now && self.running && self.task {
+                    self.agent.hurry();
+                }
+            }
+            _ => self.edit.key(key, room),
+        }
+        if !key.more {
+            self.complete();
+        }
+        if !self.edit.is_empty() {
+            self.agent.hush();
+        }
+    }
+
+    /// What a terminal cannot paste: a picture, or files as they are.
+    fn paste(&mut self) {
+        let temp = if self.sessions.is_some() { self.access.temp() } else { state::scratch() };
+        match clip::take(&temp) {
+            Ok(paths) if paths.is_empty() => self.note(tr!("There is no picture in the clipboard"), true),
+            Ok(paths) => for path in paths {
+                let short = path.strip_prefix(self.access.temp()).map(|rest| format!("/tmp/{}", rest.display())).unwrap_or(path.display().to_string());
+                self.edit.put(&(mention(&short) + " "));
+            },
+            Err(why) => self.note(why, true),
+        }
+    }
+
+    /// Opens the menu if a command or a file is being typed.
+    fn complete(&mut self) {
+        self.menu = None;
+        let (from, word) = self.edit.word_here();
+        if self.question.is_some() || self.edit.looks_back() || self.shut.as_ref() == Some(&word) {
+            return;
+        }
+        self.shut = None;
+        if word.starts_with('/') && from == 0 && self.edit.at_end() {
+            if word == "/" || self.commands.is_empty() {
+                self.commands = COMMANDS.iter().map(|(name, about)| Item { name: name.to_string(), about: tr::word(about), more: false }).collect();
+                self.commands.extend(self.ext.commands());
+            }
+            self.menu = Menu::commands(&self.commands, word);
+        } else if word.starts_with('@') {
+            if self.listed.is_none_or(|at| word == "@" && at.elapsed() > Duration::from_secs(5)) {
+                self.listed = Some(Instant::now());
+                let (send, root) = (self.send.clone(), self.project.clone());
+                std::thread::spawn(move || send.send(Event::Listed(search::all(&root, 50_000))));
+            }
+            self.menu = Menu::files(&self.files, word, from);
+        }
+    }
+
+    /// Takes what is chosen in the menu. Enter also sends a command that needs nothing more.
+    fn fill(&mut self, enter: bool) {
+        let Some(menu) = self.menu.take() else { return };
+        let item = &menu.items[menu.at];
+        let command = menu.word.starts_with('/');
+        if command {
+            if !(enter && (menu.word == item.name || !item.more)) {
+                return self.edit.replace(menu.from, &format!("{} ", item.name));
+            }
+            self.edit.replace(menu.from, &item.name);
+            return self.submit();
+        }
+        // A folder can be followed further.
+        let folder = item.name.ends_with('/');
+        self.edit.replace(menu.from, &(mention(&item.name) + if folder { "" } else { " " }));
+        if folder {
+            self.complete();
+        }
+    }
+
+    fn reply(&mut self, text: Option<String>) {
+        if let Some(question) = self.question.take() {
+            self.edit = question.draft;
+            self.phase = question.phase;
+            let _ = question.answer.send(text);
+        }
+    }
+
+    /// Lets the user pick one of the earlier conversations.
+    fn resume(&mut self) {
+        let all: Vec<_> = self.sessions.as_ref().map(|dir| talk::list(dir)).unwrap_or_default().into_iter().filter(|(path, _)| Some(path) != self.session.as_ref()).take(9).collect();
+        if all.is_empty() {
+            return self.note(tr!("There are no earlier conversations here"), false);
+        }
+        let options: Vec<String> = all.iter().map(|(path, text)| {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let part = |range| name.get(range).unwrap_or("??");
+            let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect();
+            format!("{}.{} {}:{}  {text}", part(8..10), part(5..7), part(11..13), part(14..16))
+        }).collect();
+        self.choose(&tr!("Which conversation?"), options, all.into_iter().map(|(path, _)| Event::Open(path)).collect());
+    }
+
+    /// A question of our own: what happens after each of the options.
+    fn choose(&mut self, text: &str, options: Vec<String>, then: Vec<Event>) {
+        let (answer, wait) = std::sync::mpsc::channel();
+        let (send, known) = (self.send.clone(), options.clone());
+        std::thread::spawn(move || {
+            let picked = wait.recv().ok().flatten().and_then(|said: String| known.iter().position(|option| *option == said));
+            if let Some(event) = picked.and_then(|i| then.into_iter().nth(i)) {
+                let _ = send.send(event);
+            }
+        });
+        self.step(Step::Ask { text: text.into(), options, free: false, answer });
+    }
+
+    /// `/lang`: a list, or the language with this code or name.
+    fn langs(&mut self, name: &str) {
+        let all = tr::all();
+        if let Some((code, _)) = all.iter().find(|(code, own)| code == name || own.to_lowercase() == name.to_lowercase()) {
+            return self.take(Event::Lang(code.clone()));
+        }
+        if !name.is_empty() {
+            return self.note(tr!("There is no such language. There are: {}", all.iter().map(|(code, _)| &code[..]).collect::<Vec<_>>().join(", ")), true);
+        }
+        let now = tr::now();
+        let options = all.iter().map(|(code, own)| format!("{own}{}", if *code == now { tr!("  ← now") } else { String::new() })).collect();
+        self.choose(&tr!("Which language?"), options, all.into_iter().map(|(code, _)| Event::Lang(code)).collect());
+    }
+
+    /// `/model`: a list, or the model with this name, or `off`.
+    fn models(&mut self, name: &str) {
+        if self.model.server.is_none() {
+            return self.note(tr!("The model comes from outside, from ZARYA_URL"), true);
+        }
+        if name == "off" {
+            return self.take(Event::Model(None));
+        }
+        if !name.is_empty() {
+            return match server::find(&self.models, name).cloned() {
+                Some(model) => self.take(Event::Model(Some(model))),
+                None => self.note(tr!("There is no such model. There are: {}", self.models.iter().map(|m| &m.names[0][..]).collect::<Vec<_>>().join(", ")), true),
+            };
+        }
+        let all: Vec<Model> = self.models.iter().take(8).cloned().collect();
+        let mut options: Vec<String> = all.iter().map(|m| format!("{}{}", m.name, if m.id == self.model.id { tr!("  ← now") } else { String::new() })).collect();
+        options.push(tr!("unload it and free the card"));
+        self.choose(&tr!("Which model?"), options, all.into_iter().map(|m| Event::Model(Some(m))).chain([Event::Model(None)]).collect());
+    }
+
+    /// `/effort`: how long the model thinks.
+    fn efforts(&mut self, name: &str) {
+        let all = self.model.efforts.clone();
+        if all.is_empty() {
+            return self.note(tr!("This model has no such setting"), true);
+        }
+        if !name.is_empty() {
+            return if all.iter().any(|effort| effort == name) { self.take(Event::Effort(name.into())) } else { self.note(tr!("It can be: {}", all.join(", ")), true) };
+        }
+        let options = all.iter().map(|effort| format!("{effort}{}", if *effort == self.model.effort { tr!("  ← now") } else { String::new() })).collect();
+        self.choose(&tr!("How long should {} think?", self.model.name), options, all.into_iter().map(Event::Effort).collect());
+    }
+
+    fn restored(&mut self, old: Vec<Old>) {
+        self.blocks.clear();
+        for piece in old {
+            let block = match piece {
+                Old::User(text) => Block::new(Kind::User, text),
+                Old::Think(text) => Block::new(Kind::Think, text),
+                Old::Answer(text) => Block::new(Kind::Answer, text),
+                Old::Notes(text) => Block::call(Card { title: tr!("memory"), what: tr!("the conversation up to here is folded into notes"), body: text, state: State::Good, side: String::new(), rows: 0 }),
+                Old::Call(seen) => {
+                    let (title, what, rows) = self.ext.card(&seen.name, &seen.args);
+                    let state = if seen.bad { State::Bad } else { State::Good };
+                    Block::call(Card { title, what, body: seen.view.unwrap_or_default(), state, side: spent(seen.seconds), rows: rows as isize })
+                }
+            };
+            self.blocks.push(block);
+        }
+        (self.phase, self.back) = ("", 0);
+    }
+
+    fn how(&self, hint: Option<&str>) -> How {
+        How { system: self.ext.prompt(), tools: self.ext.tools(), fold: self.ext.fold(hint), thoughts: self.ext.thoughts() }
+    }
+
+    /// Tells the look and the model which folders are open.
+    fn folders(&mut self) {
+        self.ext.tell("folders", self.access.list());
+        self.ext.tell("more", self.access.open().len() - 1);
+    }
+
+    /// `/access`: the open folders. With a folder it opens it, with -2 it closes the second one.
+    fn access(&mut self, args: &str) {
+        let open = self.access.open();
+        if let Some(number) = args.strip_prefix('-').and_then(|n| n.trim().parse::<usize>().ok()) {
+            let Some(folder) = open.get(number.wrapping_sub(1)).filter(|_| number > 1) else {
+                return self.note(tr!("Any folder but the first one can be closed"), true);
+            };
+            self.access.close(folder);
+            if self.stay.contains(folder) {
+                self.stay.retain(|dir| dir != folder);
+                self.save();
+            }
+        } else if !args.is_empty() {
+            let folder = wall::real(&self.project.join(args.trim_matches('"')));
+            if !folder.is_dir() || wall::never(&folder) {
+                return self.note(tr!("This folder cannot be opened for the agent: {}", folder.display()), true);
+            }
+            self.access.allow(&folder);
+        }
+        self.folders();
+        let mut text = tr!("The agent reads almost everything and can change files here:\n");
+        for (i, dir) in self.access.open().iter().enumerate() {
+            let note = if i == 0 { String::new() } else if self.stay.contains(dir) { tr!("  always") } else { tr!("  for this conversation") };
+            text += &format!("{}  {}{note}\n", i + 1, dir.display());
+        }
+        text += &tr!("\nOpen one more: /access FOLDER, close one: /access -2\n");
+        text += &match &self.guard {
+            None => tr!("The Windows sandbox is on: commands and whatever they start cannot change files anywhere else."),
+            Some(why) => tr!("There is no sandbox: {}. File edits are checked, but bash commands can change anything.", why),
+        };
+        self.blocks.push(Block::new(Kind::Note, text));
+    }
+
+    fn save(&mut self) {
+        if let Err(why) = state::set_folders(&self.project, &self.stay[1..]) {
+            self.note(tr!("The permission was not saved: {}", why), true);
+        }
+    }
+
+    fn scroll(&mut self, rows: isize) {
+        self.back = self.back.saturating_add_signed(rows);
+    }
+
+    fn submit(&mut self) {
+        if self.running && self.edit.command().is_some_and(|name| !self.ext.always(&name)) {
+            return self.note(tr!("Commands wait for the end of the answer, Esc stops it"), false);
+        }
+        let text = self.edit.take();
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if self.moving {
+            self.edit.put_first(text);
+            return self.note(tr!("Wait, the files are still coming back"), false);
+        }
+        self.back = 0;
+        self.steps.clear();
+        if let Some(command) = text.strip_prefix('!').filter(|_| !self.running) {
+            let secret = command.starts_with('!');
+            let command = command.trim_start_matches('!').trim();
+            if command.is_empty() {
+                return;
+            }
+            self.told = Some(command.to_string()).filter(|_| !secret);
+            self.blocks.push(Block::call(Card { title: tr!("you $"), what: command.into(), body: String::new(), state: State::Runs, side: String::new(), rows: -12 }));
+            self.agent.order(Order::Shell(command.into()));
+            self.works();
+            self.phase = "act";
+            return;
+        }
+        if let Some(command) = text.strip_prefix('/') {
+            let (name, args) = command.split_once(' ').unwrap_or((command, ""));
+            match name {
+                "exit" | "quit" => self.over = true,
+                "help" => {
+                    let all: Vec<(String, String)> = COMMANDS.iter().map(|(name, about)| (name.to_string(), tr::word(about))).chain(self.ext.commands().into_iter().map(|item| (item.name, item.about))).collect();
+                    let wide = all.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0).max(12);
+                    let list: String = all.iter().map(|(name, about)| format!("/{name:wide$} {about}\n")).collect();
+                    self.blocks.push(Block::new(Kind::Note, format!("{list}\n{}", tr::word(KEYS))));
+                }
+                "access" => self.access(args.trim()),
+                "gloss" => self.gloss(args.trim()),
+                "resume" => self.resume(),
+                "model" => self.models(args.trim()),
+                "effort" => self.efforts(args.trim()),
+                "lang" => self.langs(args.trim()),
+                "compact" => {
+                    let how = self.how(Some(args.trim()).filter(|hint| !hint.is_empty()));
+                    self.agent.order(Order::Fold(how));
+                    self.works();
+                }
+                "diff" => self.snaps.diff(args.trim()),
+                "undo" | "redo" => {
+                    self.moving = true;
+                    self.snaps.shift(if name == "undo" { Way::Undo } else { Way::Redo });
+                }
+                "new" => {
+                    self.session = self.sessions.as_ref().map(|dir| dir.join(fresh(&self.ext)));
+                    self.agent.order(Order::New(self.session.clone()));
+                    self.ext.emit("new", true.into());
+                    for folder in self.access.open().iter().filter(|dir| !self.stay.contains(dir)) {
+                        self.access.close(folder);
+                    }
+                    self.folders();
+                    self.ext.tell("granted", self.access.list());
+                    self.ext.guides();
+                    self.blocks.clear();
+                    self.context = 0;
+                    self.phase = "";
+                }
+                _ => match self.ext.run(name, args.trim()) {
+                    (true, Some(said)) => self.blocks.push(Block::new(Kind::Note, said)),
+                    (true, None) => {
+                        while let Some((text, shown)) = self.ext.sent() {
+                            self.begin(text, shown);
+                        }
+                    }
+                    (false, _) => self.note(tr!("There is no command /{}", name), true),
+                },
+            }
+            return;
+        }
+        if self.running {
+            return self.agent.say(text, self.whom.is_none() || self.direct);
+        }
+        self.begin(text.into(), text.into());
+    }
+
+    /// `asked` is what the user has said, `text` what the model gets.
+    fn begin(&mut self, text: String, asked: String) {
+        self.steps.clear();
+        self.blocks.push(Block::new(Kind::User, &asked[..]));
+        self.ext.emit("task", asked.as_str().into());
+        self.snaps.begin(&asked, self.access.open());
+        self.aside.push(text);
+        let text = std::mem::take(&mut self.aside).join("\n\n");
+        self.agent.order(Order::Task { text, asked, how: self.how(None) });
+        self.works();
+        self.task = true;
+    }
+
+    fn works(&mut self) {
+        self.running = true;
+        self.task = false;
+        self.asked = Instant::now();
+        (self.turn, self.written) = (0, 0);
+        self.turns();
+    }
+
+    fn turns(&mut self) {
+        self.phase = "wait";
+        self.turn += 1;
+        (self.first, self.pieces, self.rate) = (None, 0, 0.0);
+    }
+
+    fn says(&mut self) {
+        while let Some(text) = self.ext.said() {
+            self.blocks.push(Block::new(Kind::Note, text));
+        }
+    }
+
+    fn step(&mut self, step: Step) {
+        self.desk.hear(&step);
+        if self.desk.open && matches!(step, Step::End(_)) {
+            // The agent may have written another one.
+            self.library();
+        }
+        match step {
+            Step::Turn => self.turns(),
+            Step::Inference(_) => {}
+            Step::Loading(load) => self.loading = Some(load),
+            Step::Loaded(end) => {
+                let load = self.loading.take();
+                match end {
+                    Ok(seconds) => self.note(tr!("{} is ready after {}", load.map(|load| load.name).unwrap_or_default(), spent(seconds)), false),
+                    Err(why) if why.is_empty() => {}
+                    Err(why) => self.blocks.push(Block::new(Kind::Fail, why)),
+                }
+            }
+            Step::Model(model) => {
+                self.ext.uses(&model);
+                self.model = model;
+            }
+            Step::Think(text) => self.piece(Kind::Think, "think", text),
+            Step::Text(text) => self.piece(Kind::Answer, "write", text),
+            Step::Draft(tool) => {
+                self.ext.tell("draft", tool);
+                self.count("draft");
+            }
+            Step::Reply { context, written, .. } => {
+                self.context = context;
+                self.written += written;
+                self.pieces = 0;
+            }
+            Step::Call { call, args, answer } => {
+                self.phase = "act";
+                let (title, what, rows) = self.ext.card(&call.name, &args);
+                self.blocks.push(Block::call(Card { title, what, body: String::new(), state: State::Runs, side: String::new(), rows: rows as isize }));
+                let _ = answer.send(hooks::call(&self.ext, &call, &args));
+            }
+            Step::Act { name, args, answer } => drop(answer.send(self.ext.act(&name, &args))),
+            Step::Did { done, answer } => drop(answer.send(self.ext.did(done))),
+            Step::Ask { text, options, free, answer } => {
+                let phase = std::mem::replace(&mut self.phase, "ask");
+                let draft = std::mem::take(&mut self.edit);
+                self.menu = None;
+                // Without words of an own it is about a permission or a list: nothing is chosen before the user has looked.
+                self.question = Some(Question { text, options, at: free.then_some(0), free, asked: Instant::now(), answer, draft, phase });
+            }
+            Step::Opened { folder, always } => {
+                if always {
+                    self.stay.push(folder);
+                    self.save();
+                }
+                self.folders();
+            }
+            Step::Guard(trouble) => {
+                self.ext.tell("walled", trouble.is_none());
+                self.guard = trouble;
+            }
+            Step::Notice(text, bad) => self.note(text, bad),
+            Step::Next(text) => {
+                if !self.running && self.edit.is_empty() && self.question.is_none() {
+                    self.steps = self.ext.steps(&text);
+                }
+            }
+            Step::Ran(done, seconds) => {
+                if let Some(command) = self.told.take() {
+                    self.aside.push(format!("[The user ran a command in the project: {command}\n{}]", done.text.trim_end()));
+                }
+                self.on_card(|card| {
+                    card.state = if done.bad { State::Bad } else { State::Good };
+                    card.side = spent(seconds);
+                    card.body = done.text;
+                });
+            }
+            Step::Hire { role, system, tools, answer } => {
+                self.crew = Some(Crew::default());
+                (self.whom, self.direct) = (Some(role.clone()), false);
+                let _ = answer.send(self.ext.hire(&role, &system, tools));
+            }
+            Step::Inner(step) => self.inner(*step),
+            Step::Fired => {
+                self.whom = None;
+                self.ext.fired();
+            }
+            Step::Cut => self.written += std::mem::take(&mut self.pieces),
+            Step::Show { title, what, body, rows } => {
+                self.blocks.push(Block::call(Card { title, what, body, state: State::Good, side: String::new(), rows: rows as isize }));
+            }
+            Step::Fold => {
+                self.phase = "fold";
+                self.blocks.push(Block::call(Card { title: tr!("memory"), what: tr!("almost full, the model writes down what matters"), body: String::new(), state: State::Runs, side: String::new(), rows: -5 }));
+            }
+            Step::Folding { asked, changed, notes, answer } => drop(answer.send(self.ext.folded(&asked, &changed, &notes))),
+            Step::Folded { before, after, notes } => {
+                self.context = after;
+                self.on_card(|card| {
+                    card.state = if notes.is_empty() { State::Bad } else { State::Good };
+                    card.what = tr!("folded: {}k tok before, {}k now", before / 1000, (after / 1000).max(1));
+                    card.body = if notes.is_empty() { tr!("There are no notes, only your words and the list of files are left") } else { notes };
+                    card.rows = 5;
+                });
+            }
+            Step::Restored { old, context } => {
+                self.context = context;
+                self.restored(old);
+            }
+            Step::Moved(aside) => {
+                self.moving = false;
+                self.aside.extend(aside.map(|text| format!("[{text}]")));
+            }
+            Step::Output(text) => self.on_card(|card| card.body = text),
+            Step::Result { done, seconds, answer } => {
+                let _ = answer.send(hooks::result(&self.ext, &done, seconds));
+                let crew = self.crew.take();
+                self.on_card(|card| {
+                    card.state = if done.bad { State::Bad } else { State::Good };
+                    card.side = spent(seconds);
+                    card.body = done.view.unwrap_or(done.text);
+                    if done.bad && card.rows == 0 {
+                        card.rows = 6;
+                    }
+                    if let Some(mut crew) = crew {
+                        card.side += &tr!(" · {} turn| · {} turns", crew.turns);
+                        card.rows = 14;
+                        crew.log.pop_if(|line| card.body.starts_with(&line[..]));
+                        if !crew.log.is_empty() {
+                            card.body += &tr!("\n\nHow the work went:\n{}", crew.log.join("\n"));
+                        }
+                    }
+                });
+                self.says();
+            }
+            Step::Steered(text) => {
+                self.blocks.push(Block::new(Kind::User, text));
+            }
+            Step::Circle { steps, times, again, same, answer } => {
+                let _ = answer.send(hooks::circle(&self.ext, &steps, times, again, same));
+                self.says();
+            }
+            Step::Finish { reply, running, answer } => {
+                let _ = answer.send(hooks::finish(&self.ext, &reply, &running));
+                self.says();
+            }
+            Step::End(end) => {
+                self.ext.tell("branch", state::branch(&self.project));
+                self.finish(end);
+            }
+        }
+    }
+
+    /// A subagent has one card for everything it does. Whatever else it needs it gets like the agent itself.
+    fn inner(&mut self, step: Step) {
+        let mut crew = self.crew.take().unwrap_or_default();
+        match step {
+            Step::Turn => {
+                crew.turns += 1;
+                self.turns();
+            }
+            Step::Think(_) => self.count("think"),
+            Step::Cut => {
+                crew.now.clear();
+                self.written += std::mem::take(&mut self.pieces);
+            }
+            Step::Text(text) => {
+                crew.now += &text;
+                self.count("write");
+            }
+            Step::Reply { text, written, .. } => {
+                self.written += written;
+                self.pieces = 0;
+                crew.now.clear();
+                crew.log.extend(Some(text.trim().to_string()).filter(|text| !text.is_empty()));
+            }
+            Step::Call { call, args, answer } => {
+                self.phase = "act";
+                let (title, what, _) = self.ext.card(&call.name, &args);
+                crew.log.push(format!("{title} {}", what.lines().next().unwrap_or_default()));
+                let _ = answer.send(hooks::call(&self.ext, &call, &args));
+            }
+            Step::Output(text) => {
+                let lines: Vec<&str> = text.trim_end().lines().collect();
+                crew.now = lines[lines.len().saturating_sub(3)..].join("\n");
+            }
+            Step::Result { done, seconds, answer } => {
+                let _ = answer.send(hooks::result(&self.ext, &done, seconds));
+                crew.now.clear();
+                if let Some(line) = crew.log.last_mut() {
+                    *line += &format!("  {} {}", if done.bad { '✗' } else { '✓' }, spent(seconds));
+                    if done.bad && let Some(why) = done.text.trim().lines().last() {
+                        *line += &format!("\n  {why}");
+                    }
+                }
+            }
+            Step::Steered(text) => {
+                crew.log.push(tr!("you: {}", text));
+            }
+            Step::Circle { steps, times, again, same, answer } => drop(answer.send(hooks::circle(&self.ext, &steps, times, again, same))),
+            Step::Finish { reply, running, answer } => drop(answer.send(hooks::finish(&self.ext, &reply, &running))),
+            Step::Fold => {
+                self.phase = "fold";
+                crew.log.push(tr!("the memory is almost full, writes down what matters"));
+            }
+            Step::Folded { before, after, .. } => crew.log.push(tr!("the memory is folded: {}k tok before, {}k now", before / 1000, (after / 1000).max(1))),
+            other => {
+                self.crew = Some(crew);
+                return self.step(other);
+            }
+        }
+        while let Some(text) = self.ext.said() {
+            crew.log.push(text);
+        }
+        let body = crew.body();
+        self.crew = Some(crew);
+        self.on_card(|card| card.body = body);
+    }
+
+    fn on_card(&mut self, change: impl FnOnce(&mut Card)) {
+        if let Some(block) = self.blocks.iter_mut().rev().find(|b| b.card.as_ref().is_some_and(|card| card.state == State::Runs)) {
+            change(block.card.as_mut().unwrap());
+            block.forget();
+        }
+    }
+
+    fn piece(&mut self, kind: Kind, phase: &'static str, text: String) {
+        self.count(phase);
+        match self.blocks.last_mut() {
+            Some(last) if last.kind == kind => last.push(&text),
+            _ => self.blocks.push(Block::new(kind, text)),
+        }
+    }
+
+    fn count(&mut self, phase: &'static str) {
+        self.phase = phase;
+        self.pieces += 1;
+        let first = *self.first.get_or_insert_with(Instant::now);
+        if first.elapsed().as_millis() > 300 {
+            self.rate = self.pieces as f64 / first.elapsed().as_secs_f64();
+        }
+    }
+
+    fn finish(&mut self, end: Result<bool, String>) {
+        self.running = false;
+        self.written += std::mem::take(&mut self.pieces);
+        self.took = self.asked.elapsed();
+        self.phase = match end {
+            Ok(false) => "done",
+            Ok(true) => "stop",
+            Err(_) => "fail",
+        };
+        self.on_card(|card| {
+            if card.state == State::Runs {
+                card.state = State::Bad;
+            }
+        });
+        if let Err(why) = &end {
+            self.blocks.push(Block::new(Kind::Fail, &why[..]));
+        }
+        self.snaps.end();
+        self.ext.emit("settled", self.phase.into());
+        self.says();
+        let left = self.agent.unheard().join("\n\n");
+        if left.is_empty() {
+            self.present(end == Ok(false));
+            if self.task && end == Ok(false) && !self.desk.open && self.edit.is_empty() && self.model.quick.is_some() && let Some(ask) = self.ext.next_ask() {
+                self.agent.order(Order::Next(ask));
+            }
+        } else if end == Ok(false) {
+            self.begin(left.clone(), left);
+        } else {
+            self.edit.put_first(&left);
+        }
+    }
+
+    fn draw(&mut self) {
+        self.dress();
+        self.notice.take_if(|(.., at)| at.elapsed() >= NOTICE);
+        let now = self.born.elapsed().as_secs_f64() * 1000.0;
+        let active = self.running;
+        let ext = &self.ext;
+        ext.now(now);
+        ext.tell("now", now);
+        ext.tell("age", now);
+        ext.tell("phase", self.phase);
+        ext.tell("active", active);
+        ext.tell("elapsed", if active { self.asked.elapsed() } else { self.took }.as_millis() as f64);
+        ext.tell("written", self.written + self.pieces);
+        ext.tell("turn", self.turn);
+        let waiting = self.agent.waiting();
+        ext.tell("queued", waiting.len());
+        ext.tell("rate", self.rate);
+        ext.tell("context", self.context);
+        ext.tell("limit", self.model.limit);
+        ext.tell("back", self.back);
+        ext.load(self.loading.as_ref());
+        ext.tell("reading", self.desk.open);
+        if self.reads() {
+            self.screen.clear();
+            let cursor = self.desk.reader.borrow_mut().draw(&mut self.screen);
+            if let Some((text, bad, _)) = &self.notice {
+                let (low, room) = (self.screen.h - 1, self.screen.w);
+                self.screen.text(0, low, &format!(" {text:room$}"), Style::new(if *bad { self.theme.fail } else { self.theme.code }));
+            }
+            self.screen.cursor = cursor.unwrap_or_default();
+            return self.put_out(cursor.is_none());
+        }
+
+        let (screen, theme) = (&mut self.screen, &self.theme);
+        let (w, h) = (screen.w, screen.h);
+        screen.clear();
+        let rows = self.edit.rows(w.saturating_sub(4).max(1));
+        let field = rows.len().min(FIELD).min(h.saturating_sub(4)).max(1);
+        let ask = match (&self.question, &self.menu) {
+            (Some(question), _) => question.rows(w, theme),
+            (_, Some(menu)) => menu.rows(w, theme),
+            _ if !waiting.is_empty() => {
+                let said = waiting.iter().enumerate().skip(waiting.len().saturating_sub(4)).map(|(i, word)| {
+                    let to = self.whom.as_ref().map(|role| format!("{} ← ", if word.main { tr!("agent") } else { role.clone() })).unwrap_or_default();
+                    [(format!(" alt+{}  ", i + 1), theme.think), (to, theme.accent), (word.text.replace('\n', " "), theme.text)]
+                });
+                let hint = if self.agent.control().hurried() { tr!("the agent lets go of its step…") } else { tr!("Enter again: say it right now · ↑ takes the last one back") };
+                said.chain([[(" ".into(), theme.dim), (hint, theme.dim), (String::new(), theme.dim)]])
+                    .map(|parts| parts.iter().flat_map(|(text, color)| text.chars().map(|ch| (ch, Style::new(*color)))).take(w.saturating_sub(1)).collect())
+                    .collect()
+            }
+            _ => self.steps.iter().enumerate().map(|(i, step)| {
+                let mark = format!(" alt+{}  ", i + 1);
+                let row = mark.chars().map(|ch| (ch, Style::new(theme.think))).chain(step.chars().map(|ch| (ch, Style::new(theme.dim))));
+                row.take(w.saturating_sub(1)).collect()
+            }).collect(),
+        };
+        // The conversation, a question, the status, a line, the field, a line, the footer.
+        let low = h.saturating_sub(field + 4);
+        let view = low.saturating_sub(ask.len());
+        for (y, row) in ask.iter().enumerate() {
+            let mut x = 0;
+            for &(ch, style) in row {
+                x += screen.put(x, view + y, ch, style);
+            }
+        }
+
+        if let Some(last) = self.blocks.last_mut() {
+            last.grows(active);
+        }
+        let head = ext.height("header", w) + 1;
+        let total = head + self.blocks.iter_mut().map(|b| b.height(w, theme, &self.look)).sum::<usize>();
+        self.back = self.back.min(total.saturating_sub(view));
+        let top = total.saturating_sub(view + self.back);
+        if top < head {
+            ext.draw("header", screen, -(top as isize), head - 1, view);
+        }
+        let mut at = head;
+        for block in &mut self.blocks {
+            let rows = block.height(w, theme, &self.look);
+            if at + rows > top && at < top + view {
+                block.draw(screen, theme, &self.look, top.saturating_sub(at), at.saturating_sub(top), view);
+            } else {
+                block.hide();
+            }
+            at += rows;
+        }
+        ext.draw("chat", screen, 0, view, view);
+
+        ext.draw("status", screen, low as isize, 1, h);
+        let rule = Style::new(theme.rule);
+        for x in 0..w {
+            screen.put(x, low + 1, '─', rule);
+            screen.put(x, low + 2 + field, '─', rule);
+        }
+        ext.draw("rule", screen, low as isize + 1, 1, h);
+        if let Some((text, bad, _)) = &self.notice {
+            screen.text(3, low + 1, &format!(" {text} "), Style::new(if *bad { theme.fail } else { theme.code }));
+        } else if let Some(role) = self.whom.as_ref().filter(|_| active) {
+            let (now, other) = if self.direct { (tr!("agent"), role.clone()) } else { (role.clone(), tr!("agent")) };
+            screen.text(3, low + 1, &format!(" {} ", tr!("to: {} · Tab: {}", now, other)), Style::new(theme.accent));
+        }
+        let (row, column) = self.edit.cursor(&rows);
+        let from = (row + 1).saturating_sub(field);
+        for (i, &range) in rows.iter().skip(from).take(field).enumerate() {
+            let mut x = 2;
+            for &ch in self.edit.slice(range) {
+                x += screen.put(x, low + 2 + i, ch, Style::new(theme.text));
+            }
+        }
+        if self.edit.is_empty() {
+            let hint = match &self.question {
+                None => match &self.whom {
+                    Some(role) if !self.direct => tr!("say something to {}", role),
+                    _ if active && self.task => tr!("say something to the agent"),
+                    _ => tr!("describe the task"),
+                },
+                Some(question) if question.free => tr!("↑↓ Enter or 1–{} to choose, or write your own answer, Esc not to answer", question.options.len()),
+                Some(question) => tr!("↑↓ Enter or 1–{} to choose, Esc not to answer", question.options.len()),
+            };
+            screen.text(2, low + 2, &hint, Style::new(theme.dim));
+        }
+        screen.cursor = ((2 + column).min(w - 1), (low + 2 + row - from).min(h - 1));
+        ext.draw("footer", screen, low as isize + 3 + field as isize, 1, h);
+        self.put_out(false);
+    }
+
+    /// What lies over everything, and off it goes. `bare` means that nobody writes anything.
+    fn put_out(&mut self, bare: bool) {
+        let (screen, ext) = (&mut self.screen, &self.ext);
+        screen.bare = ext.show(screen);
+        if screen.bare && let Some((.., at)) = &mut self.notice {
+            // Nobody can read it yet.
+            *at = Instant::now();
+        }
+        screen.bare |= bare;
+        if let Some(title) = ext.title().filter(|title| *title != self.title) {
+            term::title(&title);
+            self.title = title;
+        }
+        if let Some(tube) = &self.tube {
+            screen.through(tube);
+        }
+        ext.tell("ground", self.tube.as_ref().map_or(self.theme.back, |tube| tube.shade(self.theme.back)));
+        let h = screen.h;
+        ext.draw("last", screen, 0, h, h);
+        term::write(screen.frame());
+        if let (Some(pressed), Some(trace)) = (self.pressed.take(), &mut self.trace) {
+            let _ = writeln!(trace, "{:.3}", pressed.elapsed().as_secs_f64() * 1000.0);
+        }
+        while let Some(text) = self.ext.report() {
+            self.note(text, true);
+        }
+    }
+}

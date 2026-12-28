@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.png binary
+*.webp binary
+*.lzma binary
+reader/vendor/pele/ascii.js -text

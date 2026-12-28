@@ -1,0 +1,79 @@
+Parts of QuickJS that pele never uses and that the linker cannot drop by itself, because a table or the
+interpreter names them. build.rs leaves them out of the copy that it compiles; the released file stays as it is.
+`table NAME: a b` takes entries out of a table, `empty NAME: VALUE` leaves only `return VALUE;` of a function.
+None of the names in the tables stands anywhere in ascii.js. test/draw.rs compares the drawings with those of
+the whole engine.
+
+Newer than the code of pele, or for other uses
+table js_object_funcs: getOwnPropertyNames getOwnPropertySymbols groupBy isExtensible preventExtensions getOwnPropertyDescriptor getOwnPropertyDescriptors seal freeze isSealed isFrozen fromEntries hasOwn
+table js_object_proto_funcs: toLocaleString isPrototypeOf propertyIsEnumerable __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__
+table js_function_proto_funcs: bind fileName lineNumber columnNumber
+table js_error_funcs: captureStackTrace stackTraceLimit prepareStackTrace
+table js_array_proto_funcs: reduceRight findLast findLastIndex toLocaleString toReversed toSorted toSpliced copyWithin
+table js_number_proto_funcs: toLocaleString
+table js_string_proto_funcs: isWellFormed toWellFormed localeCompare normalize toLocaleLowerCase toLocaleUpperCase anchor big blink bold fixed fontcolor fontsize italics link small strike sub sup
+table js_math_funcs: cosh sinh tanh acosh asinh atanh expm1 log1p cbrt f16round sumPrecise
+table js_regexp_funcs: escape
+table js_regexp_proto_funcs: compile
+table js_json_funcs: isRawJSON rawJSON
+table js_reflect_funcs: apply construct defineProperty deleteProperty get getOwnPropertyDescriptor getPrototypeOf isExtensible ownKeys preventExtensions set setPrototypeOf
+table js_map_funcs: groupBy
+table js_map_proto_funcs: getOrInsert getOrInsertComputed
+table js_weak_map_proto_funcs: getOrInsert getOrInsertComputed
+table js_set_proto_funcs: isDisjointFrom isSubsetOf isSupersetOf intersection difference symmetricDifference union
+table js_global_funcs: queueMicrotask decodeURI encodeURI encodeURIComponent escape unescape
+table js_date_proto_funcs: toUTCString toGMTString toISOString toDateString toTimeString toLocaleString toLocaleDateString toLocaleTimeString getYear setYear toJSON
+table js_array_buffer_proto_funcs: resize sliceToImmutable transfer transferToImmutable transferToFixedLength
+table js_typed_array_base_proto_funcs: copyWithin reduceRight findLast findLastIndex toReversed toSorted toLocaleString with
+
+Helpers of iterators
+table js_iterator_proto_funcs: drop filter flatMap map take every find forEach some reduce includes join chunks windows toArray
+empty js_iterator_concat: JS_UNDEFINED
+empty js_iterator_from: JS_UNDEFINED
+empty js_iterator_concat_next: JS_UNDEFINED
+empty js_iterator_concat_return: JS_UNDEFINED
+empty js_iterator_helper_next: JS_UNDEFINED
+empty js_bytecode_autoinit: JS_UNDEFINED
+
+Things to dispose of
+table js_disposable_stack_proto_funcs: use adopt defer dispose move disposed [Symbol.dispose]
+empty js_disposable_stack_constructor: JS_UNDEFINED
+empty js_op_using_check: 0
+
+Generators, async functions and modules
+table js_generator_proto_funcs: next return throw
+empty js_call_generator_function: JS_UNDEFINED
+empty js_dynamic_import: JS_UNDEFINED
+empty js_create_module_function: 0
+empty js_link_module: 0
+empty js_evaluate_module: JS_UNDEFINED
+empty js_resolve_module: 0
+empty js_build_module_ns: JS_UNDEFINED
+empty js_parse_export: 0
+empty js_parse_import: 0
+
+Big integers, DataView, Atomics, base64, proxies, call sites
+empty JS_AddIntrinsicBigInt: 0
+empty js_bigint_from_string: NULL
+empty js_bigint_to_string1: JS_UNDEFINED
+empty js_bigint_mul: NULL
+empty js_bigint_divrem: NULL
+empty js_bigint_pow: NULL
+empty js_bigint_logic: NULL
+empty js_bigint_shl: NULL
+empty js_bigint_shr: NULL
+table js_dataview_proto_funcs: buffer byteLength byteOffset getInt8 getUint8 getInt16 getUint16 getInt32 getUint32 getBigInt64 getBigUint64 getFloat16 getFloat32 getFloat64 setInt8 setUint8 setInt16 setUint16 setInt32 setUint32 setBigInt64 setBigUint64 setFloat16 setFloat32 setFloat64
+empty js_dataview_constructor: JS_UNDEFINED
+empty JS_AddIntrinsicAtomics: 0
+empty js_uint8array_funcs_init: 0
+empty js_proxy_getPrototypeOf: JS_NULL
+empty js_proxy_setPrototypeOf: 0
+empty js_proxy_isExtensible: 1
+empty js_proxy_preventExtensions: 1
+empty _JS_AddIntrinsicCallSite: 0
+empty build_backtrace: 
+table js_typed_array_base_funcs: of
+
+Names of scripts and sequences in regular expressions; \p{L} and \p{N} stay
+empty unicode_script: -2
+empty unicode_sequence_prop: -2

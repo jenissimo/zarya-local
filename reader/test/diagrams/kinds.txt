@@ -1,0 +1,201 @@
+mindmap
+  root((Проект))
+    Ядро
+      Rust
+      Lua
+    Окно
+      ::icon(fa fa-book)
+      Читалка
+===
+timeline
+    title История
+    section Лето
+        2025 : Мысль : Набросок
+    section Осень
+        2026 : Первый выпуск
+===
+quadrantChart
+    title Что делать
+    x-axis Дёшево --> Дорого
+    y-axis Мало пользы --> Много пользы
+    quadrant-1 Планировать
+    quadrant-2 Сразу
+    quadrant-3 Потом
+    quadrant-4 Никогда
+    Поиск: [0.3, 0.8]
+    Темы: [0.7, 0.2]
+===
+journey
+    title Рабочий день
+    section Утро
+      Кофе: 5: Я
+      Почта: 2: Я, Кот
+    section Вечер
+      Отчёт: 1: Я
+===
+gitGraph
+    commit id: "a1"
+    branch dev
+    checkout dev
+    commit id: "b1" tag: "v0.1"
+    commit
+    checkout main
+    merge dev
+    cherry-pick id: "b1"
+===
+sankey-beta
+
+Солнце,Панель,100
+Панель,Дом,60
+Панель,Сеть,40
+===
+block-beta
+columns 3
+  a["Раз"] b["Два"] c["Три"]
+  d["Широкий"]:3
+  a --> d
+===
+kanban
+  todo[Сделать]
+    t1[Поиск]
+    t2[Ссылки]@{ assigned: 'я', priority: 'High' }
+  done[Готово]
+    t3[Таблицы]
+===
+packet-beta
+0-15: "Source Port"
+16-31: "Destination Port"
+32-63: "Sequence Number"
+64-95: "Acknowledgment"
+===
+radar-beta
+  title Навыки
+  axis a["Скорость"], b["Память"], c["Вид"], d["Размер"]
+  curve x["Сейчас"]{4, 3, 5, 2}
+  curve y["Цель"]{5, 5, 5, 4}
+  max 5
+===
+treemap-beta
+"Программа"
+    "Ядро": 40
+    "Читалка"
+        "pele": 27
+        "QuickJS": 50
+===
+requirementDiagram
+    requirement speed {
+      id: 1
+      text: open within 100 ms
+      risk: high
+      verifymethod: test
+    }
+    element reader {
+      type: crate
+    }
+    reader - satisfies -> speed
+===
+C4Context
+  title Кто с кем
+  Person(user, "Человек", "Читает")
+  System(app, "Программа", "Показывает")
+  Rel(user, app, "нажимает", "клавиши")
+===
+architecture-beta
+    group api(cloud)[API]
+    service db(database)[Database] in api
+    service server(server)[Server] in api
+    db:L -- R:server
+===
+erDiagram
+    CUSTOMER ||--o{ ORDER : places
+    CUSTOMER {
+        string name PK "имя"
+        int age
+    }
+    ORDER ||--|{ LINE : contains
+===
+stateDiagram-v2
+    [*] --> Idle
+    state Work {
+        [*] --> Read
+        Read --> Write : готово
+        --
+        [*] --> Watch
+    }
+    Idle --> Work
+    Work --> [*]
+    note right of Idle : ждёт
+    state check <<choice>>
+    Idle --> check
+    check --> Idle : нет
+===
+sequenceDiagram
+    autonumber
+    actor A as Человек
+    participant B as Агент
+    A->>+B: вопрос; ещё один
+    loop каждую минуту
+        B-->>A: ещё думаю
+    end
+    alt знает
+        B->>A: ответ
+    else не знает
+        B--xA: извини
+    end
+    Note over A,B: конец #35; всё
+    B-->>-A: готово
+===
+classDiagram
+    class Animal {
+        <<interface>>
+        +String name
+        +eat(food) bool
+        #sleep()*
+    }
+    Animal <|-- Duck
+    Duck "1" *-- "2" Wing : has
+    Animal ..> Food~T~
+    note for Duck "крякает"
+===
+flowchart TB
+    subgraph one [Первая часть]
+      a{{"Шестиугольник"}} -. пунктир .-> b[(База)]
+      b ==> c>Флаг]
+    end
+    subgraph two
+      direction LR
+      d[/Ввод/] --o e[\Вывод\]
+      e x--x f((Круг))
+    end
+    one --> two
+    a & b --> g@{ shape: doc, label: "Документ" }
+    style a fill:#f9f,stroke:#333
+    classDef red fill:#f00
+    class b red
+    click a "https://example.org"
+===
+---
+config:
+  theme: dark
+---
+gantt
+    title План
+    dateFormat YYYY-MM-DD
+    excludes weekends
+    section Ядро
+    Окно :done, a1, 2026-01-05, 5d
+    Читалка :crit, active, a2, after a1, 10d
+    Выпуск :milestone, m1, after a2, 0d
+===
+pie showData
+    title Размер
+    "pele" : 271
+    "QuickJS" : 500.5
+    "Код" : 300
+===
+xychart-beta horizontal
+    title "Время"
+    x-axis ["янв", "фев", "мар"]
+    y-axis "мс" 0 --> 100
+    bar [50, 60, 75]
+    line [40, 55, 90]

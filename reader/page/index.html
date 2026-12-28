@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Zarya</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="page.css">
+<header>
+  <button id="back" hidden data-t="title" title="Back">←</button>
+  <b id="name"></b>
+  <button id="file" hidden></button>
+  <button id="needs" hidden></button>
+  <span id="kept"></span>
+  <button id="whole" data-t="textContent">Note on the document</button>
+  <button id="accept" hidden data-t="textContent">Accept, do it</button>
+</header>
+<nav>
+  <input id="find" hidden data-t="placeholder" placeholder="Find in all documents" spellcheck="false">
+  <div id="docs" hidden data-t="ariaLabel" aria-label="Documents"></div>
+  <div id="found" hidden></div>
+  <div id="heads" data-t="ariaLabel" aria-label="Contents"></div>
+</nav>
+<main></main>
+<footer id="linked" hidden></footer>
+<div id="side"></div>
+<div id="tools" hidden><button id="plus" data-t="title" title="Note on this place">+</button><button id="was" data-t="title" title="How it was before the change">↺</button></div>
+<button id="ask" hidden data-t="textContent">Note</button>
+<div id="said" role="status" hidden></div>
+<dialog id="light"></dialog>
+<script src="page.js" defer></script>
+</html>

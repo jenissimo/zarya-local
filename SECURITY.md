@@ -1,0 +1,32 @@
+# Security
+
+Zarya lets a model read files, write code and run shell commands. Use a disposable project copy, an unprivileged account and an independent backup. Isolate unfamiliar code in a container or VM with only the required files, tools and network access. A build or test can run arbitrary project code.
+
+## What to trust
+
+* Install from a trusted source release. Check the [source inventory](SOURCE_FILES.txt), [component notices](THIRD_PARTY.md) and provider terms before downloading optional assets. Pinned sizes and SHA-256 values check bytes against the manifest you trust. A binary executable, DLL, Python environment or compiler can run code with your account permissions. Keep the checkout, package cache and any custom runtime paths out of the agent's project and away from untrusted writers.
+* [Zarya Engine](engine/README.md) binds its public API to IPv4 loopback for one trusted local session. Local processes can submit requests without authenticating. Keep it off shared hosts, port forwards and public proxies. A model identifier, health check or free port alone cannot establish who owns a server. Stop the process when finished. Review local logs before sharing diagnostics.
+
+The experimental macOS client has no Windows process isolation. Its shell runs with your account permissions. Use a separate unprivileged account or isolated environment for coding. The [laptop trial](docs/LAPTOPS.md) exposes only two fixed-path tools to the model. This limitation ends with that trial. A normal coding session has a broader tool set.
+
+* Use a **trusted local inference server**. The client sends requests over plaintext HTTP. It accepts hostnames as well as loopback addresses and provides no TLS or server authentication. Keep the server on loopback or a private, isolated connection. Check `ZARYA_URL` and the model selection before starting. Never put credentials in the URL.
+* The server can receive the task, conversation, local instructions, file content, images and command output. Server operators control forwarding, logs and caches. A local relay can also forward data.
+* Review Lua extensions, agent instructions and skills before enabling them. Check `ZARYA_LUA` and the Lua directory under `ZARYA_HOME`. Keep the client and its configuration outside the project. Zarya can load `AGENTS.md` or `CLAUDE.md` from its state directory, project and ancestors. Untrusted text in guides, files and tool results can influence the model.
+
+## What limits an agent
+
+[Native access checks](core/src/wall.rs) permit broad reads with specific exceptions. Writes normally cover the project, temporary storage and additional granted directories. Review saved permissions and every `--allow` grant. Existing processes can retain earlier permissions. Treat credentials in files, environment variables and service connections as exposed to any process that can access them.
+
+On supported **Windows** systems Zarya probes Git Bash with a Windows Process Security Environment (PSEC). If the probe fails, shell execution can continue without that isolation. `ZARYA_WALL=0` disables it. Check startup warnings and the `psec` field of the protected task's `session` event. Test on harmless data first. If isolation is essential, provide an external boundary before running Zarya. On **Linux** the shell relies on the surrounding container or OS account. Neither platform should rely on command filtering for network isolation.
+
+`--protect` adds [recovery points](docs/RECOVERY.md) and checks for risky actions. The journal covers selected project files. Scripts can change other resources, including remote services. Keep backups outside the agent's reach. A successful test summary cannot establish that a change is safe.
+
+## Local data
+
+By default `~/.zarya` contains state such as conversations, settings and saved permissions. `ZARYA_HOME` changes that location. Recovery points contain unencrypted project bytes. Logs, JSON output and temporary files can contain sensitive data. Restrict access and review retention before using real projects.
+
+`--private` skips local conversation history and uses temporary storage for protected iterations. Cleanup on normal exit cannot guarantee removal after a crash. Project edits, process output, external server records and other tools' logs may persist.
+
+## Reporting a vulnerability
+
+Use the repository's private vulnerability reporting option if the owner has enabled it. Otherwise ask the owner for a private channel without posting vulnerability details. Include the affected revision, component, operating system, isolation status, expected behavior and a minimal reproduction using invented data. Remove credentials, private paths and project content. Keep raw session logs, recovery archives and audio private.
