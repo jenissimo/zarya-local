@@ -1,6 +1,6 @@
 //! Operator-owned permissions for the interactive downloader. Even a group
 //! is a list of exact names, never a suffix or a grant to a subprocess.
-use crate::https::{self, Response, Url};
+use crate::https::{self, Response, TEXT_LIMIT, Url};
 use crate::{state, tools, wall};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 
 const DENIED: &str = "Network access denied. Do not retry through another tool.";
 const FILE_LIMIT: usize = 256 * 1024 * 1024;
-const TEXT_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Permissions {

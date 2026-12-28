@@ -66,7 +66,7 @@ The native backend supports the optional `X-Zarya-Progress: 1` header on streami
 
 The terminal shows live **TPS** from generated token counts over a rolling two-second window. The final rate uses server decode timings and excludes prompt processing and tool waits. Streaming chunks can each contain multiple tokens. When counts are unavailable, the display labels chunks separately.
 
-During `fetch`, the status line shows received bytes, transfer speed and elapsed time. When the server and system curl provide a reliable length, the line adds a progress bar, percentage and total. Wider windows also show an estimated time remaining. When data stops arriving, a wait timer replaces the speed. A failed or cancelled transfer never shows 100%.
+During `fetch`, the status line shows received bytes, transfer speed and elapsed time. When the server and system curl provide a reliable length, the line adds a progress bar, percentage and total. Wider windows also show an estimated time remaining. When data stops arriving, a wait timer replaces the speed. A failed or cancelled transfer never shows 100%. File downloads start with a 15-minute budget per transfer. Each 96 KiB received adds one second, up to one hour in total. The connection and low-speed limits still apply.
 
 ### Running programs with literal arguments
 

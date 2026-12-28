@@ -85,6 +85,20 @@ struct Transfer {
     metadata: Vec<u8>,
 }
 
+// A steady file transfer can legitimately take more than 15 minutes.
+// Earn time from body bytes only, never from an untrusted Content-Length.
+// Text previews stay within the old budget. curl also enforces its low-speed
+// timeout and the absolute cap independently of the host's polling loop.
+pub(crate) const TEXT_LIMIT: usize = 4 * 1024 * 1024;
+const BASE_SECONDS: u64 = 15 * 60;
+const MAX_SECONDS: u64 = 60 * 60;
+const CREDIT_BYTES: usize = 96 * 1024;
+
+fn transfer_seconds(limit: usize, received: usize) -> u64 {
+    if limit <= TEXT_LIMIT { return BASE_SECONDS; }
+    (BASE_SECONDS + (received.min(limit) / CREDIT_BYTES) as u64).min(MAX_SECONDS)
+}
+
 impl Transfer {
     fn amounts(&self, limit: usize) -> (usize, Option<usize>) {
         let n = self.body.len();
@@ -180,7 +194,8 @@ pub fn get(url: &Url, limit: usize, control: &Control, progress: &dyn Fn(usize, 
     if cancelled() { return Err("Download cancelled".into()); }
     cmd.args([
         "--disable", "--silent", "--proto", "=https", "--noproxy", "*", "--globoff", "--ipv4",
-        "--resolve", &format!("{}:443:{ip}", url.host), "--connect-timeout", "15", "--max-time", "900",
+        "--resolve", &format!("{}:443:{ip}", url.host), "--connect-timeout", "15",
+        "--max-time", &transfer_seconds(limit, limit).to_string(),
         "--speed-limit", "100", "--speed-time", "45",
         "--max-filesize", &limit.to_string(), "--write-out", "%{stderr}\n%{json}",
     ]);
@@ -214,7 +229,9 @@ pub fn get(url: &Url, limit: usize, control: &Control, progress: &dyn Fn(usize, 
     let mut last = (0, None);
     let error = loop {
         if cancelled() { break Some("Download cancelled"); }
-        if started.elapsed().as_secs() > 920 { break Some("Download timed out"); }
+        if started.elapsed().as_secs() > 20 + transfer_seconds(limit, data.body.len()) {
+            break Some("HTTPS transfer timed out. No file was saved.");
+        }
         match rx.recv_timeout(tick) {
             Ok(Ok((0, chunk))) => {
                 if data.body.len() + chunk.len() > limit { break Some("Download exceeds the size limit"); }
@@ -244,6 +261,7 @@ pub fn get(url: &Url, limit: usize, control: &Control, progress: &dyn Fn(usize, 
     if cancelled() { return Err("Download cancelled".into()); }
     match status.code() {
         Some(0) => data.finish(limit, progress),
+        Some(28) => Err("HTTPS connection or transfer timed out. No file was saved.".into()),
         Some(63) => Err("Download exceeds the size limit".into()),
         _ => Err(format!("HTTPS GET failed for {} ({status})", url.host)),
     }
@@ -252,6 +270,17 @@ pub fn get(url: &Url, limit: usize, control: &Control, progress: &dyn Fn(usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transfer_budget_requires_real_progress_and_is_bounded() {
+        let file = 256 * 1024 * 1024;
+        assert_eq!(transfer_seconds(file, 0), 900);
+        assert_eq!(transfer_seconds(file, CREDIT_BYTES - 1), 900);
+        assert_eq!(transfer_seconds(file, CREDIT_BYTES), 901);
+        assert_eq!(transfer_seconds(TEXT_LIMIT, 1024 * 1024), 900);
+        assert!(transfer_seconds(file, 90 * 1024 * 1024) > 900);
+        assert_eq!(transfer_seconds(file, file), 3600);
+        assert_eq!(transfer_seconds(file, usize::MAX), 3600);
+    }
     #[test]
     fn only_unambiguous_https_origins_and_pinned_addresses() {
         assert_eq!(Url::parse("https://Docs.Example.com:443/a%20b").unwrap().full, "https://docs.example.com/a%20b");

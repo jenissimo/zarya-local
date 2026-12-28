@@ -944,15 +944,7 @@ impl Work {
                 } else if self.control.hurried() {
                     ("Not run: the user has said something first. Call it again if it is still needed.".into(), None, None)
                 } else {
-                    let first = self.service_notes.len();
-                    let made = self.call(call, compact.as_mut(), batch_checked, budget);
-                    if batch_checked {
-                        for note in self.service_notes.iter_mut().skip(first) {
-                            if note.starts_with("bash · Windows PSEC") || note.starts_with("job · Windows PSEC") {
-                                *note = format!("Result #{} · {}", index + 1, note);
-                            }
-                        }
-                    }
+                    let made = self.call(call, compact.as_mut(), batch_checked.then_some(index + 1), budget);
                     self.print.hash(&mut turn);
                     made
                 };
@@ -1098,7 +1090,7 @@ impl Work {
     }
 
     /// Does it and returns what the model gets to read.
-    fn call(&mut self, call: Call, compact: Option<&mut crate::compact::Compact>, batch_checked: bool, budget: usize) -> (String, Option<String>, Option<Seen>) {
+    fn call(&mut self, call: Call, compact: Option<&mut crate::compact::Compact>, batch_result: Option<usize>, budget: usize) -> (String, Option<String>, Option<Seen>) {
         let name = call.name.clone();
         let args = if call.args.trim().is_empty() { Ok(json!({})) } else { serde_json::from_str::<Value>(&call.args) };
         let mut shown = args.as_ref().ok().cloned().unwrap_or(Value::Null);
@@ -1108,14 +1100,14 @@ impl Work {
         let mut print = DefaultHasher::new();
         (&name, &shown).hash(&mut print);
         let mut seen = Seen { name: name.clone(), args: shown.clone(), view: None, bad: false, seconds: 0.0 };
-        let invalid = if !batch_checked && let Err(Trouble::Unread(why)) =
+        let invalid = if batch_result.is_none() && let Err(Trouble::Unread(why)) =
             model::validate_batch(std::slice::from_ref(&call), &self.how.tools) { Some(why) } else { None };
         let refused = self.ask(|answer| Step::Call { call, args: shown, answer }).or(invalid);
         let began = Instant::now();
         let result = match (args, refused) {
             (Err(why), _) => Err(format!("The arguments of {name} are not valid JSON, so it was not run: {why}")),
             (_, Some(why)) => Err(why),
-            (Ok(_), None) => self.act(&name, &seen.args),
+            (Ok(_), None) => self.act(&name, &seen.args, batch_result),
         };
         let seconds = began.elapsed().as_secs_f64();
         let mut done = result.unwrap_or_else(Done::bad);
@@ -1167,7 +1159,7 @@ impl Work {
     }
 
     /// The extensions decide what a tool does. The work itself is done here, so that the screen never waits for it.
-    fn act(&mut self, name: &str, args: &Value) -> Result<Done, String> {
+    fn act(&mut self, name: &str, args: &Value, batch_result: Option<usize>) -> Result<Done, String> {
         let mut next = self.next(|answer| Step::Act { name: name.into(), args: args.clone(), answer })?;
         loop {
             let (tool, own) = match next {
@@ -1183,7 +1175,7 @@ impl Work {
             }
             let given = own.as_ref().unwrap_or(args);
             let permit = self.control.spec.lock().unwrap().permit(&tool, given, &self.setup.cwd, &self.setup.access.temp());
-            let result = permit.and_then(|()| if tool == "agent" { self.hire(given) } else { self.native(&tool, given) });
+            let result = permit.and_then(|()| if tool == "agent" { self.hire(given) } else { self.native(&tool, given, batch_result) });
             if result.as_ref().is_ok_and(|d| !d.bad) {
                 self.control.spec.lock().unwrap().completed(&tool, given, &self.setup.cwd, &self.setup.access.temp());
             }
@@ -1284,7 +1276,7 @@ impl Work {
         }
     }
 
-    fn native(&mut self, name: &str, args: &Value) -> Result<Done, String> {
+    fn native(&mut self, name: &str, args: &Value, batch_result: Option<usize>) -> Result<Done, String> {
         // Lua can also call the native tool directly. Recheck the actual
         // vector and derive its label here before approval or journaling.
         let mut invocation;
@@ -1310,7 +1302,10 @@ impl Work {
         }
         if matches!(name, "bash" | "job") && let Some((kind, hint)) = self.shell.take_diagnostic() {
             // Keep host guidance out of raw tool output, exit codes and evidence.
-            self.service_notes.push(format!("{name} · {hint}"));
+            self.service_notes.push(match batch_result {
+                Some(n) => format!("Result #{n} · {name} · {hint}"),
+                None => format!("{name} · {hint}"),
+            });
             let caption = if kind == "network" {
                 tr!("Sandbox · external network restricted. Check the address and DNS too.")
             } else {

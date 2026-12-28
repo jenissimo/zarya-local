@@ -38,8 +38,10 @@ class NetworkPermissions(unittest.TestCase):
             return instance
 
         with patch.object(console, "ThreadingHTTPServer", server):
-            self.env["ZARYA_URL"], self.requests = console.serve(
-                lambda n, _: [self.turns.get(n, ("content", "Unexpected turn."))])
+            def answer(n, _):
+                turn = self.turns.get(n, ("content", "Unexpected turn."))
+                return turn if isinstance(turn, list) else [turn]
+            self.env["ZARYA_URL"], self.requests = console.serve(answer)
         self.app = None
         self.addCleanup(self.close)
 
@@ -206,6 +208,21 @@ class NetworkPermissions(unittest.TestCase):
         i = max(i for i, m in enumerate(messages) if m["role"] == "tool")
         self.assertIn("syntax error on line 3", messages[i]["content"])
         self.assertFalse(any("Windows PSEC sandbox" in m["content"] for m in messages[i+1:]))
+
+        self.turns[5] = [
+            ("tool", "bash", {"command": "echo 'syntax error on line 7'; exit 2"}),
+            ("tool", "bash", {"command": "echo 'cannot stage file (errno 13)'; exit 2"}),
+        ]
+        self.turns[6] = ("content", "Reported both results.")
+        self.app.key("Check both commands.\r")
+        self.see("DONE", "Reported both results.")
+        messages = self.requests[-1]["messages"]
+        i = max(i for i, m in enumerate(messages) if m["role"] == "tool")
+        self.assertIn("syntax error on line 7", messages[i-1]["content"])
+        self.assertIn("errno 13", messages[i]["content"])
+        feedback = messages[i+1]["content"]
+        self.assertIn("Result #2 · bash · ", feedback)
+        self.assertNotIn("Result #1 · bash · ", feedback)
 
     def test_project_grant_survives_restart_and_clear_removes_both_scopes(self):
         self.launch()
