@@ -29,7 +29,7 @@ REQUIRED = set(PINS) | {
     "tools/models.json", "engine/ze/models.json", "zarya.py", "core/Cargo.lock", "reader/Cargo.lock",
 }
 SUFFIXES = set(".md .txt .lua .py .rs .toml .lock .h .c .cpp .cu .cuh .inc .css .html .js "
-               ".mmd .ps1 .json .sha256 .yml .yaml .QEngine".split())
+               ".mmd .cmd .ps1 .json .sha256 .yml .yaml .QEngine".split())
 DOTFILES = {".gitignore", ".gitattributes"}
 LOCAL = {"target", "build", "cache", "out", "dist", "venv", "__pycache__", "node_modules"}
 PRIVATE = re.compile(

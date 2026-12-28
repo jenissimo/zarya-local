@@ -40,6 +40,14 @@ python /path/to/zarya-local/zarya.py run -- --protect -p "List the test commands
 
 This launches the engine on loopback and stops it when the client exits. The agent can run commands with your permissions. [Recovery](docs/RECOVERY.md) provides limited undo and does not isolate processes.
 
+## Thoughts and effects
+
+While the model thinks, the conversation shows the last lines of its reasoning. When it moves on, the block folds into one row with the time and token count. `Ctrl+T` opens and closes the last thoughts, `Ctrl+O` does it for all cards and thoughts, and a click on the first row toggles one block. `/thoughts open` keeps them unfolded.
+
+New letters arrive at a steady pace with an effect of your choice, see `/fx text`. The line above the input field moves differently for each state, such as reading, thinking, answering, writing, running a tool or waiting for you, and speeds up with TPS. `/fx calm` turns all motion off.
+
+On Windows the optional [radio](plugins/radio/README.md) composes music for the same states in 16 live styles. It is built and installed separately.
+
 ## Tool activity
 
 The Windows status line distinguishes tool preparation from execution. When available it shows tool argument tokens, serialized argument bytes, elapsed time and a rate. During execution it can show output preview size. After three seconds without an update the rate gives way to the time since the last data. Counts are independent of the final file size. External servers that buffer an entire call may only reveal the tool name at the end.
