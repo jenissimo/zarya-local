@@ -42,7 +42,7 @@ This launches the engine on loopback and stops it when the client exits. The age
 
 ## Thoughts and effects
 
-While the model thinks, the conversation shows the last lines of its reasoning. When it moves on, the block folds into one row with the time and token count. `Ctrl+T` opens and closes the last thoughts, `Ctrl+O` does it for all cards and thoughts, and a click on the first row toggles one block. `/thoughts open` keeps them unfolded.
+While the model thinks, the conversation shows the last lines of its reasoning. When it moves on, the block folds into one row with the time and token count. `Ctrl+T` opens and closes the last thoughts, `Ctrl+O` does it for all cards and thoughts, and a click anywhere on a block of thoughts opens or folds it. A long open block also ends with a `▴ fold` row. `/thoughts open` keeps them unfolded.
 
 New letters arrive at a steady pace with an effect of your choice, see `/fx text`. The line above the input field moves differently for each state, such as reading, thinking, answering, writing, running a tool or waiting for you, and speeds up with TPS. `/fx calm` turns all motion off.
 

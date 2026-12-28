@@ -140,7 +140,7 @@ class Thoughts(Client):
         # An old conversation has the thoughts, but not how long they took.
         app = self.start(args=("-c",))
         self.wait(app, lambda s: "Second answer." in s and "second plan" in s)
-        self.assertEqual(heads(app.screen())[-1], " ▾ Thoughts")
+        self.assertRegex(heads(app.screen())[-1], r"^ ▾ Thoughts +fold: click or Ctrl\+T$")
         app.key("/thoughts fold\r")
         self.wait(app, lambda s: "second plan" not in s and "▸ Thoughts  ready" in s and "so the last step is clear" in s)
         app.key("/thoughts sideways\r")
@@ -173,6 +173,28 @@ class Thoughts(Client):
         self.click(app, 5, before)
         self.wait(app, lambda s: "late 3" not in s)
         self.assertEqual(row_of(app.screen(), "late end"), before, app.screen())
+        # Any row of it folds it. When its head is out of sight, the head comes to the mouse.
+        self.click(app, 5, before)
+        self.wait(app, lambda s: "late 3" in s)
+        self.click(app, 9, row_of(app.screen(), "late 3"))
+        self.wait(app, lambda s: "late 3" not in s)
+        self.assertEqual(row_of(app.screen(), "late end"), before, app.screen())
+        self.click(app, 5, before)
+        self.wait(app, lambda s: "late 3" in s)
+        for _ in range(12):
+            if "▴ fold" in app.screen() and "▾ Thought for" not in app.screen():
+                break
+            app.key("\x1b[<65;5;5M")
+            time.sleep(.15)
+        self.assertNotIn("▾ Thought for", app.screen())
+        # The field is no part of it.
+        self.click(app, 5, 27)
+        time.sleep(.3)
+        last = row_of(app.screen(), "▴ fold")
+        self.assertIsNotNone(last, app.screen())
+        self.click(app, 2, last)
+        self.wait(app, lambda s: "▴ fold" not in s and "late end" in s)
+        self.assertEqual(row_of(app.screen(), "late end"), last, app.screen())
         # All at once, cards too.
         app.key("\x0f")
         self.wait(app, lambda s: "▸ Thought" not in s)

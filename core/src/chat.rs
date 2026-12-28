@@ -58,6 +58,8 @@ pub type Paint = Box<dyn Fn(&str, usize, bool) -> Option<Vec<Line>>>;
 
 /// Rows of a thought that is still going on. All of it is one key away.
 pub const PEEK: usize = 4;
+/// An open thought with more rows than this can be folded at its end too.
+const LONG: usize = 10;
 /// The last rows may still wait for their turn, so more of them are laid out than are shown.
 const SPARE: usize = 12;
 /// How long a block takes to fold, in milliseconds, and how many of its rows take part in it.
@@ -213,7 +215,7 @@ impl Block {
         self.grows
     }
 
-    fn opened(&self, theme: &Theme) -> bool {
+    pub fn opened(&self, theme: &Theme) -> bool {
         self.open.unwrap_or(if self.kind == Kind::Think { theme.thoughts } else { theme.open })
     }
 
@@ -249,6 +251,8 @@ impl Block {
         }
         if self.opened(theme) {
             self.flows(false);
+            // Its last row comes now.
+            self.forget();
         } else {
             self.turn(now, lively);
             self.flow = None;
@@ -256,9 +260,12 @@ impl Block {
         self.grows = false;
     }
 
-    /// Whether a click on this row of it folds and unfolds it.
+    /// Whether a click on this row of it folds and unfolds it. Any row of a thought does: its head may be far above the screen.
     pub fn handle(&self, row: isize) -> bool {
-        let folds = self.kind == Kind::Think || self.card.as_ref().is_some_and(|card| !card.body.trim().is_empty() || card.what.lines().count() > 4);
+        if self.kind == Kind::Think {
+            return (0..self.shown as isize - 1).contains(&row);
+        }
+        let folds = self.card.as_ref().is_some_and(|card| !card.body.trim().is_empty() || card.what.lines().count() > 4);
         folds && (row == 0 || self.note.is_some_and(|note| note as isize == row))
     }
 
@@ -434,13 +441,14 @@ impl Block {
         }
         put(&mut line, &name, Style::new(theme.dim));
         let left = w.saturating_sub(used(&line));
-        if self.grows {
-            let hint = "Ctrl+T ";
-            if left > hint.len() + 2 {
-                put(&mut line, &" ".repeat(left - hint.len()), faint);
-                put(&mut line, hint, faint);
+        if self.grows || open {
+            let hint = if self.grows { "Ctrl+T ".into() } else { tr!("fold: click or Ctrl+T") + " " };
+            let long: usize = hint.chars().map(width).sum();
+            if left > long + 2 {
+                put(&mut line, &" ".repeat(left - long), faint);
+                put(&mut line, &hint, faint);
             }
-        } else if !open && left > 16 {
+        } else if left > 16 {
             let (words, mut room) = (last_words(&self.text), left - 4);
             put(&mut line, "  ", faint);
             for ch in words.chars() {
@@ -532,6 +540,10 @@ impl Block {
         }
         for line in &mut lines[1..] {
             line.splice(0..0, [(' ', style); 3]);
+        }
+        // Who has read a long one to its end does not see the head any more.
+        if open && !self.grows && lines.len() > LONG {
+            lines.push(format!(" ▴ {}", tr!("fold")).chars().map(|ch| (ch, style)).collect());
         }
         lines.push(Line::new());
         lines
@@ -727,7 +739,12 @@ mod tests {
         assert_eq!(rows(&mut block, &THEME, 48, 9000.0)[0], " ▸ Thought for 3.5 s · 42 tok  Мы берём 空中 в…");
         // One alone, whatever the others do.
         block.toggle(&THEME, 9000.0, false);
-        assert_eq!(rows(&mut block, &THEME, 70, 9000.0)[..4], [" ▾ Thought for 3.5 s · 42 tok", "   one", "", "   two"]);
+        let open = rows(&mut block, &THEME, 70, 9000.0);
+        assert!(open[0].starts_with(" ▾ Thought for 3.5 s · 42 tok  ") && open[0].ends_with("  fold: click or Ctrl+T"), "{open:?}");
+        assert_eq!(open[1..4], ["   one", "", "   two"]);
+        // Any row folds it again, but not the space below it.
+        assert!(block.handle(0) && block.handle(3) && block.handle(7) && !block.handle(8) && !block.handle(-1));
+        assert_eq!(rows(&mut block, &THEME, 40, 9000.0)[0], " ▾ Thought for 3.5 s · 42 tok");
         block.follow();
         assert_eq!(rows(&mut block, &THEME, 70, 9000.0).len(), 2);
         block.follow();
@@ -761,7 +778,17 @@ mod tests {
         assert!(!block.moves());
         block.toggle(&THEME, 3000.0, true);
         let steps: Vec<usize> = (0..30).map(|i| rows(&mut block, &THEME, 40, 3000.0 + i as f64 * 10.0).len()).collect();
-        assert!(steps[0] == 2 && steps[29] == 32 && steps.windows(2).all(|two| two[0] <= two[1]), "{steps:?}");
+        assert!(steps[0] == 2 && steps[29] == 33 && steps.windows(2).all(|two| two[0] <= two[1]), "{steps:?}");
+        assert_eq!(rows(&mut block, &THEME, 40, 4000.0)[30..], ["   row 29", " ▴ fold", ""]);
+    }
+
+    #[test]
+    fn a_long_thought_that_stays_open_gets_its_last_row_at_the_end() {
+        let theme = Theme { thoughts: true, ..THEME };
+        let mut block = thinking(&(0..20).map(|i| format!("row {i}\n")).collect::<String>());
+        assert_eq!(rows(&mut block, &theme, 40, 1100.0)[20..], ["   row 19", ""]);
+        block.over(&theme, 2000.0, true);
+        assert_eq!(rows(&mut block, &theme, 40, 2001.0)[20..], ["   row 19", " ▴ fold", ""]);
     }
 
     #[test]
