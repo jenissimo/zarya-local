@@ -43,7 +43,7 @@ local LEADS = set "time env then do else if while !"
 -- what had worked. The short tasks stay below.
 local LOOSE = 20
 local CHECKS = set "test tests check checks verify spec specs bench fuzz smoke validate pytest unittest ctest jest vitest testthat rspec"
-local BUILDS = set "build make cmake gcc clang rustc javac tsc"
+local BUILDS = set "build make cmake gcc clang cl rustc javac tsc"
 local INFO = set "--help -h --version -V --collect-only --co --no-run --list --dry-run"
 
 local s = zarya.state("task", {})
@@ -52,7 +52,7 @@ local function begin(request)
   s.steps, s.audited, s.did = 0, false, false; s.circling = false; s.loose, s.checks = 0, false
   s.revision, s.gaps, s.reminded, s.pending, s.seen = 0, 0, nil, {}, {}
   s.problem, s.test_first, s.red, s.hinted, s.reported = nil, false, false, false, false
-  s.baseline_note = false
+  s.baseline_note, s.argv_hint = false, false
   local words = tostring(request or ""):lower()
   s.literal = words:find("function_calls", 1, true) or words:find("tool_call", 1, true) or words:find("xml", 1, true)
   s.markup_retry = false
@@ -114,14 +114,9 @@ local function checks(path)
 end
 
 --- Does the command run anything? And does it run a check?
-local function tries(command)
+local function tries(command, argv)
   local runs, checked, built = false, false, false
-  -- What stands in a heredoc or in quotes is not a command.
-  command = command:gsub("<<%-?%s*(['\"]?)([%w_]+)%1(.-)\n%s*%2%f[^%w_]", "")
-  command = command:gsub("'[^']*'", '""'):gsub('"[^"]*"', '""')
-  for part in command:gmatch("[^&|;\n(){}]+") do
-    local words = {}
-    for word in part:gsub("^%s*#.*", ""):gmatch("%S+") do words[#words + 1] = word end
+  local function inspect(words)
     local i = 1
     while words[i] and (words[i]:match("^[%w_]+=") or LEADS[words[i]] or words[i] == "timeout") do
       if words[i] == "timeout" then
@@ -131,13 +126,27 @@ local function tries(command)
       i = i + 1
     end
     local word = words[i]
-    local name = word and base(word):gsub("%.exe$", "")
+    local name = word and base(word):lower():gsub("%.exe$", "")
     local info = words[i+1] == "list" or words[i+1] == "help"
     for k = i+1, #words do info = info or INFO[words[k]] end
-    if not info and (word == '""' or name and name:match("^[%w_.%[%-]+$") and not name:match("^%d") and not PASSIVE[name]) then
+    if not info and (word == '""' or name and (argv or name:match("^[%w_.%[%-]+$")) and not name:match("^%d") and not PASSIVE[name]) then
       runs = true
       built = built or BUILDS[name] or BUILDS[words[i+1]]
       for k = i, #words do checked = checked or checks(words[k]) end
+    end
+  end
+  if argv then
+    if type(argv) ~= "table" then return false end
+    for _, word in ipairs(argv) do if type(word) ~= "string" then return false end end
+    inspect(argv)
+  else
+    -- What stands in a heredoc or in quotes is not a command.
+    command = command:gsub("<<%-?%s*(['\"]?)([%w_]+)%1(.-)\n%s*%2%f[^%w_]", "")
+    command = command:gsub("'[^']*'", '""'):gsub('"[^"]*"', '""')
+    for part in command:gmatch("[^&|;\n(){}]+") do
+      local words = {}
+      for word in part:gsub("^%s*#.*", ""):gmatch("%S+") do words[#words + 1] = word end
+      inspect(words)
     end
   end
   return runs, checked, built
@@ -365,10 +374,16 @@ zarya.on("result", function(r)
     end
   elseif r.name == "bash" then
     local command = tostring(r.args and r.args.command or "")
-    local runs, checked, built = tries(command)
+    local argv = r.args and r.args.argv
+    if zarya.app.system == "windows" and not argv and not s.argv_hint
+        and (r.text:lower():find('\\"%a:[\\/][^\r\n"]-%.exe\\"') or r.bad and r.text:lower():find("cl.exe: command not found", 1, true)) then
+      s.argv_hint = true
+      notes[#notes+1] = '[zarya: For Windows programs call bash with argv only, one literal argument per entry. Example {"argv":["cl.exe","/nologo","source file.c","/Fe:demo.exe"]}. MSVC x64 is auto-detected. Check for partial outputs before retrying.]'
+    end
+    local runs, checked, built = tries(command, argv)
     if runs then
       observe(r, { checked = checked, built = built, revision = s.revision, command = command,
-        filtered = command:find("|", 1, true) ~= nil }, notes)
+        filtered = not argv and command:find("|", 1, true) ~= nil }, notes)
     end
     if quick_repair and runs then
       if lean and checked and s.passed then

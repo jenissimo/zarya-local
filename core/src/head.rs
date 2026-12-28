@@ -65,8 +65,12 @@ pub fn run(setup: Setup, ext: Ext, task: String, events: bool, resume: Option<Pa
                     last = text;
                 }
             }
-            Step::Call { call, args, answer } => {
+            Step::Call { call, mut args, answer } => {
                 let _ = answer.send(hooks::call(&ext, &call, &args));
+                // The readable card label isn't part of the replayable call.
+                if call.name == "bash" && args.get("argv").is_some() {
+                    args = serde_json::from_str(&call.args).unwrap_or(args);
+                }
                 say(json!({ "type": "call", "id": call.id, "name": call.name, "args": args }));
             }
             Step::Folding { asked, changed, notes, answer } => drop(answer.send(ext.folded(&asked, &changed, &notes))),

@@ -14,7 +14,7 @@ local window = tonumber(os.getenv("ZARYA_CONTEXT"))
 local short = window and window > 0 and window <= 8192 and os.getenv("ZARYA_FOCUS") ~= "0"
 local descriptions = {
   read = "Read text or image. Use 1-based line offset and limit. For large files grep first.",
-  bash = "Run bash in cwd. Timeout in seconds, default 3600.",
+  bash = "Use exactly one: command (Bash), or argv [program, args...] for direct execution. On Windows use argv for cl.exe (MSVC auto-setup). Timeout in seconds.",
   edit = "Apply exact, unique, non-overlapping replacements to one original file.",
   write = "Create a file or replace an unchanged file after reading it.",
   grep = "Search by regex. Returns paths and line numbers. Respects .gitignore.",
@@ -78,10 +78,11 @@ tool {
 }
 
 tool {
-  name = "bash", about = "Execute bash commands (ls, grep, find, etc.)",
-  description = "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
+  name = "bash", about = "Run a program directly with argv or a shell command with Bash",
+  description = "Run in the current directory. Supply exactly one of command or argv. Prefer argv for executable paths with spaces, literal arguments and Windows tools. Use command for pipes, redirection or shell syntax. Returns stdout and stderr, last 2000 lines or 50KB with full output saved if truncated.",
   args = {
-    { "command", "string", "Shell command to execute" },
+    { "command", "string?", "Bash command to execute" },
+    { "argv", "array?", "Executable followed by literal arguments, no shell quoting. On Windows use e.g. [\"cl.exe\",\"/nologo\",\"source file.c\",\"/Fe:demo.exe\"] with automatic MSVC x64 setup. No cmd /c or wrapper needed.", items = "string" },
     { "timeout", "number?", "Timeout in seconds (default 3600)" },
   },
   title = "$", rows = -6,
@@ -90,6 +91,8 @@ tool {
     local check = zarya.share.check_cleanup
     local reason = check and check(a.command)
     if reason then return {bad = true, text = reason} end
+    -- The host supplied a readable label for the hooks. Only forward the vector.
+    if a.argv then return zarya.bash {argv = a.argv, timeout = a.timeout} end
     return zarya.bash(a)
   end,
 }

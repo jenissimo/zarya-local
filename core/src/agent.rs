@@ -112,7 +112,8 @@ impl AdaptiveEffort {
             "edit" | "write" if !seen.bad && seen.args["path"].as_str().is_some_and(|p| Self::source(p, cwd)) => self.changes = true,
             "bash" if self.changes && seen.bad && !text.contains("still runs in the background")
                 && text.lines().any(|s| s.starts_with("Command exited with code ") || s.starts_with("Command timed out after "))
-                && seen.args["command"].as_str().is_some_and(Self::validation) => {
+                && (seen.args["command"].as_str().is_some_and(Self::validation)
+                    || seen.args.get("argv").is_some() && crate::risk::classify_at("bash", &seen.args, Some(cwd)) == crate::risk::Risk::Check) => {
                     self.level = (self.level + 1).min(2);
                     self.changes = false;
                 }
@@ -1078,7 +1079,10 @@ impl Work {
     fn call(&mut self, call: Call, compact: Option<&mut crate::compact::Compact>, batch_checked: bool, budget: usize) -> (String, Option<String>, Option<Seen>) {
         let name = call.name.clone();
         let args = if call.args.trim().is_empty() { Ok(json!({})) } else { serde_json::from_str::<Value>(&call.args) };
-        let shown = args.as_ref().ok().cloned().unwrap_or(Value::Null);
+        let mut shown = args.as_ref().ok().cloned().unwrap_or(Value::Null);
+        if name == "bash" && shown.get("argv").is_some() && crate::direct::validate(&shown).is_ok() {
+            crate::direct::describe(&mut shown);
+        }
         let mut print = DefaultHasher::new();
         (&name, &shown).hash(&mut print);
         let mut seen = Seen { name: name.clone(), args: shown.clone(), view: None, bad: false, seconds: 0.0 };
@@ -1089,7 +1093,7 @@ impl Work {
         let result = match (args, refused) {
             (Err(why), _) => Err(format!("The arguments of {name} are not valid JSON, so it was not run: {why}")),
             (_, Some(why)) => Err(why),
-            (Ok(args), None) => self.act(&name, &args),
+            (Ok(_), None) => self.act(&name, &seen.args),
         };
         let seconds = began.elapsed().as_secs_f64();
         let mut done = result.unwrap_or_else(Done::bad);
@@ -1259,6 +1263,17 @@ impl Work {
     }
 
     fn native(&mut self, name: &str, args: &Value) -> Result<Done, String> {
+        // Lua can also call the native tool directly. Recheck the actual
+        // vector and derive its label here before approval or journaling.
+        let mut invocation;
+        let args = if name == "bash" {
+            crate::direct::validate(args)?;
+            if args.get("argv").is_some() {
+                invocation = args.clone();
+                crate::direct::describe(&mut invocation);
+                &invocation
+            } else { args }
+        } else { args };
         let mut notes = self.account_jobs();
         let prior = notes.len();
         let result = self.protected_call(name, args, &mut notes);
@@ -1403,7 +1418,7 @@ impl Work {
                 };
                 Ok(Done { view: Some(folder.display().to_string()), ..Done::text(state) })
             }
-            "bash" => self.shell.bash(tools::text(args, name, "command")?, tools::number(args, "timeout"), false, &self.control, &tell),
+            "bash" => self.shell.tool(args, &self.control, &tell),
             "job" => self.shell.job(args["action"].as_str().unwrap_or("wait"), tools::number(args, "id").map(|n| n as u32), tools::number(args, "seconds"), &self.control, &tell),
             _ => tools::run(name, args, &self.setup.cwd, &self.setup.access, &self.control),
         }

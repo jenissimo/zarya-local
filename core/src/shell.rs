@@ -1,6 +1,7 @@
 //! Commands of the agent. One that falls silent or runs for too long comes back alive: the agent waits for it or stops it.
 use crate::agent::Control;
 use crate::checks::{Completion, Evidence};
+use crate::direct::{self, Program};
 use crate::proc::Child;
 use crate::tools::{BYTES, Done, LINES, size};
 use crate::wall::{Access, Guard, Wall};
@@ -243,8 +244,15 @@ fn is_build(command: &str) -> bool {
 
 impl Job {
     /// Two threads: one reads until nobody can write any more, one waits for the end.
-    fn start(id: u32, command: &str, bash: &Path, wall: Option<&Wall>, caches: &[(&'static str, String)], cwd: &Path, limit: Duration) -> std::io::Result<Arc<Job>> {
-        let mut vars = vec![("ZARYA_COMMAND", command)];
+    fn start(id: u32, command: &str, program: &Program, argv: Option<&[&str]>, wall: Option<&Wall>, caches: &[(&'static str, String)], cwd: &Path, limit: Duration) -> std::io::Result<Arc<Job>> {
+        let mut vars: Vec<_> = program.vars.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        let args = match argv {
+            Some(words) => &words[1..],
+            None => {
+                vars.push(("ZARYA_COMMAND", command));
+                &["-c", RUNNER][..]
+            }
+        };
         if wall.is_some() {
             vars.extend(caches.iter().map(|(name, value)| (*name, &value[..])));
         }
@@ -252,7 +260,7 @@ impl Job {
         if ["LANG", "LC_ALL", "LC_CTYPE"].iter().all(|name| std::env::var_os(name).is_none_or(|v| v.is_empty())) {
             vars.push(("LANG", "C.UTF-8"));
         }
-        let (child, mut pipe) = Child::start(bash, &["-c", RUNNER], cwd, &vars, wall)?;
+        let (child, mut pipe) = Child::start(&program.path, args, cwd, &vars, wall)?;
         let evidence = Evidence::for_command(command);
         let state = State { out: Output::default(), heard: Instant::now(), closed: false, late: false, stopped: false, evidence, end: None };
         let job = Arc::new(Job { id, command: command.into(), born: Instant::now(), child, state: Mutex::new(state), news: Condvar::new() });
@@ -296,11 +304,12 @@ impl Job {
             if !state.closed || state.stopped || state.late {
                 state.evidence = None;
             }
-            // Windows accounting can still list a just-exited bash or its
-            // console host. Use the rest of the pipe grace period only for
-            // checks, before a following edit can race their publication.
+            // Windows accounting can still list a just-exited program or its
+            // console host. Use the remainder of the pipe grace period before
+            // publishing any foreground result, or a fast subagent can finish
+            // before its parent's recovery journal sees the changed files.
             let mut pause = Duration::from_millis(1);
-            while state.evidence.is_some() && waits.child.active_group() {
+            while (state.evidence.is_some() || cfg!(windows) && state.closed) && waits.child.active_group() {
                 let Some(left) = LINGER.checked_sub(over.elapsed()) else {
                     state.evidence = None;
                     break;
@@ -407,10 +416,20 @@ impl Shell {
 
     /// `own` means that the user has typed it: no wall, and nobody has to be asked how long it may take.
     pub fn bash(&mut self, command: &str, timeout: Option<f64>, own: bool, control: &Control, tell: &dyn Fn(String)) -> Result<Done, String> {
+        self.run(command, None, timeout, own, control, tell)
+    }
+
+    pub fn tool(&mut self, args: &serde_json::Value, control: &Control, tell: &dyn Fn(String)) -> Result<Done, String> {
+        let command = crate::tools::text(args, "bash", "command")?;
+        let timeout = crate::tools::number(args, "timeout");
+        self.run(command, direct::words(args).as_deref(), timeout, false, control, tell)
+    }
+
+    fn run(&mut self, command: &str, argv: Option<&[&str]>, timeout: Option<f64>, own: bool, control: &Control, tell: &dyn Fn(String)) -> Result<Done, String> {
         if timeout.is_some_and(|t| !(t > 0.0 && t < 2e6)) {
             return Err("Invalid timeout: must be a positive number of seconds".into());
         }
-        if !own && crate::risk::destructive(command) {
+        if !own && crate::risk::destructive(command, argv) {
             return Err(crate::risk::DISCARD.into());
         }
         self.ready()?;
@@ -420,10 +439,17 @@ impl Shell {
         let id = self.count + 1;
         let limit = timeout.unwrap_or(FORGOTTEN);
         let (quiet, patience) = if own { (f64::MAX, f64::MAX) } else { (self.quiet, if is_build(command) { self.build } else { self.patience }) };
-        let mut tries = 3;
+        let guard = self.guard.as_ref().ok_or("There is no bash.")?;
+        let program = match argv {
+            Some(words) => direct::resolve(words[0], &self.cwd)?,
+            None => Program { path: guard.bash.clone(), vars: vec![] },
+        };
+        // A native tool may return STILLBORN after doing work. Never replay it.
+        let mut tries = if argv.is_some() { 1 } else { 3 };
         loop {
             let guard = self.guard.as_ref().ok_or("There is no bash.")?;
-            let job = Job::start(id, command, &guard.bash, guard.wall.as_ref().filter(|_| !own), &self.access.caches(), &self.cwd, Duration::from_secs_f64(limit)).map_err(|e| format!("Could not start bash ({}): {e}", guard.bash.display()))?;
+            let job = Job::start(id, command, &program, argv, guard.wall.as_ref().filter(|_| !own), &self.access.caches(), &self.cwd, Duration::from_secs_f64(limit))
+                .map_err(|e| format!("Could not start {}: {e}", program.path.display()))?;
             let result = self.follow(job.clone(), limit, control, tell, |job, state| {
                 if state.heard.elapsed().as_secs_f64() >= quiet {
                     return Some(format!("no output for the last {:.0} s", state.heard.elapsed().as_secs_f64()));

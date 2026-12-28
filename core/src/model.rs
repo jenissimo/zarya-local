@@ -411,6 +411,14 @@ pub fn validate_batch(calls: &[Call], advertised: &str) -> Result<(), Trouble> {
             return Err(Trouble::Unread(format!("{}: expected an object", call.name)));
         }
         shape(&args, params, &call.name).map_err(Trouble::Unread)?;
+        if call.name == "bash" {
+            let fields = &params["properties"];
+            if fields.get("argv").is_some() {
+                crate::direct::validate(&args).map_err(Trouble::Unread)?;
+            } else if fields.get("command").is_some() && args.get("argv").is_some() {
+                return Err(Trouble::Unread("bash.argv: not supported by this version of the tool".into()));
+            }
+        }
     }
     Ok(())
 }

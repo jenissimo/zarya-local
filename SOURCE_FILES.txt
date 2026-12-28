@@ -62,6 +62,7 @@ core/src/checks.rs
 core/src/clip.rs
 core/src/compact.rs
 core/src/core.lua
+core/src/direct.rs
 core/src/edit.rs
 core/src/ext.rs
 core/src/head.rs
@@ -70,6 +71,7 @@ core/src/iterations.rs
 core/src/main.rs
 core/src/menu.rs
 core/src/model.rs
+core/src/msvc.rs
 core/src/proc.rs
 core/src/protection.rs
 core/src/qengine.rs

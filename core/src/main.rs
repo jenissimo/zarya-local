@@ -9,6 +9,7 @@ mod iterations;
 mod protection;
 mod risk;
 mod compact;
+mod direct;
 mod stable;
 #[cfg(windows)]
 mod app;
@@ -22,6 +23,8 @@ mod head;
 mod hooks;
 mod menu;
 mod model;
+#[cfg(windows)]
+mod msvc;
 mod proc;
 mod screen;
 mod search;

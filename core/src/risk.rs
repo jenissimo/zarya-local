@@ -19,15 +19,23 @@ pub const DISCARD: &str = "Not run: this operation can discard project work or G
 
 /// Also used when the recovery journal is off. Keep a single shell parser
 /// for the mandatory guard and the optional, more conservative journal.
-pub fn destructive(command: &str) -> bool {
-    shell(command, 0, None) == Risk::Destructive
+pub fn destructive(command: &str, argv: Option<&[&str]>) -> bool {
+    command_risk(command, argv, None) == Risk::Destructive
+}
+
+fn command_risk(command: &str, argv: Option<&[&str]>, root: Option<&Path>) -> Risk {
+    match argv {
+        Some(words) if local_executable(words, root) => Risk::Ambiguous,
+        Some(words) => invocation(words, 0, false),
+        None => shell(command, 0, root),
+    }
 }
 
 pub fn classify_at(name: &str, args: &Value, root: Option<&Path>) -> Risk {
     match name {
         "bash" => {
             let command = args["command"].as_str().unwrap_or("");
-            match shell(command, 0, root) {
+            match command_risk(command, crate::direct::words(args).as_deref(), root) {
                 Risk::Normal if crate::checks::suite(command).is_some() => Risk::Check,
                 risk => risk,
             }
@@ -356,7 +364,7 @@ fn invocation(mut words: &[&str], depth: u8, in_subdir: bool) -> Risk {
         "gh" if matches!(args, ["pr" | "issue" | "release" | "repo", "create" | "edit" | "delete" | "merge" | "upload", ..]) => {
             External
         }
-        "pytest" | "ctest" | "jest" | "vitest" | "make" | "ninja" | "gcc" | "g++" | "clang" | "clang++" | "cc" | "rustc" => Check,
+        "pytest" | "ctest" | "jest" | "vitest" | "make" | "ninja" | "gcc" | "g++" | "clang" | "clang++" | "cc" | "cl" | "rustc" => Check,
         "cmake" if first == "--build" => Check,
         "cargo" | "npm" | "go" | "dotnet" | "yarn" | "pnpm" | "bun"
             if matches!(first, "test" | "check" | "build") || matches!(args, ["run", "test" | "check" | "build", ..]) =>

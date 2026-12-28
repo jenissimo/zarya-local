@@ -63,6 +63,16 @@ local function audit()
   assert(has(stop(), "Go back to what"))
 end
 local green = "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured"
+test("Windows quoting hint once, direct argument containing a pipe", function()
+  zarya.app.system = "windows"
+  local err = [=[\"C:\Program Files\VS\cl.exe\" failed]=]
+  assert(has(shell("cat gen.log",err), "argv"))
+  assert(not has(shell("cat gen.log",err), "argv"))
+  write()
+  tool("bash", {command="cargo test 'a|b'", argv={"cargo","test","a|b"}}, green, false, nil, 0)
+  assert(not stop())
+  zarya.app.system = nil
+end)
 test("one audit across edits and checks", function()
   audit()
   for _=1,7 do write(); shell("cargo test",green); assert(not stop()) end

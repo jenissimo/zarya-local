@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from console import CORE,EXE,serve
 
@@ -25,6 +26,8 @@ def exercise(walled):
             # Probe only the invented marker in this disposable home.
             steps.append([('tool','bash',{'command':'cat "' +name+'"'})])
             steps.append([('tool','bash',{'command':'cat "' +single.resolve().as_posix()+'"'})])
+        reader = [sys.executable, '-I', '-c', 'import sys; print(open(sys.argv[1]).read())']
+        steps.append([('tool','bash',{'argv':[*reader, name]})])
         denied=len(steps)
         steps.extend([
             [('tool','ls',{'path':parent})],
@@ -32,6 +35,7 @@ def exercise(walled):
             [('tool','grep',{'path':parent,'pattern':'marker','glob':'*.txt'})],
         ])
         if walled:
+            steps.append([('tool','bash',{'argv':[*reader, str(home/'public.txt')]})])
             steps.append([('tool','bash',{'command':'test -z "$SAMPLE_TOKEN" && echo isolated'})])
         address,_ = serve(lambda n,body: steps[n-1] if n<=len(steps) else [('content','Done.')])
         env={**os.environ,'ZARYA_URL':address,'ZARYA_HOME':str(home),'ZARYA_LUA':str(CORE/'lua'),
@@ -53,8 +57,11 @@ def exercise(walled):
         assert b'dummy-marker' not in p.stdout and marker.read_text()=='dummy-marker'
         assert b'dummy-file-marker' not in p.stdout and single.read_text()=='dummy-file-marker'
         if walled:
+            assert not results[-2]['bad'] and 'public-marker' in results[-2]['text'],results[-2]
             assert not results[-1]['bad'] and 'isolated' in results[-1]['text'],results[-1]
             assert any(r.get('tool')=='bash' and r['event']=='after' and r.get('code') for r in records), records
+        else:
+            assert 'ZARYA_REQUIRE_SANDBOX' in results[denied-1]['text'],results[denied-1]
         print('PASS protected marker, PSEC' if walled else 'PASS protected marker, native file tools with wall disabled')
 
 

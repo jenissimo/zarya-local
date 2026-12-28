@@ -218,14 +218,27 @@ local function rewrites(plan, name, words, home, moved)
   end
 end
 
-local function check(command, plan)
+local function check(command, plan, argv)
   -- Linux benchmarks have a container. A native macOS shell runs as the user.
   local bare = (zarya.app.system == "windows" or zarya.app.system == "macos") and not zarya.app.walled
   local home, moved = clean(zarya.app.folder), false
-  local parsed, text = commands(command)
+  local parsed, text
+  if argv then
+    -- No shell tokenization. Some Windows utilities expand masks themselves.
+    if type(argv) ~= "table" then return "Not run: argv must be an array of strings." end
+    local words = {globs = {}}
+    for i, word in ipairs(argv) do
+      if type(word) ~= "string" then return "Not run: argv must contain only strings." end
+      words[i] = word
+      if zarya.app.system == "windows" and word:find("[*?%[]") then words.globs[word] = true end
+    end
+    parsed, text = {words}, command
+  else
+    parsed, text = commands(command)
+  end
   for _, words in ipairs(parsed) do
     while words[1] and (words[1]:match("^[%w_]+=") or LEADS[words[1]]) do table.remove(words, 1) end
-    local name = (words[1] or ""):match("[^/\\]*$"):gsub("%.exe$", ""):lower()
+    local name = (words[1] or ""):match("[^/\\]*$"):lower():gsub("%.exe$", "")
     local paths, flags, targets = {}, "", {}
     for i = 2, #words do
       local word = words[i]
@@ -319,7 +332,7 @@ zarya.on("call", function(c)
   state.plan = nil
   if type(command) ~= "string" then return end
   local plan = {command = command, masks = {}, named = {}, count = 0}
-  local reason = check(command, plan)
+  local reason = check(command, plan, c.args.argv)
   if not reason and (risky(plan) or risky(plan.edit)) then state.plan = plan end
   return reason
 end)

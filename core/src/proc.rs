@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-// Only Bash (including its sandbox probe) uses this environment. The inference
+// Bash, its sandbox probe and direct tool runs use this environment. The inference
 // launcher is a separate trusted process, with its own configuration.
 fn shell_variable(key: &std::ffi::OsStr) -> bool {
     let Some(key) = key.to_str() else { return false };
@@ -221,7 +221,9 @@ mod win {
                 (info.StartupInfo.hStdInput, info.StartupInfo.hStdOutput, info.StartupInfo.hStdError) = (given[0], given[1], given[1]);
                 let mut made: PROCESS_INFORMATION = std::mem::zeroed();
                 let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | if ours { 0 } else { CREATE_NEW_PROCESS_GROUP };
-                let good = CreateProcessW(null(), wide(&line).as_mut_ptr(), null(), null(), 1, flags, block.as_ptr().cast(), wide(cwd).as_ptr(), &info.StartupInfo, &mut made);
+                let application = (matches!(mode, Launch::Shell) && program.is_absolute()
+                    && program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))).then(|| wide(program));
+                let good = CreateProcessW(application.as_ref().map_or(null(), |p| p.as_ptr()), wide(&line).as_mut_ptr(), null(), null(), 1, flags, block.as_ptr().cast(), wide(cwd).as_ptr(), &info.StartupInfo, &mut made);
                 let trouble = io::Error::last_os_error();
                 DeleteProcThreadAttributeList(list);
                 if good == 0 {

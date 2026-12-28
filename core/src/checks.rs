@@ -68,7 +68,7 @@ fn words(command: &str) -> Option<(Vec<String>, bool)> {
 }
 
 fn script(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or("");
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
     !path.starts_with('-') && name.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
         let lower = part.to_ascii_lowercase();
         matches!(lower.as_str(), "check" | "checks" | "test" | "tests" | "verify" | "validate" | "smoke" | "spec" | "pytest")
@@ -98,7 +98,7 @@ fn runner(args: &[String]) -> Option<&'static str> {
         it.next();
     }
     let path = it.next()?;
-    let name = path.rsplit('/').next()?.trim_end_matches(".exe");
+    let name = path.rsplit(['/', '\\']).next()?.trim_end_matches(".exe");
     let python = matches!(name, "python" | "python3" | "py") || name.strip_prefix("python3.")
         .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
     if python {
@@ -129,11 +129,11 @@ fn runner(args: &[String]) -> Option<&'static str> {
         "npm" | "pnpm" | "yarn" | "bun" if arg == "run" && it.next() == Some("test") => Some("test"),
         "node" if arg == "--test" => Some("node"),
         "make" if matches!(arg, "test" | "check" | "tests") => Some("make"),
-        _ if path.contains('/') && script(path) => Some("script"),
+        _ if path.contains(['/', '\\']) && script(path) => Some("script"),
         _ if interpreter(if python { "python" } else { name }, arg) => {
             Some(if script(arg) { "script" } else { "program" })
         }
-        _ if path.starts_with("./") => Some("program"),
+        _ if path.starts_with("./") || path.starts_with(".\\") => Some("program"),
         _ => None,
     }
 }

@@ -48,6 +48,16 @@ The native backend supports the optional `X-Zarya-Progress: 1` header on streami
 
 The terminal shows live **TPS** from generated token counts over a rolling two-second window. The final rate uses server decode timings and excludes prompt processing and tool waits. Streaming chunks can each contain multiple tokens. When counts are unavailable, the display labels chunks separately.
 
+### Running programs with literal arguments
+
+The agent's `bash` tool accepts either a `command` string for Bash syntax or an `argv` array for a single executable. Each entry is a separate argument. Pass paths with spaces as plain strings. Shell operators, variables and wildcards are passed to the program literally. The same sandbox policy, recovery checks, timeouts and job controls apply to both forms.
+
+~~~json
+{"argv":["cl.exe","/nologo","hello world.c","/Fe:hello world.exe"]}
+~~~
+
+On Windows x64, Zarya looks for the installed Visual Studio C++ tools and Windows SDK when running `cl.exe`. It sets the compiler environment for that process only. Use `./hello world.exe` to run a project executable, or give its full path. Use `command` for pipes, redirection and shell scripts.
+
 ## Starting a project in the Windows terminal
 
 For a substantial new build with open decisions, the model is prompted to offer three choices. It can skip the menu for small fixes. Use `/start <task>` to guarantee a choice before the first model request. Number keys select a mode. Nothing is selected by default.
