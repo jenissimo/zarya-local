@@ -58,6 +58,7 @@ core/skills/review-code/SKILL.md
 core/src/activity.rs
 core/src/agent.rs
 core/src/app.rs
+core/src/cascade.rs
 core/src/chat.rs
 core/src/checks.rs
 core/src/clip.rs
@@ -105,6 +106,8 @@ core/test/protection_judge.py
 core/test/protection_wall.py
 core/test/reliability.py
 core/test/spec_flow.py
+core/test/themes.lua
+core/test/themes.py
 core/test/thoughts.py
 core/test/tool_progress.py
 core/test/tools.json

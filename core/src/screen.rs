@@ -2,6 +2,10 @@
 use std::io::Write;
 use unicode_width::UnicodeWidthChar;
 
+#[path = "cascade.rs"]
+mod cascade;
+pub use cascade::Palette;
+
 /// The terminal's own color.
 pub const NONE: u32 = 0xff00_0000;
 pub use reader::{BOLD, ITALIC, STRIKE, UNDERLINE};
@@ -41,6 +45,7 @@ pub fn width(ch: char) -> usize {
 }
 
 /// Shows everything in one color, by brightness, like an old tube.
+#[derive(PartialEq)]
 pub struct Tube {
     shades: Vec<u32>,
     /// This color stays what it is.

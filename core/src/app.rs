@@ -20,7 +20,7 @@ use crate::state;
 use crate::talk::{self, Old};
 use crate::tr;
 use crate::wall::{self, Access};
-use crate::screen::{Screen, Style, Tube};
+use crate::screen::{Palette, Screen, Style};
 use crate::term::{self, Code, Input, Key};
 use std::fs::File;
 use std::io::Write;
@@ -178,7 +178,7 @@ struct App {
     /// The same for documents and answers.
     look: reader::Look,
     desk: Desk,
-    tube: Option<Tube>,
+    palette: Palette,
     screen: Screen,
     blocks: Vec<Block>,
     edit: Edit,
@@ -309,7 +309,7 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
         looks: 0,
         look: reader::Look::default(),
         desk: Desk::new(&project, private, &ext, send.clone()),
-        tube: None,
+        palette: Palette::default(),
         screen: Screen::new(w, h),
         blocks: Vec::new(),
         edit: Edit::default(),
@@ -639,9 +639,9 @@ impl App {
             return;
         }
         self.theme = Theme { open: self.theme.open, thoughts: self.theme.thoughts, ..self.ext.theme() };
-        self.tube = self.ext.tube(self.theme.fail);
-        let shade = |color| self.tube.as_ref().map_or(color, |tube| tube.shade(color));
-        term::paint(shade(self.theme.back), shade(self.theme.text));
+        let tube = self.ext.tube(self.theme.fail);
+        self.palette.change(&self.screen, tube, self.theme.back, self.theme.text, self.theme.accent, self.now());
+        self.ext.tell("ground", self.palette.back());
         self.blocks.iter_mut().for_each(Block::forget);
         self.look = self.ext.look();
         self.desk.reader.borrow_mut().look(self.look.clone());
@@ -1814,10 +1814,8 @@ impl App {
             term::title(&title);
             self.title = title;
         }
-        if let Some(tube) = &self.tube {
-            screen.through(tube);
-        }
-        ext.tell("ground", self.tube.as_ref().map_or(self.theme.back, |tube| tube.shade(self.theme.back)));
+        let now = self.born.elapsed().as_secs_f64() * 1000.0;
+        self.moves |= self.palette.draw(screen, self.lively, now, term::paint);
         let h = screen.h;
         ext.draw("last", screen, 0, h, h);
         screen.highlight(reading);

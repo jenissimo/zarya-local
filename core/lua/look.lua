@@ -143,16 +143,20 @@ function share.output(app)
 end
 
 -- Drafts count generated tool tokens when available, otherwise argument bytes.
--- A running command counts output bytes. Neither number is a percentage.
+-- Running tools report a preview. For fetch it is a GET status, not the payload.
 local TOOL = { draft = { "drafting", GOLD }, run = { "running", PINK },
                done = { "done", MINT }, fail = { "error", ALERT } }
+local SPIN = { "◐", "◓", "◑", "◒" }
 local function tool_status(c, app, t)
   local mode = TOOL[t.mode]
   local drafting = t.mode == "draft"
-  local active = drafting or t.mode == "run"
+  local running = t.mode == "run"
+  -- Schedule even if the terminal fits only the clock. Calm mode still ticks.
+  if running or drafting then zarya.animate(280, 200) end
   local tokens = drafting and t.draft_tokens > 0
   local amount = tokens and tr("{} tok", t.draft_tokens) or size(t.bytes)
-  local quiet = active and t.quiet > 3000
+  if not drafting and (t.bytes == 0 or t.name == "fetch") then amount = "" end
+  local quiet = (drafting or (running and t.bytes > 0)) and t.quiet > 3000
   local elapsed = clock(t.ms)
   local speed = drafting and app.tps
   if not speed and tokens and t.tokens == 0 and t.token_rate and t.quiet < 1000 and t.speed > 0 then
@@ -168,19 +172,23 @@ local function tool_status(c, app, t)
     local both = amount .. " · " .. tr("{} tok", t.tokens)
     if len(both) + len(name) + 4 * left + 3 * len(gap) + len(elapsed) + len(rate or "") <= c.w then amount = both end
   end
-  -- Keep TPS visible in a split terminal before allocating room to elapsed time.
-  local room = c.w - 4 * left - len(gap) - len(amount)
-  if rate then
-    room = room - len(rate) - len(gap)
-    if room < math.min(5, #name) then
-      room = room + len(amount) + len(gap)
-      amount = ""
-    end
+  -- Reserve the current call's clock or the draft's TPS before optional metrics.
+  local room = c.w - 4 * left - (running and len(elapsed) + 1 or 0)
+  if rate then room = room - len(rate) - len(gap) end
+  if amount ~= "" and room - len(amount) - len(gap) >= math.min(5, #name) then
+    room = room - len(amount) - len(gap)
+  else
+    amount = ""
+  end
+  if running and room < 2 then
+    c:text(0, 0, elapsed, MINT, true)
+    return
   end
   room = math.min(18, room)
   if #name > room then name = name:sub(1, math.max(1, room - 1)) .. "…" end
   local label = pad .. name .. pad
   local x = c:text(left, 0, label, 0x07060f, true, mode[2])
+  if running then x = c:text(x + 1, 0, elapsed, MINT, true) end
   local right = c.w - left
   local function metric(value, color)
     local at = right - len(value)
@@ -192,23 +200,25 @@ local function tool_status(c, app, t)
   if quiet then
     local age = math.floor(t.quiet / 1000)
     if not metric(tr("no data for {}s", age), AMBER) then metric(tr("…{}s", age), AMBER) end
-    metric(elapsed, MUTED)
-  else
+    if drafting then metric(elapsed, MUTED) end
+  elseif drafting then
     if rate then metric(rate, MINT) end
     metric(elapsed, MUTED)
-    if not rate and active and not t.token_rate and t.quiet < 1000 and t.speed >= 1 then
+    if not rate and not t.token_rate and t.quiet < 1000 and t.speed >= 1 then
       metric(tr("{}/s", size(t.speed)), MINT)
     end
   end
   right = right - len(amount)
   if right <= x then return end
   c:text(right, 0, amount, CREAM, true)
-  local state = tr(mode[1])
+  local state = running and t.bytes == 0 and tr("waiting for result") or tr(mode[1])
+  if running and app.fx == "full" and x + 4 <= right then
+    x = c:text(x + 1, 0, SPIN[math.floor(t.ms / 200) % #SPIN + 1], mode[2])
+  end
   if x + len(state) + 2 <= right then x = c:text(x + 1, 0, state, mode[2]) end
   if not app.private and t.file ~= "" and right - x >= 9 then
     c:text(x + 1, 0, zarya.tail(base(t.file), right - x - 3), TEXT)
   end
-  if active then zarya.animate(280, 200) end
 end
 
 local shown = zarya.state("shown", { at = 0 })

@@ -46,11 +46,13 @@ While the model thinks, the conversation shows the last lines of its reasoning. 
 
 New letters arrive at a steady pace with an effect of your choice, see `/fx text`. The line above the input field moves differently for each state, such as reading, thinking, answering, writing, running a tool or waiting for you, and speeds up with TPS. `/fx calm` turns all motion off.
 
+Open `/theme` to preview 17 palettes. Use the arrow keys to browse, Enter to save and Esc to restore your previous colors. Try `/theme arcade` for neon or `/theme folio` for a warm paper background. Colors cascade across the screen unless you switch to `/fx calm`, which applies them instantly.
+
 On Windows the optional [radio](plugins/radio/README.md) composes music for the same states in 16 live styles. It is built and installed separately.
 
 ## Tool activity
 
-The Windows status line distinguishes tool preparation from execution. When available it shows tool argument tokens, serialized argument bytes, elapsed time and a rate. During execution it can show output preview size. After three seconds without an update the rate gives way to the time since the last data. Counts are independent of the final file size. External servers that buffer an entire call may only reveal the tool name at the end.
+The Windows status line distinguishes tool preparation from execution. When available it shows tool argument tokens, serialized argument bytes, elapsed time and a rate. During execution the timer stays beside the tool name even before the first output and in narrow windows. In `/fx full` a spinner runs alongside it. The preview size appears when there is room. After three seconds without an update the rate gives way to the time since the last data. Counts are independent of the final file size. External servers that buffer an entire call may only reveal the tool name at the end.
 
 The native backend supports the optional `X-Zarya-Progress: 1` header on streaming chat requests. With it, `delta.zarya_tokens` reports the cumulative count of generated token IDs for the current reply during reasoning and text generation. Its `delta.tool_progress` objects contain the tool name, call index, total generated tokens for this reply and argument tokens for this call. They carry no argument text and cannot trigger a tool. The regular validated call still controls execution.
 

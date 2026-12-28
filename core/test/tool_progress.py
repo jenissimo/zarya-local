@@ -207,6 +207,67 @@ class ToolProgress(unittest.TestCase):
     def test_draft_tokens_then_bash(self):
         self.exercise({"tokens":128, "draft_tokens":95}, "95 tok", bash=True)
 
+    def test_current_call_clock_on_silence_job_and_fetch(self):
+        def reply(number, _body):
+            if number == 1:
+                yield "tool", "bash", {"command": "sleep 1.6; printf ready; sleep 7; echo complete"}
+            elif number == 2:
+                yield "tool", "job", {"action": "wait", "seconds": 10}
+            elif number == 3:
+                yield "tool", "fetch", {}
+            else:
+                yield "content", "Completed the fixture."
+
+        url, requests = self.serve(reply)
+        with tempfile.TemporaryDirectory(prefix="zarya-tool-clock-") as directory:
+            base = Path(directory).resolve()
+            work, lua = base/"project", base/"lua"
+            work.mkdir()
+            lua.mkdir()
+            # Exercise the GET progress preview without external network access.
+            (lua/"fixture.lua").write_text("""
+                zarya.tool { name = "fetch", description = "Offline GET fixture", args = {},
+                    run = function()
+                        return zarya.bash { command = "echo 'GET fixture  5 MiB'; sleep 2" }
+                    end }
+            """, encoding="utf-8")
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith("ZARYA_") or k in ("ZARYA_LUA", "ZARYA_BASH")}
+            env.update({k: str(base) for k in ("USERPROFILE", "HOME", "TMP", "TEMP", "TMPDIR")})
+            env.update(ZARYA_HOME=str(base/"state"), ZARYA_LANG="en", ZARYA_URL=url,
+                       ZARYA_FX="calm", ZARYA_QUIET="4",
+                       ZARYA_LUA=os.pathsep.join([env.get("ZARYA_LUA", str(console.CORE/"lua")), str(lua)]))
+            with patch.dict(os.environ, env, clear=True):
+                app = console.Zarya(cols=85, rows=22, cwd=work)
+
+            def status(pattern, limit=6):
+                self.assertTrue(app.until(lambda s: re.search(pattern, s, re.M), limit), app.screen())
+
+            try:
+                app.ready()
+                app.key("Check the fixture.\r")
+                status(r"^ *BASH +00:00 +waiting for result *$", 12)
+                status(r"^ *BASH +00:01 +waiting for result *$")
+                status(r"^ *BASH +00:02 +running +5 B *$")
+                app.resize(16, 16)
+                # Once quiet, the time since output must not displace elapsed time.
+                status(r"^ *BASH +00:05\b")
+                status(r"^ *JOB +00:00\b")
+                status(r"^ *JOB +00:01\b")
+                app.resize(85, 22)
+                status(r"^ *FETCH +00:01 +running *$")
+                self.assertIn("GET fixture", app.screen())
+                self.assertTrue(app.until("DONE"), app.screen())
+                self.assertNotRegex(app.screen(), r"(?m)^ *(BASH|JOB|FETCH) +\d+:")
+                self.assertEqual(len(requests), 4)
+                app.key("/exit\r")
+                self.assertTrue(app.ended(8000), app.screen())
+            finally:
+                if app.alive():
+                    app.close()
+                    app.ended()
+                app.shut()
+
     def test_draft_bytes(self):
         self.exercise({"bytes":8192}, "8.0 KiB", bash=False)
 

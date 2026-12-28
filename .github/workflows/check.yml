@@ -41,3 +41,4 @@ jobs:
           sudo apt-get install -y lua5.4
           lua5.4 core/test/keeper.lua
           lua5.4 core/test/guard.lua
+          lua5.4 core/test/themes.lua
