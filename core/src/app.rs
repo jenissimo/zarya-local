@@ -33,10 +33,12 @@ const FIELD: usize = 10;
 const PAUSE: Duration = Duration::from_millis(500);
 
 /// What we can do ourselves. The rest comes from the extensions.
-const COMMANDS: [(&str, &str); 14] = [
+const COMMANDS: [(&str, &str); 16] = [
     ("model", "another model, off unloads it"),
     ("effort", "how long the model thinks"),
     ("new", "start a new conversation"),
+    ("private", "start a fresh chat without local history until exit"),
+    ("incognito", "same as /private"),
     ("resume", "open an earlier conversation"),
     ("compact", "fold the memory now, you can say what matters in it"),
     ("diff", "what the last task has changed"),
@@ -188,6 +190,7 @@ struct App {
     notice: Option<(String, bool, Instant)>,
     born: Instant,
     over: bool,
+    open_private: bool,
     /// The first key that is not on the screen yet, and the file that gets the time it took. Only for test/budget.py.
     pressed: Option<Instant>,
     trace: Option<File>,
@@ -205,7 +208,7 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
     }));
     let (send, receive) = channel();
     let keys = send.clone();
-    term::listen(move |input| keys.send(Event::Input(input)).is_ok());
+    let listener = term::listen(move |input| keys.send(Event::Input(input)).is_ok());
     for dir in &looks {
         let files = send.clone();
         ext::watch(dir, move || files.send(Event::Files).is_ok());
@@ -292,6 +295,7 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
         notice: None,
         born,
         over: false,
+        open_private: false,
         pressed: None,
         trace: std::env::var_os("ZARYA_TRACE").filter(|_| !private).and_then(|path| File::create(path).ok()),
         send,
@@ -308,6 +312,9 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
     }
     app.ext.tell("branch", state::branch(&app.project));
     app.ext.emit("open", (start.resume.is_none() && !start.pick).into());
+    if private {
+        app.blocks.push(Block::new(Kind::Note, tr!("Private chat. Local history is off until exit.")));
+    }
     match start.resume {
         Some(path) => app.agent.order(Order::Open(path)),
         None if start.pick => app.resume(),
@@ -317,7 +324,27 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
     term::close();
     app.question = None;
     app.agent.stop();
-    app.snaps.close(Duration::from_secs(5));
+    app.snaps.clone().close(Duration::from_secs(5));
+    if app.open_private {
+        // Model ownership, the journal, hooks, snapshots and access grants
+        // belong to a single process. Keep only the terminal and model choice.
+        let model = app.model.id.clone();
+        let effort = app.model.effort.clone();
+        drop(app);
+        if !term::stop_listener(listener) {
+            eprintln!("{}", tr!("Could not release the console. Start zarya --chat --private."));
+            return 1;
+        }
+        return match std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe)
+                .args(["--chat", "--private", "--model", &model, "--effort", &effort])
+                .env_remove("ZARYA_PROTECT").env_remove("ZARYA_TRACE")
+                .status()
+        }) {
+            Ok(status) => status.code().unwrap_or(1),
+            Err(error) => { eprintln!("{error}"); 1 }
+        };
+    }
     if private {
         wipe(&secret);
         if !server::forget(&app.models) {
@@ -583,6 +610,9 @@ impl App {
                 }
                 Code::Enter if question.free && !self.edit.is_empty() => {
                     let text = self.edit.take();
+                    if matches!(text.trim(), "/private" | "/incognito") {
+                        return self.note(tr!("Commands wait for the end of the answer, Esc stops it"), false);
+                    }
                     return self.reply(Some(text.trim().into()));
                 }
                 Code::PageUp | Code::PageDown => {}
@@ -901,6 +931,19 @@ impl App {
             let (name, args) = command.split_once(' ').unwrap_or((command, ""));
             match name {
                 "exit" | "quit" => self.over = true,
+                "private" | "incognito" => {
+                    if self.running {
+                        return self.note(tr!("Commands wait for the end of the answer, Esc stops it"), false);
+                    }
+                    if !args.trim().is_empty() {
+                        return self.note(tr!("Send /private by itself, then type your message in the new chat."), true);
+                    }
+                    if self.sessions.is_none() {
+                        return self.note(tr!("Private chat. Local history is off until exit."), false);
+                    }
+                    self.open_private = true;
+                    self.over = true;
+                }
                 "help" => {
                     let all: Vec<(String, String)> = COMMANDS.iter().map(|(name, about)| (name.to_string(), tr::word(about))).chain(self.ext.commands().into_iter().map(|item| (item.name, item.about))).collect();
                     let wide = all.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0).max(12);
@@ -960,7 +1003,7 @@ impl App {
         self.steps.clear();
         self.blocks.push(Block::new(Kind::User, &asked[..]));
         self.ext.emit("task", asked.as_str().into());
-        self.snaps.begin(&asked, self.access.open());
+        self.snaps.begin(if self.sessions.is_some() { &asked } else { "" }, self.access.open());
         self.aside.push(text);
         let text = std::mem::take(&mut self.aside).join("\n\n");
         self.agent.order(Order::Task { text, asked, how: self.how(None) });

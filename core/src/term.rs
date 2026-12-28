@@ -138,7 +138,7 @@ pub fn write(mut bytes: &[u8]) {
     }
 }
 
-pub fn listen(send: impl Fn(Input) -> bool + Send + 'static) {
+pub fn listen(send: impl Fn(Input) -> bool + Send + 'static) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut records: [INPUT_RECORD; 256] = unsafe { zeroed() };
         let (mut high, mut down) = (None, false);
@@ -191,7 +191,25 @@ pub fn listen(send: impl Fn(Input) -> bool + Send + 'static) {
                 }
             }
         }
-    });
+    })
+}
+
+/// A second client must never share a pending console read with the first.
+pub fn stop_listener(thread: std::thread::JoinHandle<()>) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use std::time::Duration;
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+    let start = Instant::now();
+    while !thread.is_finished() {
+        if start.elapsed() >= Duration::from_secs(1) {
+            return false;
+        }
+        // The receiver is dropped. A read in progress might finish just before
+        // cancellation, so retry until the handle signals termination.
+        unsafe { CancelSynchronousIo(thread.as_raw_handle()); }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    thread.join().is_ok()
 }
 
 fn read_key(key: &KEY_EVENT_RECORD, high: &mut Option<u16>) -> Option<Key> {

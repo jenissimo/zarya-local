@@ -25,7 +25,7 @@ On supported **Windows** systems Zarya probes Git Bash with a Windows Process Se
 
 By default `~/.zarya` contains state such as conversations, settings and saved permissions. `ZARYA_HOME` changes that location. Recovery points contain unencrypted project bytes. Logs, JSON output and temporary files can contain sensitive data. Restrict access and review retention before using real projects.
 
-`--private` skips local conversation history and uses temporary storage for protected iterations. Cleanup on normal exit cannot guarantee removal after a crash. Project edits, process output, external server records and other tools' logs may persist.
+`--private` skips local conversation history and uses temporary storage for protected iterations. The Windows `/private` and `/incognito` commands open a new client with `--chat --private` after the current turn ends. Use the command alone and wait for the private indicator before sending sensitive text. The client keeps prior turns of this chat in memory, disables its trace and omits the prompt from temporary snapshot metadata. It cannot retroactively remove earlier history. Cleanup on normal exit cannot guarantee removal after a crash. Project edits, process output, external server records and other tools' logs may persist.
 
 ## Reporting a vulnerability
 

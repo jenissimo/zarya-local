@@ -127,7 +127,7 @@ fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
             "--chat" => chat = true,
             "-c" | "--continue" => last = true,
             "-r" | "--resume" => pick = true,
-            "--private" => private = true,
+            "--private" | "--incognito" => private = true,
             "--protect" | "--host-checkpoints" | "--iterations" | "--extract" | "--only" | "--compare" => {
                 if let Err(reason) = safety.parse(&arg, &mut args) {
                     eprintln!("{reason}");
@@ -176,16 +176,22 @@ fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
     if chat {
         let home = std::env::home_dir().unwrap_or_default();
         let papers = Some(home.join("Documents")).filter(|dir| dir.is_dir()).unwrap_or(home);
-        cwd = papers.join("Zarya").join(ext.date("%Y-%m-%d %H-%M"));
+        let mut name = ext.date("%Y-%m-%d %H-%M");
+        if private {
+            name.push_str(&format!(" - {}", std::process::id()));
+        }
+        cwd = papers.join("Zarya").join(name);
     }
     let sessions = state::sessions(Some(&cwd).filter(|_| !chat).map(PathBuf::as_path));
-    let resume = talk::list(&sessions).into_iter().next().map(|(path, _)| path).filter(|_| last);
+    let resume = if last { talk::list(&sessions).into_iter().next().map(|(path, _)| path) } else { None };
     if chat {
         // A chat goes on in the folder it had.
         cwd = resume.as_ref().and_then(|path| talk::folder(path)).unwrap_or(cwd);
         *chat_folder = Some(cwd.clone());
     }
-    more.extend(state::folders(&cwd).into_iter().filter(|dir| !wall::never(dir)));
+    if !(private && chat) {
+        more.extend(state::folders(&cwd).into_iter().filter(|dir| !wall::never(dir)));
+    }
     let mut access = wall::Access::new(&cwd, &more, &looks, Some(state::home().join("cache")).filter(|_| !private), task.is_none());
     let protection = match safety.prepare(&cwd, &mut access, private.then_some(&secret), chat, task.is_some() || unload || last || pick) {
         Ok(protection::Mode::Run(value)) => value,

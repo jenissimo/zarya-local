@@ -1,5 +1,10 @@
 {
  "English": "Русский",
+ "start a fresh chat without local history until exit": "новый чат без локального журнала до выхода",
+ "same as /private": "то же, что /private",
+ "Private chat. Local history is off until exit.": "Приватный чат. До выхода история хранится только в памяти.",
+ "Could not release the console. Start zarya --chat --private.": "Не удалось освободить консоль. Запусти zarya --chat --private.",
+ "Send /private by itself, then type your message in the new chat.": "Введи /private отдельно. Сообщение напиши уже в новом чате.",
  "A private chat cannot resume a saved conversation": "В приватном чате нельзя продолжить сохранённый разговор",
  "ZARYA_URL is set. Stop the external server where you started it.": "Задан ZARYA_URL. Остановите внешний сервер там, где его запустили.",
  "Use a local HTTP endpoint such as http://127.0.0.1:18089/v1 for ZARYA_URL. TLS and credentials are unsupported.": "Задайте в ZARYA_URL адрес локального HTTP-сервера, например http://127.0.0.1:18089/v1. TLS и авторизация не поддерживаются.",

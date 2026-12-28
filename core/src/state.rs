@@ -22,10 +22,22 @@ pub fn private() -> bool {
 }
 
 fn load(name: &str) -> Value {
+    if private() {
+        if let Some(value) = LOCAL.lock().unwrap().get(name) {
+            return value.clone();
+        }
+    }
     std::fs::read(home().join(name)).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or(Value::Null)
 }
 
+static LOCAL: std::sync::Mutex<std::collections::BTreeMap<String, Value>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 fn save(name: &str, value: &Value) -> std::io::Result<()> {
+    if private() {
+        LOCAL.lock().unwrap().insert(name.into(), value.clone());
+        return Ok(());
+    }
     std::fs::create_dir_all(home())?;
     // First beside it, so that a crash never leaves half a file.
     let (path, fresh) = (home().join(name), home().join(format!("{name}.{}", std::process::id())));

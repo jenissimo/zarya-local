@@ -89,6 +89,7 @@ core/src/wall.rs
 core/test/console.py
 core/test/guard.lua
 core/test/keeper.lua
+core/test/private_switch.py
 core/test/protection.py
 core/test/protection_jobs.py
 core/test/protection_judge.py
