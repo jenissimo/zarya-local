@@ -95,6 +95,10 @@ class Sessions(unittest.TestCase):
 
     def test_normalize_and_context(self):
         self.assertEqual(session.normalize(request())["reasoning_effort"], "xhigh")
+        with patch.object(session.secrets, "randbits", side_effect=[12, 34]):
+            self.assertEqual(session.normalize(request())["seed"], 12)
+            self.assertEqual(session.normalize(request(seed=0))["seed"], 0)
+            self.assertEqual(session.normalize(request())["seed"], 34)
         for value in ({"n": True}, {"n": 1.0}, {"n": 2}, {"stream": 1}, {"seed": False},
                       {"unsupported": 1}, {"user": []}, {"messages": [1]}, {"messages": []},
                       {"temperature": float("nan")}, {"steering_scale": float("inf")},

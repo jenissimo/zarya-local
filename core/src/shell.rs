@@ -410,7 +410,13 @@ impl Shell {
         if timeout.is_some_and(|t| !(t > 0.0 && t < 2e6)) {
             return Err("Invalid timeout: must be a positive number of seconds".into());
         }
+        if !own && crate::risk::destructive(command) {
+            return Err(crate::risk::DISCARD.into());
+        }
         self.ready()?;
+        if !own && !self.walled() && std::env::var("ZARYA_REQUIRE_SANDBOX").as_deref() == Ok("1") {
+            return Err("Not run: ZARYA_REQUIRE_SANDBOX=1 requires Windows PSEC for agent commands. Use native file tools or ask the user.".into());
+        }
         let id = self.count + 1;
         let limit = timeout.unwrap_or(FORGOTTEN);
         let (quiet, patience) = if own { (f64::MAX, f64::MAX) } else { (self.quiet, if is_build(command) { self.build } else { self.patience }) };
@@ -512,7 +518,7 @@ impl Shell {
                     let text = if out.bytes == 0 { String::new() } else { text + "\n\n" };
                     return Err(format!("{text}Command timed out after {limit} seconds"));
                 }
-                return if code == 0 { Ok(Done::text(text)) } else { Err(format!("{text}\n\nCommand exited with code {code}")) };
+                return if code == 0 { Ok(Done { exit: Some(code), ..Done::text(text) }) } else { Err(format!("{text}\n\nCommand exited with code {code}")) };
             }
             if control.stopped() {
                 drop(state);
@@ -527,7 +533,7 @@ impl Shell {
                 forget(&mut self.kept);
                 let (id, age) = (job.id, job.age());
                 self.kept.push(job);
-                return Ok(Done::text(format!("{tail}[Nobody waits for it after {age} s, because the user has said something. This is job {id}: it goes on in the background, and the job tool waits for it or stops it.]")));
+                return Ok(Done { running: Some(id), ..Done::text(format!("{tail}[Nobody waits for it after {age} s, because the user has said something. This is job {id}: it goes on in the background, and the job tool waits for it or stops it.]")) });
             }
             if let Some(why) = tired(&job, &state) {
                 let tail = state.out.short();
@@ -535,12 +541,12 @@ impl Shell {
                 forget(&mut self.kept);
                 let (id, age) = (job.id, job.age());
                 self.kept.push(job);
-                return Ok(Done::text(format!(
+                return Ok(Done { running: Some(id), ..Done::text(format!(
                     "{tail}[Still running after {age} s, {why}. This is job {id}: it goes on in the background, and its files stay locked. Decide with the job tool:\n\
                     - \"stop\" if it hangs: an endless loop, a program that waits for input;\n\
                     - \"wait\" if this is expected: a long build or test, or output held back by a pipe into tail, head or grep.\n\
                     A window opened for the user may stay open: then just go on.]"
-                )));
+                )) });
             }
             if state.out.bytes > told.0 && told.1.elapsed() >= TICK {
                 told = (state.out.bytes, Instant::now());

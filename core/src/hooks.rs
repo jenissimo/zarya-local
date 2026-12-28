@@ -17,7 +17,7 @@ pub fn call(ext: &Ext, call: &Call, args: &Value) -> Option<String> {
 
 pub fn result(ext: &Ext, done: &Done, seconds: f64) -> Option<String> {
     let (name, args) = CALLS.with_borrow_mut(Vec::pop).unwrap_or_default();
-    ext.emit("result", json!({ "name": name, "args": args, "text": done.text, "bad": done.bad, "seconds": seconds }))
+    ext.emit("result", json!({ "name": name, "args": args, "text": done.text, "bad": done.bad, "seconds": seconds, "running": done.running, "exit": done.exit }))
 }
 
 pub fn circle(ext: &Ext, steps: &[String], times: usize, again: usize, same: bool) -> Option<String> {

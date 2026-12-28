@@ -5,6 +5,41 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+// Only Bash (including its sandbox probe) uses this environment. The inference
+// launcher is a separate trusted process, with its own configuration.
+fn shell_variable(key: &std::ffi::OsStr) -> bool {
+    let Some(key) = key.to_str() else { return false };
+    #[cfg(windows)]
+    let key = key.to_ascii_uppercase();
+    matches!(&key[..],
+        "PATH" | "HOME" | "USER" | "LOGNAME" | "SHELL" | "PWD" | "TEMP" | "TMP" | "TMPDIR"
+        | "LANG" | "LANGUAGE" | "LC_ALL" | "LC_CTYPE" | "LC_MESSAGES" | "LC_TIME" | "LC_NUMERIC" | "TZ"
+        | "TERM" | "NO_COLOR" | "USERPROFILE" | "USERNAME" | "HOMEDRIVE" | "HOMEPATH"
+        | "SYSTEMDRIVE" | "SYSTEMROOT" | "WINDIR" | "COMSPEC" | "PATHEXT" | "NUMBER_OF_PROCESSORS"
+        | "PROGRAMFILES" | "PROGRAMFILES(X86)" | "PROGRAMW6432" | "PROGRAMDATA" | "APPDATA" | "LOCALAPPDATA"
+        | "COMMONPROGRAMFILES" | "COMMONPROGRAMFILES(X86)" | "COMMONPROGRAMW6432" | "PROCESSOR_ARCHITECTURE"
+        | "MSYSTEM" | "MSYS2_PATH_TYPE" | "INCLUDE" | "LIB" | "LIBPATH" | "WINDOWSSDKDIR" | "WINDOWSSDKVERSION"
+        | "VCINSTALLDIR" | "VCTOOLSINSTALLDIR" | "VSINSTALLDIR" | "CUDA_PATH" | "CUDA_HOME" | "CUDA_VISIBLE_DEVICES"
+        | "SDKROOT" | "DEVELOPER_DIR" | "MACOSX_DEPLOYMENT_TARGET" | "CARGO_HOME" | "RUSTUP_HOME"
+        | "CARGO_TARGET_DIR" | "GOPATH" | "GOROOT" | "JAVA_HOME" | "DOTNET_ROOT" | "VIRTUAL_ENV" | "CONDA_PREFIX"
+        | "PYTHONUTF8" | "PYTHONIOENCODING" | "PYTHONDONTWRITEBYTECODE" | "XDG_CONFIG_HOME" | "XDG_DATA_HOME"
+        | "XDG_CACHE_HOME"
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn shell_environment_is_opt_in() {
+    for key in ["FOO", "MY_TOKEN", "GH_TOKEN", "SSH_AUTH_SOCK", "ZARYA_HOME", "GIT_ASKPASS",
+                "BASH_ENV", "BASH_FUNC_f%%", "AWS_SECRET_ACCESS_KEY", "HTTP_PROXY", "LC_SECRET", "PYTHONPATH"] {
+        assert!(!shell_variable(key.as_ref()), "{key}");
+    }
+    for key in ["PATH", "HOME", "SYSTEMROOT", "TMP", "LANG", "JAVA_HOME", "CARGO_HOME"] {
+        assert!(shell_variable(key.as_ref()), "{key}");
+    }
+    assert_eq!(shell_variable("Path".as_ref()), cfg!(windows));
+}
+
 /// What to call the programs that a command has left behind.
 fn telling(mut names: Vec<String>) -> Vec<String> {
     // They end by themselves some time, so nobody has to hear about them.
@@ -43,6 +78,8 @@ mod win {
     }
     unsafe impl Send for Child {}
     unsafe impl Sync for Child {}
+
+    enum Launch { Shell, Detached, Guarded }
 
     fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
         text.as_ref().encode_wide().chain([0]).collect()
@@ -114,33 +151,37 @@ mod win {
     impl Child {
         pub fn start(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], wall: Option<&Wall>) -> io::Result<(Child, File)> {
             let (reader, writer) = io::pipe()?;
-            let child = Child::launch(program, args, cwd, vars, wall, writer.into(), true)?;
+            let child = Child::launch(program, args, cwd, vars, wall, writer.into(), Launch::Shell)?;
             Ok((child, File::from(OwnedHandle::from(reader))))
         }
 
         /// A program that goes on without us. It writes into the file.
         pub fn detach(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], log: File) -> io::Result<Child> {
-            Child::launch(program, args, cwd, vars, None, log.into(), false)
+            Child::launch(program, args, cwd, vars, None, log.into(), Launch::Detached)
         }
 
         /// Own the launcher's entire process tree until it reports a successful load.
         /// Closing the console during startup closes the job, including venv's Python child.
         pub fn guarded(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], log: File) -> io::Result<Child> {
-            Child::launch(program, args, cwd, vars, None, log.into(), true)
+            Child::launch(program, args, cwd, vars, None, log.into(), Launch::Guarded)
         }
 
         pub fn id(&self) -> u32 {
             unsafe { GetProcessId(self.process) }
         }
 
-        fn launch(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], wall: Option<&Wall>, writer: OwnedHandle, ours: bool) -> io::Result<Child> {
+        fn launch(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], wall: Option<&Wall>, writer: OwnedHandle, mode: Launch) -> io::Result<Child> {
+            let ours = !matches!(mode, Launch::Detached);
             let nothing = File::open("NUL")?;
             let mut line = quoted(&program.display().to_string());
             for arg in args {
                 line.push(' ');
                 line.push_str(&quoted(arg));
             }
-            let mut whole: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+            let mut whole: BTreeMap<OsString, OsString> = std::env::vars_os()
+                .filter(|(key, _)| !matches!(mode, Launch::Shell) || shell_variable(key))
+                .filter(|(key, _)| !vars.iter().any(|(name, _)| key.eq_ignore_ascii_case(OsStr::new(name))))
+                .collect();
             whole.extend(vars.iter().map(|(name, value)| (name.into(), value.into())));
             let mut block: Vec<u16> = Vec::new();
             for (name, value) in whole {
@@ -305,7 +346,9 @@ impl Child {
         use std::os::unix::process::CommandExt;
         let (reader, writer) = io::pipe()?;
         let mut command = std::process::Command::new(program);
-        command.args(args).current_dir(cwd).envs(vars.iter().copied()).process_group(0);
+        command.args(args).current_dir(cwd).env_clear()
+            .envs(std::env::vars_os().filter(|(key, _)| shell_variable(key)))
+            .envs(vars.iter().copied()).process_group(0);
         command.stdin(std::process::Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
         let pid = command.spawn()?.id() as i32;
         Ok((Child { pid, left: false.into() }, File::from(OwnedFd::from(reader))))

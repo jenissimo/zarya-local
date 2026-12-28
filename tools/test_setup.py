@@ -73,7 +73,8 @@ class Setup(unittest.TestCase):
                 start.save(prefix,{**row,"port":9000})
             self.assertEqual(json.loads((prefix/start.NAME).read_bytes()),row)
             with patch.object(start,"BASE",prefix),patch.object(start,"discover",return_value={**row,"context":8192}),\
-                 patch.dict("os.environ",{"ZARYA_WALL":"0","ZARYA_LUA":"local","ZARYA_LANG":"ru","ZARYA_PROTECT":"1"}),\
+                 patch.dict("os.environ",{"ZARYA_WALL":"0","ZARYA_LUA":"local","ZARYA_LANG":"ru","ZARYA_PROTECT":"1",
+                                          "ZARYA_REQUIRE_SANDBOX":"1","ZARYA_STREAM_TIMEOUT":"30"}),\
                  patch("sys.argv",["start.py","--protect"]),patch("subprocess.call",return_value=0) as run:
                 self.assertEqual(start.launch(),0)
                 env=run.call_args.kwargs["env"]
@@ -81,6 +82,8 @@ class Setup(unittest.TestCase):
                 self.assertEqual(env["ZARYA_URL"],"http://127.0.0.1:18089/v1")
                 self.assertEqual(env["ZARYA_LANG"],"ru")
                 self.assertEqual(env["ZARYA_PROTECT"],"1")
+                self.assertEqual(env["ZARYA_REQUIRE_SANDBOX"],"1")
+                self.assertEqual(env["ZARYA_STREAM_TIMEOUT"],"30")
                 self.assertNotIn("ZARYA_WALL",env)
                 self.assertNotIn("ZARYA_LUA",env)
             with patch("sys.argv",["start.py","--model","different"]),self.assertRaises(ValueError):

@@ -2,6 +2,52 @@
 use serde_json::Value;
 use std::io::Write;
 
+/// Measure the escaped content as it will appear on the wire. The caller
+/// budgets the envelope, including the call ID, separately.
+fn bytes(text: &str) -> usize {
+    serde_json::to_string(text).unwrap().len() - 2
+}
+
+/// Limit the model's copy only. Use complete lines for paged reads so the
+/// next offset neither skips data nor repeats the last completed line.
+/// An individual oversized line needs a byte range instead.
+pub fn bounded(text: &str, budget: usize, first_line: Option<usize>) -> Option<String> {
+    if text.len() <= budget && bytes(text) <= budget {
+        return None;
+    }
+    let mut room = budget.saturating_sub(64).min(text.len());
+    while room > 0 {
+        let mut end = room;
+        while !text.is_char_boundary(end) { end -= 1; }
+        let candidate = match first_line {
+            Some(start) if text[..end].contains('\n') => {
+                let prefix = &text[..=text[..end].rfind('\n').unwrap()];
+                let next = start.saturating_add(prefix.bytes().filter(|&c| c == b'\n').count());
+                format!("{prefix}[Output shortened. Use offset={next} to continue.]")
+            }
+            _ => {
+                let mut left = end / 2;
+                let mut right = text.len() - left;
+                while !text.is_char_boundary(left) { left -= 1; }
+                while !text.is_char_boundary(right) { right += 1; }
+                let hint = match first_line {
+                    Some(n) => format!("Line {n} too long. Inspect byte ranges."),
+                    None => "Use smaller ranges.".into(),
+                };
+                format!("{}\n[Output shortened. {hint}]\n{}", &text[..left], &text[right..])
+            }
+        };
+        let size = bytes(&candidate);
+        if size <= budget { return Some(candidate); }
+        room = (room.saturating_mul(budget) / size).min(room - 1);
+    }
+    let hint = match first_line {
+        Some(start) => format!("[Read offset={start} with limit.]"),
+        None => "[Output shortened.]".into(),
+    };
+    Some(if hint.len() <= budget { hint } else { ".".repeat(budget.min(3)) })
+}
+
 #[derive(Default)]
 pub struct Compact {
     logs_only: bool,
@@ -127,6 +173,22 @@ fn excerpt(text: &str, mut out: String) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn budgets_escaped_bytes_and_counts_only_complete_lines() {
+        let body = "雪\\\"\n".repeat(200);
+        let reduced = bounded(&body, 300, Some(17)).unwrap();
+        let lines = reduced.lines().count() - 1;
+        assert!(lines > 0 && bytes(&reduced) <= 300);
+        assert!(reduced.contains(&format!("offset={}", 17 + lines)));
+        let very_long = format!("first{}last", "⚡".repeat(300));
+        let page = bounded(&very_long, 300, Some(91)).unwrap();
+        assert!(page.starts_with("first") && page.contains("Line 91") && page.ends_with("last"));
+        let output = format!("failed here\n{}\nexit 42", "雪".repeat(1000));
+        let log = bounded(&output, 500, None).unwrap();
+        assert!(log.starts_with("failed") && log.ends_with("exit 42") && bytes(&log) <= 500);
+        assert!(bounded("all", 3, None).is_none());
+    }
 
     #[test]
     fn exact_ranges_and_changes() {

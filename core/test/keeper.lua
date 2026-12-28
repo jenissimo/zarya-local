@@ -13,14 +13,14 @@ local function start(text)
   messages = {}
   events.task(text or "Implement and verify the requested change.")
 end
-local function tool(name, args, text, bad)
-  return events.result({ name = name, args = args, text = text or "", bad = bad or false, seconds = 0 })
+local function tool(name, args, text, bad, running, exit)
+  return events.result({ name = name, args = args, text = text or "", bad = bad or false, seconds = 0, running = running, exit = exit })
 end
 local function stop(jobs, text)
   return events.finish({ text = text or "Done.", think = "", finish = "stop", written = 5, running = jobs or {} })
 end
 local function write(path) return tool("write", {path=path or "src/a.lua"}) end
-local function shell(cmd, output, bad) return tool("bash", {command=cmd}, output, bad) end
+local function shell(cmd, output, bad, running, exit) return tool("bash", {command=cmd}, output, bad, running, exit) end
 local function reads(n)
   for i=1,n do tool("read", {path="a.lua", offset=i}) end
 end
@@ -158,19 +158,24 @@ test("a changed test selection is still different through tail", function()
   shell("pytest -k two 2>&1 | tail -12","1 passed")
   assert(has(stop(),"check failed"))
 end)
+test("a direct successful suite can test diagnostics and job text", function()
+  write()
+  shell("pytest", "error: expected test fixture\n[Still running after 1 s. This is job 42: wait]\n2 passed", false, nil, 0)
+  assert(not stop())
+end)
 test("stopping a background job gives no verification", function()
-  write();shell("cargo test", "[Still running after 2 s. This is job 9: wait]")
+  write();shell("cargo test", "[Still running after 2 s. This is job 9: wait]", false, 9)
   tool("job",{action="stop",id=9},"[program of job 9 was stopped.]")
   assert(has(stop(),"changed after"))
 end)
 test("a new edit cannot reuse a background result", function()
-  write(); shell("pytest", "[Still running after 2 s. This is job 1: wait]")
+  write(); shell("pytest", "[Still running after 2 s. This is job 1: wait]", false, 1)
   assert(has(stop({{id=1,command="pytest"}}), "Still running"))
   write(); tool("job",{id=1,action="wait"},"2 passed")
   assert(has(stop(),"changed after"))
 end)
 test("a completed background suite counts", function()
-  write(); shell("cargo test", "[Still running after 2 s. This is job 5: wait]")
+  write(); shell("cargo test", "[Still running after 2 s. This is job 5: wait]", false, 5)
   tool("job",{action="wait"},green);assert(not stop())
 end)
 test("a helper cannot consume a parent check", function()

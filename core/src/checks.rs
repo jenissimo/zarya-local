@@ -139,7 +139,11 @@ fn runner(args: &[String]) -> Option<&'static str> {
 }
 
 fn identify(command: &str) -> Option<(&'static str, Vec<String>, bool)> {
-    let (mut args, direct) = words(command)?;
+    // Merging stderr into the existing stdout leaves the exit status
+    // and evidence visible. Keep all other redirects and pipes untrusted.
+    let before_merge = command.trim_end().strip_suffix("2>&1")
+        .filter(|s| s.ends_with([' ', '\t']));
+    let (mut args, direct) = words(before_merge.unwrap_or(command))?;
     if args.first().is_some_and(|a| a=="time") { args.remove(0); }
     // An ordinary timeout preserves the child's exit status on success.
     // Options with different semantics remain unrecognized. A subsequent
@@ -215,12 +219,15 @@ pub(crate) struct Evidence {
     ran: Option<u64>,
     passed_case: bool,
     reported_pass: bool,
+    go_verbose: bool,
+    go_case: bool,
 }
 
 impl Evidence {
     pub(crate) fn for_command(command: &str) -> Option<Self> {
         let (name, _, true) = identify(command)? else { return None };
-        Some(Self { explicit_only: name == "program", ..Self::default() })
+        let go_verbose = name == "test" && command.split_whitespace().next().is_some_and(|p| p.rsplit('/').next() == Some("go"));
+        Some(Self { explicit_only: name == "program", go_verbose, ..Self::default() })
     }
     pub(crate) fn push(&mut self, data: &[u8]) {
         for part in data.split_inclusive(|b| matches!(b, b'\n' | b'\r')) {
@@ -283,7 +290,15 @@ impl Evidence {
         static NAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(
             r"(?i)^([a-z][a-z0-9_.-]{1,64}) (ok|passed)$"
         ).unwrap());
-        if BAD.is_match(line) {
+        // Go's package status alone also covers empty selections and cached
+        // packages. Require a named case and a fresh package summary.
+        static GO_CASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^--- PASS: Test\S+ \([0-9.]+s\)$").unwrap());
+        static GO_OK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ok\s+\S+\s+[0-9.]+s$").unwrap());
+        if self.go_verbose && GO_CASE.is_match(line) {
+            self.go_case = true;
+        } else if self.go_verbose && self.go_case && GO_OK.is_match(line) {
+            self.positive = true;
+        } else if BAD.is_match(line) {
             self.negative = true;
         } else if let Some(found) = RAN.captures(line) {
             // unittest includes skipped cases in "Ran N". Require the closing
@@ -346,6 +361,19 @@ mod tests {
     }
 
     #[test]
+    fn direct_stderr_merge_keeps_evidence() {
+        for cmd in ["pytest -q 2>&1", "pytest -q\t2>&1 "] {
+            assert!(trustworthy(cmd));
+            assert_eq!(suite(cmd), suite("pytest -q"));
+        }
+        assert_ne!(suite("pytest -q '2>&1'"), suite("pytest -q"));
+        for cmd in ["pytest -q 2>&1 | tail", "pytest -q | tail 2>&1", "pytest -q && echo ok 2>&1",
+                    "pytest -q > log 2>&1", "pytest -q 2>&1 || true", "pytest -q ' 2>&1"] {
+            assert!(!trustworthy(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
     fn masked_status_cannot_clear_a_failure() {
         for cmd in ["bash check.sh | tail -5", "bash check.sh; echo ok", "bash check.sh || true",
                     "bash check.sh &", "bash check.sh\nexit 0", "bash check.sh && echo PASS"] {
@@ -399,6 +427,19 @@ mod tests {
             evidence.push(bytes);
         }
         evidence.finish()
+    }
+
+    #[test]
+    fn verbose_go_requires_cases_and_a_fresh_summary() {
+        let check = |log: &str| {
+            let mut e = Evidence::for_command("go test -v ./...").unwrap();
+            e.push(log.as_bytes());
+            e.finish()
+        };
+        assert!(check("--- PASS: TestFile (0.00s)\nPASS\nok\texample.org/pkg\t0.002s"));
+        assert!(!check("testing: warning: no tests to run\nPASS\nok\tfoo\t0.002s"));
+        assert!(!check("--- PASS: TestFile (0.00s)\nok\tfoo\t(cached)"));
+        assert!(!check("--- PASS: TestFile (0.00s)\nok\tfoo\t0.002s\nFAIL"));
     }
 
     #[test]

@@ -70,7 +70,7 @@ pub fn run(setup: Setup, ext: Ext, task: String, events: bool, resume: Option<Pa
                 say(json!({ "type": "call", "id": call.id, "name": call.name, "args": args }));
             }
             Step::Folding { asked, changed, notes, answer } => drop(answer.send(ext.folded(&asked, &changed, &notes))),
-            Step::Folded { before, after, notes } => say(json!({ "type": "fold", "before": before, "after": after, "notes": notes })),
+            Step::Folded { before, after, notes } => say(json!({ "type": "fold", "before": before, "after": after, "fallback": notes.is_empty(), "notes": notes })),
             Step::Loading(load) if !std::mem::replace(&mut loads, true) => say(json!({ "type": "loading", "model": load.name, "usual": load.usual })),
             Step::Loaded(Ok(seconds)) => say(json!({ "type": "loaded", "seconds": seconds })),
             Step::Notice(text, _) => say(json!({ "type": "note", "text": text })),
@@ -84,7 +84,7 @@ pub fn run(setup: Setup, ext: Ext, task: String, events: bool, resume: Option<Pa
             Step::Did { done, answer } => drop(answer.send(ext.did(done))),
             Step::Result { done, seconds, answer } => {
                 let _ = answer.send(hooks::result(&ext, &done, seconds));
-                say(json!({ "type": "result", "bad": done.bad, "seconds": seconds, "text": done.text }));
+                say(json!({ "type": "result", "bad": done.bad, "seconds": seconds, "text": done.text, "running": done.running, "exit": done.exit }));
             }
             Step::Circle { steps, times, again, same, answer } => drop(answer.send(hooks::circle(&ext, &steps, times, again, same))),
             Step::Restored { context, .. } => say(json!({ "type": "restored", "context": context })),

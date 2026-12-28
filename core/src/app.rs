@@ -90,6 +90,8 @@ struct Question {
     /// The one that Enter takes.
     at: Option<usize>,
     free: bool,
+    /// A permission may only be granted from a frame that showed every row.
+    shown: Option<(usize, usize)>,
     asked: Instant,
     answer: Sender<Option<String>>,
     /// The field and the state as they were, they come back afterwards.
@@ -597,6 +599,10 @@ impl App {
             let early = !pause || question.asked.elapsed() < PAUSE;
             match key.code {
                 Code::Esc => return self.reply(None),
+                // A resize and a key can arrive in the same frame, in either
+                // order. Require the displayed size and the live console to agree.
+                _ if !question.free && (question.shown != Some((self.screen.w, self.screen.h))
+                    || question.shown != Some(term::size()) || key.ctrl || key.alt) => return,
                 Code::Char(ch @ '1'..='9') if self.edit.is_empty() && !early && ch as usize - '1' as usize != question.options.len() => {
                     if let Some(option) = question.options.get(ch as usize - '1' as usize).cloned() {
                         self.reply(Some(option));
@@ -1084,7 +1090,7 @@ impl App {
                 let draft = std::mem::take(&mut self.edit);
                 self.menu = None;
                 // Without words of an own it is about a permission or a list: nothing is chosen before the user has looked.
-                self.question = Some(Question { text, options, at: free.then_some(0), free, asked: Instant::now(), answer, draft, phase });
+                self.question = Some(Question { text, options, at: free.then_some(0), free, shown: None, asked: Instant::now(), answer, draft, phase });
             }
             Step::Opened { folder, always } => {
                 if always {
@@ -1137,7 +1143,7 @@ impl App {
                 self.on_card(|card| {
                     card.state = if notes.is_empty() { State::Bad } else { State::Good };
                     card.what = tr!("folded: {}k tok before, {}k now", before / 1000, (after / 1000).max(1));
-                    card.body = if notes.is_empty() { tr!("There are no notes, only your words and the list of files are left") } else { notes };
+                    card.body = if notes.is_empty() { tr!("No complete notes. History retained, long tool results may be shortened.") } else { notes };
                     card.rows = 5;
                 });
             }
@@ -1361,8 +1367,25 @@ impl App {
         screen.clear();
         let rows = self.edit.rows(w.saturating_sub(4).max(1));
         let field = rows.len().min(FIELD).min(h.saturating_sub(4)).max(1);
-        let ask = match (&self.question, &self.menu) {
-            (Some(question), _) => question.rows(w, theme),
+        let low = h.saturating_sub(field + 4);
+        let ask = match (&mut self.question, &self.menu) {
+            (Some(question), _) => {
+                let rows = question.rows(w, theme);
+                if question.free {
+                    rows
+                } else if w < 12 || rows.len() > low {
+                    question.shown = None;
+                    question.at = None;
+                    let warning = tr!("Resize window or Esc to cancel");
+                    vec![warning.chars().map(|ch| (ch, Style::new(theme.fail).bold())).collect()]
+                } else {
+                    if question.shown.replace((w, h)) != Some((w, h)) {
+                        question.asked = Instant::now();
+                        question.at = None;
+                    }
+                    rows
+                }
+            }
             (_, Some(menu)) => menu.rows(w, theme),
             _ if !waiting.is_empty() => {
                 let said = waiting.iter().enumerate().skip(waiting.len().saturating_sub(4)).map(|(i, word)| {
@@ -1381,7 +1404,6 @@ impl App {
             }).collect(),
         };
         // The conversation, a question, the status, a line, the field, a line, the footer.
-        let low = h.saturating_sub(field + 4);
         let view = low.saturating_sub(ask.len());
         for (y, row) in ask.iter().enumerate() {
             let mut x = 0;
@@ -1441,6 +1463,7 @@ impl App {
                     _ => tr!("describe the task"),
                 },
                 Some(question) if question.free => tr!("↑↓ Enter or 1–{} to choose, or write your own answer, Esc not to answer", question.options.len()),
+                Some(question) if question.shown.is_none() => tr!("Esc to cancel"),
                 Some(question) => tr!("↑↓ Enter or 1–{} to choose, Esc not to answer", question.options.len()),
             };
             screen.text(2, low + 2, &hint, Style::new(theme.dim));
@@ -1454,6 +1477,9 @@ impl App {
     fn put_out(&mut self, bare: bool) {
         let (screen, ext) = (&mut self.screen, &self.ext);
         screen.bare = ext.show(screen);
+        if screen.bare && let Some(question) = self.question.as_mut().filter(|q| !q.free) {
+            question.shown = None;
+        }
         if screen.bare && let Some((.., at)) = &mut self.notice {
             // Nobody can read it yet.
             *at = Instant::now();

@@ -21,6 +21,77 @@ def bash_time(screen):
 
 @unittest.skipUnless(os.name == "nt", "ConPTY needs Windows")
 class ToolProgress(unittest.TestCase):
+    def serve(self, reply):
+        # Keep a handle so the HTTP listener also closes when the test fails.
+        factory = console.ThreadingHTTPServer
+
+        def server(*args):
+            instance = factory(*args)
+            self.addCleanup(instance.server_close)
+            self.addCleanup(instance.shutdown)
+            return instance
+
+        with patch.object(console, "ThreadingHTTPServer", server):
+            return console.serve(reply)
+
+    def test_permission_needs_a_visible_command_and_choices(self):
+        # Use an unreachable move to trigger the question without changing files.
+        command = "if false; then mv a.tmp b.tmp; fi; printf " + "x"*150 + "tail_marker"
+        replied = Event()
+        def reply(n, _body):
+            if n == 1:
+                return [("tool", "bash", {"command": command})]
+            replied.set()
+            return [("content", "Completed the fixture.")]
+
+        url, requests = self.serve(reply)
+        with tempfile.TemporaryDirectory(prefix="zarya-consent-") as directory:
+            base = Path(directory).resolve()
+            work = base/"project"
+            work.mkdir()
+            env = {k:v for k,v in os.environ.items()
+                   if not k.startswith("ZARYA_") or k in ("ZARYA_LUA", "ZARYA_BASH")}
+            env.update({k:str(base) for k in ("USERPROFILE","HOME","TMP","TEMP","TMPDIR")})
+            env.update(ZARYA_HOME=str(base/"state"), ZARYA_LANG="en", ZARYA_URL=url,
+                       ZARYA_FX="calm", ZARYA_WALL="0")
+            with patch.dict(os.environ, env, clear=True):
+                app = console.Zarya(cols=45, rows=10, cwd=work, args=["--protect"])
+            try:
+                app.ready()
+                app.key("Inspect the fixture.\r")
+                self.assertTrue(app.until("Resize window", 12), app.screen())
+                # Wait out the normal protection against keys typed mid-question.
+                self.assertFalse(replied.wait(.65))
+                app.key("2")
+                self.assertFalse(replied.wait(.65), app.screen())
+                app.resize(100, 22)
+                self.assertTrue(app.until("Run once"), app.screen())
+                self.assertIn("tail_marker", app.screen())
+                app.key("\x1b[A")
+                self.assertTrue(app.until("▸ 2"), app.screen())
+                app.resize(45, 10)
+                self.assertTrue(app.until("Resize window"), app.screen())
+                self.assertFalse(replied.wait(.65))
+                app.key("\r")
+                self.assertFalse(replied.wait(.65), app.screen())
+                app.resize(100, 22)
+                self.assertTrue(app.until("Run once"), app.screen())
+                self.assertIn("tail_marker", app.screen())
+                self.assertNotIn("▸ 2", app.screen())
+                self.assertFalse(replied.wait(.65))
+                app.key("2")
+                self.assertTrue(app.until(lambda s: "DONE" in s and "Completed the fixture." in s, 12), app.screen())
+                self.assertEqual(len(requests), 2)
+                result, = [m for m in requests[-1]["messages"] if m["role"] == "tool"]
+                self.assertIn("tail_marker", result["content"])
+                app.key("/exit\r")
+                self.assertTrue(app.ended(8000), app.screen())
+            finally:
+                if app.alive():
+                    app.close()
+                    app.ended()
+                app.shut()
+
     def test_draft_tokens_then_bash(self):
         self.exercise({"tokens":128, "draft_tokens":95}, "95 tok", bash=True)
 
@@ -55,17 +126,7 @@ class ToolProgress(unittest.TestCase):
             else:
                 yield "content", "Completed the fixture."
 
-        # Keep a handle so the HTTP listener also closes when the test fails.
-        factory = console.ThreadingHTTPServer
-
-        def server(*args):
-            instance = factory(*args)
-            self.addCleanup(instance.server_close)
-            self.addCleanup(instance.shutdown)
-            return instance
-
-        with patch.object(console, "ThreadingHTTPServer", server):
-            url, requests = console.serve(reply)
+        url, requests = self.serve(reply)
         with tempfile.TemporaryDirectory(prefix="zarya-progress-") as directory:
             base = Path(directory).resolve()
             work = base/"Workshop"

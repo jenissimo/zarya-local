@@ -109,7 +109,11 @@ pub enum Trouble {
 }
 impl From<io::Error> for Trouble {
     fn from(why: io::Error) -> Trouble {
-        Trouble::Link(why.to_string())
+        if matches!(why.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+            Trouble::Link("Inference connection timed out. Check the local server or increase ZARYA_STREAM_TIMEOUT (seconds).".into())
+        } else {
+            Trouble::Link(why.to_string())
+        }
     }
 }
 
@@ -210,11 +214,25 @@ pub fn call(host: &str, route: &str, body: Option<&str>, time: Duration) -> Opti
 
 type Answer = BufReader<Body<BufReader<TcpStream>>>;
 
+/// Allow a cold prefill. Bound silence, not the total duration of a long answer.
+fn idle_limit() -> Duration {
+    let seconds = std::env::var("ZARYA_STREAM_TIMEOUT").ok().and_then(|s| s.parse().ok())
+        .filter(|n| (1..=86400).contains(n)).unwrap_or(600);
+    Duration::from_secs(seconds)
+}
+
+fn request(stream: TcpStream, host: &str, path: &str, body: &str, idle: Duration) -> io::Result<(u32, Answer)> {
+    stream.set_write_timeout(Some(idle))?;
+    stream.set_read_timeout(Some(idle))?;
+    send(stream, host, &format!("{path}/chat/completions"), Some(body))
+}
+
 fn talk(address: &str, body: &str, thoughts: u64, control: &Control, piece: &mut dyn FnMut(Piece), reply: &mut Reply, metrics: &mut Metrics) -> Result<(), Trouble> {
     let (host, path) = address.split_once('/').unwrap_or((address, "v1"));
     let stream = connect(host).map_err(|_| io::Error::other(tr!("the server of the model does not answer: {}", host)))?;
     control.keep(Some(stream.try_clone()?));
-    let (status, reader) = send(stream, host, &format!("{path}/chat/completions"), Some(body))?;
+    let idle = idle_limit();
+    let (status, reader) = request(stream, host, path, body, idle)?;
     if status != 200 {
         let mut text = String::new();
         reader.take(2000).read_to_string(&mut text)?;
@@ -227,11 +245,13 @@ fn talk(address: &str, body: &str, thoughts: u64, control: &Control, piece: &mut
             Trouble::Refused(why)
         });
     }
-    read_stream(reader, thoughts, piece, reply, metrics)
+    read_stream(reader, thoughts, piece, reply, metrics, idle)
 }
 
-fn read_stream(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Piece), reply: &mut Reply, metrics: &mut Metrics) -> Result<(), Trouble> {
+fn read_stream(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Piece), reply: &mut Reply, metrics: &mut Metrics, idle: Duration) -> Result<(), Trouble> {
     let (mut line, mut look) = (String::new(), WINDOW);
+    let mut progress = Instant::now();
+    let mut previous = None;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -240,6 +260,10 @@ fn read_stream(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Pi
                 return complete(reply);
             }
             return Err(Trouble::Link(tr!("the answer broke off")));
+        }
+        // Heartbeats and empty SSE comments must not keep a stalled request alive.
+        if progress.elapsed() > idle {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
         let Some(data) = line.trim().strip_prefix("data:") else { continue };
         if data.trim() == "[DONE]" {
@@ -266,6 +290,13 @@ fn read_stream(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Pi
             reply.context = metrics.prompt.filter(|&n| n > 0).map_or(0, |n| n.saturating_add(written));
         }
         let size = reply.think.len() + reply.text.len() + reply.calls.iter().map(|call| call.args.len()).sum::<usize>() + reply.draft.len();
+        let status = &event["choices"][0]["delta"]["tool_progress"];
+        let observed = (size, reply.calls.len(), reply.finish.is_empty(), metrics.prompt, metrics.completion,
+            status["tokens"].as_u64(), status["bytes"].as_u64(), status["draft_tokens"].as_u64());
+        if previous != Some(observed) {
+            previous = Some(observed);
+            progress = Instant::now();
+        }
         if size >= look && reply.finish.is_empty() {
             look = size + STEP;
             let draft = Some(&reply.draft).filter(|draft| !draft.is_empty());
@@ -325,7 +356,7 @@ pub fn validate_batch(calls: &[Call], advertised: &str) -> Result<(), Trouble> {
         let tool = tools.iter().find(|t| t["function"]["name"].as_str() == Some(call.name.as_str()))
             .ok_or_else(|| Trouble::Unread(format!("Tool {} not found", call.name)))?;
         let mut args = if call.args.trim().is_empty() { json!({}) } else {
-            serde_json::from_str(&call.args).map_err(|_| Trouble::Unread("Invalid argument JSON".into()))?
+            serde_json::from_str(&call.args).map_err(|_| Trouble::Unread(format!("{}: invalid argument JSON", call.name)))?
         };
         // Normalize only the validation copy of the built-in tools' documented
         // compatibility forms. Do not coerce arbitrary extension arguments.
@@ -348,7 +379,7 @@ pub fn validate_batch(calls: &[Call], advertised: &str) -> Result<(), Trouble> {
         }
         if call.name == "edit" && args.is_object() {
             if let Some(s) = args["edits"].as_str() {
-                args["edits"] = serde_json::from_str(s).map_err(|_| Trouble::Unread("Invalid edits list".into()))?;
+                args["edits"] = serde_json::from_str(s).map_err(|_| Trouble::Unread("edit.edits: expected an array of replacements".into()))?;
             }
             if args["edits"].is_object() {
                 args["edits"] = json!([args["edits"]]);
@@ -359,19 +390,28 @@ pub fn validate_batch(calls: &[Call], advertised: &str) -> Result<(), Trouble> {
                 if let Some(items) = args["edits"].as_array_mut() { items.push(one); }
             }
             if args["edits"].as_array().is_some_and(Vec::is_empty) {
-                return Err(Trouble::Unread("Empty edits list".into()));
+                return Err(Trouble::Unread("edit.edits: expected at least one replacement".into()));
             }
         }
-        if !args.is_object() || !shape(&args, &tool["function"]["parameters"]) {
-            return Err(Trouble::Unread(format!("Arguments do not match the schema of {}", call.name)));
+        if !args.is_object() {
+            return Err(Trouble::Unread(format!("{}: expected an object", call.name)));
         }
+        shape(&args, params, &call.name).map_err(Trouble::Unread)?;
     }
     Ok(())
 }
 
-fn shape(value: &Value, schema: &Value) -> bool {
+fn expected(schema: &Value) -> String {
+    match &schema["type"] {
+        Value::String(kind) => kind.clone(),
+        Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" or "),
+        _ => "value".into(),
+    }
+}
+
+fn shape(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
     if schema == &Value::Bool(false) {
-        return false;
+        return Err(format!("{path}: unexpected field"));
     }
     let matches_type = |kind: &str| match kind {
         "object" => value.is_object(),
@@ -385,33 +425,43 @@ fn shape(value: &Value, schema: &Value) -> bool {
     };
     if schema["type"].as_str().is_some_and(|s| !matches_type(s))
         || schema["type"].as_array().is_some_and(|types| !types.iter().filter_map(Value::as_str).any(matches_type))
-        || schema["enum"].as_array().is_some_and(|items| !items.contains(value))
-        || schema.get("const").is_some_and(|v| v != value)
     {
-        return false;
+        return Err(format!("{path}: expected {}", expected(schema)));
+    }
+    if schema["enum"].as_array().is_some_and(|items| !items.contains(value)) {
+        return Err(format!("{path}: expected one of {}", schema["enum"]));
+    }
+    if let Some(constant) = schema.get("const").filter(|&v| v != value) {
+        return Err(format!("{path}: expected {constant}"));
     }
     if let Some(fields) = value.as_object() {
-        for name in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let required = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        for name in required.clone() {
             if !fields.contains_key(name) {
-                return false;
+                return Err(format!("{path}.{name}: missing required {}", expected(&schema["properties"][name])));
             }
         }
         for (key, field) in fields {
-            let rule = schema["properties"].get(key).unwrap_or(&schema["additionalProperties"]);
-            if !shape(field, rule) {
-                return false;
+            let declared = schema["properties"].get(key);
+            // An optional null is absent in Lua (nil) and native option readers.
+            // A required null still has to pass the advertised type check.
+            if field.is_null() && declared.is_some() && !required.clone().any(|name| name == key) {
+                continue;
             }
+            let rule = declared.unwrap_or(&schema["additionalProperties"]);
+            shape(field, rule, &format!("{path}.{}", tool_name(key)))?;
         }
     }
     if let Some(items) = value.as_array() {
-        if items.len() < schema["minItems"].as_u64().unwrap_or(0) as usize {
-            return false;
+        let min = schema["minItems"].as_u64().unwrap_or(0);
+        if items.len() < min as usize {
+            return Err(format!("{path}: expected at least {min} items"));
         }
-        if !items.iter().all(|item| shape(item, &schema["items"])) {
-            return false;
+        for (i, item) in items.iter().enumerate() {
+            shape(item, &schema["items"], &format!("{path}[{i}]"))?;
         }
     }
-    true
+    Ok(())
 }
 
 /// A failed batch must not run even its first, otherwise valid, write.
@@ -538,7 +588,7 @@ mod tests {
         }
         wire.push_str(end);
         let (mut reply, mut metrics) = (Reply::default(), Metrics::default());
-        reply.trouble = read_stream(wire.as_bytes(), 0, &mut |_| {}, &mut reply, &mut metrics).err();
+        reply.trouble = read_stream(wire.as_bytes(), 0, &mut |_| {}, &mut reply, &mut metrics, Duration::from_secs(60)).err();
         let event = metrics.event("turn", &reply, false);
         (reply, event)
     }
@@ -639,6 +689,49 @@ mod tests {
         assert_eq!(read(&[a(), finish()], "data: {\n\ndata: [DONE]\n\n").1["error"], "link");
         assert_eq!(read(&[a(), json!({"error":{"message":"failed","code":400}})], DONE).1["error"], "unread");
         assert_eq!(read(&[finish()], DONE).1["error"], "unread");
+    }
+
+    #[test]
+    fn silence_before_headers_and_inside_a_partial_tool_call_is_bounded() {
+        use std::net::TcpListener;
+        let idle = Duration::from_millis(100);
+        for headers in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = TcpStream::connect(address).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            if headers {
+                write!(peer, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {}\n\n", call(0, "partial", "{")).unwrap();
+            }
+            let mut reply = Reply::default();
+            let result = match request(client, &address.to_string(), "v1", "{}", idle) {
+                Ok((200, reader)) => read_stream(reader, 0, &mut |_| {}, &mut reply, &mut Metrics::default(), idle),
+                Ok(_) => panic!("unexpected HTTP status"),
+                Err(e) => Err(e.into()),
+            };
+            assert!(matches!(result, Err(Trouble::Link(s)) if s.contains("timed out")));
+            assert!(reply.finish.is_empty());
+            assert_eq!(reply.calls.len(), usize::from(headers));
+        }
+    }
+
+    #[test]
+    fn arguments_report_nested_paths_and_accept_only_optional_nulls() {
+        let catalog = include_str!("../test/tools.json");
+        let check = |name: &str, args: Value| validate_batch(&[Call {
+            id: "a".into(), name: name.into(), args: args.to_string()
+        }], catalog);
+        assert!(check("read", json!({"path":"a","limit":null})).is_ok());
+        for (name, args, expected) in [
+            ("read", json!({"path":null}), "read.path: expected string"),
+            ("read", json!({"path":"a","limit":false}), "read.limit: expected number"),
+            ("write", json!({"path":"a"}), "write.content: missing required string"),
+            ("edit", json!({"path":"a","edits":[{"oldText":"a","newText":true}]}), "edit.edits[0].newText: expected string"),
+            ("job", json!({"action":"restart"}), "job.action: expected one of"),
+        ] {
+            let Err(Trouble::Unread(why)) = check(name, args) else { panic!("accepted bad args for {name}") };
+            assert!(why.contains(expected), "{why}");
+        }
     }
 
     #[test]

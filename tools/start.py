@@ -78,7 +78,8 @@ def launch():
     live = discover(**profile)
     model = live["model"]
     inherited = {k:v for k,v in os.environ.items()
-                 if not k.upper().startswith("ZARYA_") or k.upper() in ("ZARYA_BASH","ZARYA_LANG","ZARYA_HOME","ZARYA_PROTECT")}
+                 if not k.upper().startswith("ZARYA_") or k.upper() in ("ZARYA_BASH","ZARYA_LANG","ZARYA_HOME","ZARYA_PROTECT",
+                                                       "ZARYA_REQUIRE_SANDBOX","ZARYA_STREAM_TIMEOUT")}
     env = {**inherited, "ZARYA_URL": f"http://127.0.0.1:{live['port']}/v1",
            "ZARYA_MODEL": model, "ZARYA_CONTEXT": str(live["context"])}
     exe = BASE / ("zarya.exe" if os.name == "nt" else "zarya")

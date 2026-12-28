@@ -10,18 +10,20 @@
 
 -- Optional terse schemas for short repair sessions. Keep the arguments and rules intact.
 local focus = os.getenv("ZARYA_COMPACT") == "1" and os.getenv("ZARYA_FOCUS") == "1"
+local window = tonumber(os.getenv("ZARYA_CONTEXT"))
+local short = window and window > 0 and window <= 8192 and os.getenv("ZARYA_FOCUS") ~= "0"
 local descriptions = {
-  read = "Read text or image. Large sources return an outline. Use offset and limit for just the relevant function (typically 20-50 lines).",
-  bash = "Run bash in cwd. Long output may include a log path.",
+  read = "Read text or image. Use 1-based line offset and limit. For large files grep first.",
+  bash = "Run bash in cwd. Timeout in seconds, default 3600.",
   edit = "Apply exact, unique, non-overlapping replacements to one original file.",
-  write = "Create or overwrite a file and create parent directories.",
+  write = "Create a file or replace an unchanged file after reading it.",
   grep = "Search by regex. Returns paths and line numbers. Respects .gitignore.",
   find = "Find paths by glob. Respects .gitignore.",
   ls = "List entries including dotfiles. Directories end in /.",
-  job = "Wait for or stop a background command.",
+  job = "Wait for a job (default 60 s) or stop it.",
 }
 local function tool(t)
-  if focus then
+  if focus or short then
     t.description = descriptions[t.name] or t.description
     if t.name == "edit" then
       for _, arg in ipairs(t.args) do
@@ -31,6 +33,12 @@ local function tool(t)
           arg.items[2][3] = "Replacement."
         end
       end
+    end
+  end
+  -- Keep the full type, enum and required contracts on every window.
+  if short and window <= 4096 then
+    for _, arg in ipairs(t.args or {}) do
+      arg[3] = nil
     end
   end
   zarya.tool(t)
@@ -74,7 +82,7 @@ tool {
   description = "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
   args = {
     { "command", "string", "Shell command to execute" },
-    { "timeout", "number?", "Timeout in seconds (optional, no default timeout)" },
+    { "timeout", "number?", "Timeout in seconds (default 3600)" },
   },
   title = "$", rows = -6,
   what = function(a) return a.command end,
@@ -107,7 +115,7 @@ tool {
 
 tool {
   name = "write", about = "Create or overwrite files",
-  description = "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
+  description = "Create a file with parent directories or replace an unchanged file after reading it. Use edit for partial changes.",
   args = {
     { "path", "string", "Path to the file to write (relative or absolute)" },
     { "content", "string", "Content to write to the file" },
@@ -168,7 +176,7 @@ tool {
   args = {
     { "action", "string", enum = { "wait", "stop" } },
     { "id", "number?", "Number of the job; without it, the latest one" },
-    { "seconds", "number?", "How long to wait before it comes back again, 3 by default" },
+    { "seconds", "number?", "How long to wait before it comes back again, 60 seconds by default" },
   },
   title = function(a) return a.action == "stop" and "stop the command" or "wait for the command" end, rows = -6,
   what = function(a) return a.id and "№" .. a.id end,

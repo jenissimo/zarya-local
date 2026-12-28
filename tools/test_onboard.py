@@ -77,6 +77,16 @@ class FirstRun(unittest.TestCase):
         self.assertEqual(self.client.call_args.kwargs,dict(cwd=project.resolve(),bash="git-bash"))
         self.git.assert_called_once()
 
+    def test_project_rules_need_consent(self):
+        project = self.home/"repo"
+        project.mkdir()
+        (project/"AGENTS.md").write_text("rules")
+        with patch.object(ui, "inventory", return_value=0):
+            self.assertEqual(self.launch(str(project), ""), 0)
+            self.assertEqual(self.client.call_args.args[2], ["--protect"])
+            self.assertEqual(self.launch(str(project), "yes"), 0)
+            self.assertEqual(self.client.call_args.args[2], ["--protect", "--trust-project"])
+
     def test_no_space_fails_before_any_fetch(self):
         self.space.side_effect = OSError("full")
         with self.assertRaisesRegex(OSError,"full"):

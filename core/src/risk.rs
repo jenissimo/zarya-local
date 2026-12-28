@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -14,11 +15,19 @@ pub enum Risk {
     Destructive,
 }
 
-pub fn classify(name: &str, args: &Value) -> Risk {
+pub const DISCARD: &str = "Not run: this operation can discard project work or Git state. Narrow it to explicit files and preserve the existing changes.";
+
+/// Also used when the recovery journal is off. Keep a single shell parser
+/// for the mandatory guard and the optional, more conservative journal.
+pub fn destructive(command: &str) -> bool {
+    shell(command, 0, None) == Risk::Destructive
+}
+
+pub fn classify_at(name: &str, args: &Value, root: Option<&Path>) -> Risk {
     match name {
         "bash" => {
             let command = args["command"].as_str().unwrap_or("");
-            match shell(command, 0) {
+            match shell(command, 0, root) {
                 Risk::Normal if crate::checks::suite(command).is_some() => Risk::Check,
                 risk => risk,
             }
@@ -30,7 +39,7 @@ pub fn classify(name: &str, args: &Value) -> Risk {
 
 // Keep arguments separate from command positions. In particular, quoted
 // examples, comments and heredoc bodies in newly written files are data.
-fn shell(command: &str, depth: u8) -> Risk {
+fn shell(command: &str, depth: u8, root: Option<&Path>) -> Risk {
     if depth > 3 {
         return Risk::Ambiguous;
     }
@@ -97,7 +106,7 @@ fn shell(command: &str, depth: u8) -> Risk {
                 let args: Vec<_> = words.iter().map(String::as_str).collect();
                 if !args.is_empty() {
                     let operation =
-                        if original_cwd && local_executable(&args) { Risk::Ambiguous } else { invocation(&args, depth, in_subdir) };
+                        if original_cwd && local_executable(&args, root) { Risk::Ambiguous } else { invocation(&args, depth, in_subdir) };
                     risk = risk.max(operation);
                     original_cwd &= !args.iter().any(|word| matches!(*word, "cd" | "pushd" | "popd"));
                     // Only a direct successful cd to a child proves that the
@@ -129,13 +138,20 @@ fn shell(command: &str, depth: u8) -> Risk {
 }
 
 // The only permission change that can be reviewed as a local edit.
-fn local_executable(args: &[&str]) -> bool {
+fn local_executable(args: &[&str], root: Option<&Path>) -> bool {
     let ["chmod", "+x" | "u+x", paths @ ..] = args else { return false };
     (1..=4).contains(&paths.len()) && paths.iter().all(|path| {
         let name = path.strip_prefix("./").unwrap_or(path);
-        (paths.len() == 1 || name.ends_with(".sh"))
-            && name.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        (paths.len() == 1 && !name.contains('/') || name.ends_with(".sh"))
+            && name.split('/').all(|part| {
+                part.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+            })
+            && root.is_none_or(|root| {
+                let file = root.join(name);
+                file.is_file() && crate::wall::real(&file) == file
+                    && file.ancestors().take_while(|p| *p != root).all(|p| !p.is_symlink())
+            })
     })
 }
 
@@ -259,12 +275,12 @@ fn invocation(mut words: &[&str], depth: u8, in_subdir: bool) -> Risk {
     match exe {
         "git" => git(args),
         "sh" | "bash" | "zsh" if matches!(first, "-c" | "-lc") => {
-            args.get(1).map_or(Ambiguous, |s| shell(&s.replace('\0', "*"), depth + 1))
+            args.get(1).map_or(Ambiguous, |s| shell(&s.replace('\0', "*"), depth + 1, None))
         }
         "pwsh" | "powershell" | "cmd" => args
             .iter()
             .position(|s| matches!(s.to_ascii_lowercase().as_str(), "-c" | "-command" | "/c"))
-            .map_or(Ambiguous, |i| shell(&args[i + 1..].join(" ").replace('\0', "*"), depth + 1)),
+            .map_or(Ambiguous, |i| shell(&args[i + 1..].join(" ").replace('\0', "*"), depth + 1, None)),
         "rm" | "del" | "unlink" | "shred" | "rmdir" | "remove-item" | "erase" => {
             let broad = args.iter().any(|a| if in_subdir { whole(a) && !a.contains('*') } else { whole(a) || project_mask(a) });
             if broad { Destructive } else { Ambiguous }
@@ -604,6 +620,28 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
+    fn classify(name: &str, args: &Value) -> Risk {
+        classify_at(name, args, None)
+    }
+
+    #[test]
+    fn executable_requires_an_existing_local_file_without_links() {
+        let root = crate::wall::real(&std::env::temp_dir()).join(format!("zarya-mode-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/build.sh"), "#!/bin/sh\n").unwrap();
+        let classify = |command| classify_at("bash", &json!({"command": command}), Some(&root));
+        assert_eq!(classify("chmod +x scripts/build.sh"), Risk::Ambiguous);
+        assert_eq!(classify("chmod u+x ./scripts/absent.sh"), Risk::External);
+        assert_eq!(classify("chmod +x scripts"), Risk::External);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("build.sh", root.join("scripts/link.sh")).unwrap();
+            assert_eq!(classify("chmod +x scripts/link.sh"), Risk::External);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn classify_without_running_or_reading_anything() {
         use Risk::*;
@@ -669,6 +707,8 @@ mod tests {
                     "cd build && rm -f *.c",
                     "git rm --cached -r .",
                     "chmod +x foo.sh",
+                    "chmod +x scripts/build.sh",
+                    "chmod u+x ./tools/dev/test.sh",
                     "chmod u+x ./build.sh",
                     "chmod +x build-1.sh && ./build-1.sh",
                     "chmod +x build.sh check.sh && timeout 300 bash check.sh 2>&1 | tail -40",
@@ -718,7 +758,10 @@ mod tests {
                     "chmod +x *.sh",
                     "chmod +x ../build.sh",
                     "chmod +x /tmp/build.sh",
-                    "chmod +x scripts/build.sh",
+                    "chmod +x scripts/../build.sh",
+                    "chmod +x ./scripts/.hidden.sh",
+                    "chmod +x ./scripts/build.*",
+                    "chmod +x scripts//build.sh",
                     "chmod +x foo.sh bar",
                     "chmod +x foo.sh ../bar.sh",
                     "chmod +x .hidden",

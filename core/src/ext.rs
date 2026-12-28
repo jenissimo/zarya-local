@@ -183,7 +183,8 @@ impl Ext {
     /// Reads the instructions of the project again. Only when a conversation begins: a new text would make the model read everything again.
     pub fn guides(&self) {
         let folder: String = self.app.get("folder").unwrap_or_default();
-        let all = crate::state::guides(Path::new(&folder)).into_iter().map(|(path, text)| self.lua.create_table_from([("path", path), ("text", text)]));
+        let trusted = self.app.get::<bool>("trust_project").unwrap_or(false);
+        let all = crate::state::guides(Path::new(&folder), trusted).into_iter().map(|(path, text)| self.lua.create_table_from([("path", path), ("text", text)]));
         self.tell("guides", all.collect::<mlua::Result<Vec<_>>>().unwrap_or_default());
     }
 
@@ -245,7 +246,11 @@ impl Ext {
 
     /// Tells every extension. What they answer is put together, line by line.
     pub fn emit(&self, event: &str, value: Value) -> Option<String> {
-        self.call("emit", (event, self.lua(&value))).flatten()
+        match self.call("emit", (event, self.lua(&value))) {
+            Some(note) => note,
+            None if event == "call" => Some("Not run: tool policy failed.".into()),
+            None => None,
+        }
     }
 
     /// What the model is told before everything else.
@@ -283,7 +288,7 @@ impl Ext {
     }
 
     pub fn did(&self, done: Done) -> Next {
-        self.next(self.call("go", self.lua(&json!({ "text": done.text, "bad": done.bad, "view": done.view, "image": done.image }))))
+        self.next(self.call("go", self.lua(&json!({ "text": done.text, "bad": done.bad, "view": done.view, "image": done.image, "running": done.running, "exit": done.exit }))))
     }
 
     fn args(&self, args: &Value) -> mlua::Value {
@@ -295,7 +300,7 @@ impl Ext {
             Some((how, mlua::Value::String(tool), args)) if how != "done" => Next::Do { tool: tool.to_string_lossy(), args: (how == "do").then(|| value(&args)) },
             Some((_, mlua::Value::Table(done), _)) => {
                 let get = |name: &str| done.get::<Option<mlua::String>>(name).ok().flatten().map(|s| s.to_string_lossy());
-                Next::Done(Done { text: get("text").unwrap_or_default(), bad: done.get("bad").unwrap_or(false), view: get("view"), image: get("image") })
+                Next::Done(Done { text: get("text").unwrap_or_default(), bad: done.get("bad").unwrap_or(false), view: get("view"), image: get("image"), running: done.get("running").ok(), exit: done.get("exit").ok() })
             }
             _ => Next::Done(Done { bad: true, ..Done::text("The tool failed: it waits for something that does not exist.") }),
         }

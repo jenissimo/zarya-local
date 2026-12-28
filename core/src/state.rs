@@ -80,13 +80,21 @@ pub fn sessions(project: Option<&Path>) -> PathBuf {
     home().join("sessions").join(project.map_or("chats".into(), label))
 }
 
-/// What the user wants every agent to know: AGENTS.md or CLAUDE.md of our own home, then of every folder down to the project.
-pub fn guides(project: &Path) -> Vec<(String, String)> {
+/// User-owned instructions are trusted. Project instructions require explicit
+/// consent on each launch. Never walk into unrelated parent directories.
+pub fn guides(project: &Path, trusted: bool) -> Vec<(String, String)> {
     const MOST: usize = 60_000;
-    let mut dirs: Vec<PathBuf> = project.ancestors().map(PathBuf::from).chain([home()]).collect();
-    dirs.reverse();
+    let mut dirs = vec![home()];
+    if trusted && project != dirs[0] { dirs.push(project.to_path_buf()); }
     dirs.iter().filter_map(|dir| {
-        let (path, data) = ["AGENTS.md", "CLAUDE.md"].iter().find_map(|name| Some((dir.join(name), std::fs::read(dir.join(name)).ok()?)))?;
+        let (path, data) = ["AGENTS.md", "CLAUDE.md"].iter().find_map(|name| {
+            let path = dir.join(name);
+            let meta = path.symlink_metadata().ok()?;
+            if !meta.is_file() || meta.len() > 1024 * 1024 || crate::wall::real(&path).parent()? != crate::wall::real(dir) {
+                return None;
+            }
+            Some((path.clone(), std::fs::read(path).ok()?))
+        })?;
         let mut text = String::from_utf8_lossy(&data).trim_start_matches('\u{feff}').trim().to_string();
         if text.len() > MOST {
             let end = (0..=MOST).rev().find(|&at| text.is_char_boundary(at)).unwrap_or(0);

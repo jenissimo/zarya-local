@@ -11,13 +11,17 @@ The experimental macOS client has no Windows process isolation. Its shell runs w
 
 * Use a **trusted local inference server**. The client sends requests over plaintext HTTP. It accepts hostnames as well as loopback addresses and provides no TLS or server authentication. Keep the server on loopback or a private, isolated connection. Check `ZARYA_URL` and the model selection before starting. Never put credentials in the URL.
 * The server can receive the task, conversation, local instructions, file content, images and command output. Server operators control forwarding, logs and caches. A local relay can also forward data.
-* Review Lua extensions, agent instructions and skills before enabling them. Check `ZARYA_LUA` and the Lua directory under `ZARYA_HOME`. Keep the client and its configuration outside the project. Zarya can load `AGENTS.md` or `CLAUDE.md` from its state directory, project and ancestors. Untrusted text in guides, files and tool results can influence the model.
+* Review Lua extensions, agent instructions and skills before enabling them. Check `ZARYA_LUA` and the Lua directory under `ZARYA_HOME`. Keep the client and its configuration outside the project. Zarya loads `AGENTS.md` or `CLAUDE.md` from its own state directory. Project instructions require `--trust-project` or explicit consent in the Windows wizard. The client skips ancestor directories. Untrusted text in guides, files and tool results can influence the model.
 
 ## What limits an agent
 
 [Native access checks](core/src/wall.rs) permit broad reads with specific exceptions. Writes normally cover the project, temporary storage and additional granted directories. Review saved permissions and every `--allow` grant. Existing processes can retain earlier permissions. Treat credentials in files, environment variables and service connections as exposed to any process that can access them.
 
 On supported **Windows** systems Zarya probes Git Bash with a Windows Process Security Environment (PSEC). If the probe fails, shell execution can continue without that isolation. `ZARYA_WALL=0` disables it. Check startup warnings and the `psec` field of the protected task's `session` event. Test on harmless data first. If isolation is essential, provide an external boundary before running Zarya. On **Linux** the shell relies on the surrounding container or OS account. Neither platform should rely on command filtering for network isolation.
+
+The client limits the environment inherited by model shell commands to selected OS, terminal, SDK, toolchain and location variables. Avoid putting secrets in allowed variables such as paths. This filter does not stop programs from reading files, accessing local services or contacting the network. Set `ZARYA_REQUIRE_SANDBOX=1` to reject model shell commands when Windows PSEC is unavailable, including on Unix. Built-in file tools and commands typed by the operator with `!` remain available.
+
+The client rejects recognized destructive shell operations even without a journal. The standard read-only roles (judge, reviewer, scout and planner) can invoke only the native read, search and listing operations. Helpers cannot grant access to additional directories. Failed guard hooks reject the current call. A missing or disabled shell guard blocks Bash. Review all trusted extensions, including ones which replace standard tools or hooks.
 
 `--protect` adds [recovery points](docs/RECOVERY.md) and checks for risky actions. The journal covers selected project files. Scripts can change other resources, including remote services. Keep backups outside the agent's reach. A successful test summary cannot establish that a change is safe.
 

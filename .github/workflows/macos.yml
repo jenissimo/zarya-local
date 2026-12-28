@@ -20,7 +20,7 @@ jobs:
       - name: Compile Rust, embedded LuaJIT and the reader
         run: |
           python3 -B tools/project.py build --prefix "out/test install"
-          lipo -verify_arch arm64 "out/test install/zarya"
+          lipo "out/test install/zarya" -verify_arch arm64
       - name: Check the relocated client with a scripted local model
         run: |
           mv "out/test install" "out/moved client"

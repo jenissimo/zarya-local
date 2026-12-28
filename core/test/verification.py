@@ -41,7 +41,8 @@ class Verification(unittest.TestCase):
     def test_summary_for_large_read_in_a_short_window(self):
         def respond(i, body):
             if i == 1:
-                return [("tool", "read", {"path": "readme.txt"}), ("context", 6200)]
+                # The assistant turn alone exceeds the protected tail.
+                return [("reasoning_content", "read " * 720), ("tool", "read", {"path": "readme.txt"}), ("context", 6200)]
             if i == 2:
                 return [("content", "Keep the last line."), ("context", 7400)]
             return [("content", "Done.")]
@@ -49,7 +50,7 @@ class Verification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             work = Path(root) / "project"
             work.mkdir()
-            (work / "readme.txt").write_text("first\n" + "word " * 2400 + "\nlast\n",encoding="utf8")
+            (work / "readme.txt").write_text("first " + "word " * 2400 + " last", encoding="utf8")
             env = {k:v for k,v in os.environ.items() if not k.startswith("ZARYA_") or k == "ZARYA_BASH"}
             env.update(ZARYA_URL=url, ZARYA_CONTEXT="8192", ZARYA_LUA=str(CORE/"lua"),
                        ZARYA_HOME=str(Path(root)/"home"))
@@ -64,6 +65,172 @@ class Verification(unittest.TestCase):
             self.assertIn("first", tool)
             self.assertIn("last", tool)
             self.assertIn("Keep the last line.", requests[2]["messages"][1]["content"])
+            self.assertEqual([r["reasoning_effort"] for r in requests], ["xhigh", "low", "xhigh"])
+
+    def short_run(self, window, answer, expected=0):
+        url, requests = serve(answer)
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root) / "project"
+            work.mkdir()
+            (work / "guide.txt").write_bytes(b"".join(
+                f"Row{n:04} ".encode() + b"abc " * 23 + b"\n" for n in range(1, 311)))
+            env = {k:v for k,v in os.environ.items() if not k.startswith("ZARYA_") or k == "ZARYA_BASH"}
+            env.update(ZARYA_URL=url, ZARYA_CONTEXT=str(window), ZARYA_LUA=str(CORE/"lua"),
+                       ZARYA_HOME=str(Path(root)/"home"), ZARYA_LANG="en")
+            proc = subprocess.run([str(EXE), "--json", "--private", "-p", "Read guide.txt. Remember task R17."],
+                                  cwd=work, env=env, capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, expected, proc.stderr[-500:])
+            events = [json.loads(line) for line in proc.stdout.splitlines() if line]
+            return requests, events
+
+    def test_adaptive_result_budget_and_full_ui(self):
+        for window, used, count in ((4096, 3400, 1), (8192, 3100, 1), (8192, 3100, 3), (32768, 3100, 1)):
+            with self.subTest(window=window, batch=count):
+                def answer(i, body):
+                    if i == 1:
+                        return [("tool", "read", {"path":"guide.txt", "offset":n+1})
+                                for n in range(count)] + [("context", used)]
+                    return [("content", "Done.")]
+                requests, events = self.short_run(window, answer)
+                self.assertEqual(len(requests), 2)
+                results = [e["text"] for e in events if e["type"] == "result"]
+                self.assertEqual(len(results), count)
+                pages = [row for row in requests[1]["messages"] if row["role"] == "tool"]
+                self.assertEqual(len(pages), count)
+                estimated = sum(len(json.dumps(page).encode()) // 3 for page in pages)
+                self.assertLess(used + estimated + requests[1]["max_tokens"], window)
+                for n, page in enumerate(pages):
+                    self.assertIn("Row0310", results[n])
+                    lines = page["content"].splitlines()
+                    self.assertTrue(lines[0].startswith(f"Row{n+1:04}"))
+                    if window < 32768:
+                        self.assertIn(f"offset={n + len(lines)} ", lines[-1])
+                        self.assertEqual(lines[:-1], results[n].splitlines()[:len(lines)-1])
+                    else:
+                        self.assertEqual(page["content"], results[n])
+
+    def test_shortened_read_cannot_overwrite_unseen_lines(self):
+        def answer(i, body):
+            if i == 1:
+                return [("tool", "read", {"path":"guide.txt"}), ("context", 3100)]
+            if i == 2:
+                return [write("guide.txt", "only a preview")]
+            return [("content", "No overwrite.")]
+        _, events = self.short_run(8192, answer)
+        self.assertEqual([e["bad"] for e in events if e["type"] == "result"], [False, True])
+
+    def test_a_4k_summary_can_borrow_space_from_schemas(self):
+        def answer(i, body):
+            if i == 1:
+                return [("reasoning_content", "abc " * 350), ("tool", "read", {"path":"guide.txt"}), ("context", 3800)]
+            if i == 2:
+                return [("content", "Continue with the unread lines.")]
+            return [("content", "Done.")]
+        requests, events = self.short_run(4096, answer)
+        self.assertEqual(len(requests), 3)
+        self.assertNotIn("tools", requests[1])
+        self.assertEqual(requests[0]["tools"], requests[2]["tools"])
+        self.assertIn("Row0001", str(requests[1]["messages"]))
+        self.assertIn("Continue with the unread lines.", str(requests[2]["messages"]))
+        self.assertEqual([e["notes"] for e in events if e["type"] == "fold"], ["Continue with the unread lines."])
+
+    def test_length_at_32k_preserves_the_read(self):
+        def answer(i, body):
+            if i == 1:
+                return [("reasoning_content", "abc " * 3300), ("tool", "read", {"path":"guide.txt"}), ("context", 25000)]
+            if body["reasoning_effort"] == "low":
+                return [("content", "Unfinished draft"), ("finish", "length")]
+            return [("content", "Done.")]
+        requests, _ = self.short_run(32768, answer)
+        self.assertEqual(len(requests), 3)
+        self.assertIn("Row0001", str(requests[-1]["messages"]))
+        self.assertNotIn("Unfinished draft", str(requests[-1]["messages"]))
+
+    @staticmethod
+    def long_read(offset=1):
+        return [("reasoning_content", "read " * 720), ("tool", "read", {"path":"guide.txt", "offset":offset}),
+                ("context", 6200)]
+
+    def test_incomplete_notes_never_replace_the_conversation(self):
+        for failure in ("length", "partial", "cutoff", "disconnect", "recover", "oversize"):
+            with self.subTest(failure=failure):
+                def answer(i, body):
+                    if i == 1:
+                        return self.long_read()
+                    if body.get("reasoning_effort") == "low" and i <= 3:
+                        if failure == "recover" and i == 3:
+                            return [("content", "Resume at Row0050.")]
+                        if failure in ("recover", "disconnect"):
+                            return [("content", "BROKEN"), ("break",)]
+                        if failure == "oversize":
+                            return [("content", "oversize " * 1900)]
+                        if failure == "cutoff":
+                            return [("reasoning_content", "reasoning " * 200), ("content", "BROKEN")]
+                        if failure == "partial":
+                            return [("content", "BROKEN"), ("finish", "length")]
+                        return [("reasoning_content", "thinking"), ("finish", "length")]
+                    return [("content", "Done.")]
+                requests, events = self.short_run(8192, answer)
+                self.assertEqual(len(requests), 4 if failure in ("disconnect", "recover") else 3)
+                self.assertEqual(requests[1]["reasoning_effort"], "low")
+                last = requests[-1]["messages"]
+                self.assertIn("R17", str(last))
+                self.assertNotIn("BROKEN", str(last))
+                self.assertNotIn("could not be written", str(last))
+                folds = [e["notes"] for e in events if e["type"] == "fold"]
+                if failure == "recover":
+                    self.assertIn("Resume at Row0050.", str(last))
+                    self.assertEqual(folds, ["Resume at Row0050."])
+                else:
+                    self.assertEqual(folds, [""])
+                    self.assertIn("Row0001", str(last))
+                    self.assertEqual(next(m for m in last if m["role"] == "assistant")["tool_calls"][0]["id"],
+                                     next(m for m in last if m["role"] == "tool")["tool_call_id"])
+
+    def test_repeated_calls_across_folds_stop_but_paging_continues(self):
+        for paging in (False, True):
+            with self.subTest(paging=paging):
+                turns = 0
+                def answer(i, body):
+                    nonlocal turns
+                    if body["reasoning_effort"] == "low":
+                        return [("content", "Task in progress.")]
+                    turns += 1
+                    if turns > 10:
+                        return [("content", "All done.")]
+                    return self.long_read(turns if paging else 1)
+                _, events = self.short_run(8192, answer, expected=0 if paging else 1)
+                self.assertGreaterEqual(sum(e["type"] == "fold" for e in events), 2)
+                if paging:
+                    self.assertEqual(turns, 11)
+                else:
+                    self.assertLess(turns, 10)
+                    self.assertIn("without progress", events[-1]["trouble"])
+
+    def test_mixed_revisits_across_folds_distinguish_fresh_ranges(self):
+        for stalled, offsets in ((True, [1, 2, 1, 0, 2, 2, 1, 0, 1, 2, 0, 1]),
+                                 (False, [1, 2, 1, 0, 2, 4, 1, 5, 0, 6, 1, 7])):
+            with self.subTest(stalled=stalled):
+                turns = 0
+                def answer(i, body):
+                    nonlocal turns
+                    if body["reasoning_effort"] == "low":
+                        return [("content", "The lookup is in progress.")]
+                    if turns >= len(offsets):
+                        return [("content", "Done.")]
+                    offset = offsets[turns]
+                    turns += 1
+                    call = self.long_read(offset)
+                    if not offset:
+                        call[1] = ("tool", "grep", {"path":"guide.txt", "pattern":"Row0002"})
+                    return call
+                _, events = self.short_run(8192, answer, expected=1 if stalled else 0)
+                self.assertGreaterEqual(sum(e["type"] == "fold" for e in events), 3)
+                if stalled:
+                    self.assertLess(turns, len(offsets))
+                    self.assertIn("without progress", events[-1]["trouble"])
+                else:
+                    self.assertEqual(turns, len(offsets))
 
     def run_case(self, prompt, files, turns):
         def respond(i, _body):
@@ -112,7 +279,7 @@ exit 1
                 [bash("bash test.sh 2>&1 | head -n 2")],
                 [write("tests/test_x.py", test + "        self.assertEqual(x, 1)\n")],
                 [bash("bash test.sh")],
-                [write("x.py", "x = 1\n")],
+                [("tool", "edit", {"path":"x.py", "edits":[{"oldText":"x = None", "newText":"x = 1"}]})],
                 [bash("bash test.sh")],
                 [("content", "The regression failed on the original version and passes after the fix.")],
             ],
@@ -124,7 +291,8 @@ exit 1
         self.assertIn("FAILED (failures=1)", results[3]["text"])
         self.assertIn("OK", results[5]["text"])
         self.assertNotIn("unexpected error", messages[4]["content"].lower())
-        self.assertFalse(any(m["role"] == "user" for m in messages[1:]))
+        self.assertEqual([i for i, m in enumerate(messages) if m["role"] == "user"], [0, 1, 2])
+        self.assertTrue(messages[2]["content"].startswith("[Zarya host feedback]"))
 
     def test_persistent_failure_prompts_once(self):
         messages, results = self.run_case(
@@ -166,7 +334,8 @@ exit 1
         )
         self.assertTrue(results[-3]["bad"])
         self.assertFalse(results[-1]["bad"])
-        self.assertEqual([i for i, m in enumerate(messages) if m["role"] == "user"], [0])
+        self.assertEqual([i for i, m in enumerate(messages) if m["role"] == "user"], [0, 1])
+        self.assertTrue(messages[1]["content"].startswith("[Zarya host feedback]"))
 
     def test_long_task_gets_one_audit_after_a_successful_demo(self):
         setup = [write("x.py", "x = 42\n")]

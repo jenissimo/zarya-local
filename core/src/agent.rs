@@ -134,6 +134,10 @@ struct Turn {
 #[derive(Default)]
 struct Trail {
     turns: Vec<Turn>,
+    /// Positions become invalid after a fold. These fingerprints of entire
+    /// call/result batches stay valid across folds, retries and unwinding.
+    recent: std::collections::VecDeque<(u64, bool)>,
+    folds: usize,
     /// The prints of circles that were cut already, and how often in a row the agent came back into one.
     closed: HashSet<u64>,
     again: usize,
@@ -156,6 +160,36 @@ impl Trail {
     fn folded(&mut self) {
         self.turns.clear();
         self.word = None;
+        self.folds += 1;
+    }
+
+    fn stalled(&mut self, print: u64, inspection: bool) -> bool {
+        const PERIOD: usize = 8;
+        if self.recent.len() == PERIOD * OFTEN { self.recent.pop_front(); }
+        self.recent.push_back((print, inspection));
+        // Non-periodic loops mix known reads with searches in changing
+        // order. Require several folds, six redundant inspections in ten
+        // turns, and two redundant ones at the end. New ranges, changed
+        // results and ordinary investigation all get room to continue.
+        if inspection && self.folds >= STUCK && self.recent.len() >= 10 {
+            let mut seen = HashSet::new();
+            let (mut repeats, mut streak) = (0, 0);
+            for (i, &(key, lookup)) in self.recent.iter().enumerate() {
+                if lookup && !seen.insert(key) && i >= self.recent.len() - 10 {
+                    repeats += 1;
+                    streak += 1;
+                } else {
+                    streak = 0;
+                }
+            }
+            if repeats >= ROUND && streak >= 2 { return true; }
+        }
+        let min = if self.folds >= 2 { ROUND } else { ROUND * 2 };
+        (1..=PERIOD).any(|period| {
+            let count = (period * OFTEN).max(min);
+            self.recent.len() >= count && self.recent.iter().rev().take(count - period)
+                .eq(self.recent.iter().rev().skip(period).take(count - period))
+        })
     }
 }
 
@@ -359,7 +393,7 @@ impl Agent {
         let tell = send.clone();
         let shell = Shell::new(&setup.cwd, &setup.access, move |trouble| tell(Step::Guard(trouble)));
         let talk = Talk::new(setup.session.clone(), &setup.cwd);
-        let mut work = Work { setup, how: How::default(), talk, shell, control: control.clone(), wishes: 0, orders: receive, send, hired: false, answer: String::new(), handed: Vec::new(), print: 0, met: false, losses: 0 };
+        let mut work = Work { setup, how: How::default(), talk, shell, control: control.clone(), wishes: 0, orders: receive, send, hired: false, read_only: false, service_notes: Vec::new(), answer: String::new(), handed: Vec::new(), print: 0, met: false, losses: 0 };
         std::thread::spawn(move || work.run());
         Agent { control, orders }
     }
@@ -435,6 +469,8 @@ struct Work {
     send: Arc<dyn Fn(Step) + Send + Sync>,
     /// A subagent is at work.
     hired: bool,
+    read_only: bool,
+    service_notes: Vec<String>,
     /// The last answer that was not only a call.
     answer: String,
     /// The files that a subagent has changed during the call.
@@ -536,6 +572,7 @@ impl Work {
                 Order::Open(path) => match Talk::open(&path) {
                     Ok((talk, old)) => {
                         self.shell.stop_all();
+                        tools::forget_reads();
                         self.talk = talk;
                         (self.send)(Step::Restored { old, context: self.talk.tokens() });
                     }
@@ -543,6 +580,7 @@ impl Work {
                 },
                 Order::New(session) => {
                     self.shell.stop_all();
+                    tools::forget_reads();
                     self.talk = Talk::new(session, &self.setup.cwd);
                 }
             }
@@ -571,7 +609,7 @@ impl Work {
     fn next_steps(&mut self, ask: &str) {
         let wanted = |control: &Control| control.aside.load(Ordering::SeqCst);
         let Some(quick) = self.setup.model.quick.clone().filter(|_| wanted(&self.control)) else { return };
-        let body = self.body(&self.talk.wire(self.talk.len(), Some(ask)), 200, &quick, &self.setup.model.effort);
+        let body = self.body(&self.talk.wire(self.talk.len(), Some(ask)), 200, &quick, &self.setup.model.effort, &self.how.tools);
         let reply = self.infer("next", &body, 0, &mut |_| {});
         if self.control.aside.swap(false, Ordering::SeqCst) && reply.trouble.is_none() && reply.finish != "length" {
             (self.send)(Step::Next(reply.text));
@@ -633,8 +671,8 @@ impl Work {
     }
 
     /// By hand, because the order of the fields of a tool is part of what the model reads.
-    fn body(&self, messages: &str, most: u64, more: &str, effort: &str) -> String {
-        let tools = if self.how.tools == "[]" { String::new() } else { format!("\"tools\":{},", self.how.tools) };
+    fn body(&self, messages: &str, most: u64, more: &str, effort: &str, tools: &str) -> String {
+        let tools = if tools == "[]" { String::new() } else { format!("\"tools\":{tools},") };
         format!(
             "{{\"model\":{},\"messages\":[{messages}],\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"max_tokens\":{most},{tools}\"reasoning_effort\":{}{}{more}}}",
             json!(self.setup.model.id),
@@ -645,23 +683,34 @@ impl Work {
 
     /// Puts the notes of the model in the place of everything but the end.
     /// `keep` are the tokens of the end that stay as they are, if it is not as usual.
-    fn fold(&mut self, keep: Option<u64>) {
-        let Some(how) = self.how.fold.clone() else { return };
+    fn fold(&mut self, keep: Option<u64>) -> bool {
+        let Some(how) = self.how.fold.clone() else { return false };
+        let limit = self.setup.model.limit;
+        let tools = &self.how.tools;
         // A small model has less room for everything.
-        let (keep, most) = (keep.unwrap_or(how.keep).min(self.setup.model.limit / 8), how.notes.min(self.setup.model.limit / 8));
-        let (before, cut) = (self.talk.tokens(), self.talk.cut(keep));
+        let (keep, most) = (keep.unwrap_or(how.keep).min(limit / 8), how.notes.min(limit / 8));
+        let (before, cut) = (self.talk.prompt_tokens(tools), self.talk.cut(keep));
         if cut == 0 {
-            return (self.send)(Step::Notice(tr!("There is nothing to fold yet"), false));
+            (self.send)(Step::Notice(tr!("There is nothing to fold yet"), false));
+            return false;
         }
         (self.send)(Step::Fold);
         let mut notes = String::new();
         // If the whole does not fit any more, what is about to go still may.
         let full = self.talk.len();
         for end in std::iter::once(full).chain((cut < full).then_some(cut)) {
-            let Some((messages, budget)) = self.talk.summary_wire(end, &how.ask, &self.how.tools, self.setup.model.limit, most) else {
-                continue;
-            };
-            let body = self.body(&messages, budget, "", &self.setup.model.effort);
+            // Keep the cached prefix whenever it leaves enough room. On
+            // very short windows, spend the tool schema budget on notes.
+            let cached = self.talk.summary_wire(end, &how.ask, Some(tools), limit, most)
+                .map(|(wire, n)| (wire, n, tools.as_str()));
+            let brief = cached.as_ref().is_none_or(|(_, n, _)| *n < most.min(256));
+            let fresh = if brief {
+                self.talk.summary_wire(end, &how.ask, None, limit, most).map(|(wire, n)| (wire, n, "[]"))
+            } else { None };
+            let Some((messages, budget, schema)) = fresh.or(cached) else { continue };
+            let model = &self.setup.model;
+            let effort = if model.efforts.is_empty() || model.efforts.iter().any(|s| s == "low") { "low" } else { &model.effort };
+            let body = self.body(&messages, budget, "", effort, schema);
             let (send, mut shown, mut thoughts, mut text) = (&self.send, Instant::now(), 0, String::new());
             let mut piece = |piece: Piece| {
                 match piece {
@@ -673,21 +722,39 @@ impl Work {
                     send(Step::Output(if text.is_empty() { tr!("recalls what matters: {} tok", thoughts) } else { text.clone() }));
                 }
             };
-            let reply = self.infer("fold", &body, 0, &mut piece);
-            if self.control.stopped() {
-                return;
+            // A brief disconnect is recoverable even on servers without a
+            // /models health endpoint. Never mix fragments from two replies.
+            let cutoff = (budget / 4).max(1);
+            let mut reply = self.infer("fold", &body, cutoff, &mut piece);
+            if let Some(Trouble::Link(why)) = &reply.trouble && !self.control.stopped() && !self.control.hurried() {
+                send(Step::Notice(tr!("{}, I ask again", why), false));
+                std::thread::sleep(Duration::from_millis(250));
+                if !self.control.stopped() && !self.control.hurried() {
+                    reply = self.infer("fold", &body, cutoff, &mut |_| {});
+                }
             }
-            if reply.trouble.is_none() && !reply.text.trim().is_empty() {
+            if self.control.stopped() { return false; }
+            if reply.trouble.is_none() && reply.finish == "stop" && reply.calls.is_empty() && !reply.text.trim().is_empty() {
                 notes = reply.text.trim().into();
-                break;
+            }
+            break;
+        }
+        let ceiling = limit.saturating_sub((limit / 16).min(1024) + 64);
+        if !notes.is_empty() {
+            let (asked, changed) = self.talk.facts(cut);
+            let text = self.ask(|answer| Step::Folding { asked, changed, notes: notes.clone(), answer });
+            if let Some(text) = text && !self.control.stopped() && self.talk.fits_fold(&text, cut, tools, ceiling) {
+                self.talk.fold(&text, cut);
+                (self.send)(Step::Folded { before, after: self.talk.prompt_tokens(tools), notes });
+                return true;
             }
         }
-        let (asked, changed) = self.talk.facts(cut);
-        let shown = notes.clone();
-        // Without an extension that knows better only the notes stay.
-        let text = self.ask(|answer| Step::Folding { asked, changed, notes, answer }).unwrap_or_else(|| shown.clone());
-        self.talk.fold(&text, cut);
-        (self.send)(Step::Folded { before, after: self.talk.tokens(), notes: shown });
+        if !self.control.stopped() {
+            let target = limit.saturating_sub(self.talk.reserve(tools, limit, how.reserve)).min(ceiling);
+            self.talk.shorten_results(tools, target);
+            (self.send)(Step::Folded { before, after: self.talk.prompt_tokens(tools), notes: String::new() });
+        }
+        false
     }
 
     /// Asks whoever listens and waits. Nobody there means: go on.
@@ -734,10 +801,10 @@ impl Work {
                 return Ok(true);
             }
             let limit = self.setup.model.limit;
-            let reserve = self.how.fold.as_ref().map_or(0, |fold| fold.reserve.min(limit / 4));
-            if reserve > 0 && self.talk.tokens() + reserve > limit {
-                self.fold(None);
-                trail.folded();
+            let reserve = self.how.fold.as_ref().map_or(0, |fold| self.talk.reserve(&self.how.tools, limit, fold.reserve));
+            let prompt = self.talk.prompt_tokens(&self.how.tools);
+            if reserve > 0 && prompt > limit.saturating_sub(reserve) && self.talk.len() > 1 {
+                if self.fold(None) { trail.folded(); }
                 if self.control.stopped() {
                     return Ok(true);
                 }
@@ -747,10 +814,13 @@ impl Work {
             if let Some(fold) = self.how.fold.as_ref().filter(|_| reserve > 0 && thoughts > 0) {
                 thoughts = thoughts.min(limit.saturating_sub(self.talk.tokens() + fold.notes + 1000)).max(8000);
             }
+            let (answer, thoughts) = turn_budget(limit, self.talk.prompt_tokens(&self.how.tools), thoughts);
+            if answer <= 1 {
+                return Err(tr!("The conversation cannot fit in this context. History was retained. Use a larger context or start a shorter task."));
+            }
             (self.send)(Step::Turn);
             let effort = adaptive.as_ref().map_or(self.setup.model.effort.as_str(), AdaptiveEffort::effort);
-            let (answer, thoughts) = turn_budget(limit, self.talk.prompt_tokens(&self.how.tools), thoughts);
-            let body = self.body(&self.talk.wire(self.talk.len(), None), answer, "", effort);
+            let body = self.body(&self.talk.wire(self.talk.len(), None), answer, "", effort, &self.how.tools);
             let send = &self.send;
             let mut piece = |piece: Piece| {
                 send(match piece {
@@ -841,6 +911,9 @@ impl Work {
             reply.calls.iter().for_each(|call| (&call.name, &call.args).hash(&mut asked));
             let what = reply.calls.iter().map(|call| format!("{} {}", call.name, call.args)).collect::<Vec<_>>().join(" + ").chars().take(300).collect();
             let batch_checked = reply.calls.len() > 1;
+            let inspection = reply.calls.iter().all(|call| matches!(call.name.as_str(), "read" | "grep" | "find" | "ls"));
+            let budget = self.talk.result_budget(&self.how.tools, limit, reserve, reply.calls.iter().map(|call| call.id.as_str()));
+            let mut changed = false;
             for call in reply.calls {
                 let id = call.id.clone();
                 let (text, picture, seen) = if self.over() {
@@ -848,16 +921,18 @@ impl Work {
                 } else if self.control.hurried() {
                     ("Not run: the user has said something first. Call it again if it is still needed.".into(), None, None)
                 } else {
-                    let made = self.call(call, compact.as_mut(), batch_checked);
+                    let made = self.call(call, compact.as_mut(), batch_checked, budget);
                     self.print.hash(&mut turn);
                     made
                 };
                 if let (Some(adaptive), Some(seen)) = (&mut adaptive, &seen) {
                     adaptive.observe(seen, &text, &self.setup.cwd);
                 }
+                changed |= seen.as_ref().is_some_and(|s| !s.bad && matches!(s.name.as_str(), "write" | "edit" | "job"));
                 pictures.extend(picture.map(|url| json!({ "type": "image_url", "image_url": { "url": url } })));
                 self.talk.push(json!({ "role": "tool", "content": text, "tool_call_id": id }), None, seen);
             }
+            self.deliver_notes();
             if !pictures.is_empty() {
                 pictures.insert(0, json!({ "type": "text", "text": "Attached image(s) from tool result:" }));
                 self.talk.push(json!({ "role": "user", "content": pictures }), None, None);
@@ -865,13 +940,21 @@ impl Work {
             if self.over() {
                 return Ok(true);
             }
+            if changed || self.control.hurried() || !self.shell.running().is_empty() {
+                trail.recent.clear();
+                trail.folds = 0;
+            }
             if !self.control.hurried() {
-                trail.turns.push(Turn { print: turn.finish(), call: asked.finish(), place, what });
+                let print = turn.finish();
+                if trail.stalled(print, inspection) {
+                    return Err(tr!("Repeated tool calls returned identical results without progress. Stopped to preserve context. Try a narrower range or a different approach."));
+                }
+                trail.turns.push(Turn { print, call: asked.finish(), place, what });
             }
             if let Some((start, same)) = trail.circle() {
                 self.unwind(&mut trail, start, same);
             }
-            self.steered("");
+            if self.steered("") { trail = Trail::default(); }
         }
     }
 
@@ -940,10 +1023,7 @@ impl Work {
             at.is_some()
         });
         trail.closed.extend(had);
-        if again >= STUCK {
-            self.fold(Some(0));
-            trail.folded();
-        }
+        if again >= STUCK && self.fold(Some(0)) { trail.folded(); }
         trail.word = Some(self.talk.len());
         self.hear(text, None);
     }
@@ -986,12 +1066,12 @@ impl Work {
     }
 
     /// Does it and returns what the model gets to read.
-    fn call(&mut self, call: Call, compact: Option<&mut crate::compact::Compact>, batch_checked: bool) -> (String, Option<String>, Option<Seen>) {
+    fn call(&mut self, call: Call, compact: Option<&mut crate::compact::Compact>, batch_checked: bool, budget: usize) -> (String, Option<String>, Option<Seen>) {
         let name = call.name.clone();
         let args = if call.args.trim().is_empty() { Ok(json!({})) } else { serde_json::from_str::<Value>(&call.args) };
         let shown = args.as_ref().ok().cloned().unwrap_or(Value::Null);
         let mut print = DefaultHasher::new();
-        (&name, &call.args).hash(&mut print);
+        (&name, &shown).hash(&mut print);
         let mut seen = Seen { name: name.clone(), args: shown.clone(), view: None, bad: false, seconds: 0.0 };
         let invalid = if !batch_checked && let Err(Trouble::Unread(why)) =
             model::validate_batch(std::slice::from_ref(&call), &self.how.tools) { Some(why) } else { None };
@@ -1006,7 +1086,10 @@ impl Work {
         let mut done = result.unwrap_or_else(Done::bad);
         let picture = done.image.take();
         // The file with the whole of a long output has another name every time.
-        (done.bad, done.text.split("Full output: ").next()).hash(&mut print);
+        let output = if matches!(name.as_str(), "bash" | "job") {
+            done.text.split("Full output: ").next().unwrap_or_default()
+        } else { &done.text };
+        (done.bad, output).hash(&mut print);
         self.print = print.finish();
         (seen.view, seen.bad, seen.seconds) = (done.view.clone(), done.bad, seconds);
         if !self.handed.is_empty() {
@@ -1020,9 +1103,22 @@ impl Work {
         if let Some(compact) = compact && picture.is_none() && compact.accepts(&name, done.bad, &text) {
             text = compact.present(&name, &seen.args, text);
         }
+        if picture.is_none() {
+            let read = name == "read" && !done.bad;
+            let start = read.then(|| tools::number(&seen.args, "offset").unwrap_or(1.0).max(1.0) as usize);
+            if let Some(short) = crate::compact::bounded(&text, budget, start) {
+                text = short;
+            }
+            if text != done.text {
+                if read && !done.text.trim().is_empty() && let Some(path) = seen.args["path"].as_str() {
+                    tools::partial_read(&tools::place(&self.setup.cwd, &self.setup.access.temp(), path));
+                }
+                // Keep the original in the UI, journal and hooks.
+                seen.view.get_or_insert_with(|| done.text.clone());
+            }
+        }
         if let Some(note) = self.ask(|answer| Step::Result { done, seconds, answer }) {
-            text += "\n";
-            text += &note;
+            self.service_notes.push(note);
         }
         (text, picture, Some(seen))
     }
@@ -1058,9 +1154,16 @@ impl Work {
             return Err("A subagent cannot start another one.".into());
         }
         let text = |name: &str| args[name].as_str().unwrap_or_default().to_string();
-        let tools = args["tools"].as_array().map(|all| all.iter().filter_map(|tool| tool.as_str()).map(String::from).collect());
+        let tools: Option<Vec<String>> = args["tools"].as_array().map(|all| all.iter().filter_map(|tool| tool.as_str()).map(String::from).collect());
         let (answer, wait) = channel();
-        (self.send)(Step::Hire { role: text("role"), system: text("system"), tools, answer });
+        let role = text("role");
+        let read_only = matches!(role.as_str(), "judge" | "reviewer" | "scout" | "planner");
+        let tools = if read_only {
+            Some(["read", "grep", "find", "ls"].into_iter()
+                .filter(|name| tools.as_ref().is_none_or(|list| list.iter().any(|s| s == name)))
+                .map(String::from).collect())
+        } else { tools };
+        (self.send)(Step::Hire { role, system: text("system"), tools, answer });
         let how = wait.recv().map_err(|_| "Operation aborted")?;
         let mut talk = Talk::new(None, &self.setup.cwd);
         talk.system(&how.system);
@@ -1068,16 +1171,27 @@ impl Work {
         let send = self.send.clone();
         let outer = send.clone();
         self.send = Arc::new(move |step| outer(Step::Inner(Box::new(step))));
+        let before = self.setup.protection.as_deref().and_then(Protection::last_tree).cloned();
+        let _reads = tools::isolated_reads();
+        let parent_notes = std::mem::take(&mut self.service_notes);
+        self.read_only = read_only;
         self.hired = true;
         self.answer.clear();
         self.hear(text("task"), None);
         let end = self.task();
+        self.read_only = false;
+        self.service_notes = parent_notes;
         (self.hired, self.send, self.how) = (false, send, how);
         let talk = std::mem::replace(&mut self.talk, talk);
         (self.send)(Step::Fired);
 
-        let (heard, changed) = talk.facts(talk.len());
-        let files = if changed.is_empty() { String::new() } else { format!(" It has changed: {}.", changed.join(", ")) };
+        let (heard, mut changed) = talk.facts(talk.len());
+        if let (Some(safety), Some(before)) = (&self.setup.protection, before) {
+            changed.extend(safety.changes_since(&before));
+            changed.sort();
+            changed.dedup();
+        }
+        let files = if changed.is_empty() { String::new() } else { format!(" Observed file changes: {}.", json!(changed)) };
         self.handed = changed;
         match end {
             Err(why) => return Err(format!("The subagent did not finish: {why}.{files}")),
@@ -1086,6 +1200,9 @@ impl Work {
             Ok(false) => {}
         }
         let mut done = Done::text(std::mem::take(&mut self.answer));
+        if !files.is_empty() {
+            done.text += &format!("\n\n[Recorded file changes: {}]", json!(self.handed));
+        }
         if !heard.is_empty() {
             done.view = Some(done.text.clone());
             done.text += &format!("\n\n[While it worked the user told it: {}]", heard.join(" / "));
@@ -1111,28 +1228,52 @@ impl Work {
         Vec::new()
     }
 
+    // A tool cannot produce a user-role message. Keep call/result batches intact
+    // and deliver host diagnostics only when the last tool in the batch returns.
+    fn deliver_notes(&mut self) {
+        if !self.service_notes.is_empty() {
+            let notes = std::mem::take(&mut self.service_notes);
+            self.talk.push(json!({"role": "user", "content": format!("[Zarya host feedback]\n{}", notes.join("\n"))}), None, None);
+        }
+    }
+
     fn native(&mut self, name: &str, args: &Value) -> Result<Done, String> {
         let mut notes = self.account_jobs();
         let prior = notes.len();
-        let mut result = self.protected_call(name, args, &mut notes);
+        let result = self.protected_call(name, args, &mut notes);
         for (index, note) in notes.into_iter().enumerate() {
             if index >= prior {
                 (self.send)(Step::Notice(note.clone(), true));
             }
-            let text = match &mut result {
-                Ok(d) => &mut d.text,
-                Err(msg) => msg,
-            };
-            text.push_str("\n[zarya: ");
-            text.push_str(&note);
-            text.push(']');
+            self.service_notes.push(note);
         }
         result
     }
 
     fn protected_call(&mut self, name: &str, args: &Value, notes: &mut Vec<String>) -> Result<Done, String> {
-        if self.hired && name == "allow" && self.setup.protection.is_some() {
+        if self.read_only && !matches!(name, "read" | "grep" | "find" | "ls") {
+            return Err("This role only has read, grep, find and ls.".into());
+        }
+        if self.hired && name == "allow" {
             return Err("Only the lead agent can request changes to shared folder access.".into());
+        }
+        // Only the operator may allow an ambiguous command, once and before
+        // capturing its recovery point. A refusal cannot override a denial.
+        if name == "bash" && self.setup.attended && self.setup.protection.is_some()
+            && crate::risk::classify_at(name, args, Some(&self.setup.cwd)) == crate::risk::Risk::Ambiguous
+        {
+            let command = args["command"].as_str().unwrap_or_default();
+            let allow = tr!("Run once");
+            // Escape control characters. Never request approval of a truncated command.
+            let shown = command.escape_debug().to_string();
+            if shown.chars().count() > 240 {
+                return Err("Not run: this command is too long for approval. Submit a shorter, inspectable command.".into());
+            }
+            let accepted = !self.hired && self.ask(|answer| Step::Ask {
+                text: tr!("This command may change or remove files. Run once? {}", shown),
+                options: vec![tr!("Decline"), allow.clone()], free: false, answer,
+            }).as_deref() == Some(&allow);
+            if !accepted { return Err("Not run: a protected command needs explicit operator approval.".into()); }
         }
         let ticket = if matches!(name, "bash" | "write" | "edit")
             && let Some(safety) = self.setup.protection.as_mut()

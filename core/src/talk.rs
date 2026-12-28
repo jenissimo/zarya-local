@@ -99,13 +99,79 @@ impl Talk {
         self.tokens().saturating_add(extra)
     }
 
+    /// The fixed template can take most of a 4K window. Reserving a quarter
+    /// of the *entire* context there would request a fold on every turn.
+    pub fn reserve(&self, tools: &str, limit: u64, requested: u64) -> u64 {
+        let fixed = ((self.system.len() + tools.len()) as u64).div_ceil(DENSITY);
+        requested.min(limit / 4).min(limit.saturating_sub(fixed) / 2)
+    }
+
+    /// Split room for new output between every call, including its envelope.
+    /// Near the fold threshold still allow a small result and a useful reply.
+    pub fn result_budget<'a>(&self, tools: &str, limit: u64, reserve: u64, ids: impl Iterator<Item = &'a str>) -> usize {
+        let free = limit.saturating_sub(self.prompt_tokens(tools));
+        let room = free.saturating_sub((limit / 16).min(1024));
+        // At the very edge, give a short result to the summarizer rather
+        // than an empty string. The following request still has to fit.
+        let total = (room.saturating_mul(2) / 3).min(free.saturating_sub(reserve + 128))
+            .max(room / 3).max(free.min(96));
+        let (mut bytes, mut count) = (total.saturating_mul(DENSITY) as usize, 0);
+        for id in ids {
+            let overhead = json!({"role":"tool","content":"","tool_call_id":id}).to_string().len() + 1;
+            bytes = bytes.saturating_sub(overhead);
+            count += 1;
+        }
+        bytes.checked_div(count).unwrap_or(0)
+    }
+
+    /// Commit only if the replacement, the untouched tail and the tool
+    /// schemas will fit with room for another turn. An overlong summary is
+    /// no reason to discard the original conversation.
+    pub fn fits_fold(&self, text: &str, cut: usize, tools: &str, ceiling: u64) -> bool {
+        let fixed = ((self.system.len() + tools.len()) as u64).div_ceil(DENSITY);
+        let notes = weight(&json!({"role":"user","content":text}));
+        let tail = self.entries[cut..].iter().map(|entry| entry.tokens).sum::<u64>();
+        !text.trim().is_empty() && fixed + notes + tail < ceiling.min(self.prompt_tokens(tools))
+    }
+
+    /// Last resort after a failed summary. Only the model's working view
+    /// of large tool results changes. Leave the journal, user messages,
+    /// assistant turns, call IDs and arguments intact. Work on a copy first.
+    pub fn shorten_results(&mut self, tools: &str, target: u64) {
+        let fixed = ((self.system.len() + tools.len()) as u64).div_ceil(DENSITY);
+        let mut total = fixed + self.entries.iter().map(|entry| entry.tokens).sum::<u64>();
+        let mut replacements = Vec::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            if total <= target { break; }
+            if !entry.result || entry.tokens < 128 { continue; }
+            let Ok(mut row) = serde_json::from_str::<Value>(&entry.wire) else { continue };
+            let Some(text) = row["content"].as_str() else { continue };
+            let room = entry.tokens.saturating_sub(total - target).max(96);
+            let Some(shorter) = crate::compact::bounded(text, (room as usize * DENSITY as usize).saturating_sub(80), None) else { continue };
+            row["content"] = json!(shorter);
+            let cost = weight(&row);
+            if cost >= entry.tokens { continue; }
+            total -= entry.tokens - cost;
+            replacements.push((i, row.to_string(), cost));
+        }
+        if total < self.prompt_tokens(tools) && !replacements.is_empty() {
+            for (i, wire, tokens) in replacements {
+                self.entries[i].wire = wire;
+                self.entries[i].tokens = tokens;
+            }
+            self.known = (0, 0);
+        }
+    }
+
     /// Make a bounded copy for the summarizer, leaving the transcript intact.
     /// A single large tool result can otherwise displace the summary itself.
-    pub fn summary_wire(&self, end: usize, ask: &str, tools: &str, limit: u64, notes: u64) -> Option<(String, u64)> {
-        let (known, start) = if self.known.1 > 0 && self.known.1 <= end {
+    pub fn summary_wire(&self, end: usize, ask: &str, tools: Option<&str>, limit: u64, notes: u64) -> Option<(String, u64)> {
+        // None means a fresh request without tool schemas. The previous
+        // server count includes them and cannot be used for that request.
+        let (known, start) = if tools.is_some() && self.known.1 > 0 && self.known.1 <= end {
             self.known
         } else {
-            (((self.system.len() + tools.len()) as u64).div_ceil(DENSITY), 0)
+            (((self.system.len() + tools.unwrap_or_default().len()) as u64).div_ceil(DENSITY), 0)
         };
         let question = json!({"role":"user","content":ask}).to_string();
         let room = limit.checked_sub(known)?.checked_sub((limit / 16).min(512))?
@@ -243,7 +309,9 @@ impl Talk {
             at += 1;
             stays
         });
-        self.known = known;
+        // A short server count can be smaller than the estimates of the
+        // removed turns. In that case the prefix must be counted again.
+        self.known = if known.0 == 0 || known.1 == 0 { (0, 0) } else { known };
     }
 
     /// Opens a copy and goes on writing there.
@@ -330,14 +398,43 @@ mod tests {
         talk.counted(6200);
         let original = format!("first{}last", "мир 🎄\n".repeat(1200));
         talk.push(json!({"role":"tool","tool_call_id":"a","content":original}),None,None);
-        let (wire, budget) = talk.summary_wire(2,"summarize","[]",8192,1024).unwrap();
+        let (wire, budget) = talk.summary_wire(2,"summarize",Some("[]"),8192,1024).unwrap();
         let rows: Vec<Value> = serde_json::from_str(&format!("[{wire}]")).unwrap();
         assert_eq!(rows[2]["tool_call_id"],"a");
         let short = rows[2]["content"].as_str().unwrap();
         assert!(short.starts_with("first") && short.ends_with("last") && short.len() < original.len());
         assert!(budget > 0 && budget + 6200 + weight(&rows[2]) + weight(&rows[3]) <= 8192);
         assert!(talk.wire(2, None).contains(&json!(original).to_string()));
-        assert!(talk.summary_wire(2,"summarize","[]",4096,512).is_none());
+        assert!(talk.summary_wire(2,"summarize",Some("[]"),4096,512).is_none());
+        assert!(talk.summary_wire(2,"summarize",None,4096,512).is_some());
+    }
+
+    #[test]
+    fn emergency_shortening_keeps_every_turn_and_the_original_journal() {
+        let dir = std::env::temp_dir().join(format!("zarya-trim-{}", std::process::id()));
+        let path = dir.join("session.jsonl");
+        let mut talk = Talk::new(Some(path.clone()), &dir);
+        talk.system("sys");
+        talk.push(json!({"role":"user","content":"important"}), Some("important".into()), None);
+        talk.push(json!({"role":"assistant","tool_calls":[{"id":"call1","function":{"name":"read","arguments":"{}"}}]}), None, None);
+        let original = format!("BEGIN{}END", "中文\n".repeat(4000));
+        talk.push(json!({"role":"tool","tool_call_id":"call1","content":original}), None, None);
+        talk.push(json!({"role":"user","content":"more"}), Some("more".into()), None);
+        let untouched = talk.wire(talk.len(), None);
+        assert!(talk.summary_wire(talk.len(), "summarize", None, 8, 8).is_none());
+        assert!(!talk.fits_fold(&"bad".repeat(4100), talk.len(), "[]", 4096));
+        talk.shorten_results("[]", 1200);
+        assert!(talk.prompt_tokens("[]") <= 1200);
+        assert_eq!(talk.facts(talk.len()).0, ["important", "more"]);
+        let view = talk.wire(talk.len(), None);
+        assert!(view.contains("BEGIN") && view.contains("END") && view.contains("Output shortened"));
+        assert_eq!(view.matches("call1").count(), 2);
+        drop(talk);
+        let (mut reopened, _) = Talk::open(&path).unwrap();
+        reopened.system("sys");
+        assert_eq!(reopened.wire(reopened.len(), None), untouched);
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

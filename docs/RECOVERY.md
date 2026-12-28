@@ -52,6 +52,12 @@ In a normal protected task, `$ZARYA_HOME/iterations` defaults to `~/.zarya/itera
 * `final.checked` identifies the latest saved check, if any. `final.verified` indicates that the captured tree still matched that check with no outstanding tracked problems at that point. `uncertain` also covers a missing check. A task can end with unverified work.
 * A direct check needs a successful exit, recognized positive evidence and stable files. A test that writes a new report can require a second run on the stable tree. Hidden failures in pipelines, skipped tests, unusual output and unfinished processes can prevent confirmation. The parser is heuristic. Use independent tests to assess actual behavior.
 
+An attended protected session asks before a command classified as ambiguous. Consent applies once. Recognized destructive and external operations still receive a refusal. The direct CLI enables journaling with `--protect` or `ZARYA_PROTECT=1`. The Windows wizard selects it for a project. The destructive-operation filter also runs without journaling.
+
+A full-file replacement requires the last unchanged version seen through a complete read or the client's own successful write. A partial read supports a precise edit. The client stages content in a sibling file and checks the destination again before publishing. A hard-linked destination requires manual attention. Avoid simultaneous writes by other programs. On Unix the lock is advisory.
+
+For a check that stays unconfirmed the `after.reason` field distinguishes indirect execution, overlapping jobs, incomplete capture, changes to the tree and missing evidence. A final `2>&1` preserves the status of an otherwise direct test. Shell pipelines still need a direct rerun. A successful size or syntax check only confirms that property. Check the task's expected output separately.
+
 The optional risk judge is off by default. `ZARYA_RISK_JUDGE=1` enables advisory requests to the current loopback model for some unexpected changes in protected, nonprivate sessions. This separate request contains counts, action type, temporary IDs, file categories and backup and check status. The judge has no tools or authority to grant access, execute commands or restore files. It may narrow the review, defer or acknowledge a verified rewrite. A timeout or invalid reply leaves the issue open.
 
 ## Coverage and limits

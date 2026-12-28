@@ -159,7 +159,7 @@ def check(args):
     prefix=args.prefix.resolve()
     demo(prefix)
     env.update(ZARYA_EXE=str(prefix/PROGRAM),ZARYA_LUA=str(prefix/'lua'))
-    for suite in ('protection','protection_jobs','protection_judge','verification'):
+    for suite in ('protection','protection_jobs','protection_judge','verification','reliability'):
         run([sys.executable,'-B','-X','utf8',CORE/'test'/(suite+'.py')],cwd=ROOT,env=env,timeout=180)
     if os.name=='nt':
         for suite in ('private_switch','tool_progress'):

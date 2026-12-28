@@ -7,6 +7,45 @@ import tempfile
 from console import EXE, serve, CORE
 
 
+def shell_boundary(protected, strict):
+    with tempfile.TemporaryDirectory(prefix="zarya-shell-") as tmp:
+        root = Path(tmp).resolve()
+        work = root / "work"
+        work.mkdir()
+        (work / "readme.txt").write_text("public marker")
+        config = root / "test-gh"
+        config.mkdir()
+        marker = config / "hosts.yml"
+        marker.write_text("invented profile marker")
+        # Never run Git against a working copy, even if classification regresses.
+        steps = [
+            ("bash", {"command": "if false; then git reset --hard && git clean -fdx; fi"}),
+            ("bash", {"command": "if false; then git checkout -- .; fi"}),
+            ("bash", {"command": "if false; then git restore .; fi"}),
+            ("read", {"path": marker.as_posix()}),
+            ("read", {"path": "readme.txt"}),
+            ("bash", {"command": 'test -n "$PATH" && test -z "$SAMPLE_TOKEN$GIT_ASKPASS$ORDINARY_EXAMPLE$ZARYA_HOME" && echo isolated'}),
+        ]
+        def answer(n, _body):
+            return [("tool", *steps[n-1])] if n <= len(steps) else [("content", "Finished.")]
+        address, _ = serve(answer)
+        env = {**os.environ, "ZARYA_URL": address, "ZARYA_HOME": str(root / "home"),
+               "ZARYA_LUA": str(CORE / "lua"), "ZARYA_WALL": "0", "ZARYA_PROTECT": "0",
+               "ZARYA_REQUIRE_SANDBOX": str(int(strict)), "GH_CONFIG_DIR": str(config),
+               "SAMPLE_TOKEN": "fixture", "ORDINARY_EXAMPLE": "fixture", "GIT_ASKPASS": "fixture"}
+        args = ["--protect"] if protected else []
+        p = subprocess.run([str(EXE), *args, "--json", "-p", "Check the fixtures."],
+                           cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=40)
+        assert p.returncode == 0, p.stderr[-500:]
+        results = [e for line in p.stdout.splitlines() if (e := json.loads(line))["type"] == "result"]
+        assert len(results) == len(steps), results
+        assert all(e["bad"] and "discard project work" in e["text"] for e in results[:3]), results[:3]
+        assert results[3]["bad"] and b"invented profile marker" not in p.stdout
+        assert not results[4]["bad"] and "public marker" in results[4]["text"]
+        assert results[5]["bad"] == strict and ("ZARYA_REQUIRE_SANDBOX" if strict else "isolated") in results[5]["text"], results[5]
+        print("PASS shell guard, restricted environment, relocated credentials", "protected", protected, "strict", strict)
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix='zarya-protection-') as tmp:
         base = Path(tmp).resolve()
@@ -78,4 +117,7 @@ def run():
 
 
 if __name__=='__main__':
+    for protected in (False, True):
+        for strict in (False, True):
+            shell_boundary(protected, strict)
     run()

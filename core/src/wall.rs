@@ -1,6 +1,6 @@
-//! The sandbox. The agent reads almost everything and changes only the folders it was given. Its own tools ask here,
-//! and for everything that bash starts Windows itself says no. See spec/SANDBOX.md.
-use std::path::{Component, Path, PathBuf};
+//! Native file access and optional Windows process isolation. See ../../SECURITY.md
+//! for shell behavior without PSEC and ZARYA_REQUIRE_SANDBOX.
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -54,12 +54,18 @@ fn simple(path: &Path) -> PathBuf {
 
 /// Whether `path` is `folder` or lies in it. By whole names, so D:\ab is not in D:\a.
 pub(crate) fn within(path: &Path, folder: &Path) -> bool {
-    let key = |part: Component| {
-        let text = part.as_os_str().to_string_lossy();
-        if cfg!(windows) { text.to_lowercase() } else { text.into_owned() }
-    };
-    let mut parts = path.components();
-    folder.components().all(|want| parts.next().is_some_and(|part| key(part) == key(want)))
+    #[cfg(unix)]
+    { path.starts_with(folder) }
+    #[cfg(windows)]
+    {
+        // Frequently called once per denied location for every search result.
+        let mut parts = path.components();
+        folder.components().all(|want| parts.next().is_some_and(|part| {
+            let (a, b) = (part.as_os_str(), want.as_os_str());
+            a.eq_ignore_ascii_case(b) || (!(a.is_ascii() && b.is_ascii())
+                && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
+        }))
+    }
 }
 
 fn home() -> PathBuf {
@@ -88,33 +94,74 @@ fn system() -> Vec<PathBuf> {
 /// A folder nobody may open for the agent: one of the system, or one that contains it, like a whole drive.
 pub fn never(folder: &Path) -> bool {
     let folder = real(folder);
+    let home = home();
+    let state = real(&crate::state::home());
+    // CI and portable installations can put HOME or ZARYA_HOME under TMPDIR.
+    // The exception for ordinary scratch projects must not grant these roots.
+    if folder.parent().is_none() || within(&home, &folder) || within(&folder, &state) || within(&state, &folder)
+        || sensitive_paths(&home).iter().any(|path| within(&folder, path)) {
+        return true;
+    }
     let temp = real(&std::env::temp_dir());
     if folder != temp && within(&folder, &temp) {
         return false;
     }
-    folder.parent().is_none() || within(&home(), &folder) || system().iter().any(|kept| within(&folder, kept) || within(kept, &folder))
+    system().iter().any(|kept| within(&folder, kept) || within(kept, &folder))
+}
+
+/// Include standard and relocated profiles. Keep even absent paths for the
+/// native tools: a credentials file may be created while the client is open.
+fn sensitive_paths(home: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = [
+        ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".git-credentials", ".npmrc", ".netrc", "_netrc",
+        ".pypirc", ".docker/config.json", ".cargo/credentials", ".cargo/credentials.toml", ".mozilla/firefox",
+        ".local/share/keyrings", ".local/share/gh", ".local/share/gcloud",
+    ].map(|name| home.join(name)).into();
+    let configured = |key| std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    for config in [Some(home.join(".config")), configured("XDG_CONFIG_HOME")].into_iter().flatten() {
+        paths.extend(["git/credentials", "gh", "gcloud", "glab-cli", "google-chrome", "chromium",
+            "BraveSoftware/Brave-Browser", "microsoft-edge", "opera", "vivaldi", "mozilla/firefox"]
+            .map(|name| config.join(name)));
+    }
+    if let Some(cargo) = configured("CARGO_HOME") {
+        paths.extend([cargo.join("credentials"), cargo.join("credentials.toml")]);
+    }
+    if let Some(docker) = configured("DOCKER_CONFIG") {
+        paths.push(docker.join("config.json"));
+    }
+    paths.extend(["GH_CONFIG_DIR", "CLOUDSDK_CONFIG", "AWS_SHARED_CREDENTIALS_FILE",
+        "GOOGLE_APPLICATION_CREDENTIALS", "NPM_CONFIG_USERCONFIG", "NETRC"].into_iter().filter_map(configured));
+    #[cfg(windows)]
+    {
+        for roaming in [Some(home.join("AppData/Roaming")), configured("APPDATA")].into_iter().flatten() {
+            paths.extend(["Microsoft/Credentials", "Microsoft/Protect", "Mozilla/Firefox/Profiles", "Opera Software",
+                "GitHub CLI", "gh", "gcloud"].map(|name| roaming.join(name)));
+        }
+        for local in [Some(home.join("AppData/Local")), configured("LOCALAPPDATA")].into_iter().flatten() {
+            paths.extend(["Microsoft/Credentials", "Google/Chrome/User Data", "Microsoft/Edge/User Data",
+                "BraveSoftware/Brave-Browser/User Data", "Chromium/User Data"].map(|name| local.join(name)));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    paths.extend(["Library/Keychains", "Library/Accounts", "Library/Safari", "Library/Application Support/Google/Chrome",
+        "Library/Application Support/Firefox/Profiles", "Library/Application Support/BraveSoftware/Brave-Browser",
+        "Library/Application Support/Microsoft Edge", "Library/Application Support/Chromium"].map(|name| home.join(name)));
+    paths.push(crate::state::home().join("iterations"));
+    paths.sort();
+    paths.dedup();
+    for path in &mut paths {
+        if path.exists() {
+            *path = real(path);
+        }
+    }
+    paths
 }
 
 impl Access {
     pub fn new(project: &Path, more: &[PathBuf], kept: &[PathBuf], cache: Option<PathBuf>, attended: bool) -> Access {
-        let home = home();
-        let roaming = home.join("AppData/Roaming");
-        let local = home.join("AppData/Local");
-        let secret = [
-            home.join(".ssh"), home.join(".gnupg"), home.join(".aws"), home.join(".azure"), home.join(".kube"),
-            roaming.join("Microsoft/Credentials"), roaming.join("Microsoft/Protect"), local.join("Microsoft/Credentials"),
-            roaming.join("Mozilla/Firefox/Profiles"), local.join("Google/Chrome/User Data"), local.join("Microsoft/Edge/User Data"),
-            local.join("BraveSoftware/Brave-Browser/User Data"), roaming.join("Opera Software"),
-            crate::state::home().join("iterations"),
-        ];
-        #[cfg(target_os = "macos")]
-        let secret = secret.into_iter().chain([
-            home.join("Library/Keychains"), home.join("Library/Accounts"),
-            home.join("Library/Safari"), home.join("Library/Application Support/Google/Chrome"),
-            home.join("Library/Application Support/Firefox/Profiles"),
-        ]);
+        let secret = sensitive_paths(&home());
         let open = [project.to_path_buf()].iter().chain(more).map(|dir| real(dir)).collect();
-        Access(Arc::new(Rules { open: Mutex::new(open), version: 0.into(), temp: Mutex::new(real(&std::env::temp_dir())), attended, kept: kept.iter().map(|dir| real(dir)).collect(), secret: secret.into_iter().filter(|dir| dir.exists()).collect(), cache }))
+        Access(Arc::new(Rules { open: Mutex::new(open), version: 0.into(), temp: Mutex::new(real(&std::env::temp_dir())), attended, kept: kept.iter().map(|dir| real(dir)).collect(), secret, cache }))
     }
 
     pub fn open(&self) -> Vec<PathBuf> {
@@ -392,7 +439,8 @@ mod win {
         open.extend(rules.cache.iter().filter(|dir| std::fs::create_dir_all(dir).is_ok()).cloned());
         let (tops, drives) = tops();
         let read: Vec<PathBuf> = tops.into_iter().chain(rules.kept.iter().cloned()).filter(|dir| !open.contains(dir)).collect();
-        flat(&open, &read, &rules.secret, &drives)
+        let deny: Vec<_> = rules.secret.iter().filter(|path| path.exists()).cloned().collect();
+        flat(&open, &read, &deny, &drives)
     }
 
     /// The policy is a FlatBuffer: tables that point to each other, every offset counted from its own place.
@@ -468,6 +516,27 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensitive_files_are_closed_even_when_created_after_startup() {
+        let root = real(&std::env::temp_dir()).join(format!("zarya-private-paths-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut access = Access::new(&root, &[], &[], None, true);
+        Arc::get_mut(&mut access.0).unwrap().secret = sensitive_paths(&root);
+        for name in [".npmrc", ".pypirc", ".git-credentials", ".netrc", ".docker/config.json", ".cargo/credentials.toml",
+                     ".config/gcloud/credentials.db", ".config/gh/hosts.yml", ".mozilla/firefox/profile/key4.db",
+                     ".config/google-chrome/Default/Cookies", ".config/git/credentials"] {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "fixture").unwrap();
+            assert!(!access.may_read(&file) && !access.may_change(&file), "{name}");
+        }
+        for name in [".npmrc.example", ".cargo/config.toml", ".config/gh-example/SETUP.txt"] {
+            let file = root.join(name);
+            assert!(access.may_read(&file) && access.may_change(&file), "{name}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn whole_names_and_real_places() {

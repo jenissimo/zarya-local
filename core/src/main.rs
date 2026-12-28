@@ -44,6 +44,7 @@ const HELP: &str = "zarya                  open a chat in this folder
   -r, --resume         choose one of the earlier conversations
   --private            skip local chat history and isolate the managed server
   --protect            keep bounded project iterations and verify changes
+  --trust-project      load instructions in this project for this session
   --host-checkpoints   require host confirmation in an isolated Docker run
   --iterations         list this project's local recovery points as JSON
   --extract ID DIR     extract an iteration into a NEW allowed directory
@@ -116,6 +117,7 @@ fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
     let mut trouble: Vec<String> = tr::open(looks.iter().filter_map(|dir| Some(dir.parent()?.to_path_buf())).collect()).into_iter().collect();
     let (mut task, mut events, mut chat, mut more) = (None, false, false, Vec::new());
     let (mut last, mut pick, mut private, mut unload) = (false, false, false, false);
+    let mut trust_project = false;
     let mut safety = protection::Options::default();
     let (mut wanted, mut effort) = (std::env::var("ZARYA_MODEL").ok(), std::env::var("ZARYA_EFFORT").ok());
     let mut args = std::env::args().skip(1);
@@ -125,6 +127,7 @@ fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
             "--core" => {} // Compatibility with the old launcher.
             "--json" => events = true,
             "--chat" => chat = true,
+            "--trust-project" => trust_project = true,
             "-c" | "--continue" => last = true,
             "-r" | "--resume" => pick = true,
             "--private" | "--incognito" => private = true,
@@ -199,11 +202,13 @@ fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
         Err(reason) => { eprintln!("{reason}"); return 1; }
     };
     ext.tell("attended", task.is_none());
+    ext.tell("protected", protection.is_some());
     ext.tell("private", private);
     ext.tell("system", std::env::consts::OS);
     #[cfg(target_os = "macos")]
     ext.tell("scratch", access.temp().display().to_string());
     ext.tell("chat", chat);
+    ext.tell("trust_project", trust_project && !chat);
     ext.tell("folders", access.list());
     ext.tell("granted", access.list());
     ext.guard(&access, &cwd);

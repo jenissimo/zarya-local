@@ -3,6 +3,7 @@ import hashlib
 import json
 from array import array
 import math
+import secrets
 from contextlib import closing
 import time
 import uuid
@@ -12,7 +13,7 @@ from .glimmer import Glimmer, schemas
 from .vision import extract, expand
 
 SAMPLING = {"temperature": 1., "top_p": .95, "top_k": 64, "min_p": 0.,
-            "presence_penalty": 0., "frequency_penalty": 0., "seed": 42}
+            "presence_penalty": 0., "frequency_penalty": 0., "seed": None}
 EXTRA = {"model","messages","tools","stream","stream_options","reasoning_effort","max_tokens",
          "max_completion_tokens","cache_prompt","user","steering_scale","n","tool_choice","parallel_tool_calls"}
 
@@ -37,6 +38,8 @@ def normalize(body):
     if body.get("tools") is not None and not isinstance(body.get("tools"),list):
         raise ValueError("Invalid tools")
     opts = {**SAMPLING, "reasoning_effort":"xhigh", **body}
+    if "seed" not in body:
+        opts["seed"] = secrets.randbits(31)
     for k in (*SAMPLING.keys(),"steering_scale"):
         v = opts.get(k, 0)
         if type(v) not in (float,int) or not math.isfinite(v):

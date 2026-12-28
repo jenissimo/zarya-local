@@ -95,6 +95,7 @@ core/test/protection.py
 core/test/protection_jobs.py
 core/test/protection_judge.py
 core/test/protection_wall.py
+core/test/reliability.py
 core/test/tool_progress.py
 core/test/tools.json
 core/test/verification.py
@@ -102,6 +103,7 @@ docs/CACHE.md
 docs/DIAGNOSTICS.md
 docs/EVALUATION.md
 docs/HARDWARE.md
+docs/HARNESS.md
 docs/LAPTOPS.md
 docs/MODELS.md
 docs/RECOVERY.md
@@ -341,6 +343,7 @@ reader/vendor/unicase/Cargo.toml
 reader/vendor/unicase/src/lib.rs
 tools/check_portability.py
 tools/check_sources.py
+tools/context_bench.py
 tools/hardware.py
 tools/laptop.py
 tools/llama_runtime.py

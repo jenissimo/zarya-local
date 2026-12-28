@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
-use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// What one answer may hold.
@@ -19,6 +19,9 @@ const PICTURE: u64 = 8 * 1024 * 1024;
 pub struct Done {
     pub text: String,
     pub bad: bool,
+    /// Shell state comes from the process, never from matching output.
+    pub running: Option<u32>,
+    pub exit: Option<i32>,
     /// What the user sees instead of the text. Lines that begin with + or - are changes.
     pub view: Option<String>,
     /// A picture as a data: address.
@@ -158,8 +161,41 @@ fn base64(data: &[u8]) -> String {
 
 // The worker owns a thread for its lifetime. Keep just a fingerprint of the
 // text seen by read, without adding a version field to the model's protocol.
+#[derive(Clone, Copy)]
+struct Version {
+    hash: u64,
+    bytes: u64,
+    whole: bool,
+}
+
 thread_local! {
-    static READS: RefCell<HashMap<PathBuf, u64>> = RefCell::new(HashMap::new());
+    static READS: RefCell<HashMap<PathBuf, Version>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) struct ReadScope(HashMap<PathBuf, Version>);
+
+/// Subagents share a thread, but never a permission to overwrite a file.
+pub(crate) fn isolated_reads() -> ReadScope {
+    ReadScope(READS.take())
+}
+impl Drop for ReadScope {
+    fn drop(&mut self) {
+        READS.set(std::mem::take(&mut self.0));
+    }
+}
+
+pub(crate) fn forget_reads() {
+    READS.with_borrow_mut(HashMap::clear);
+}
+
+/// A result shortened by the context budget is sufficient for a precise edit,
+/// but cannot authorize replacing the entire file.
+pub(crate) fn partial_read(path: &Path) {
+    READS.with_borrow_mut(|reads| {
+        if let Some(version) = reads.get_mut(&crate::wall::real(path)) {
+            version.whole = false;
+        }
+    });
 }
 
 fn fingerprint(data: &[u8]) -> u64 {
@@ -170,17 +206,17 @@ fn fingerprint(data: &[u8]) -> u64 {
     hash.finish()
 }
 
-pub(crate) fn saw_current(path: &Path) -> bool {
-    let Some(known) = READS.with_borrow(|reads| reads.get(&crate::wall::real(path)).copied()) else { return false };
-    std::fs::read(path).is_ok_and(|now| known == fingerprint(&now))
+fn known(path: &Path) -> Option<Version> {
+    READS.with_borrow(|reads| reads.get(&crate::wall::real(path)).copied())
 }
 
-fn updated(path: &Path, data: &[u8]) {
-    READS.with_borrow_mut(|reads| {
-        if let Some(last) = reads.get_mut(&crate::wall::real(path)) {
-            *last = fingerprint(data);
-        }
-    });
+pub(crate) fn saw_current(path: &Path) -> bool {
+    let Some(version) = known(path) else { return false };
+    std::fs::read(path).is_ok_and(|now| version.hash == fingerprint(&now))
+}
+
+fn remember(path: &Path, hash: u64, bytes: u64, whole: bool) {
+    READS.with_borrow_mut(|reads| reads.insert(crate::wall::real(path), Version { hash, bytes, whole }));
 }
 
 fn read(path: &Path, name: &str, offset: Option<f64>, limit: Option<f64>) -> Result<Done, String> {
@@ -239,12 +275,13 @@ fn read(path: &Path, name: &str, offset: Option<f64>, limit: Option<f64>) -> Res
     if from >= total {
         return Err(format!("Offset {} is beyond end of file ({total} lines total)", from + 1));
     }
-    READS.with_borrow_mut(|reads| reads.insert(crate::wall::real(path), hash.finish()));
+    let clipped = taken - (ends_empty as usize) > LINES || held.saturating_sub(1) > BYTES;
+    remember(path, hash.finish(), bytes, from == 0 && taken == total && !clipped);
     if first > BYTES {
         let at = from + 1;
         return Ok(Done::text(format!("[Line {at} is {}, exceeds 50.0KB limit. Use bash: sed -n '{at}p' {name} | head -c {BYTES}]", size(first))));
     }
-    if taken - (ends_empty as usize) > LINES || held.saturating_sub(1) > BYTES {
+    if clipped {
         let (mut fit, mut room) = (0, 0);
         while fit < shown.len().min(LINES) && room + shown[fit].len() + (fit > 0) as usize <= BYTES {
             room += shown[fit].len() + (fit > 0) as usize;
@@ -265,36 +302,29 @@ fn write(path: &Path, name: &str, content: &str, check: BeforeReplace<'_>) -> Re
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).map_err(|e| why(e, folder, "mkdir"))?;
     }
-    if content.is_empty() {
-        // Create an empty file if absent. An existing one is never truncated
-        // even if another writer arrives between opening and checking it.
-        let file = OpenOptions::new().write(true).create(true).truncate(false).open(path).map_err(|e| why(e, path, "open"))?;
-        if file.metadata().map_err(|e| why(e, path, "stat"))?.len() > 0 {
-            return Err(format!("Refusing to empty {name} with write. To remove text, use edit with the exact oldText."));
-        }
-    } else if let Some(verify) = check {
-        // The content captured on entry must still be the content on the
-        // handle being written. A concurrent creation must not be truncated.
-        match std::fs::read(path) {
-            Ok(old) => {
-                if READS.with_borrow(|reads| reads.get(&crate::wall::real(path)).is_some_and(|last| *last != fingerprint(&old))) {
-                    return Err(conflict(name));
-                }
-                verify(path)?;
-                replace_if_current(path, name, &old, content.as_bytes())?;
+    let seen = known(path);
+    let old = match std::fs::metadata(path) {
+        Ok(meta) => {
+            if content.is_empty() && meta.len() > 0 {
+                return Err(format!("Refusing to empty {name} with write. To remove text, use edit with the exact oldText."));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                verify(path)?;
-                let mut file = OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| why(e, path, "create"))?;
-                file.write_all(content.as_bytes()).map_err(|e| why(e, path, "write"))?;
-            }
-            Err(e) => return Err(why(e, path, "read")),
+            let Some(version) = seen.filter(|v| v.whole) else {
+                return Err(format!("{name} already exists. Read the whole file before overwriting it or use edit for a precise change."));
+            };
+            if !meta.is_file() || meta.len() != version.bytes { return Err(conflict(name)); }
+            let old = std::fs::read(path).map_err(|e| why(e, path, "read"))?;
+            if version.hash != fingerprint(&old) { return Err(conflict(name)); }
+            Some(old)
         }
-    } else {
-        std::fs::write(path, content).map_err(|e| why(e, path, "open"))?;
-    }
-    updated(path, content.as_bytes());
-    Ok(Done { view: Some(content.into()), ..Done::text(format!("Successfully wrote to {name}")) })
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && seen.is_none() => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(conflict(name)),
+        Err(e) => return Err(why(e, path, "stat")),
+    };
+    if let Some(verify) = check { verify(path)?; }
+    publish(path, name, old.as_deref(), content.as_bytes())?;
+    remember(path, fingerprint(content.as_bytes()), content.len() as u64, true);
+    let action = if old.is_some_and(|bytes| !bytes.is_empty()) { "overwrote" } else { "wrote to" };
+    Ok(Done { view: Some(content.into()), ..Done::text(format!("Successfully {action} {name}")) })
 }
 
 fn ls(path: &Path, limit: usize, access: &Access) -> Result<Done, String> {
@@ -393,27 +423,76 @@ fn conflict(name: &str) -> String {
     format!("{name} changed since it was read. No edit was applied. Read the affected lines again before retrying.")
 }
 
-/// Recheck the exact bytes on the handle that will be written. Opening with
-/// truncate, or opening by path a second time, would lose intervening changes.
-fn replace_if_current(path: &Path, name: &str, old: &[u8], new: &[u8]) -> Result<(), String> {
+/// Keep the previous version intact until all new bytes have been written.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn publish(path: &Path, name: &str, old: Option<&[u8]>, new: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    // Keep links themselves in place. A dangling link is an existing name,
+    // so atomic creation below will fail rather than following it.
+    let resolve = || path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let target = resolve();
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let temp = target.with_file_name(format!(".zarya-{}-{}-{serial}.tmp", std::process::id(), stamp.as_nanos()));
+    if temp == target { return Err(conflict(name)); }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if old.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let pending;
+    let mut staged = options.open(&temp).map_err(|e| why(e, &temp, "create"))?;
+    pending = Staged(temp);
+    staged.write_all(new).map_err(|e| why(e, &pending.0, "write"))?;
+    staged.sync_all().map_err(|e| why(e, &pending.0, "sync"))?;
+    // Hold the old file across publication. Verify after staging, as late
+    // as possible, and never truncate whichever file is at the path now.
+    let _lock = if let Some(bytes) = old {
+        Some(check_original(&target, name, bytes, &staged)?)
+    } else { None };
+    drop(staged);
+    if resolve() != target { return Err(conflict(name)); }
+    install(&pending.0, &target, old.is_some()).map_err(|e| why(e, path, "publish"))
+}
+
+fn check_original(path: &Path, name: &str, old: &[u8], staged: &File) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(1); // FILE_SHARE_READ, no other writer or rename
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_DELETE};
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        let _ = staged;
     }
     let mut file = options.open(path).map_err(|e| why(e, path, "open"))?;
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, fchown};
         // Advisory on Unix. Never wait on a different editor's lock.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Unsupported {
-                return Err(why(error, path, "lock"));
-            }
+            return Err(why(std::io::Error::last_os_error(), path, "lock"));
         }
+        let meta = file.metadata().map_err(|e| why(e, path, "stat"))?;
+        if meta.nlink() != 1 || meta.mode() & 0o6000 != 0 {
+            return Err(format!("Refusing to replace a hard-linked or privileged file: {name}."));
+        }
+        let fresh = staged.metadata().map_err(|e| why(e, path, "stat"))?;
+        if fresh.uid() != meta.uid() || fresh.gid() != meta.gid() {
+            fchown(staged, Some(meta.uid()), Some(meta.gid())).map_err(|e| why(e, path, "preserve owner"))?;
+        }
+        staged.set_permissions(meta.permissions()).map_err(|e| why(e, path, "preserve permissions"))?;
     }
     let mut buf = [0; 8192];
     for chunk in old.chunks(buf.len()) {
@@ -427,11 +506,62 @@ fn replace_if_current(path: &Path, name: &str, old: &[u8], new: &[u8]) -> Result
     if file.read(&mut buf[..1]).map_err(|e| why(e, path, "read"))? != 0 {
         return Err(conflict(name));
     }
-    file.rewind().and_then(|_| file.write_all(new)).map_err(|e| why(e, path, "write"))?;
-    if new.len() < old.len() {
-        file.set_len(new.len() as u64).map_err(|e| why(e, path, "truncate"))?;
+    // An editor can atomically save a different file at this name while
+    // we still hold the original handle. Check the identity, too.
+    if !same_file(&file, path).map_err(|e| why(e, path, "stat"))? {
+        return Err(conflict(name));
     }
-    Ok(())
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn same_file(file: &File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (seen, now) = (file.metadata()?, std::fs::symlink_metadata(path)?);
+    Ok((seen.dev(), seen.ino()) == (now.dev(), now.ino()))
+}
+
+#[cfg(windows)]
+fn same_file(file: &File, path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let identity = |file: &File| {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow, info.nNumberOfLinks))
+    };
+    let seen = identity(file)?;
+    Ok(seen.3 == 1 && seen == identity(&File::open(path)?)?)
+}
+
+#[cfg(unix)]
+fn install(staged: &Path, target: &Path, replace: bool) -> std::io::Result<()> {
+    if replace {
+        std::fs::rename(staged, target)
+    } else {
+        // An intervening creation must win, even after our last check.
+        std::fs::hard_link(staged, target)
+    }
+}
+
+#[cfg(windows)]
+fn install(staged: &Path, target: &Path, replace: bool) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, ReplaceFileW};
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (src, dst) = (wide(staged), wide(target));
+    // ReplaceFile preserves the destination ACL and alternate streams.
+    // MoveFileEx without REPLACE_EXISTING cannot overwrite a new arrival.
+    let ok = unsafe {
+        if replace {
+            ReplaceFileW(dst.as_ptr(), src.as_ptr(), std::ptr::null(), 0, std::ptr::null(), std::ptr::null())
+        } else {
+            MoveFileExW(src.as_ptr(), dst.as_ptr(), 0)
+        }
+    };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
 fn edit(path: &Path, name: &str, args: &Value, check: BeforeReplace<'_>) -> Result<Done, String> {
@@ -443,7 +573,8 @@ fn edit(path: &Path, name: &str, args: &Value, check: BeforeReplace<'_>) -> Resu
         std::io::ErrorKind::NotFound => format!("Could not edit file: {name}. Error code: ENOENT."),
         _ => format!("Could not edit file: {name}. {e}."),
     })?;
-    if READS.with_borrow(|reads| reads.get(&crate::wall::real(path)).is_some_and(|last| *last != fingerprint(&raw))) {
+    let seen = known(path);
+    if seen.is_some_and(|last| last.hash != fingerprint(&raw)) {
         return Err(conflict(name));
     }
     let Ok(raw) = String::from_utf8(raw) else {
@@ -453,22 +584,28 @@ fn edit(path: &Path, name: &str, args: &Value, check: BeforeReplace<'_>) -> Resu
     let text = old.replace("\r\n", "\n");
     let many = edits.len() > 1;
 
-    let exact = edits.iter().all(|(old, _)| !old.is_empty() && text.contains(old));
-    let base = if exact { text.clone() } else { plain(&text) };
+    let mut normalized = None;
     let mut swaps: Vec<(usize, Swap)> = Vec::new();
     for (i, (wanted, new)) in edits.iter().enumerate() {
         if wanted.is_empty() {
             return Err(if many { format!("edits[{i}].oldText must not be empty in {name}.") } else { format!("oldText must not be empty in {name}.") });
         }
-        let wanted = if exact { wanted.clone() } else { plain(wanted) };
-        let found = base.matches(&wanted[..]).count();
-        if found == 0 || wanted.is_empty() {
+        let fuzzy = !text.contains(wanted);
+        let (base, needle) = if fuzzy {
+            (normalized.get_or_insert_with(|| plain(&text)).as_str(), plain(wanted))
+        } else {
+            (text.as_str(), wanted.clone())
+        };
+        let Some(mut from) = base.find(&needle).filter(|_| !needle.is_empty()) else {
             return Err(if many {
                 format!("Could not find edits[{i}] in {name}. The oldText must match exactly including all whitespace and newlines.")
             } else {
                 format!("Could not find the exact text in {name}. The old text must match exactly including all whitespace and newlines.")
             });
-        }
+        };
+        // Even overlapping occurrences ("aaa" in "aaaa") are ambiguous.
+        let next = from + needle.chars().next().unwrap().len_utf8();
+        let found = 1 + base[next..].matches(&needle).count();
         if found > 1 {
             return Err(if many {
                 format!("Found {found} occurrences of edits[{i}] in {name}. Each oldText must be unique. Please provide more context to make it unique.")
@@ -476,17 +613,18 @@ fn edit(path: &Path, name: &str, args: &Value, check: BeforeReplace<'_>) -> Resu
                 format!("Found {found} occurrences of the text in {name}. The text must be unique. Please provide more context to make it unique.")
             });
         }
-        let from = base.find(&wanted[..]).unwrap();
-        swaps.push((i, Swap { from, to: from + wanted.len(), new: new.clone() }));
+        let mut to = from + needle.len();
+        if fuzzy {
+            from = original_offset(&text, base, from, true);
+            to = original_offset(&text, base, to, false);
+        }
+        swaps.push((i, Swap { from, to, new: new.clone() }));
     }
     swaps.sort_by_key(|(_, swap)| swap.from);
     if let Some(two) = swaps.windows(2).find(|two| two[0].1.to > two[1].1.from) {
         return Err(format!("edits[{}] and edits[{}] overlap in {name}. Merge them into one edit or target disjoint regions.", two[0].0, two[1].0));
     }
-    let mut swaps: Vec<Swap> = swaps.into_iter().map(|(_, swap)| swap).collect();
-    if !exact {
-        swaps = widened(&text, &base, swaps);
-    }
+    let swaps: Vec<Swap> = swaps.into_iter().map(|(_, swap)| swap).collect();
     let mut new = String::with_capacity(text.len());
     let mut at = 0;
     for swap in &swaps {
@@ -505,40 +643,24 @@ fn edit(path: &Path, name: &str, args: &Value, check: BeforeReplace<'_>) -> Resu
     let view = changes(&text, &swaps);
     let whole = mark.to_string() + &if old.contains("\r\n") { spliced(old, &swaps) } else { new };
     if let Some(verify) = check { verify(path)?; }
-    replace_if_current(path, name, raw.as_bytes(), whole.as_bytes())?;
-    updated(path, whole.as_bytes());
+    publish(path, name, Some(raw.as_bytes()), whole.as_bytes())?;
+    remember(path, fingerprint(whole.as_bytes()), whole.len() as u64, seen.is_some_and(|v| v.whole));
     Ok(Done { view: Some(view), ..Done::text(format!("Successfully replaced {} block(s) in {name}.", edits.len())) })
 }
 
-/// Swaps found in the plain text become whole lines of the real one, so that the lines beside them keep every byte.
-fn widened(text: &str, base: &str, swaps: Vec<Swap>) -> Vec<Swap> {
-    let starts = |text: &str| -> Vec<usize> { [0].into_iter().chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect() };
-    let (real, bare) = (starts(text), starts(base));
-    let line = |at: usize| bare.partition_point(|&start| start <= at) - 1;
-    let end = |starts: &[usize], text: &str, i: usize| starts.get(i + 1).map_or(text.len(), |&next| next - 1);
-    let mut out: Vec<(usize, usize, Vec<Swap>)> = Vec::new();
-    for swap in swaps {
-        let (first, last) = (line(swap.from), line(swap.to));
-        match out.last_mut() {
-            Some((_, to, group)) if first <= *to => {
-                *to = last.max(*to);
-                group.push(swap);
-            }
-            _ => out.push((first, last, vec![swap])),
-        }
+/// Normalization changes byte widths, but preserves line and character numbers
+/// up to trailing whitespace. A match ending at a newline should leave those
+/// spaces intact. A match starting there should begin at the actual newline.
+fn original_offset(text: &str, bare: &str, at: usize, start: bool) -> usize {
+    let prefix = &bare[..at];
+    let lines = prefix.matches('\n').count();
+    let from = if lines == 0 { 0 } else { text.match_indices('\n').nth(lines - 1).unwrap().0 + 1 };
+    let rest = &text[from..];
+    if start && bare[at..].starts_with('\n') {
+        return from + rest.find('\n').unwrap();
     }
-    out.into_iter()
-        .map(|(first, last, group)| {
-            let (mut new, mut at) = (String::new(), bare[first]);
-            for swap in group {
-                new += &base[at..swap.from];
-                new += &swap.new;
-                at = swap.to;
-            }
-            new += &base[at..end(&bare, base, last)];
-            Swap { from: real[first], to: end(&real, text, last), new }
-        })
-        .collect()
+    let column = prefix.rsplit('\n').next().unwrap().chars().count();
+    from + rest.char_indices().nth(column).map_or(rest.len(), |(n, _)| n)
 }
 
 /// The same swaps in a file with Windows line ends. Untouched lines keep theirs, new ones get that of the place.
@@ -696,7 +818,7 @@ mod tests {
         assert_eq!(write("original\n"), "Successfully wrote to a");
         assert!(write("").starts_with("ERR Refusing to empty"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "original\n");
-        assert_eq!(write("replacement\n"), "Successfully wrote to a");
+        assert_eq!(write("replacement\n"), "Successfully overwrote a");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "replacement\n");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -717,7 +839,9 @@ mod tests {
         assert!(edit("one", "1").starts_with("Successfully"));
         assert!(edit("six", "second").starts_with("Successfully"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\r\nsecond\r\n");
-        said(&dir, "write", json!({ "path": "a", "content": "final" }));
+        assert!(said(&dir, "write", json!({ "path": "a", "content": "final" })).starts_with("ERR"));
+        said(&dir, "read", json!({ "path": "a" }));
+        assert_eq!(said(&dir, "write", json!({ "path": "a", "content": "final" })), "Successfully overwrote a");
         assert!(edit("final", "done").starts_with("Successfully"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "done");
         std::fs::remove_dir_all(dir).unwrap();
@@ -729,9 +853,102 @@ mod tests {
         let path = dir.join("a");
         for newer in ["same size", "short", "original! more"] {
             std::fs::write(&path, newer).unwrap();
-            assert_eq!(replace_if_current(&path, "a", b"original!", b"replacement"), Err(conflict("a")));
+            assert_eq!(publish(&path, "a", Some(b"original!"), b"replacement"), Err(conflict("a")));
+            assert!(publish(&path, "a", None, b"new").is_err());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overwrite_needs_current_complete_read_with_or_without_protection() {
+        let dir = room("read-before-write");
+        let path = dir.join("a");
+        let verify = |_: &Path| Ok(());
+        for check in [None, Some(&verify as &dyn Fn(&Path) -> Result<(), String>)] {
+            forget_reads();
+            std::fs::write(&path, "mine\nkeep").unwrap();
+            let replace = || write(&path, "a", "replacement", check);
+            assert!(replace().is_err());
+            read(&path, "a", None, Some(1.0)).unwrap();
+            assert!(replace().is_err());
+            read(&path, "a", None, None).unwrap();
+            partial_read(&path);
+            assert!(replace().is_err());
+            read(&path, "a", None, None).unwrap();
+            forget_reads();
+            assert!(replace().is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\nkeep");
+            read(&path, "a", None, None).unwrap();
+            std::fs::write(&path, "mine\nedit").unwrap();
+            assert!(matches!(replace(), Err(msg) if msg.contains("changed since")));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\nedit");
+            read(&path, "a", None, None).unwrap();
+            assert_eq!(replace().unwrap().text, "Successfully overwrote a");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hard_links_are_never_silently_split() {
+        let dir = room("hard-links");
+        let path = dir.join("a");
+        std::fs::write(&path, "before").unwrap();
+        if std::fs::hard_link(&path, dir.join("alias")).is_ok() {
+            assert!(publish(&path, "a", Some(b"before"), b"after").is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+            assert_eq!(std::fs::read_to_string(dir.join("alias")).unwrap(), "before");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_replacement_keeps_existing_readers_and_file_modes() {
+        let dir = room("publish");
+        let path = dir.join("a");
+        std::fs::write(&path, "before").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let mut before = File::open(&path).unwrap();
+        publish(&path, "a", Some(b"before"), b"after").unwrap();
+        let mut bytes = String::new();
+        before.read_to_string(&mut bytes).unwrap();
+        assert_eq!(bytes, "before");
+        drop(before);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o750);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fuzzy_edits_preserve_unmatched_typography_and_line_endings() {
+        let dir = room("fuzzy-spans");
+        let path = dir.join("a");
+        let check = |source: &str, edits: Value, expected: &str| {
+            forget_reads();
+            std::fs::write(&path, source).unwrap();
+            go(&dir, "edit", json!({"path":"a","edits":edits})).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        };
+        check("“First” part — second\u{a0}part  \n",
+              json!([{"oldText":"second part","newText":"third part"}]), "“First” part — third part  \n");
+        check("\u{feff}“a”\r\nб — в  \r\n",
+              json!([{"oldText":"\"a\"\n","newText":"A\n"}]), "\u{feff}A\r\nб — в  \r\n");
+        check("“a”  \n‘b’ — c\n",
+              json!([{"oldText":"\n'b'","newText":"\nB"}]), "“a”  \nB — c\n");
+        // One fuzzy match cannot make a different, exact match ambiguous.
+        check("“Q” \"Q\" 中 — Ω\u{a0}π  ",
+              json!([{"oldText":"\"Q\"","newText":"Z"},{"oldText":"Ω π","newText":"A"}]), "“Q” Z 中 — A  ");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -751,13 +968,15 @@ mod tests {
         assert_eq!(edit(json!("[{\"oldText\":\"three\",\"newText\":\"3\"},{\"oldText\":\"one\",\"newText\":\"1\"}]")), "Successfully replaced 2 block(s) in a.txt.");
         is("1\n2\n3\n");
         // Windows line ends stay where nothing changes, and new lines get them too.
+        forget_reads();
         std::fs::write(&file, "\u{feff}a\r\nb\r\nc\nd\r\n").unwrap();
         edit(json!([{ "oldText": "b\nc", "newText": "x\ny\nz" }]));
         is("\u{feff}a\r\nx\r\ny\r\nz\nd\r\n");
-        // Quotes and spaces that differ: only the touched line is rewritten.
+        // Quotes and spaces that differ: only the matched span is rewritten.
+        forget_reads();
         std::fs::write(&file, "say \u{201c}hi\u{201d}  \nkeep \u{2014} this  \nlast").unwrap();
         assert_eq!(edit(json!([{ "oldText": "say \"hi\"\nkeep", "newText": "said\nkept" }])), "Successfully replaced 1 block(s) in a.txt.");
-        is("said\nkept - this\nlast");
+        is("said\nkept \u{2014} this  \nlast");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -765,6 +984,7 @@ mod tests {
     fn shows_changes() {
         let dir = room("view");
         let view = |text: &str, edits: Value| {
+            forget_reads();
             std::fs::write(dir.join("a"), text).unwrap();
             go(&dir, "edit", json!({ "path": "a", "edits": edits })).map(|d| d.view.unwrap()).unwrap()
         };

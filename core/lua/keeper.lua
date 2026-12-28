@@ -165,16 +165,16 @@ local function cases(out)
   if pass then return named and "passed" or "empty" end
 end
 
-local function verdict(text, bad)
+local function verdict(text, bad, direct_ok)
   local out = "\n" .. text:gsub("\27%[[%d;]*m", ""):gsub("\r", ""):lower()
-  if out:find("\nerror:") or out:find("\n%s*error collecting ") or out:find(" %.%.%. error%s")
-      or out:find("errors=[1-9]") or out:find("%f[%d][1-9]%d* errors?%f[%A]") then return "error" end
-  if out:find("\nfail:") or out:find("\nfailed ") or out:find("\nfailed\n") or out:find(" %.%.%. fail%s")
-      or out:find("test result: failed") or out:find("%f[%d][1-9]%d* failed%f[%A]") then return "failed" end
-  if out:find("traceback %(most recent call last%)") then return "error" end
+  if not direct_ok and (out:find("\nerror:") or out:find("\n%s*error collecting ") or out:find(" %.%.%. error%s")
+      or out:find("errors=[1-9]") or out:find("%f[%d][1-9]%d* errors?%f[%A]")) then return "error" end
+  if not direct_ok and (out:find("\nfail:") or out:find("\nfailed ") or out:find("\nfailed\n") or out:find(" %.%.%. fail%s")
+      or out:find("test result: failed") or out:find("%f[%d][1-9]%d* failed%f[%A]")) then return "failed" end
+  if not direct_ok and out:find("traceback %(most recent call last%)") then return "error" end
   if out:find("no tests ran") or out:find("no tests collected") or out:find("collected 0 items")
       or out:find("no tests found") or out:find("ran 0 tests?%f[%A]") then return "empty" end
-  if bad or out:find("command exited with code", 1, true) then return "failed" end
+  if bad then return "failed" end
   for count, skipped in out:gmatch("ran (%d+) tests? in [^\n]*\n%s*ok %(skipped=(%d+)%)") do
     if tonumber(skipped) >= tonumber(count) then return "empty" end
   end
@@ -219,13 +219,11 @@ end
 
 local function observe(r, run, notes)
   if not run or run.revision ~= s.revision then return end
-  if r.text:find("[Still running after ", 1, true) then
-    local id = tonumber(r.text:match("This is job (%d+):"))
-    if id then s.pending[id] = run end
+  if type(r.running) == "number" then
+    s.pending[r.running] = run
     return
   end
-  if r.text:find("was stopped", 1, true) then return end
-  local result = verdict(r.text, r.bad)
+  local result = verdict(r.text, r.bad, r.exit == 0 and not run.filtered)
   local suite = run.checked or result == "passed" or r.text:find("FAILED (", 1, true) ~= nil
   if suite then s.loose, s.checks = 0, true end
   if not s.did then return end
@@ -376,7 +374,7 @@ zarya.on("result", function(r)
       if lean and checked and s.passed then
         notes[#notes + 1] = "[zarya: If the requested behavior is verified, finish briefly. Only investigate remaining gaps.]"
       end
-      if early_edit and not s.helper and not s.repaired and not r.text:find("[Still running", 1, true) then
+      if early_edit and not s.helper and not s.repaired and not r.running then
         s.before_edit = (s.before_edit or 0) + 1
         if s.before_edit == 2 then
           notes[#notes + 1] = "[zarya: If the logs and source already identify the defect, make the smallest complete repair now. "
@@ -395,7 +393,7 @@ zarya.on("result", function(r)
   end
 
   -- A command that goes on in the background has its time in its own note.
-  if not stable_output and r.name == "bash" and r.seconds >= SLOW and not r.text:find("[Still running after ", 1, true) then
+  if not stable_output and r.name == "bash" and r.seconds >= SLOW and not r.running then
     notes[#notes + 1] = (r.seconds < 10 and "[zarya: this command took %.1f s]" or "[zarya: this command took %.0f s]"):format(r.seconds)
   end
   notes[#notes + 1] = again(r)

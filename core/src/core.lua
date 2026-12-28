@@ -491,6 +491,7 @@ function core.emit(event, value)
     local module = modules[name]
     if module and module.events[event] then
       local ok, text = guard(module, module.events[event], value)
+      if not ok and event == "call" then return "Not run: tool policy failed in " .. name end
       if ok and text then said[#said + 1] = tostring(text) end
     end
   end
@@ -553,9 +554,16 @@ function core.go(value)
     report(worker.module, worker.tool.name .. ": " .. tostring(a))
     return "done", { text = tostring(a), bad = true }
   end
-  if coroutine.status(work) == "suspended" then return "do", a, b end
+  if coroutine.status(work) == "suspended" then
+    if a == "bash" and not core.guard_ready() then return "done", {bad = true, text = "Not run: guard.lua is unavailable."} end
+    return "do", a, b
+  end
   if type(a) ~= "table" then a = { text = a == nil and "" or tostring(a) } end
   return "done", a
+end
+function core.guard_ready()
+  local policy = modules["guard.lua"]
+  return policy and policy.events.call and lib.share.check_cleanup
 end
 function core.act(name, args)
   worker = tools()[name]
@@ -563,6 +571,7 @@ function core.act(name, args)
   if outer and not outer.tools[name] then worker = nil end
   if not worker then return "done", { text = "Tool " .. name .. " not found", bad = true } end
   local run = worker.tool.run
+  if natives[run] == "bash" and not core.guard_ready() then return "done", {bad = true, text = "Not run: guard.lua is unavailable."} end
   if natives[run] then return "last", natives[run] end
   work = coroutine.create(run)
   return core.go(args)

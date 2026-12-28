@@ -1,4 +1,4 @@
--- Two profiles, one local checkpoint and one QEngine process.
+-- Optional managed QEngine installation. Public launchers normally set ZARYA_URL.
 -- The installer puts this file in <root>/releases/<version>/bin/lua.
 local release = zarya.dir:match("^(.*)[/\\]bin[/\\]lua[/\\]?$")
 local root = release and release:match("^(.*)[/\\]releases[/\\][^/\\]+$")
@@ -28,20 +28,12 @@ local function muse(id, title, names, steering)
   }
 end
 
-local bench = os.getenv("ZARYA_BENCH_ROOT")
 local pause = { root .. [[\PAUSE]] }
-if bench and bench ~= "" then
-  for _, suffix in ipairs({ [[\PAUSE]], [[\benchmarks\harnesses\PAUSE]],
-                          [[\inference\muse15\PAUSE]], [[\inference\muse15\m3b\PAUSE]] }) do
-    pause[#pause + 1] = bench .. suffix
-  end
-end
 zarya.server {
   managed = "qengine",
   address = "127.0.0.1:18089/v1",
   models = {
     muse("muse-sm86", "Muse", { "muse", "glimmer" }, false),
-    muse("muse-sm86-uncensored", "Muse Uncensored", { "muse-uncensored", "museu" }, "muse-project"),
   },
   unless = pause,
   needs = { python, program, engine .. [[\build\qglimmer.dll]], model .. [[\tokenizer.json]],

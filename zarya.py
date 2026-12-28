@@ -40,7 +40,8 @@ Read docs/UNIFIED.md before downloading weights or running an agent.
 
 def client_env(port, context):
     # Do not inherit an unrelated endpoint, model, Lua path or saved engine.
-    allow = {"ZARYA_BASH", "ZARYA_LANG", "ZARYA_HOME", "ZARYA_PROTECT"}
+    allow = {"ZARYA_BASH", "ZARYA_LANG", "ZARYA_HOME", "ZARYA_PROTECT",
+             "ZARYA_REQUIRE_SANDBOX", "ZARYA_STREAM_TIMEOUT"}
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith("ZARYA_") or k.upper() in allow}
     env.update(ZARYA_URL=f"http://127.0.0.1:{port}/v1", ZARYA_MODEL=MODEL, ZARYA_CONTEXT=str(context))
     return env

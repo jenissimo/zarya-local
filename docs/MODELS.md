@@ -49,7 +49,7 @@ $env:ZARYA_BASH = Join-Path $env:ZARYA_INSTALL 'git\bin\bash.exe'
 & $client --model muse --effort xhigh -p 'Read the README and summarize the test commands.'
 ~~~
 
-A deployed `releases/<name>/bin/lua` layout takes precedence over these environment variables. The client defaults to `local` for the release name under an explicit installation root. The managed process respects the root's `PAUSE` marker. `ZARYA_BENCH_ROOT` optionally supplies the additional lab pause locations. This legacy deployment layout is separate from the engine sources in this repository. Obtain weights, vectors and GPU dependencies separately.
+A deployed `releases/<name>/bin/lua` layout takes precedence over these environment variables. The client defaults to `local` for the release name under an explicit installation root. The managed process respects the root's `PAUSE` marker. This legacy deployment layout is separate from the engine sources in this repository. Obtain weights, vectors and GPU dependencies separately.
 
 ## Image input
 

@@ -1,5 +1,7 @@
 # Zarya
 
+[Working with short contexts, project trust and test results](docs/HARNESS.md)
+
 Zarya is a terminal coding agent for a local model. It reads a project, edits files, runs commands, and checks its work. The Rust client owns file access, process tracking and recovery. LuaJIT extensions control the tools, prompts and reminders.
 
 **Source preview.** One checkout contains the Rust and LuaJIT client, the document reader and [Zarya Engine](engine/README.md). The 16 GiB NVIDIA and Apple Silicon profiles are experimental. The first exercise runs without weights or credentials.

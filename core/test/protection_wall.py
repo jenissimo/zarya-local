@@ -14,22 +14,30 @@ def exercise(walled):
         marker.parent.mkdir(parents=True)
         work.mkdir()
         marker.write_text('dummy-marker')
+        single=home/'.npmrc'
+        single.write_text('dummy-file-marker')
         (home/'public.txt').write_text('public-marker')
         name=marker.resolve().as_posix()
         parent=home.resolve().as_posix()
-        steps=[[('tool','read',{'path':name})],[('tool','write',{'path':name,'content':'changed'})]]
+        steps=[[('tool','read',{'path':name})],[('tool','write',{'path':name,'content':'changed'})],
+               [('tool','read',{'path':single.resolve().as_posix()})]]
         if walled:
             # Probe only the invented marker in this disposable home.
             steps.append([('tool','bash',{'command':'cat "' +name+'"'})])
+            steps.append([('tool','bash',{'command':'cat "' +single.resolve().as_posix()+'"'})])
         denied=len(steps)
         steps.extend([
             [('tool','ls',{'path':parent})],
             [('tool','find',{'path':parent,'pattern':'*.txt'})],
             [('tool','grep',{'path':parent,'pattern':'marker','glob':'*.txt'})],
         ])
+        if walled:
+            steps.append([('tool','bash',{'command':'test -z "$SAMPLE_TOKEN" && echo isolated'})])
         address,_ = serve(lambda n,body: steps[n-1] if n<=len(steps) else [('content','Done.')])
         env={**os.environ,'ZARYA_URL':address,'ZARYA_HOME':str(home),'ZARYA_LUA':str(CORE/'lua'),
-             'ZARYA_WALL':str(int(walled)), 'TEMP':temp,'TMP':temp,'TMPDIR':temp}
+             'ZARYA_WALL':str(int(walled)), 'ZARYA_REQUIRE_SANDBOX':'1',
+             'SAMPLE_TOKEN':'fixture','NPM_CONFIG_USERCONFIG':str(single.resolve()),
+             'TEMP':temp,'TMP':temp,'TMPDIR':temp}
         p=subprocess.run([str(EXE),'--protect','--json','-p','Test the disposable marker.'],
                          cwd=work,env=env,capture_output=True,timeout=40,stdin=subprocess.DEVNULL)
         assert p.returncode==0,p.stderr[-400:]
@@ -38,12 +46,14 @@ def exercise(walled):
         assert next(r['psec'] for r in records if r['event']=='session')==walled,'Check ZARYA_BASH and Windows support'
         results=[e for line in p.stdout.splitlines() if (e:=json.loads(line))['type']=='result']
         assert len(results)==len(steps) and all(e['bad'] for e in results[:denied]),results
-        for result in results[denied:]:
+        for result in results[denied:denied+3]:
             assert not result['bad'] and 'public.txt' in result['text'],result
             assert 'iterations' not in result['text'] and 'sentinel.txt' not in result['text'],result
-        assert 'public-marker' in results[-1]['text'],results[-1]
+        assert 'public-marker' in results[denied+2]['text'],results[denied+2]
         assert b'dummy-marker' not in p.stdout and marker.read_text()=='dummy-marker'
+        assert b'dummy-file-marker' not in p.stdout and single.read_text()=='dummy-file-marker'
         if walled:
+            assert not results[-1]['bad'] and 'isolated' in results[-1]['text'],results[-1]
             assert any(r.get('tool')=='bash' and r['event']=='after' and r.get('code') for r in records), records
         print('PASS protected marker, PSEC' if walled else 'PASS protected marker, native file tools with wall disabled')
 

@@ -302,10 +302,26 @@ impl Protection {
         )
     }
 
+    pub fn last_tree(&self) -> Option<&Snapshot> {
+        self.last.as_ref()
+    }
+
+    /// Include captured shell changes in a subagent handoff. Concurrent
+    /// changes may also be visible, so this reports observations, not authorship.
+    pub fn changes_since(&self, old: &Snapshot) -> Vec<String> {
+        let Some(now) = &self.last else { return vec![] };
+        let mut paths: Vec<_> = old.files.keys().chain(now.files.keys())
+            .filter(|p| old.files.get(*p) != now.files.get(*p) || old.modes.get(*p) != now.modes.get(*p))
+            .cloned().collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     pub fn begin(&mut self, name: &str, args: &Value) -> Result<Ticket, String> {
         let started = Instant::now();
         let version = self.access.version();
-        let risk = risk::classify(name, args);
+        let risk = risk::classify_at(name, args, Some(&self.root));
         let command = args["command"].as_str().unwrap_or_default();
         let suite = (name == "bash")
             .then(|| checks::suite(command).or_else(|| checks::unconfirmed_tail(command)))
@@ -338,7 +354,7 @@ impl Protection {
         let refusal = if self.pending.values().any(|t| t.carried) {
             Some("Not run: a job from the previous task is still active. Use job to wait or stop it before making changes.")
         } else if risk == Risk::Destructive {
-            Some("Not run: this operation can discard project work or Git state. Narrow it to explicit files and preserve the existing changes.")
+            Some(risk::DISCARD)
         } else if risk == Risk::External {
             Some(
                 "Not run: publication or a change of permissions cannot be undone by the local project journal. Leave this step to the operator.",
@@ -596,7 +612,16 @@ impl Protection {
             });
             after = saved;
         }
-        self.record(json!({"event":"after","tool":t.name,"before":t.before.id,"after":after.id,
+        let check_reason = match status {
+            "unconfirmed" if !t.trustworthy => Some("indirect"),
+            "unconfirmed" if overlap => Some("overlap"),
+            "unconfirmed" if !t.before.skipped.is_empty() || !after.skipped.is_empty() => Some("incomplete"),
+            "unconfirmed" if !stable => Some("tree_changed"),
+            "unconfirmed" => Some("missing_evidence"),
+            "changed" => Some("changed_during_capture"),
+            _ => None,
+        };
+        self.record(json!({"event":"after","reason":check_reason,"tool":t.name,"before":t.before.id,"after":after.id,
             "ok":ok,"status":status,"suite":t.suite,"changed":changed,"removed":dropped.len(),"overlap":overlap,
             "job":job.map(|j|j.id),"code":job.and_then(|j|j.code),"stopped":job.map(|j|j.stopped),
             "timed_out":job.map(|j|j.timed_out),"evidence":job.map(|j|j.evidence),"elapsed_ms":t.started.elapsed().as_millis()}))?;
@@ -669,7 +694,7 @@ impl Protection {
         // "checked" identifies a historical point. Only "verified" refers to
         // the current tree and never follows from the absence of a failure.
         self.record(json!({"event":"final","id":now.id,"checked":self.checked.as_ref().map(|s|&s.id),
-            "verified":!uncertain,
+            "verified":!uncertain,"incomplete":!now.skipped.is_empty(),"warned":self.warned,
             "changed":changed,"missing":missing,"pending":self.pending.len(),"failures":self.failures.len(),
             "unconfirmed":self.unconfirmed.len(),"unresolved":self.incident.is_some(),
             "uncertain":uncertain}))?;

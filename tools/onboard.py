@@ -133,6 +133,10 @@ def launch(prefix, client, cfg, profile, check):
                 return 0
         bash = ask_git() if folder is not None else git_bash()
         args = ["--protect"] if folder is not None else ["--chat"]
+        if folder is not None and any((folder / name).is_file() for name in ("AGENTS.md", "CLAUDE.md")):
+            if agree(text("Trust this folder's AGENTS.md or CLAUDE.md for this session?",
+                          "Доверять инструкциям AGENTS.md или CLAUDE.md в этой папке на время сеанса?")):
+                args.append("--trust-project")
         print(text("Verifying files and loading the model…","Проверяю файлы и загружаю модель…"),flush=True)
         with portable.serve(cfg,download=bool(missing),before_start=lambda:cli.guard(profile)) as backend:
             return client(Session(backend,profile),prefix,args,cwd=folder,bash=bash)
