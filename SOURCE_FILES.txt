@@ -105,6 +105,7 @@ docs/RECOVERY.md
 docs/TERMINAL.md
 docs/TRANSFER.md
 docs/UNIFIED.md
+docs/WINDOWS.md
 engine/.gitattributes
 engine/.gitignore
 engine/LICENSE
@@ -342,15 +343,19 @@ tools/laptop.py
 tools/llama_runtime.py
 tools/model_cache.py
 tools/models.json
+tools/onboard.py
 tools/project.py
 tools/start.py
 tools/test_hardware.py
 tools/test_laptop.py
 tools/test_llama_runtime.py
 tools/test_model_cache.py
+tools/test_onboard.py
 tools/test_setup.py
 tools/test_sources.py
 tools/test_trial.py
 tools/test_unified.py
 tools/trial.py
+tools/windows_bundle.py
+tools/windows_launcher.rs
 zarya.py

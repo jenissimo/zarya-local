@@ -102,8 +102,14 @@ fn endpoint_transport_and_port_are_explicit() {
 fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
     let born = Instant::now();
     let looks: Vec<PathBuf> = std::env::var_os("ZARYA_LUA").map(|dirs| std::env::split_paths(&dirs).collect()).unwrap_or_else(|| {
-        let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("lua"))).filter(|p| p.is_dir());
-        let ours = beside.unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/lua")));
+        let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("lua")));
+        // Only development builds can fall back to the original source tree.
+        #[allow(unexpected_cfgs)] // Set by tools/windows_bundle.py outside Cargo's default build.
+        let ours = if cfg!(zarya_portable) {
+            beside.expect("Cannot locate installed Lua resources")
+        } else {
+            beside.filter(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/lua")))
+        };
         let own = state::home().join("lua");
         vec![ours, own]
     });

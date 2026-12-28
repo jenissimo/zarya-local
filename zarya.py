@@ -23,6 +23,7 @@ USAGE = """Zarya — local source preview
 
   python zarya.py setup [--offline]          Build the Rust client and test without weights
   python zarya.py setup --download           Build the client and provision the selected model
+  python zarya.py app [--check]              Windows first run for an installed client
   python zarya.py check --offline            Check an installed client
   python zarya.py plan                       Inspect hardware, no download
   python zarya.py prepare --download         Verify or install selected engine assets
@@ -45,7 +46,7 @@ def client_env(port, context):
     return env
 
 
-def run_client(session, prefix, args, port=0):
+def run_client(session, prefix, args, port=0, *, cwd=None, bash=None):
     """HTTP handlers, model initialization and inference stay on one thread."""
     exe = prefix.resolve() / PROGRAM
     if not exe.is_file():
@@ -55,7 +56,11 @@ def run_client(session, prefix, args, port=0):
     with Server(session, port) as server:
         server.timeout = .15
         env = client_env(server.server_port, session.plan.context)
-        child = subprocess.Popen([str(exe), *args],env=env)
+        if "--chat" in args:
+            env.pop("ZARYA_PROTECT",None)
+        if bash is not None:
+            env["ZARYA_BASH"]=str(bash)
+        child = subprocess.Popen([str(exe), *args],env=env,cwd=cwd)
         try:
             while child.poll() is None:
                 server.handle_request()
@@ -127,6 +132,9 @@ def main(argv):
         print(USAGE)
         return 0
     action,*options=argv
+    if action=="app":
+        import onboard
+        return onboard.start(CLIENT,run_client,options)
     if action=="setup" and "--download" in options:
         # Keep a single profile selection for provisioning and interactive use.
         parsed=cli.parser().parse_args(["prepare",*options])

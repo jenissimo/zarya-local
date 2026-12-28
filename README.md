@@ -6,6 +6,8 @@ Zarya is a terminal coding agent for a local model. It reads a project, edits fi
 
 Start with `python zarya.py setup` to test the client without a GPU. On macOS use `python3` and install the Xcode Command Line Tools. Read the [unified setup guide](docs/UNIFIED.md) before downloading models or starting an agent in a trusted project.
 
+On Windows x64 with NVIDIA, try `python zarya.py app` after setup. The [first-run wizard](docs/WINDOWS.md) shows the proposed profile, asks where to work and requests permission to download missing files. The repository includes the source for a Rust launcher and a portable build with an embedded Python runtime. No prebuilt app is published yet.
+
 [Русская инструкция](README.ru.md) · [Security boundaries](SECURITY.md) · [Recovery](docs/RECOVERY.md) · [Model setup](docs/MODELS.md) · [Hardware](docs/HARDWARE.md) · [Evaluation](docs/EVALUATION.md)
 
 ## Try the client in a temporary project
