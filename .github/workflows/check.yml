@@ -42,3 +42,4 @@ jobs:
           lua5.4 core/test/keeper.lua
           lua5.4 core/test/guard.lua
           lua5.4 core/test/themes.lua
+          lua5.4 core/test/download.lua

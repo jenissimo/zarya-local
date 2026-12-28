@@ -1,4 +1,7 @@
 //! Commands of the agent. One that falls silent or runs for too long comes back alive: the agent waits for it or stops it.
+#[path = "diagnostics.rs"]
+mod diagnostics;
+
 use crate::agent::Control;
 use crate::checks::{Completion, Evidence};
 use crate::direct::{self, Program};
@@ -41,6 +44,8 @@ pub struct Shell {
     /// Separate from the model's job list. Waiting for output does not consume
     /// the completion and reading a completion does not consume job output.
     observing: VecDeque<(Arc<Job>, bool)>,
+    /// Separate from output, exit codes and the verification journal.
+    diagnostic: Option<diagnostics::Hint>,
     count: u32,
     quiet: f64,
     patience: f64,
@@ -50,6 +55,8 @@ pub struct Shell {
 struct Job {
     id: u32,
     command: String,
+    /// A background job keeps its launch policy even if the guard is renewed.
+    walled: bool,
     born: Instant,
     child: Child,
     state: Mutex<State>,
@@ -263,7 +270,7 @@ impl Job {
         let (child, mut pipe) = Child::start(&program.path, args, cwd, &vars, wall)?;
         let evidence = Evidence::for_command(command);
         let state = State { out: Output::default(), heard: Instant::now(), closed: false, late: false, stopped: false, evidence, end: None };
-        let job = Arc::new(Job { id, command: command.into(), born: Instant::now(), child, state: Mutex::new(state), news: Condvar::new() });
+        let job = Arc::new(Job { id, command: command.into(), walled: wall.is_some(), born: Instant::now(), child, state: Mutex::new(state), news: Condvar::new() });
         let reads = job.clone();
         std::thread::spawn(move || {
             let mut room = vec![0; 32 * 1024];
@@ -360,7 +367,12 @@ impl Shell {
             guard
         });
         let seconds = |name: &str, usual: f64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(usual);
-        Shell { access: access.clone(), guard: None, prepares: Some(prepares), cwd: cwd.into(), kept: Vec::new(), left: Vec::new(), observing: VecDeque::new(), count: 0, quiet: seconds("ZARYA_QUIET", 60.0), patience: seconds("ZARYA_PATIENCE", 180.0), build: 900.0 }
+        Shell { access: access.clone(), guard: None, prepares: Some(prepares), cwd: cwd.into(), kept: Vec::new(), left: Vec::new(), observing: VecDeque::new(), diagnostic: None, count: 0, quiet: seconds("ZARYA_QUIET", 60.0), patience: seconds("ZARYA_PATIENCE", 180.0), build: 900.0 }
+    }
+
+    /// Host feedback for the last native call, delivered at most once.
+    pub fn take_diagnostic(&mut self) -> Option<(&'static str, &'static str)> {
+        self.diagnostic.take()
     }
 
     /// The job number stays unchanged across waits, stops and launch retries.
@@ -426,6 +438,7 @@ impl Shell {
     }
 
     fn run(&mut self, command: &str, argv: Option<&[&str]>, timeout: Option<f64>, own: bool, control: &Control, tell: &dyn Fn(String)) -> Result<Done, String> {
+        self.diagnostic = None;
         if timeout.is_some_and(|t| !(t > 0.0 && t < 2e6)) {
             return Err("Invalid timeout: must be a positive number of seconds".into());
         }
@@ -448,8 +461,12 @@ impl Shell {
         let mut tries = if argv.is_some() { 1 } else { 3 };
         loop {
             let guard = self.guard.as_ref().ok_or("There is no bash.")?;
-            let job = Job::start(id, command, &program, argv, guard.wall.as_ref().filter(|_| !own), &self.access.caches(), &self.cwd, Duration::from_secs_f64(limit))
-                .map_err(|e| format!("Could not start {}: {e}", program.path.display()))?;
+            let wall = guard.wall.as_ref().filter(|_| !own);
+            let job = Job::start(id, command, &program, argv, wall, &self.access.caches(), &self.cwd, Duration::from_secs_f64(limit))
+                .map_err(|e| {
+                    self.diagnostic = diagnostics::launch(wall.is_some(), e.kind());
+                    format!("Could not start {}: {e}", program.path.display())
+                })?;
             let result = self.follow(job.clone(), limit, control, tell, |job, state| {
                 if state.heard.elapsed().as_secs_f64() >= quiet {
                     return Some(format!("no output for the last {:.0} s", state.heard.elapsed().as_secs_f64()));
@@ -474,6 +491,7 @@ impl Shell {
     }
 
     pub fn job(&mut self, action: &str, id: Option<u32>, seconds: Option<f64>, control: &Control, tell: &dyn Fn(String)) -> Result<Done, String> {
+        self.diagnostic = None;
         let found = match id {
             Some(id) => self.kept.iter().find(|job| job.id == id),
             None => self.kept.last(),
@@ -527,7 +545,14 @@ impl Shell {
                 if out.bytes > FLOOD {
                     return Err(format!("{}[Stopped after 50 MB of output: this looks like an endless loop. Send a long output to a file.]", out.short()));
                 }
-                let mut text = out.whole();
+                let (mut text, note) = out.text();
+                if !state.late && !state.stopped {
+                    self.diagnostic = diagnostics::finished(job.walled, &job.command, code, &text);
+                }
+                if !note.is_empty() {
+                    text.push_str("\n\n");
+                    text.push_str(&note);
+                }
                 if text.is_empty() {
                     text = "(no output)".into();
                 }
@@ -691,6 +716,27 @@ mod completion_tests {
         shell.bash("bash check.sh | tail -1", None, false, &control, &|_| {}).unwrap();
         let event = await_completion(&mut shell);
         assert_eq!((event.id, event.code, event.evidence), (2, Some(0), false));
+    }
+
+    #[test]
+    fn permission_advice_is_separate_from_jobs_and_evidence() {
+        let (_files, mut shell) = Fixture::new("sleep 0.25\necho 'cannot stage file (errno 13)'\nexit 2\n");
+        let control = Control::default();
+        shell.quiet = 0.0;
+        let started = shell.bash("bash check.sh", None, false, &control, &|_| {}).unwrap();
+        assert_eq!(started.running, Some(1));
+        assert_eq!(shell.take_diagnostic(), None);
+        let result = shell.job("wait", Some(1), Some(5.0), &control, &|_| {}).err().unwrap();
+        assert!(result.contains("cannot stage file (errno 13)"));
+        assert!(result.ends_with("Command exited with code 2"));
+        assert!(!result.contains("sandbox"));
+        let expected = shell.walled().then_some("permission");
+        assert_eq!(shell.take_diagnostic().map(|h| h.0), expected);
+        assert_eq!(shell.take_diagnostic(), None);
+        let event = await_completion(&mut shell);
+        assert_eq!((event.code, event.evidence), (Some(2), false));
+        assert!(shell.bash("bash check.sh", None, true, &control, &|_| {}).is_err());
+        assert_eq!(shell.take_diagnostic(), None);
     }
 
     #[test]

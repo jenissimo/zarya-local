@@ -118,6 +118,95 @@ class NetworkPermissions(unittest.TestCase):
         self.assertTrue(self.app.until(lambda s: "Finished fixture" not in s), self.app.screen())
         self.request("foo.invalid", "1")
 
+    def test_one_task_group_across_calls_then_expires(self):
+        self.launch()
+        self.turns[1] = ("tool", "fetch", dict(url="https://one.invalid/a", why="Read docs",
+                                              related_hosts=["two.invalid", "cdn.invalid"]))
+        for i, host in enumerate(("one.invalid", "two.invalid", "cdn.invalid"), 2):
+            self.turns[i] = ("tool", "fetch", dict(url=f"https://{host}/{i}", why="Read the next page"))
+        self.turns[5] = ("content", "Finished the group.")
+        self.app.key("Read a set of documents.\r")
+        self.see("Allow this host for this task", "Allow all 3 hosts for this task",
+                 "cdn.invalid, one.invalid, two.invalid")
+        self.assertEqual(len(self.requests), 1)
+        self.app.resize(28, 9)
+        self.see("Resize window")
+        time.sleep(.65)
+        self.app.key("6")
+        self.assertFalse(self.app.until(lambda s: "Resize window" not in s, .25), self.app.screen())
+        self.app.resize(140, 36)
+        self.see("cdn.invalid, one.invalid, two.invalid")
+        self.assertEqual(len(self.requests), 1)
+        time.sleep(.7)
+        self.app.key("6")
+        self.see("Finished the group.", "DONE")
+        self.assertEqual(len(self.requests), 5)
+        results = [m["content"] for m in self.requests[-1]["messages"] if m["role"] == "tool"]
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(AUTHORIZED in r for r in results))
+        self.assertFalse(list((self.root / "state/network").glob("*.json")))
+        self.request("two.invalid", "1")
+
+    def test_operator_host_list_and_selective_revocation(self):
+        self.launch()
+        self.request("one.invalid", PROJECT)
+        self.request("keep.invalid", PROJECT)
+        self.app.key("/network session TWO.invalid three.invalid\r")
+        self.see("HTTPS GET · session three.invalid, two.invalid", "Project keep.invalid, one.invalid")
+        self.app.key("/network revoke one.invalid two.invalid\r")
+        self.see("HTTPS GET · session three.invalid\n Project keep.invalid\n")
+        self.app.key("/network session four.invalid *.invalid\r")
+        self.see("Use exact HTTPS hostnames only")
+        self.request("three.invalid")
+        self.request("four.invalid", "1")
+        self.request("two.invalid", "1")
+        self.launch()
+        self.request("keep.invalid")
+        self.request("one.invalid", "1")
+
+    def test_unreadable_permissions_cannot_grant_or_be_silently_replaced(self):
+        self.launch()
+        self.request("one.invalid", PROJECT)
+        path, = (self.root / "state/network").glob("*.json")
+        path.write_text("broken", encoding="utf8")
+        self.app.key("/network revoke one.invalid\r")
+        self.see("Cannot read project permissions")
+        self.assertEqual(path.read_text(encoding="utf8"), "broken")
+        self.request("one.invalid", "1")
+        self.app.key("/network clear\r")
+        self.see("Network permissions cleared")
+        self.assertFalse(path.exists())
+
+    def test_permission_diagnostic_is_host_feedback_not_output(self):
+        self.env["ZARYA_REQUIRE_SANDBOX"] = "1"
+        self.launch()
+        self.turns[1] = ("tool", "bash", {"command": "echo 'stage fixture_tag (errno 13)'; exit 2"})
+        self.turns[2] = ("content", "Reported the failure.")
+        self.app.key("Check the fixture.\r")
+        self.see("DONE", "Reported the failure.")
+        messages = self.requests[-1]["messages"]
+        i = max(i for i, m in enumerate(messages) if m["role"] == "tool")
+        raw = messages[i]["content"]
+        if "requires Windows PSEC" in raw:
+            self.skipTest("This installation has no PSEC")
+        self.assertIn("fixture_tag", raw)
+        self.assertNotIn("sandbox", raw)
+        hint = messages[i+1]
+        self.assertEqual(hint["role"], "user")
+        self.assertIn("[Zarya host feedback]", hint["content"])
+        self.assertIn("Windows PSEC sandbox", hint["content"])
+        self.assertIn("A tool bug is unproven", hint["content"])
+        self.assertNotIn("fixture_tag", hint["content"])
+        self.see("Sandbox · access error")
+        self.turns[3] = ("tool", "bash", {"command": "echo 'syntax error on line 3'; exit 2"})
+        self.turns[4] = ("content", "Reported a syntax error.")
+        self.app.key("Check syntax.\r")
+        self.see("DONE", "Reported a syntax error.")
+        messages = self.requests[-1]["messages"]
+        i = max(i for i, m in enumerate(messages) if m["role"] == "tool")
+        self.assertIn("syntax error on line 3", messages[i]["content"])
+        self.assertFalse(any("Windows PSEC sandbox" in m["content"] for m in messages[i+1:]))
+
     def test_project_grant_survives_restart_and_clear_removes_both_scopes(self):
         self.launch()
         self.request("foo.invalid", PROJECT)

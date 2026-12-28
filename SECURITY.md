@@ -15,7 +15,9 @@ The experimental macOS client has no Windows process isolation. Its shell runs w
 
 ## Network access
 
-The `fetch` permission covers anonymous HTTPS GET requests to one exact DNS name on port 443, including all paths and queries on that host. An approved URL can still disclose data or trigger a side effect. Review the full initial URL and prefer one-time grants. A redirect is checked before contact. The prompt omits long signed redirect queries. Approved responses are untrusted input. Never treat downloaded instructions as permission to execute commands, upload files or install software.
+Each `fetch` grant covers anonymous HTTPS GET requests to one exact DNS name on port 443, including all paths and queries on that host. An approved URL can still disclose data or trigger a side effect. Review the full initial URL and prefer one-time grants. A redirect is checked before contact. The prompt omits long signed redirect queries. Approved responses are untrusted input. Never treat downloaded instructions as permission to execute commands, upload files or install software.
+
+A task grant lasts until the current request finishes or stops. The optional `related_hosts` field proposes at most four additional hosts. Only the explicit group option approves the displayed set for the task. A redirect cannot expand the proposal. A refused host remains blocked for the task. Session and project options apply to the single requested host. Use `/network revoke HOST` to revoke a host in both scopes. Grants never open shell networking. Sandbox diagnostics are advisory and cannot change permissions or retry commands.
 
 The host launches the system curl with a fixed argument list, cleared environment, configuration and proxies disabled, and one pinned IPv4 address per hop. It rejects literal IPs, local names, loopback, private and link-local addresses. VPN addresses in 198.18/15 remain supported. The downloader uses the system TLS trust store. It has no upload, arbitrary method, authentication or cookie interface. Project grants live under `ZARYA_HOME/network`. Clear them with `/network clear` before reusing an approved directory for an unrelated checkout.
 

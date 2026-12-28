@@ -346,6 +346,9 @@ pub enum Step {
     Act { name: String, args: Value, answer: Sender<Next> },
     Did { done: Done, answer: Sender<Next> },
     Output(String),
+    /// Counts from the HTTPS transport only, independent of tool output.
+    Download { host: String, received: usize, total: Option<usize> },
+    NetworkSummary(String),
     /// The user picks one of the options, or with `free` writes something else. Nothing means no answer.
     Ask { text: String, options: Vec<String>, free: bool, answer: Sender<Option<String>> },
     /// A folder was opened for the agent, for good or for this conversation.
@@ -508,11 +511,11 @@ impl Work {
         while let Ok(order) = self.orders.recv() {
             match order {
                 Order::Network(arg) => match self.network.manage(&self.setup.cwd, &arg) {
-                    Ok(text) => (self.send)(Step::Notice(text, false)),
+                    Ok(text) => (self.send)(Step::NetworkSummary(text)),
                     Err(text) => (self.send)(Step::Notice(text, true)),
                 },
                 Order::Task { text, asked, how } => {
-                    self.network.task();
+                    self.network.reset_task();
                     self.control.spec.lock().unwrap().task();
                     self.account_jobs();
                     if let Some(safety) = self.setup.protection.as_mut()
@@ -529,6 +532,7 @@ impl Work {
                     };
                     self.hear(text, Some(asked));
                     let end = self.task();
+                    self.network.reset_task();
                     if let Some(safety) = self.setup.protection.as_mut() {
                         safety.seal();
                     }
@@ -933,14 +937,22 @@ impl Work {
             let inspection = reply.calls.iter().all(|call| matches!(call.name.as_str(), "read" | "grep" | "find" | "ls"));
             let budget = self.talk.result_budget(&self.how.tools, limit, reserve, reply.calls.iter().map(|call| call.id.as_str()));
             let mut changed = false;
-            for call in reply.calls {
+            for (index, call) in reply.calls.into_iter().enumerate() {
                 let id = call.id.clone();
                 let (text, picture, seen) = if self.over() {
                     ("Operation aborted".into(), None, None)
                 } else if self.control.hurried() {
                     ("Not run: the user has said something first. Call it again if it is still needed.".into(), None, None)
                 } else {
+                    let first = self.service_notes.len();
                     let made = self.call(call, compact.as_mut(), batch_checked, budget);
+                    if batch_checked {
+                        for note in self.service_notes.iter_mut().skip(first) {
+                            if note.starts_with("bash · Windows PSEC") || note.starts_with("job · Windows PSEC") {
+                                *note = format!("Result #{} · {}", index + 1, note);
+                            }
+                        }
+                    }
                     self.print.hash(&mut turn);
                     made
                 };
@@ -1286,12 +1298,28 @@ impl Work {
         } else { args };
         let mut notes = self.account_jobs();
         let prior = notes.len();
+        // Operator shell commands and unrelated jobs must not leave advice
+        // for this call. Only the actual native launch can produce a hint.
+        let _ = self.shell.take_diagnostic();
         let result = self.protected_call(name, args, &mut notes);
         for (index, note) in notes.into_iter().enumerate() {
             if index >= prior {
                 (self.send)(Step::Notice(note.clone(), true));
             }
             self.service_notes.push(note);
+        }
+        if matches!(name, "bash" | "job") && let Some((kind, hint)) = self.shell.take_diagnostic() {
+            // Keep host guidance out of raw tool output, exit codes and evidence.
+            self.service_notes.push(format!("{name} · {hint}"));
+            let caption = if kind == "network" {
+                tr!("Sandbox · external network restricted. Check the address and DNS too.")
+            } else {
+                tr!("Sandbox · access error. Policy, file permissions or a lock may be involved.")
+            };
+            let mut done = result.unwrap_or_else(Done::bad);
+            let view = done.view.get_or_insert_with(|| done.text.clone());
+            view.push_str(&format!("\n{caption}"));
+            return Ok(done);
         }
         result
     }
@@ -1336,7 +1364,7 @@ impl Work {
                 text: tr!("This command may change or remove files. Run once? {}", shown),
                 options: vec![tr!("Decline"), allow.clone()], free: false, answer,
             }).as_deref() == Some(&allow);
-            if !accepted { return Err("Not run: a protected command needs explicit operator approval.".into()); }
+            if !accepted { return Err("Not run: a protected command needs explicit operator approval. Do not retry or route around this refusal.".into()); }
         }
         if name == "fetch" {
             if self.hired || !self.setup.attended || crate::state::private() {
@@ -1350,7 +1378,9 @@ impl Work {
         let ticket = if (matches!(name, "bash" | "write" | "edit") || name == "fetch" && args["path"].is_string())
             && let Some(safety) = self.setup.protection.as_mut()
         {
-            Some(safety.begin(name, args)?)
+            Some(safety.begin(name, args).inspect_err(|_| {
+                notes.push("Zarya project protection stopped the operation before launch. No program result was observed. Respect the guard and report the blocked step separately.".into());
+            })?)
         } else {
             None
         };
@@ -1411,14 +1441,16 @@ impl Work {
                     send(Step::Ask { text, options: options.clone(), free: false, answer });
                     let picked = wait.recv().ok().flatten()?;
                     options.iter().position(|s| *s == picked).filter(|_| !control.stopped() && !control.hurried())
-                }, |url, limit| crate::https::get(url, limit, control, &tell))?;
+                }, |url, limit| crate::https::get(url, limit, control, &|received, total| {
+                    send(Step::Download { host: url.host.clone(), received, total });
+                }))?;
                 if control.stopped() || control.hurried() { return Err("Download cancelled".into()); }
                 let Some(file) = args["path"].as_str() else { return crate::network::preview(&bytes) };
                 let path = crate::network::destination(&self.setup.cwd, &self.setup.access, file)?;
                 if let (Some(safety), Some(t)) = (&self.setup.protection, ticket) {
                     safety.check(t, Some(&path))?;
                 }
-                tools::save_download(&path, file, &bytes)
+                tools::save_download(&path, file, &bytes, || control.stopped() || control.hurried())
             }
             "facts" => {
                 let (asked, changed) = self.talk.facts(self.talk.len());

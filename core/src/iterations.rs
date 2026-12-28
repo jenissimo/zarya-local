@@ -205,7 +205,7 @@ fn publish(path: &Path, data: &[u8]) -> Result<()> {
     result
 }
 
-fn lock(path: &Path) -> Result<File> {
+pub(crate) fn lock(path: &Path) -> Result<File> {
     let start = Instant::now();
     let mut opts = private_options();
     opts.create(true).read(true).write(true);

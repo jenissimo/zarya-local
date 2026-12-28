@@ -147,7 +147,96 @@ end
 local TOOL = { draft = { "drafting", GOLD }, run = { "running", PINK },
                done = { "done", MINT }, fail = { "error", ALERT } }
 local SPIN = { "◐", "◓", "◑", "◒" }
+
+-- A real transfer carries byte counts from the HTTP client. Keep the clock
+-- and percentage first when space runs out. Never guess a missing length.
+local EIGHTHS = zarya.glyphs "▏▎▍▌▋▊▉█"
+local function download(c, app, t)
+  local running, done = t.mode == "run", t.mode == "done"
+  local active = running and app.fx == "full"
+  local quiet = running and t.quiet >= 3000
+  if running then zarya.animate(300, active and 100 or 250) end
+
+  local part = t.total > 0 and t.bytes <= t.total and t.bytes / t.total
+  local percent = part and ("%d%%"):format(math.min(done and 100 or 99, math.floor(100 * t.bytes / t.total)))
+  local amount = size(t.bytes)
+  local function compact(s) return (s:gsub("%.0 ", " "):gsub(" ", "")) end
+  local file = not app.private and t.file ~= "" and base(t.file)
+  local elapsed = clock(t.ms)
+  local gap, pad = c.w >= 66 and 2 or 1, c.w >= 48 and 1 or 0
+  local label = pad > 0 and " FETCH " or "FETCH"
+  local keep = percent and 4 or t.bytes > 0 and len(compact(amount)) or 0
+  local room = c.w - 2 * pad - len(elapsed) - 1 - (keep > 0 and keep + gap or 0)
+  if room < len(label) then label = "↓" end
+  local x = pad
+  if room >= len(label) then x = c:text(x, 0, label, 0x07060f, true, TOOL[t.mode][2]) + 1 end
+  if c.w < len(elapsed) then return end
+  x = c:text(x, 0, elapsed, MINT, true)
+
+  local right, metrics = c.w - pad, {}
+  local function add(text, color, reserve)
+    local n = len(text) + gap
+    if right - x < n + (reserve or 0) then return false end
+    metrics[#metrics + 1] = { text, color }
+    right = right - n
+    return true
+  end
+
+  local track = part and 6 + gap or 0
+  if percent then
+    add(percent, done and MINT or GOLD)
+    local total = size(t.total)
+    if not add(amount .. " / " .. total, CREAM, track) then
+      -- Share a unit in a narrow window only when both use that unit.
+      local a, u = amount:match("^(%S+) (.+)$")
+      local first = u and total:match("^%S+ (.+)$") == u and a:gsub("%.0$", "") or compact(amount)
+      local pair = first .. "/" .. compact(total)
+      if not add(pair, CREAM, track) then add(compact(amount), CREAM, track) end
+    end
+  elseif t.bytes > 0 then
+    if not add(amount, CREAM) then add(compact(amount), CREAM) end
+  end
+  if not running then
+    add(tr(TOOL[t.mode][1]), TOOL[t.mode][2], track)
+  elseif quiet then
+    local age = math.floor(t.quiet / 1000)
+    if not add(tr("no data for {}s", age), AMBER, track) then add(tr("…{}s", age), AMBER, track) end
+  elseif t.speed >= 1 and t.bytes > 0 then
+    if add(tr("{}/s", size(t.speed)), ICE, track) and part and part < 1 then
+      local left = math.ceil((t.total - t.bytes) / t.speed)
+      if left < 6000 then add(tr("≈{} left", clock(1000 * left)), MUTED, (file and 28 or 14) + gap) end
+    end
+  elseif t.bytes == 0 and not part then
+    add(tr("waiting for result"), MUTED)
+  end
+
+  if not part and active and not quiet and right > x + gap then
+    x = c:text(x + gap, 0, SPIN[math.floor(t.ms / 200) % #SPIN + 1], PINK)
+  end
+  local room_for_name = right - x - gap - (part and 12 + gap or 0)
+  if file and room_for_name >= 8 then
+    x = c:text(x + gap, 0, zarya.tail(file, math.min(36, room_for_name)), TEXT)
+  end
+  if part then
+    local wide = math.min(right - x - gap, 48)
+    if wide >= 5 then
+      -- Show the final eighth only after both the transfer and the save succeed.
+      local filled = math.min(math.floor(part * wide * 8), wide * 8 - (done and 0 or 1))
+      for i = 0, wide - 1 do
+        local units = math.min(8, filled - i * 8)
+        local ink = units > 0 and ramp(DAWN, i / (wide - 1)) or nil
+        if active and not quiet and units > 0 and units < 8 then
+          ink = mix(ink, CREAM, 0.4 + 0.3 * math.sin(t.ms / 180))
+        end
+        c:put(x + gap + i, 0, EIGHTHS[units] or 32, ink, false, RULE)
+      end
+    end
+  end
+  for i, one in ipairs(metrics) do right = c:text(right + gap, 0, one[1], one[2], i == 1) end
+end
+
 local function tool_status(c, app, t)
+  if t.download and t.mode ~= "draft" then return download(c, app, t) end
   local mode = TOOL[t.mode]
   local drafting = t.mode == "draft"
   local running = t.mode == "run"

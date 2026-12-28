@@ -74,6 +74,34 @@ struct Operation {
     draft_tokens: u64,
     first_amount: u64,
     token_rate: bool,
+    download: Option<Transfer>,
+}
+
+/// Moving rate over the last two seconds of this response. Never count time
+/// in permission dialogs or bytes from a previous redirect.
+#[derive(Default)]
+struct Transfer {
+    total: u64,
+    window: VecDeque<(Instant, u64)>,
+}
+
+impl Transfer {
+    fn sample(&mut self, at: Instant, bytes: u64, total: Option<usize>) {
+        self.total = total.map_or(0, |n| n as u64);
+        if self.total < bytes { self.total = 0; }
+        if self.window.back().is_none_or(|&(_, last)| last != bytes) {
+            self.window.push_back((at, bytes));
+        }
+        while self.window.len() > 2 && at.saturating_duration_since(self.window[1].0).as_secs_f64() >= 2.0 {
+            self.window.pop_front();
+        }
+    }
+
+    fn speed(&self) -> f64 {
+        let (Some(&(start, base)), Some(&(end, latest))) = (self.window.front(), self.window.back()) else { return 0.0 };
+        let seconds = end.saturating_duration_since(start).as_secs_f64();
+        if seconds < 0.3 { 0.0 } else { latest.saturating_sub(base) as f64 / seconds }
+    }
 }
 
 impl Operation {
@@ -81,7 +109,7 @@ impl Operation {
         let now = Instant::now();
         let name = name.chars().filter(|c| c.is_ascii_alphanumeric() || "_.-".contains(*c)).take(40).collect();
         Self { mode, name, index, since: now, changed: now, file: String::new(),
-               bytes: 0, tokens: 0, draft_tokens: 0, first_amount: 0, token_rate: false }
+               bytes: 0, tokens: 0, draft_tokens: 0, first_amount: 0, token_rate: false, download: None }
     }
 }
 
@@ -133,8 +161,20 @@ impl Activity {
                 }
                 self.current = Some(op);
             }
+            Step::Download { received, total, .. } => {
+                if let Some(op) = self.current.as_mut().filter(|op| op.mode == "run" && op.name == "fetch") {
+                    let now = Instant::now();
+                    if op.download.is_none() || *received == 0 && total.is_none() {
+                        op.download = Some(Transfer::default());
+                        op.changed = now;
+                    }
+                    if op.bytes != *received as u64 { op.changed = now; }
+                    op.bytes = *received as u64;
+                    op.download.as_mut().unwrap().sample(now, op.bytes, *total);
+                }
+            }
             Step::Output(text) => {
-                if let Some(op) = self.current.as_mut().filter(|op| op.mode == "run") {
+                if let Some(op) = self.current.as_mut().filter(|op| op.mode == "run" && op.download.is_none()) {
                     // This is the current preview, which can be truncated or replaced.
                     op.bytes = text.len() as u64;
                     op.changed = Instant::now();
@@ -183,12 +223,15 @@ impl Activity {
         let amount = if op.token_rate { op.tokens.max(op.draft_tokens) } else { op.bytes };
         let seconds = op.changed.duration_since(op.since).as_secs_f64();
         let quiet = op.changed.elapsed().as_secs_f64();
-        let speed = if op.mode == "draft" && seconds > 0.3 && quiet < 2.0 {
+        let speed = if let Some(transfer) = &op.download {
+            if quiet < 2.0 { transfer.speed() } else { 0.0 }
+        } else if op.mode == "draft" && seconds > 0.3 && quiet < 2.0 {
             amount.saturating_sub(op.first_amount) as f64 / seconds
         } else { 0.0 };
         ext.tell("tool",ext.lua(&json!({
             "mode":op.mode, "name":op.name, "file":op.file,
             "ms":op.since.elapsed().as_secs_f64()*1000.0, "quiet":quiet*1000.0,
+            "download":op.download.is_some(), "total":op.download.as_ref().map_or(0, |d| d.total),
             "bytes":op.bytes, "speed":speed, "token_rate":op.token_rate,
             "tokens":op.tokens, "draft_tokens":op.draft_tokens,
             "count":self.count, "failed":self.failed,
@@ -199,6 +242,31 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_body_bytes_in_transfer_stats_and_each_hop_starts_fresh() {
+        let mut a = Activity { current: Some(Operation::new("run", "fetch", 0)), ..Activity::default() };
+        let hop = |received, total| Step::Download { host: "download.invalid".into(), received, total };
+        a.observe(&hop(0, None));
+        a.observe(&hop(500, Some(1000)));
+        a.observe(&Step::Output("a status line".into()));
+        let op = a.current.as_ref().unwrap();
+        assert_eq!((op.bytes, op.download.as_ref().unwrap().total), (500, 1000));
+        a.observe(&hop(0, None));
+        let op = a.current.as_ref().unwrap();
+        let transfer = op.download.as_ref().unwrap();
+        assert_eq!((op.bytes, transfer.total, transfer.speed()), (0, 0, 0.0));
+        let mut d = Transfer::default();
+        let start = Instant::now();
+        for i in 0..=4 {
+            d.sample(start + Duration::from_secs(i), 100 * i, Some(1000));
+        }
+        assert_eq!((d.total, d.speed()), (1000, 100.0));
+        d.sample(start + Duration::from_secs(5), 500, Some(490));
+        assert_eq!(d.total, 0);
+        a.observe(&Step::Cut);
+        assert!(a.current.is_none());
+    }
 
     #[test]
     fn live_rate_ignores_duplicates_prefill_and_stale_windows() {

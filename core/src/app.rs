@@ -46,7 +46,7 @@ const COMMANDS: [(&str, &str); 21] = [
     ("private", "start a fresh chat without local history until exit"),
     ("incognito", "same as /private"),
     ("resume", "open an earlier conversation"),
-    ("network", "show HTTPS download permissions or clear them with /network clear"),
+    ("network", "manage downloads with /network session HOST, /network revoke HOST or /network clear"),
     ("compact", "fold the memory now, you can say what matters in it"),
     ("diff", "what the last task has changed"),
     ("undo", "put the files back as they were before the task"),
@@ -721,12 +721,12 @@ impl App {
             self.snaps.warm(self.access.open());
         }
         if let Some(question) = &mut self.question {
-            let early = !pause || question.asked.elapsed() < PAUSE;
+            let early = !pause || key.came.saturating_duration_since(question.asked) < PAUSE;
             match key.code {
                 // A resize and a key can arrive in the same frame, in either
                 // order. Require the displayed size and the live console to agree.
                 _ if !question.free && (question.shown != Some((self.screen.w, self.screen.h))
-                    || question.shown != Some(term::size()) || key.ctrl || key.alt) => return,
+                    || question.shown != Some(term::size()) || key.ctrl || key.alt || key.more) => return,
                 Code::Char(ch @ '1'..='9') if self.edit.is_empty() && !early && ch as usize - '1' as usize != question.options.len() => {
                     if let Some(option) = question.options.get(ch as usize - '1' as usize).cloned() {
                         self.reply(Some(option));
@@ -1378,6 +1378,10 @@ impl App {
                 self.guard = trouble;
             }
             Step::Notice(text, bad) => self.note(text, bad),
+            Step::NetworkSummary(text) => {
+                self.back = 0;
+                self.add(Block::new(Kind::Note, text));
+            }
             Step::Next(text) => {
                 if !self.running && self.edit.is_empty() && self.question.is_none() {
                     self.steps = self.ext.steps(&text);
@@ -1430,6 +1434,7 @@ impl App {
                 self.aside.extend(aside.map(|text| format!("[{text}]")));
             }
             Step::Output(text) => self.on_card(|card| card.body = text),
+            Step::Download { host, .. } => self.on_card(|card| card.body = format!("GET {host}")),
             Step::Result { done, seconds, answer } => {
                 let _ = answer.send(hooks::result(&self.ext, &done, seconds));
                 let crew = self.crew.take();

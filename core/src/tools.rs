@@ -432,14 +432,18 @@ impl Drop for Staged {
     }
 }
 
-pub(crate) fn save_download(path: &Path, name: &str, data: &[u8]) -> Result<Done, String> {
+pub(crate) fn save_download(path: &Path, name: &str, data: &[u8], cancelled: impl FnOnce() -> bool) -> Result<Done, String> {
     if path.symlink_metadata().is_ok() { return Err(conflict(name)); }
-    publish(path, name, None, data)?;
+    publish_checked(path, name, None, data, cancelled)?;
     let large = if data.len() as u64 > crate::iterations::MAX_FILE { " Too large for the recovery journal." } else { "" };
     Ok(Done::text(format!("Downloaded {} bytes to {name}.{large} Verify the source and checksum before using it.", data.len())))
 }
 
 fn publish(path: &Path, name: &str, old: Option<&[u8]>, new: &[u8]) -> Result<(), String> {
+    publish_checked(path, name, old, new, || false)
+}
+
+fn publish_checked(path: &Path, name: &str, old: Option<&[u8]>, new: &[u8], cancelled: impl FnOnce() -> bool) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     // Keep links themselves in place. A dangling link is an existing name,
@@ -469,6 +473,7 @@ fn publish(path: &Path, name: &str, old: Option<&[u8]>, new: &[u8]) -> Result<()
     } else { None };
     drop(staged);
     if resolve() != target { return Err(conflict(name)); }
+    if cancelled() { return Err("Download cancelled".into()); }
     install(&pending.0, &target, old.is_some()).map_err(|e| why(e, path, "publish"))
 }
 
@@ -820,8 +825,10 @@ mod tests {
         let dir = room("download");
         let file = dir.join("a file.bin");
         let data = b"binary\0\xff\r\n";
-        assert!(save_download(&file, "a file.bin", data).is_ok());
-        assert!(save_download(&file, "a file.bin", b"second").is_err());
+        assert!(save_download(&file, "a file.bin", data, || true).is_err());
+        assert!(!file.exists());
+        assert!(save_download(&file, "a file.bin", data, || false).is_ok());
+        assert!(save_download(&file, "a file.bin", b"second", || false).is_err());
         assert_eq!(std::fs::read(file).unwrap(), data);
         std::fs::remove_dir_all(dir).unwrap();
     }

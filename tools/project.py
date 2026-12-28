@@ -169,7 +169,7 @@ def check(args):
             raise ValueError('--wall requires Windows and compatible Git Bash')
         run([sys.executable,'-B',CORE/'test/protection_wall.py'],cwd=ROOT,env=env,timeout=120)
     if args.lua:
-        for suite in ('keeper','guard','themes'):
+        for suite in ('keeper','guard','themes','download'):
             run([args.lua,CORE/'test'/(suite+'.lua')],cwd=ROOT,env=env,timeout=60)
         run([args.lua,CORE/'test/chart.lua'],cwd=CORE,env=env,timeout=60)
 

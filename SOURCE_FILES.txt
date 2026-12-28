@@ -65,6 +65,7 @@ core/src/checks.rs
 core/src/clip.rs
 core/src/compact.rs
 core/src/core.lua
+core/src/diagnostics.rs
 core/src/direct.rs
 core/src/edit.rs
 core/src/ext.rs
@@ -99,6 +100,7 @@ core/src/wall.rs
 core/test/chart.lua
 core/test/chart.py
 core/test/console.py
+core/test/download.lua
 core/test/guard.lua
 core/test/keeper.lua
 core/test/network.py

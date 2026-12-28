@@ -64,6 +64,8 @@ The native backend supports the optional `X-Zarya-Progress: 1` header on streami
 
 The terminal shows live **TPS** from generated token counts over a rolling two-second window. The final rate uses server decode timings and excludes prompt processing and tool waits. Streaming chunks can each contain multiple tokens. When counts are unavailable, the display labels chunks separately.
 
+During `fetch`, the status line shows received bytes, transfer speed and elapsed time. When the server and system curl provide a reliable length, the line adds a progress bar, percentage and total. Wider windows also show an estimated time remaining. When data stops arriving, a wait timer replaces the speed. A failed or cancelled transfer never shows 100%.
+
 ### Running programs with literal arguments
 
 The agent's `bash` tool accepts either a `command` string for Bash syntax or an `argv` array for a single executable. Each entry is a separate argument. Pass paths with spaces as plain strings. Shell operators, variables and wildcards are passed to the program literally. The same sandbox policy, recovery checks, timeouts and job controls apply to both forms.
@@ -74,11 +76,13 @@ The agent's `bash` tool accepts either a `command` string for Bash syntax or an 
 
 On Windows x64, Zarya looks for the installed Visual Studio C++ tools and Windows SDK when running `cl.exe`. It sets the compiler environment for that process only. Use `./hello world.exe` to run a project executable, or give its full path. Use `command` for pipes, redirection and shell scripts.
 
+With the Windows PSEC sandbox active, a failed command can display a separate access or network hint. Zarya keeps the original output and exit status. A permission error may come from policy, file permissions or a lock. The agent is asked to check partial results and test the failing step independently before attributing a bug. These hints never grant additional access.
+
 ## Download permissions
 
-In the Windows terminal, ask Zarya to read a public HTTPS page or download a file. The main agent uses `fetch`. Review the exact hostname, URL, reason and optional new filename. Choose **Deny**, **Allow once**, **Allow for this session** or **Always allow for this project**. No option is selected initially. A redirect to another hostname needs its own grant. A single download can follow up to five redirects.
+In the Windows terminal, ask Zarya to read a public HTTPS page or download a file. The main agent uses `fetch`. Review the exact hostname, URL, reason and optional new filename. Choose **Deny**, **Allow once**, **Allow for this session**, **Always allow for this project** or **Allow this host for this task**. No option is selected initially. For a multi-host download the agent can suggest up to four additional names in `related_hosts`. A separate sixth option lists every host and grants access to that set only for this task. A denial stands for the rest of the task. Each redirect needs permission for its exact hostname. A single download can follow up to five redirects.
 
-Use `/network` to list domains and `/network clear` to revoke this session's and this project's grants. Starting or resuming another conversation clears session grants. Permanent grants are stored outside the checkout. The downloader is unavailable in private chats, headless runs, draft mode and subagents.
+Use `/network` to list grants. `/network session docs.example.org cdn.example.org` allows two exact hosts in this conversation. `/network revoke cdn.example.org` removes that host from both session and project grants. `/network clear` removes all grants for this session and project. Task grants expire when the agent finishes or stops. Starting or resuming another conversation clears session grants. Permanent grants are stored outside the checkout. The downloader is unavailable in private chats, headless runs, draft mode and subagents.
 
 Only anonymous GET requests are supported. Keep secrets out of URLs. With no path the tool previews up to 50 KiB of text from a response up to 4 MiB. Files up to 256 MiB can be saved under new names in existing project directories. Verify downloaded code before running it. Files over 8 MiB exceed the recovery journal's per-file limit. See [network boundaries](SECURITY.md#network-access).
 

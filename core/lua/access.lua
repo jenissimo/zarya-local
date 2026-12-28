@@ -18,7 +18,7 @@ if zarya.app.attended then
       local folder = found.view
       if found.text == "open" then return { text = "You can change files in " .. folder .. " already.", view = tr "is open already" } end
       if found.text == "never" then
-        return { bad = true, view = tr "this folder cannot be opened for the agent", text = "This folder can never be changed by the agent. Tell the user what has to be done there." }
+        return { bad = true, view = tr "this folder cannot be opened for the agent", text = "Zarya policy forbids opening this folder. No program ran. Use a permitted workspace location if it meets the request. Do not retry the denied access." }
       end
       local once, always = tr "for this conversation", tr "always in this project"
       local no = { bad = true, view = tr "no", text = "The user said no. Do the task without this folder, or say what you cannot do." }
@@ -38,23 +38,3 @@ if zarya.app.attended then
     end,
   }
 end
-
-local DENIED = { "Permission denied", "Access is denied", "Отказано в доступе", "WinError 5", "EPERM", "EACCES" }
-zarya.on("result", function(r)
-  if r.name ~= "bash" or not r.bad or not zarya.app.walled then return end
-  if zarya.app.attended and not zarya.app.private and not zarya.app.crew then
-    local out = r.text:lower()
-    if out:find("could not resolve host", 1, true) or out:find("failed to connect to", 1, true)
-        or out:find("getaddrinfo failed", 1, true) or out:find("temporary failure in name resolution", 1, true) then
-      return "[zarya: Shell programs have limited network access. Use fetch with a public HTTPS URL and a short reason for a download. Respect a refusal.]"
-    end
-  end
-  for _, sign in ipairs(DENIED) do
-    if r.text:find(sign, 1, true) then
-      return "[zarya: something was refused. If the path is outside " .. zarya.app.folders .. ", that is the sandbox: trying again or another tool will not help. "
-        .. "The command may have done part of its work: check before you repeat it."
-        .. (zarya.app.attended and " Another folder: call access." or " Nobody is here to ask: do the task without it and say so at the end.")
-        .. " If the path is inside, look for another cause, such as a file in use.]"
-    end
-  end
-end)
