@@ -35,7 +35,7 @@ const FIELD: usize = 10;
 const PAUSE: Duration = Duration::from_millis(500);
 
 /// What we can do ourselves. The rest comes from the extensions.
-const COMMANDS: [(&str, &str); 16] = [
+const COMMANDS: [(&str, &str); 19] = [
     ("model", "another model, off unloads it"),
     ("effort", "how long the model thinks"),
     ("new", "start a new conversation"),
@@ -47,6 +47,9 @@ const COMMANDS: [(&str, &str); 16] = [
     ("undo", "put the files back as they were before the task"),
     ("redo", "take /undo back"),
     ("gloss", "read a document or a whole folder, the agent answers your notes in the margin"),
+    ("start", "choose how to start a task"),
+    ("interview", "discuss the important choices before drafting SPEC.md"),
+    ("cancel-spec", "leave draft mode without approving or deleting SPEC.md"),
     ("access", "where the agent can change files, open one more folder"),
     ("lang", "the language of the interface"),
     ("help", "commands and keys"),
@@ -57,8 +60,8 @@ const KEYS: &str = "Enter         send, or tell the agent something while it wor
 Enter twice   say it right now: the agent lets go of its step
 Tab           while a subagent works: who hears you
 Shift+Enter   new line
-Esc           stop the agent
-Ctrl+C        clear the field, stop, leave
+Esc           cancel the question or stop the agent
+Ctrl+C        exit Zarya
 ↑ ↓           what you wrote before, or what still waits to be heard
 PgUp PgDn     scroll the conversation
 Ctrl+O        open and close all cards
@@ -109,6 +112,7 @@ pub struct Start {
 }
 
 enum Event {
+    Workflow(String, &'static str),
     Open(PathBuf),
     /// Nothing frees the card.
     Model(Option<Model>),
@@ -163,6 +167,7 @@ struct App {
     steps: Vec<String>,
     /// A task runs, and not only a command of the user or the folding.
     task: bool,
+    draft_retry: bool,
     crew: Option<Crew>,
     /// What the user runs with `!`, if the model gets to know it.
     told: Option<String>,
@@ -276,6 +281,7 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
         listed: None,
         steps: Vec::new(),
         task: false,
+        draft_retry: false,
         crew: None,
         told: None,
         typed: born,
@@ -328,8 +334,8 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
     }
     app.run(receive);
     term::close();
-    app.question = None;
     app.agent.stop();
+    app.question = None;
     app.snaps.clone().close(Duration::from_secs(5));
     if app.open_private {
         // Model ownership, the journal, hooks, snapshots and access grants
@@ -482,7 +488,9 @@ impl App {
 
     fn take(&mut self, event: Event) {
         match event {
+            Event::Workflow(idea, mode) => self.workflow(&idea, mode),
             Event::Open(path) => {
+                self.cancel_draft();
                 self.session = Some(path.clone());
                 self.agent.order(Order::Open(path));
             }
@@ -571,6 +579,19 @@ impl App {
     }
 
     fn key(&mut self, key: Key) {
+        // Global shortcuts stay available over the reader and extension panels.
+        // Stop before waking a worker so cancellation can't advance its batch.
+        if key.ctrl && !key.alt && key.vk == b'C' as u16 {
+            self.agent.stop();
+            self.over = true;
+            return;
+        }
+        if key.code == Code::Esc && self.question.is_some() {
+            if self.running {
+                self.agent.stop();
+            }
+            return self.reply(None);
+        }
         let name = match key.code {
             _ if key.ctrl || key.alt => "other",
             Code::Char(_) => "char",
@@ -595,10 +616,9 @@ impl App {
         if !std::mem::replace(&mut self.warm, true) {
             self.snaps.warm(self.access.open());
         }
-        if let Some(question) = &mut self.question && !(key.ctrl && key.vk == b'C' as u16) {
+        if let Some(question) = &mut self.question {
             let early = !pause || question.asked.elapsed() < PAUSE;
             match key.code {
-                Code::Esc => return self.reply(None),
                 // A resize and a key can arrive in the same frame, in either
                 // order. Require the displayed size and the live console to agree.
                 _ if !question.free && (question.shown != Some((self.screen.w, self.screen.h))
@@ -659,19 +679,6 @@ impl App {
                 }
             }
             Code::Char(_) if (key.alt || key.ctrl) && key.vk == b'V' as u16 => self.paste(),
-            // The key itself, so that it works in the Russian layout too.
-            Code::Char(_) if key.ctrl && key.vk == b'C' as u16 => {
-                if self.running && (self.edit.is_empty() || self.question.is_some()) {
-                    self.agent.stop();
-                    if let Some(question) = self.question.take() {
-                        self.edit = question.draft;
-                    }
-                } else if self.edit.is_empty() {
-                    self.over = true;
-                } else {
-                    self.edit.take();
-                }
-            }
             Code::Char(_) if key.ctrl && key.vk == b'O' as u16 => {
                 self.theme.open = !self.theme.open;
                 self.blocks.iter_mut().for_each(Block::forget);
@@ -720,7 +727,9 @@ impl App {
         self.shut = None;
         if word.starts_with('/') && from == 0 && self.edit.at_end() {
             if word == "/" || self.commands.is_empty() {
-                self.commands = COMMANDS.iter().map(|(name, about)| Item { name: name.to_string(), about: tr::word(about), more: false }).collect();
+                self.commands = COMMANDS.iter().map(|(name, about)| Item {
+                    name: name.to_string(), about: tr::word(about), more: matches!(*name, "start" | "interview"),
+                }).collect();
                 self.commands.extend(self.ext.commands());
             }
             self.menu = Menu::commands(&self.commands, word);
@@ -909,6 +918,47 @@ impl App {
         self.back = self.back.saturating_add_signed(rows);
     }
 
+    fn drafting(&self) -> bool {
+        self.agent.control().spec.lock().unwrap().active()
+    }
+
+    fn cancel_draft(&mut self) {
+        self.agent.control().spec.lock().unwrap().cancel();
+        self.ext.tell("drafting", false);
+    }
+
+    fn workflow(&mut self, idea: &str, mode: &str) {
+        if self.running || self.moving || self.drafting() {
+            return self.note(tr!("Finish the current task or leave draft mode with /cancel-spec first."), true);
+        }
+        if idea.is_empty() {
+            return self.note(tr!("Add a task after /{}", mode), false);
+        }
+        match mode {
+            "start" => {
+                let events = ["direct", "spec", "interview"].map(|mode| Event::Workflow(idea.into(), mode));
+                self.choose(&tr!("How should we start?"), crate::spec::choices(), events.into());
+            }
+            "direct" => {
+                self.agent.control().spec.lock().unwrap().direct();
+                self.begin(format!("The user selected immediate implementation. Build and verify this task directly.\n\n{idea}"), format!("/start {idea}"));
+            }
+            _ => {
+                // Use the same prompt (including a user's own override) for both modes.
+                let (found, notice) = self.ext.run("spec", idea);
+                if let Some(message) = notice {
+                    return self.note(message, false);
+                }
+                if found && let Some((prompt, _)) = self.ext.sent() {
+                    self.agent.control().spec.lock().unwrap().start(mode == "interview");
+                    self.begin(prompt, format!("/{mode} {idea}"));
+                } else {
+                    self.note(tr!("The /spec prompt is unavailable."), true);
+                }
+            }
+        }
+    }
+
     fn submit(&mut self) {
         if self.running && self.edit.command().is_some_and(|name| !self.ext.always(&name)) {
             return self.note(tr!("Commands wait for the end of the answer, Esc stops it"), false);
@@ -962,6 +1012,15 @@ impl App {
                     self.blocks.push(Block::new(Kind::Note, format!("{list}\n{}", tr::word(KEYS))));
                 }
                 "access" => self.access(args.trim()),
+                "start" | "spec" | "interview" => self.workflow(args.trim(), name),
+                "cancel-spec" => {
+                    if self.drafting() && !self.running {
+                        self.cancel_draft();
+                        self.note(tr!("Draft mode ended. Nothing was approved or deleted."), false);
+                    } else {
+                        self.note(tr!("No idle draft to cancel."), false);
+                    }
+                }
                 "gloss" => self.gloss(args.trim()),
                 "resume" => self.resume(),
                 "model" => self.models(args.trim()),
@@ -978,6 +1037,7 @@ impl App {
                     self.snaps.shift(if name == "undo" { Way::Undo } else { Way::Redo });
                 }
                 "new" => {
+                    self.cancel_draft();
                     self.session = self.sessions.as_ref().map(|dir| dir.join(fresh(&self.ext)));
                     self.agent.order(Order::New(self.session.clone()));
                     self.ext.emit("new", true.into());
@@ -1012,6 +1072,16 @@ impl App {
     /// `asked` is what the user has said, `text` what the model gets.
     fn begin(&mut self, text: String, asked: String) {
         self.steps.clear();
+        self.draft_retry = false;
+        let control = self.agent.control();
+        {
+            let draft = control.spec.lock().unwrap();
+            self.ext.tell("drafting", draft.active());
+            if draft.active() {
+                let mode = if draft.interview() { "Interview" } else { "Autonomous" };
+                self.aside.push(format!("[{mode} mode. Work only on SPEC.md until the user approves in the reader. {}]", draft.reminder(&self.project)));
+            }
+        }
         self.blocks.push(Block::new(Kind::User, &asked[..]));
         self.ext.emit("task", asked.as_str().into());
         self.snaps.begin(if self.sessions.is_some() { &asked } else { "" }, self.access.open());
@@ -1084,8 +1154,15 @@ impl App {
                 let _ = answer.send(hooks::call(&self.ext, &call, &args));
             }
             Step::Act { name, args, answer } => drop(answer.send(self.ext.act(&name, &args))),
-            Step::Did { done, answer } => drop(answer.send(self.ext.did(done))),
+            Step::Did { done, answer } => {
+                self.ext.tell("drafting", self.drafting());
+                drop(answer.send(self.ext.did(done)));
+            }
             Step::Ask { text, options, free, answer } => {
+                // Esc may already have stopped this turn while the request was in flight.
+                if self.running && self.agent.control().stopped() {
+                    return drop(answer.send(None));
+                }
                 let phase = std::mem::replace(&mut self.phase, "ask");
                 let draft = std::mem::take(&mut self.edit);
                 self.menu = None;
@@ -1185,7 +1262,15 @@ impl App {
                 self.says();
             }
             Step::Finish { reply, running, answer } => {
-                let _ = answer.send(hooks::finish(&self.ext, &reply, &running));
+                let mut more = hooks::finish(&self.ext, &reply, &running);
+                if more.is_none() && !self.draft_retry && self.drafting() {
+                    let hint = self.agent.control().spec.lock().unwrap().reminder(&self.project);
+                    if !hint.is_empty() {
+                        self.draft_retry = true;
+                        more = Some(hint);
+                    }
+                }
+                let _ = answer.send(more);
                 self.says();
             }
             Step::End(end) => {
@@ -1312,6 +1397,17 @@ impl App {
         self.says();
         let left = self.agent.unheard().join("\n\n");
         if left.is_empty() {
+            if self.task && end == Ok(false) && self.drafting() {
+                if self.agent.control().spec.lock().unwrap().ready(&self.project) {
+                    let opened = self.desk.reader.borrow_mut().open(&["SPEC.md".into()], true);
+                    if let Err(reason) = opened {
+                        self.note(reason, true);
+                    }
+                } else {
+                    self.note(tr!("SPEC.md still needs review. Continue the draft or use /cancel-spec."), true);
+                    return;
+                }
+            }
             self.present(end == Ok(false));
             if self.task && end == Ok(false) && !self.desk.open && self.edit.is_empty() && self.model.quick.is_some() && let Some(ask) = self.ext.next_ask() {
                 self.agent.order(Order::Next(ask));
@@ -1462,9 +1558,9 @@ impl App {
                     _ if active && self.task => tr!("say something to the agent"),
                     _ => tr!("describe the task"),
                 },
-                Some(question) if question.free => tr!("↑↓ Enter or 1–{} to choose, or write your own answer, Esc not to answer", question.options.len()),
+                Some(question) if question.free => tr!("↑↓ Enter or 1–{} to choose, or write your own answer, Esc to cancel", question.options.len()),
                 Some(question) if question.shown.is_none() => tr!("Esc to cancel"),
-                Some(question) => tr!("↑↓ Enter or 1–{} to choose, Esc not to answer", question.options.len()),
+                Some(question) => tr!("↑↓ Enter or 1–{} to choose, Esc to cancel", question.options.len()),
             };
             screen.text(2, low + 2, &hint, Style::new(theme.dim));
         }

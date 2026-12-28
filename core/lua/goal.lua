@@ -30,7 +30,8 @@ local function order(text)
     .. "When you believe that it is reached, say so. Then a judge who knows only the goal and the files tries it out, and the work is over when the judge agrees.\n\n"
     .. "The words of the user and the files they name outweigh everything you write yourself, a plan or a specification too: when yours contradicts them or leads into a dead end, change yours. "
     .. "If a way gets stuck, take another one that leads to the goal. Helpers that are thrown away later are fine."
-    .. (how and "\n\nIf the goal asks for a specification, write it the way " .. how .. " describes, but then go on and build it." or "")
+    .. (zarya.app.attended and "\n\nIf the user picks a specification in choose_workflow, stop at reader review. Resume the goal only after approval."
+        or how and "\n\nIf the goal asks for a specification, write it the way " .. how .. " describes, but then go on and build it." or "")
 end
 
 function share.goal_text() return s.text end

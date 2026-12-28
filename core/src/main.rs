@@ -28,6 +28,7 @@ mod search;
 mod server;
 mod shell;
 mod snaps;
+mod spec;
 mod state;
 mod talk;
 #[cfg(windows)]

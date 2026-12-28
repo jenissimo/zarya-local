@@ -4,8 +4,31 @@ if not zarya.app.attended then return end
 local rules = { "Use ask_user when the answer changes what you will do and neither the files nor common sense give it. Everything else you decide yourself." }
 for _, prompt in ipairs(zarya.texts("prompts")) do
   if prompt.name == "spec" then
-    rules[2] = "When the user asks for something new that leaves many decisions open, and there is no specification of it, ask once with ask_user before you write anything: first a specification, or build it right away. "
-      .. "For a small thing, a repair or a change to what exists do not ask that. If they want the specification, read " .. prompt.path .. " and follow it with their request as the idea."
+    zarya.tool {
+      name = "choose_workflow", about = "Let the user choose how to start a substantial new project",
+      description = "Show the user three ways to start: build now, draft an autonomous specification, or interview before drafting. Only the user can choose. No arguments.",
+      rules = {
+        "For a substantial new build with several open product decisions and no specification, call choose_workflow once, before any changes. "
+        .. "Skip it for small tasks, repairs, existing specs, follow-ups, explicit instructions about how to proceed, and work already approved. "
+        .. "Never imitate this menu with ask_user. Follow the selected mode until the task ends."
+      },
+      main = true, title = "workflow", rows = 1,
+      run = function()
+        local picked = zarya.workflow()
+        if picked.bad then return picked end
+        if picked.text == "direct" then
+          return { view = zarya.tr "Build now", text = "The user chose immediate implementation. Build and verify the requested change now. Skip the specification and the interview." }
+        end
+        local interview = picked.text == "interview"
+        local mode = interview and "Interview" or "Autonomous"
+        local task = prompt.text:gsub("%$@", "Use the original request in this conversation, including all constraints.")
+        return { view = zarya.tr(interview and "Interview, then write a spec" or "Write a spec"),
+          text = mode .. " mode. This turn is for SPEC.md only. Shell commands and delegation are disabled. "
+            .. "Use ls, find, grep or read for inspection. Any project inspection earlier in this task counts. "
+            .. "Wait for explicit approval in the reader before implementation.\n\n" .. task }
+      end,
+    }
+    break
   end
 end
 
@@ -14,7 +37,7 @@ zarya.tool {
   description = "Ask the user one question with two to four ready answers and wait. The user can also answer in their own words.",
   args = {
     { "question", "string", "One question in the language of the user" },
-    { "options", "array", "Two to four answers that exclude each other, the one you recommend first. The user always gets a field for an own answer as well", items = {
+    { "options", "array", "Two to four answers that exclude each other, the one you recommend first. The UI adds the recommendation marker and a field for a custom answer.", items = {
       { "label", "string", "The answer in a few words" },
       { "about", "string?", "What it leads to, one short sentence" },
     } },
@@ -23,18 +46,27 @@ zarya.tool {
   title = "ask", rows = 3,
   what = function(a) return a.question end,
   run = function(a)
-    local options, labels = {}, {}
+    local options, labels, seen = {}, {}, {}
     for i, option in ipairs(type(a.options) == "table" and a.options or {}) do
-      if i > 6 then break end
-      local label = tostring(type(option) == "table" and option.label or option):gsub("%s+", " ")
+      if i > 4 then error("ask_user needs two to four answers to choose from", 0) end
+      local label = type(option) == "table" and option.label or option
+      label = type(label) == "string" and label:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+      -- Some models already mark their first choice. Keep the marker out
+      -- of the answer and compare undecorated labels before displaying it.
+      local marker = zarya.app.drafting and zarya.tr " (recommended)" or ""
+      if marker ~= "" and label:sub(-#marker) == marker then label = label:sub(1, -#marker - 1) end
+      if label == "" or seen[label:lower()] then error("Give distinct, non-empty answer labels.", 0) end
+      seen[label:lower()] = true
       local about = type(option) == "table" and option.about and tostring(option.about):gsub("%s+", " ")
-      options[i] = about and label .. "\n" .. about or label
+      local display = i == 1 and label .. marker or label
+      options[i] = about and display .. "\n" .. about or display
       labels[options[i]] = label
     end
-    if not options[1] then error("ask_user needs at least two answers to choose from", 0) end
+    if #options < 2 then error("ask_user needs two to four answers to choose from", 0) end
     local said = zarya.ask { text = tostring(a.question), options = options, free = true }
     if said.bad then
-      return { view = zarya.tr "no answer, it decides itself", text = "The user closed the question without an answer. Take the answer that you recommend, go on, and say at the end which one you took." }
+      if said.text ~= "no answer" then return said end
+      return { bad = true, view = zarya.tr "No answer", text = "No answer was given. Do not assume a choice." }
     end
     local label = labels[said.text]
     return { view = "→ " .. (label or said.text), text = (label and "The user chose: " or "The user answered in their own words: ") .. (label or said.text) }

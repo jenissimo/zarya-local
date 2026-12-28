@@ -214,10 +214,16 @@ pub fn stop_listener(thread: std::thread::JoinHandle<()>) -> bool {
 
 fn read_key(key: &KEY_EVENT_RECORD, high: &mut Option<u16>) -> Option<Key> {
     let state = key.dwControlKeyState;
-    let ctrl = state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0;
-    let alt = state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0;
     let unit = unsafe { key.uChar.UnicodeChar };
-    let code = match key.wVirtualKeyCode {
+    // Some terminal input arrives as a character packet without a physical key.
+    let vk = match (key.wVirtualKeyCode, unit) {
+        (0 | 0xe7, 3) => b'C' as u16,
+        (0 | 0xe7, 27) => 0x1b,
+        (vk, _) => vk,
+    };
+    let ctrl = state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0 || (vk == b'C' as u16 && unit == 3);
+    let alt = state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0;
+    let code = match vk {
         0x0D => Code::Enter,
         0x1B => Code::Esc,
         0x08 => Code::Back,
@@ -231,6 +237,7 @@ fn read_key(key: &KEY_EVENT_RECORD, high: &mut Option<u16>) -> Option<Key> {
         0x23 => Code::End,
         0x21 => Code::PageUp,
         0x22 => Code::PageDown,
+        0x43 if ctrl && !alt => Code::Char('c'),
         vk => {
             let ch = match unit {
                 0 => return None,
@@ -249,5 +256,35 @@ fn read_key(key: &KEY_EVENT_RECORD, high: &mut Option<u16>) -> Option<Key> {
     let alt = alt && key.wVirtualKeyCode != 0x12;
     // AltGr is Ctrl and Alt together and only writes a character.
     let altgr = ctrl && alt && unit > 31;
-    Some(Key { code, ctrl: ctrl && !altgr, alt: alt && !altgr, shift: state & SHIFT_PRESSED != 0, vk: key.wVirtualKeyCode, more: false, came: Instant::now() })
+    Some(Key { code, ctrl: ctrl && !altgr, alt: alt && !altgr, shift: state & SHIFT_PRESSED != 0, vk, more: false, came: Instant::now() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(vk: u16, unit: u16, flags: u32) -> Key {
+        let mut event: KEY_EVENT_RECORD = unsafe { zeroed() };
+        event.wVirtualKeyCode = vk;
+        event.uChar.UnicodeChar = unit;
+        event.dwControlKeyState = flags;
+        read_key(&event, &mut None).unwrap()
+    }
+
+    #[test]
+    fn exit_and_cancel_work_for_virtual_keys_and_character_packets() {
+        for key in [
+            decode(0x43, 0, LEFT_CTRL_PRESSED),
+            decode(0x43, 'с' as u16, RIGHT_CTRL_PRESSED),
+            decode(0, 3, 0),
+            decode(0xe7, 3, 0),
+        ] {
+            assert_eq!((key.ctrl, key.vk, key.code), (true, 0x43, Code::Char('c')));
+        }
+        for vk in [0x1b, 0, 0xe7] {
+            assert_eq!(decode(vk, 27, 0).code, Code::Esc);
+        }
+        assert!(!decode(0x43, 'c' as u16, 0).ctrl);
+        assert!(!decode(0x43, 'ć' as u16, LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED).ctrl);
+    }
 }

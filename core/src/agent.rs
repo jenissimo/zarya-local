@@ -204,6 +204,8 @@ pub struct Word {
 #[derive(Default)]
 pub struct Control {
     stopped: AtomicBool,
+    /// Shared with the interactive reader, which alone may approve a draft.
+    pub spec: Mutex<crate::spec::Draft>,
     /// How many times another model was wanted. The newest wish counts.
     wishes: AtomicU64,
     /// The suggestions for the next step are wanted. Anything else is more important.
@@ -501,6 +503,7 @@ impl Work {
         while let Ok(order) = self.orders.recv() {
             match order {
                 Order::Task { text, asked, how } => {
+                    self.control.spec.lock().unwrap().task();
                     self.account_jobs();
                     if let Some(safety) = self.setup.protection.as_mut()
                         && let Err(reason) = self.shell.ready().and_then(|_| safety.start()).and_then(|_| safety.boundary(self.shell.walled()))
@@ -1117,6 +1120,14 @@ impl Work {
                 seen.view.get_or_insert_with(|| done.text.clone());
             }
         }
+        if name == "read" && !done.bad && picture.is_none() && text == done.text
+            && let Some(path) = seen.args["path"].as_str()
+        {
+            let mut draft = self.control.spec.lock().unwrap();
+            if draft.active() {
+                draft.review(&self.setup.cwd, &tools::place(&self.setup.cwd, &self.setup.access.temp(), path), &text);
+            }
+        }
         if let Some(note) = self.ask(|answer| Step::Result { done, seconds, answer }) {
             self.service_notes.push(note);
         }
@@ -1139,7 +1150,11 @@ impl Work {
                 return Err("Interrupted: the user has something to say.".into());
             }
             let given = own.as_ref().unwrap_or(args);
-            let result = if tool == "agent" { self.hire(given) } else { self.native(&tool, given) };
+            let permit = self.control.spec.lock().unwrap().permit(&tool, given, &self.setup.cwd, &self.setup.access.temp());
+            let result = permit.and_then(|()| if tool == "agent" { self.hire(given) } else { self.native(&tool, given) });
+            if result.as_ref().is_ok_and(|d| !d.bad) {
+                self.control.spec.lock().unwrap().completed(&tool, given, &self.setup.cwd, &self.setup.access.temp());
+            }
             if own.is_none() {
                 return result;
             }
@@ -1257,6 +1272,23 @@ impl Work {
         if self.hired && name == "allow" {
             return Err("Only the lead agent can request changes to shared folder access.".into());
         }
+        if name == "workflow" {
+            if !self.setup.attended || self.hired || !args.as_object().is_some_and(|m| m.is_empty()) {
+                return Err("Only the interactive lead agent may request a workflow, without arguments.".into());
+            }
+            let options = crate::spec::choices();
+            let choice = self.ask(|answer| Step::Ask {
+                text: tr!("How should we start?"), options: options.clone(), free: false, answer,
+            });
+            let Some(i) = options.iter().position(|s| Some(s) == choice.as_ref()).filter(|_| !self.control.stopped()) else {
+                self.control.stop();
+                return Err("No workflow selected. Stop here.".into());
+            };
+            if i > 0 {
+                self.control.spec.lock().unwrap().selected(i == 2);
+            }
+            return Ok(Done::text(["direct", "spec", "interview"][i]));
+        }
         // Only the operator may allow an ambiguous command, once and before
         // capturing its recovery point. A refusal cannot override a denial.
         if name == "bash" && self.setup.attended && self.setup.protection.is_some()
@@ -1319,10 +1351,16 @@ impl Work {
         }
         if let (Some(safety), Some(t)) = (&self.setup.protection, ticket) {
             safety.check(t, None)?;
-            if matches!(name, "write" | "edit") {
-                let check = |path: &std::path::Path| safety.check(t, Some(path));
-                return tools::run_checked(name, args, &self.setup.cwd, &self.setup.access, &self.control, Some(&check));
-            }
+        }
+        if matches!(name, "write" | "edit") {
+            let check = |path: &std::path::Path| {
+                self.control.spec.lock().unwrap().target(&self.setup.cwd, path)?;
+                if let (Some(safety), Some(t)) = (&self.setup.protection, ticket) {
+                    safety.check(t, Some(path))?;
+                }
+                Ok(())
+            };
+            return tools::run_checked(name, args, &self.setup.cwd, &self.setup.access, &self.control, Some(&check));
         }
         match name {
             "facts" => {
@@ -1332,7 +1370,12 @@ impl Work {
             "ask" => {
                 let options = args["options"].as_array().into_iter().flatten().filter_map(|o| o.as_str()).map(String::from).collect();
                 let question = tools::text(args, name, "text")?.to_string();
-                self.ask(|answer| Step::Ask { text: question, options, free: tools::flag(args, "free"), answer }).map(Done::text).ok_or("no answer".into())
+                let answer = self.ask(|answer| Step::Ask { text: question, options, free: tools::flag(args, "free"), answer })
+                    .filter(|text| !text.trim().is_empty() && !self.control.stopped());
+                if answer.is_none() && self.control.spec.lock().unwrap().interview() {
+                    self.control.stop();
+                }
+                answer.map(Done::text).ok_or("no answer".into())
             }
             "reach" | "allow" => {
                 let access = &self.setup.access;

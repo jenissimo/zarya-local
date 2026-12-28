@@ -80,6 +80,7 @@ core/src/search.rs
 core/src/server.rs
 core/src/shell.rs
 core/src/snaps.rs
+core/src/spec.rs
 core/src/stable.rs
 core/src/state.rs
 core/src/talk.rs
@@ -96,6 +97,7 @@ core/test/protection_jobs.py
 core/test/protection_judge.py
 core/test/protection_wall.py
 core/test/reliability.py
+core/test/spec_flow.py
 core/test/tool_progress.py
 core/test/tools.json
 core/test/verification.py

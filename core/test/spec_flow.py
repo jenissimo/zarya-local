@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the interactive spec workflow against a scripted loopback model."""
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import console
+
+
+MENU = ("How should we start?", "Build now", "Write a spec", "Interview, then write a spec")
+QUESTION = ("tool", "ask_user", {
+    "question": "How should the list be sorted?",
+    "options": [{"label": "Newest first", "about": "Show recent items first."},
+                {"label": "By title", "about": "Keep an alphabetical list."}],
+})
+DRAFT = "# Reading list\n\nShow the items in the order chosen by the reader.\n"
+WRITE = ("tool", "write", {"path": "SPEC.md", "content": DRAFT})
+READ = ("tool", "read", {"path": "SPEC.md"})
+REVIEWED = ("content", "Reviewed the reading list.")
+BUILD = ("tool", "write", {"path": "product.txt", "content": "built"})
+DONE = ("content", "Finished the fixture.")
+
+
+@unittest.skipUnless(os.name == "nt", "ConPTY needs Windows")
+class SpecFlow(unittest.TestCase):
+    def launch(self, *replies, protect=False):
+        tmp = tempfile.TemporaryDirectory(prefix="zarya-spec-")
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        work = base / "project"
+        work.mkdir()
+        self.spec = work / "SPEC.md"
+        self.product = work / "product.txt"
+        factory = console.ThreadingHTTPServer
+
+        def server(*args):
+            instance = factory(*args)
+            self.addCleanup(instance.server_close)
+            self.addCleanup(instance.shutdown)
+            return instance
+
+        with patch.object(console, "ThreadingHTTPServer", server):
+            url, self.requests = console.serve(
+                lambda i, body: [replies[i-1] if i <= len(replies) else ("content", "Unexpected turn.")])
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("ZARYA_") or k in ("ZARYA_LUA", "ZARYA_BASH")}
+        env.update({k: str(base) for k in ("USERPROFILE", "HOME", "TMP", "TEMP", "TMPDIR")})
+        env.update(ZARYA_HOME=str(base / "state"), ZARYA_LANG="en", ZARYA_URL=url, ZARYA_FX="calm")
+        with patch.dict(os.environ, env, clear=True):
+            self.app = console.Zarya(cols=140, rows=36, cwd=work, args=("--protect",) if protect else ())
+        self.addCleanup(self.close)
+        self.app.ready()
+
+    def close(self):
+        if self.app.alive():
+            self.app.close()
+            self.app.ended()
+        self.app.shut()
+
+    def see(self, *words):
+        self.assertTrue(self.app.until(lambda s: all(w in s for w in words), 12), self.app.screen())
+
+    def quiet_key(self, key):
+        # A just-opened question or reader ignores typing meant for the editor.
+        time.sleep(.65)
+        self.app.key(key)
+
+    def reader(self):
+        self.see("SPEC.md", "accept, do it", "Esc close")
+        self.assertEqual(self.spec.read_text(encoding="utf-8"), DRAFT)
+        self.assertFalse(self.product.exists())
+
+    def test_start_has_no_default_and_escape_leaves_small_tasks_alone(self):
+        self.launch(BUILD, DONE)
+        self.app.key("/start Create a reading list.\r")
+        self.see(*MENU)
+        self.quiet_key("\r")
+        self.assertFalse(self.app.until(lambda s: MENU[0] not in s, .35), self.app.screen())
+        self.app.key("\x1b")
+        self.assertTrue(self.app.until(lambda s: MENU[0] not in s), self.app.screen())
+        self.assertEqual(self.requests, [])
+        self.app.key("Write the word built in product.txt.\r")
+        self.see("DONE", DONE[1])
+        self.assertEqual(self.product.read_text(), "built")
+        self.assertFalse(self.spec.exists())
+        self.assertEqual(len(self.requests), 2)
+
+    def test_model_can_offer_but_only_operator_selects(self):
+        self.launch(("tool", "choose_workflow", {}), BUILD, DONE)
+        self.app.key("Make a reading list application.\r")
+        self.see(*MENU)
+        self.assertIn("choose_workflow", [t["function"]["name"] for t in self.requests[0]["tools"]])
+        self.assertEqual(len(self.requests), 1)
+        self.quiet_key("1")
+        self.see("DONE", DONE[1])
+        self.assertEqual(self.product.read_text(), "built")
+        self.assertFalse(self.spec.exists())
+        self.assertEqual(len(self.requests), 3)
+
+    def test_autonomous_draft_refuses_questions_and_can_be_cancelled(self):
+        self.launch(QUESTION, WRITE, READ, REVIEWED, BUILD, DONE)
+        self.app.key("/start Create a reading list.\r")
+        self.see(*MENU)
+        self.quiet_key("2")
+        self.reader()
+        self.assertEqual(len(self.requests), 4)
+        self.assertTrue(any(m["role"] == "tool" and "autonomous" in m["content"].lower()
+                            for m in self.requests[1]["messages"]))
+        self.app.key("\x1b")
+        self.see("Draft paused")
+        self.app.key("/cancel-spec\r")
+        self.see("Draft mode ended")
+        self.assertEqual(len(self.requests), 4)
+        self.assertFalse(self.product.exists())
+        self.app.key("Write the word built in product.txt.\r")
+        self.see("DONE", DONE[1])
+        self.assertEqual(self.product.read_text(), "built")
+        self.assertEqual(self.spec.read_text(encoding="utf-8"), DRAFT)
+        self.assertEqual(len(self.requests), 6)
+
+    def test_escape_in_model_menu_does_not_choose_build(self):
+        self.launch(("tool", "choose_workflow", {}), BUILD, DONE)
+        self.app.key("Make a reading list application.\r")
+        self.see(*MENU)
+        self.app.key("\x1b")
+        self.see("STOPPED")
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.product.exists())
+
+    def test_escape_in_interview_never_submits_the_recommendation(self):
+        marked = {**QUESTION[2], "options": [{"label": "Newest first (recommended)"}, {"label": "By title"}]}
+        self.launch(("tool", "ls", {"path": "."}), ("tool", "choose_workflow", {}),
+                    ("tool", "ask_user", marked), WRITE, READ, REVIEWED)
+        self.app.key("Create a reading list application.\r")
+        self.see(*MENU)
+        self.quiet_key("3")
+        self.see(QUESTION[2]["question"], "Newest first (recommended)", "By title")
+        self.assertNotIn("(recommended) (recommended)", self.app.screen())
+        self.app.key("\x1b")
+        self.see("STOPPED")
+        self.assertEqual(len(self.requests), 3)
+        self.assertFalse(self.spec.exists())
+
+    def test_goal_waits_for_approval_and_resumes_with_the_judge(self):
+        self.launch(("tool", "choose_workflow", {}), WRITE, READ, REVIEWED, BUILD, DONE)
+        self.app.key("/goal Make a reading list application.\r")
+        self.see(*MENU)
+        self.quiet_key("2")
+        self.reader()
+        self.assertEqual(len(self.requests), 4)
+        self.quiet_key("a")
+        self.assertTrue(self.app.until(lambda _: len(self.requests) >= 7, 12), self.app.screen())
+        self.assertEqual(self.product.read_text(), "built")
+        self.assertTrue(any("let the judge look" in str(m.get("content", ""))
+                            for req in self.requests[6:] for m in req["messages"]))
+
+    def test_interview_and_implementation_are_separate(self):
+        self.interview(protect=False)
+
+    def test_interview_with_project_protection(self):
+        self.interview(protect=True)
+
+    def interview(self, *, protect):
+        self.launch(WRITE, ("tool", "ls", {"path": "."}), QUESTION, WRITE, READ, BUILD,
+                    ("tool", "bash", {"command": "echo early > bypass.txt"}), REVIEWED,
+                    BUILD, DONE, protect=protect)
+        self.app.key("/interview Create a reading list.\r")
+        self.see(QUESTION[2]["question"], "Newest first", "By title")
+        self.assertFalse(self.spec.exists(), "Wrote the draft before the interview")
+        self.quiet_key("By author\r")
+        self.reader()
+        self.assertEqual(len(self.requests), 8)
+        self.assertFalse(self.spec.with_name("bypass.txt").exists())
+        self.assertTrue(any(m["role"] == "tool" and "By author" in m["content"]
+                            for m in self.requests[3]["messages"]))
+        self.quiet_key("a")
+        self.see("DONE", DONE[1])
+        self.assertEqual(self.product.read_text(), "built")
+        self.assertEqual(len(self.requests), 10)
+
+    def test_escape_does_not_approve_and_a_stale_review_cannot_start_work(self):
+        # The first attempted finish is premature: the agent has not reread its work.
+        self.launch(WRITE, ("content", "Drafted."), READ, REVIEWED, BUILD, DONE)
+        self.app.key("/spec Create a reading list.\r")
+        self.reader()
+        self.assertEqual(len(self.requests), 4)
+        self.app.key("\x1b")
+        self.see("DONE", REVIEWED[1])
+        self.app.key("/gloss SPEC.md\r")
+        self.reader()
+        self.spec.write_text("# Replaced after review\n", encoding="utf-8")
+        self.quiet_key("a")
+        self.see("SPEC.md changed")
+        self.assertEqual(len(self.requests), 4)
+        self.assertFalse(self.product.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

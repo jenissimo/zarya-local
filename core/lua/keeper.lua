@@ -469,6 +469,9 @@ zarya.on("finish", function(f)
   end
 
   local asks, notes, left = {}, {}, {}
+  -- The host checks the draft and its read-back. Product checks and the
+  -- goal judge resume only once the user has accepted the document.
+  if zarya.app.drafting then return end
   for _, job in ipairs(f.running) do
     if not s.asked[job.id] then
       s.asked[job.id] = true

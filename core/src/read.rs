@@ -134,7 +134,24 @@ impl App {
                 }
                 reader::Order::Close { left, accepted } => {
                     self.desk.open = false;
-                    let Some(letter) = reader::letter(&left, accepted) else { continue };
+                    let draft = self.drafting();
+                    if draft && accepted {
+                        if self.running || self.moving || !left.files.iter().any(|name| name == "SPEC.md")
+                            || !self.agent.control().spec.lock().unwrap().approve(&self.project) {
+                            self.note(tr!("SPEC.md changed or still needs review. Ask for a revision before accepting."), true);
+                            continue;
+                        }
+                        self.ext.tell("drafting", false);
+                    }
+                    let Some(mut letter) = reader::letter(&left, accepted) else {
+                        if draft {
+                            self.note(tr!("Draft paused. Use /gloss SPEC.md to review or /cancel-spec to leave."), false);
+                        }
+                        continue
+                    };
+                    if draft && accepted {
+                        letter.push_str("\nThe user approved the specification in the reader. The draft phase is over. Read SPEC.md, apply the user's notes first, implement and verify the result. Do not ask for a workflow again.");
+                    }
                     let names = left.files.join(", ");
                     let mut shown = if accepted { tr!("Accepted: {}", names) } else { tr!("Notes on {}", names) };
                     for (place, text) in &left.notes {
@@ -223,7 +240,8 @@ impl App {
             };
             path = first;
         }
-        let opened = self.desk.reader.borrow_mut().open(&[path], false);
+        let review = path == self.project.join("SPEC.md") && self.agent.control().spec.lock().unwrap().ready(&self.project);
+        let opened = self.desk.reader.borrow_mut().open(&[path], review);
         match opened {
             Ok(()) => {
                 self.desk.open = true;

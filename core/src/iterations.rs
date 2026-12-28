@@ -150,7 +150,7 @@ fn mode(m: &Metadata) -> u32 {
     m.permissions().readonly() as u32
 }
 
-fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, u32)> {
+pub(crate) fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, u32)> {
     let mut opts = private_options();
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 1);

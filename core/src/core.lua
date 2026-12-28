@@ -152,7 +152,7 @@ local stage
 
 -- Our own tools. A tool in Lua hands them over to the thread of the agent and sleeps until they are done.
 local natives = {}
-for _, name in ipairs { "read", "bash", "edit", "write", "grep", "find", "ls", "job", "ask", "reach", "allow", "agent", "facts" } do
+for _, name in ipairs { "read", "bash", "edit", "write", "grep", "find", "ls", "job", "ask", "workflow", "reach", "allow", "agent", "facts" } do
   local function native(args)
     if not coroutine.running() then error("zarya." .. name .. " works only while a tool runs", 2) end
     return coroutine.yield(name, args or {})

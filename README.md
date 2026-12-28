@@ -46,6 +46,22 @@ The Windows status line distinguishes tool preparation from execution. When avai
 
 The native backend supports the optional `X-Zarya-Progress: 1` header on streaming chat requests. Its `delta.tool_progress` objects contain the tool name, call index, total generated tokens for this reply and argument tokens for this call. They carry no argument text and cannot trigger a tool. The regular validated call still controls execution.
 
+## Starting a project in the Windows terminal
+
+For a substantial new build with open decisions, the model is prompted to offer three choices. It can skip the menu for small fixes. Use `/start <task>` to guarantee a choice before the first model request. Number keys select a mode. Nothing is selected by default.
+
+| Choice | What happens |
+| --- | --- |
+| Build now | Go straight to implementation and verification. |
+| Write a spec | The agent resolves open questions and drafts `SPEC.md`. Shortcut `/spec <task>`. |
+| Interview, then write a spec | The agent inspects the project and asks one to four questions before drafting. Pick an option or type your own answer. Shortcut `/interview <task>`. |
+
+In both draft modes the agent can inspect files and change only the project's `SPEC.md`. Shell commands and delegation stay blocked. The agent checks the spec against the request and reads back the final file. The reader then opens for comments. Press **A** to approve that version and start implementation with your notes. A changed file needs a new review.
+
+**Esc** closes the reader without approval. Open it again with `/gloss SPEC.md`, request revisions in chat, or use `/cancel-spec` to leave draft mode and keep the file. Draft mode belongs to this conversation in the running app. Starting a new chat or restoring a conversation resets it. Headless runs skip the interactive workflow.
+
+**Esc** cancels a question and stops the current turn without picking an answer. **Ctrl+C** exits Zarya even during a question or a response.
+
 ## Private chat
 
 In the Windows terminal, send `/private` or `/incognito` on its own after a response. A fresh chat opens without the previous project or its conversation. Existing history is preserved. The new conversation stays in memory until you leave with `/exit` or clear it with `/new`. Repeating the command keeps privacy on. To start in this mode, use `zarya --chat --private`. See [privacy limits](SECURITY.md) for files, external model servers and other programs.

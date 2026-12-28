@@ -34,6 +34,59 @@ class ToolProgress(unittest.TestCase):
         with patch.object(console, "ThreadingHTTPServer", server):
             return console.serve(reply)
 
+    def test_escape_cancels_question_and_ctrl_c_exits(self):
+        release = Event()
+
+        def reply(n, _body):
+            if n == 1:
+                yield "tool", "ask_user", {
+                    "question": "Choose the fixture name",
+                    "options": [{"label": "One"}, {"label": "Two"}],
+                }
+                # Esc must stop the entire batch, including an already queued write.
+                yield "tool", "write", {"path": "unwanted.txt", "content": "unexpected"}
+            else:
+                yield "content", "stream_fixture"
+                release.wait(12)
+
+        for cancel_first in (False, True):
+            with self.subTest(cancel_first=cancel_first), tempfile.TemporaryDirectory(prefix="zarya-keys-") as directory:
+                base = Path(directory).resolve()
+                work = base / "work"
+                work.mkdir()
+                url, requests = self.serve(reply)
+                env = {k: v for k, v in os.environ.items()
+                       if not k.startswith("ZARYA_") or k in ("ZARYA_LUA", "ZARYA_BASH")}
+                env.update({k: str(base) for k in ("USERPROFILE", "HOME", "TMP", "TEMP", "TMPDIR")})
+                env.update(ZARYA_HOME=str(base/"state"), ZARYA_LANG="en", ZARYA_URL=url, ZARYA_FX="calm")
+                release.clear()
+                with patch.dict(os.environ, env, clear=True):
+                    app = console.Zarya(cwd=work)
+                try:
+                    app.ready()
+                    app.key("Ask me for a name.\r")
+                    self.assertTrue(app.until("WAITING FOR YOU", 12), app.screen())
+                    self.assertIn("Choose the fixture name", app.screen())
+                    if cancel_first:
+                        app.key("\x1b")
+                        self.assertTrue(app.until("STOPPED"), app.screen())
+                        self.assertNotIn("WAITING FOR YOU", app.screen())
+                        self.assertEqual(len(requests), 1)
+                        app.key("Try a separate turn.\r")
+                        self.assertTrue(app.until("stream_fixture"), app.screen())
+                        app.key("pending_draft")
+                        self.assertTrue(app.until("pending_draft"), app.screen())
+                    app.key("\x03")
+                    self.assertTrue(app.ended(8000), app.screen())
+                    self.assertFalse((work / "unwanted.txt").exists())
+                    self.assertEqual(len(requests), 2 if cancel_first else 1)
+                finally:
+                    release.set()
+                    if app.alive():
+                        app.close()
+                        app.ended()
+                    app.shut()
+
     def test_permission_needs_a_visible_command_and_choices(self):
         # Use an unreachable move to trigger the question without changing files.
         command = "if false; then mv a.tmp b.tmp; fi; printf " + "x"*150 + "tail_marker"

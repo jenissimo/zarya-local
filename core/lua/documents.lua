@@ -31,6 +31,9 @@ zarya.tool {
   what = function(a) return table.concat(files(a), ", ") .. (type(a.remarks) == "table" and a.remarks[1] and " · " .. zarya.tr("{} remark|{} remarks", #a.remarks) or "") end,
   run = function(a)
     local paths = files(a)
+    if zarya.app.drafting and (#paths ~= 1 or paths[1] ~= "SPEC.md") then
+      error("During review show only SPEC.md, using its project-relative name.", 0)
+    end
     if not paths[1] then error("Name the files in paths", 0) end
     for _, path in ipairs(paths) do
       if not document(path) then error(path .. " is not a Markdown file", 0) end
@@ -70,6 +73,6 @@ zarya.on("result", function(done)
   end
 end)
 zarya.on("settled", function(phase)
-  if phase == "done" and s.made[1] and not s.other and not s.shown and not zarya.app.reading and zarya.setting "gloss" ~= "hand" then zarya.open(s.made) end
+  if not zarya.app.drafting and phase == "done" and s.made[1] and not s.other and not s.shown and not zarya.app.reading and zarya.setting "gloss" ~= "hand" then zarya.open(s.made) end
   begin()
 end)
