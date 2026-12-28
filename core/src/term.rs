@@ -237,7 +237,9 @@ fn read_key(key: &KEY_EVENT_RECORD, high: &mut Option<u16>) -> Option<Key> {
         0x23 => Code::End,
         0x21 => Code::PageUp,
         0x22 => Code::PageDown,
-        0x43 if ctrl && !alt => Code::Char('c'),
+        // Ctrl+Insert has no Unicode payload. Keep its physical key code
+        // so the application can distinguish copy from quit.
+        0x43 | 0x2d if ctrl && !alt => Code::Char('c'),
         vk => {
             let ch = match unit {
                 0 => return None,
@@ -286,5 +288,9 @@ mod tests {
         }
         assert!(!decode(0x43, 'c' as u16, 0).ctrl);
         assert!(!decode(0x43, 'ć' as u16, LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED).ctrl);
+        let insert = decode(0x2d, 0, LEFT_CTRL_PRESSED);
+        assert_eq!((insert.ctrl, insert.vk, insert.code), (true, 0x2d, Code::Char('c')));
+        let shifted = decode(0x43, 3, SHIFT_PRESSED | LEFT_CTRL_PRESSED);
+        assert!(shifted.ctrl && shifted.shift);
     }
 }

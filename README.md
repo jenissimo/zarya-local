@@ -44,7 +44,9 @@ This launches the engine on loopback and stops it when the client exits. The age
 
 The Windows status line distinguishes tool preparation from execution. When available it shows tool argument tokens, serialized argument bytes, elapsed time and a rate. During execution it can show output preview size. After three seconds without an update the rate gives way to the time since the last data. Counts are independent of the final file size. External servers that buffer an entire call may only reveal the tool name at the end.
 
-The native backend supports the optional `X-Zarya-Progress: 1` header on streaming chat requests. Its `delta.tool_progress` objects contain the tool name, call index, total generated tokens for this reply and argument tokens for this call. They carry no argument text and cannot trigger a tool. The regular validated call still controls execution.
+The native backend supports the optional `X-Zarya-Progress: 1` header on streaming chat requests. With it, `delta.zarya_tokens` reports the cumulative count of generated token IDs for the current reply during reasoning and text generation. Its `delta.tool_progress` objects contain the tool name, call index, total generated tokens for this reply and argument tokens for this call. They carry no argument text and cannot trigger a tool. The regular validated call still controls execution.
+
+The terminal shows live **TPS** from generated token counts over a rolling two-second window. The final rate uses server decode timings and excludes prompt processing and tool waits. Streaming chunks can each contain multiple tokens. When counts are unavailable, the display labels chunks separately.
 
 ## Starting a project in the Windows terminal
 
@@ -56,11 +58,15 @@ For a substantial new build with open decisions, the model is prompted to offer 
 | Write a spec | The agent resolves open questions and drafts `SPEC.md`. Shortcut `/spec <task>`. |
 | Interview, then write a spec | The agent inspects the project and asks one to four questions before drafting. Pick an option or type your own answer. Shortcut `/interview <task>`. |
 
-In both draft modes the agent can inspect files and change only the project's `SPEC.md`. Shell commands and delegation stay blocked. The agent checks the spec against the request and reads back the final file. The reader then opens for comments. Press **A** to approve that version and start implementation with your notes. A changed file needs a new review.
+In both draft modes the agent can inspect files and change only the project's `SPEC.md`. Shell commands and delegation stay blocked. The agent checks the spec against the request and reads back the final file. The reader then opens for comments. The agent uses the margins only for unresolved questions in your language.
+
+Press **D** to request changes to the whole document. Type your feedback and press **Enter** to return to chat and follow the revision. The updated spec opens again after review. **Esc** in this field discards the unsent request. Press **A** to approve that version and start implementation with your notes. A changed file needs a new review.
 
 **Esc** closes the reader without approval. Open it again with `/gloss SPEC.md`, request revisions in chat, or use `/cancel-spec` to leave draft mode and keep the file. Draft mode belongs to this conversation in the running app. Starting a new chat or restoring a conversation resets it. Headless runs skip the interactive workflow.
 
-**Esc** cancels a question and stops the current turn without picking an answer. **Ctrl+C** exits Zarya even during a question or a response.
+**Esc** cancels a question and stops the current turn without picking an answer. Drag to select text in the chat or reader. Copy the selection with **Ctrl+Shift+C**, **Ctrl+Insert** or **Ctrl+C**. Without a selection, **Ctrl+C** exits Zarya even during a question or a response.
+
+**Ctrl+PgUp** and **Ctrl+PgDn** jump between user requests in chat. **PgUp** and **PgDn** scroll by half a screen. The viewport stays put while new output arrives. Go back to the bottom to follow the response.
 
 ## Private chat
 

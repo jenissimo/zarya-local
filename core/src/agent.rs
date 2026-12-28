@@ -331,6 +331,8 @@ pub enum Step {
     Model(Model),
     Think(String),
     Text(String),
+    /// Capture the arrival time before the UI queue and terminal redraw.
+    Tokens(u64, Instant),
     /// A call of this tool is being written.
     Draft(model::Draft),
     /// One attempt, even if no Reply will follow (retry, fold or early disconnect).
@@ -718,6 +720,7 @@ impl Work {
             let mut piece = |piece: Piece| {
                 match piece {
                     Piece::Text(more) => text += more,
+                    Piece::Tokens(_) => return,
                     _ => thoughts += 1,
                 }
                 if shown.elapsed() > Duration::from_millis(100) {
@@ -825,10 +828,13 @@ impl Work {
             let effort = adaptive.as_ref().map_or(self.setup.model.effort.as_str(), AdaptiveEffort::effort);
             let body = self.body(&self.talk.wire(self.talk.len(), None), answer, "", effort, &self.how.tools);
             let send = &self.send;
+            let attended = self.setup.attended;
             let mut piece = |piece: Piece| {
                 send(match piece {
                     Piece::Think(text) => Step::Think(text.into()),
                     Piece::Text(text) => Step::Text(text.into()),
+                    Piece::Tokens(n) if attended => Step::Tokens(n, Instant::now()),
+                    Piece::Tokens(_) => return,
                     Piece::Call(progress) => Step::Draft(progress),
                 })
             };

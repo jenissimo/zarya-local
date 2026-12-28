@@ -280,7 +280,9 @@ impl Reader {
         let text = v["text"].as_str().unwrap_or("").trim();
         let mut answer = json!({});
         // What the user writes in the terminal at this moment belongs to the terminal.
-        if self.ui.field.as_ref().is_some_and(|f| f.0 == id) && matches!(what, "write" | "drop" | "pick") {
+        if self.ui.field.as_ref().is_some_and(|f| f.0 == id) && matches!(what, "write" | "drop" | "pick")
+            || self.ui.revising && matches!(what, "go" | "back" | "open" | "next" | "accept")
+        {
             return Err(self.look.t("This note is open in the terminal").into());
         }
         self.stale();
@@ -394,7 +396,7 @@ impl Reader {
                 if !self.pages.iter().any(|p| p.shown) {
                     return Err("?".into());
                 }
-                self.end(true);
+                self.end(crate::Exit::Accept);
             }
             "edit" => {
                 let (at, Stop::Block(n)) = self.meant(v)? else { return Err("?".into()) };

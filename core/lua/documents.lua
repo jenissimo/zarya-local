@@ -6,6 +6,26 @@ local MOST = 7
 local function document(path) return path:lower():match "%.md$" or path:lower():match "%.markdown$" end
 local s = zarya.state("made", {})
 
+-- A spec's margin belongs to the reviewer. A decision log and the
+-- agent's own review findings belong in the spec or in the chat.
+local function cyrillic(text)
+  return text:find("[\208\209][\128-\191]") ~= nil
+end
+local function remarks_for(a)
+  local remarks = {}
+  for _, one in ipairs(type(a.remarks) == "table" and a.remarks or {}) do
+    if #remarks >= MOST then break end
+    if type(one) == "table" then
+      local text = type(one.text) == "string" and one.text or ""
+      if not zarya.app.drafting or ((text:find("%?%s*$") or text:find("？%s*$") or text:find("؟%s*$"))
+          and (not s.cyrillic or cyrillic(text))) then
+        remarks[#remarks+1] = one
+      end
+    end
+  end
+  return remarks
+end
+
 --- The files of a call. Some models give one path where a list is asked for.
 local function files(a)
   local out = {}
@@ -28,7 +48,10 @@ zarya.tool {
     .. "A README or notes that you only brought up to date do not need show_document." },
   main = true,
   title = "show", rows = 0,
-  what = function(a) return table.concat(files(a), ", ") .. (type(a.remarks) == "table" and a.remarks[1] and " · " .. zarya.tr("{} remark|{} remarks", #a.remarks) or "") end,
+  what = function(a)
+    local n = #remarks_for(a)
+    return table.concat(files(a), ", ") .. (n > 0 and " · " .. zarya.tr("{} remark|{} remarks", n) or "")
+  end,
   run = function(a)
     local paths = files(a)
     if zarya.app.drafting and (#paths ~= 1 or paths[1] ~= "SPEC.md") then
@@ -38,10 +61,7 @@ zarya.tool {
     for _, path in ipairs(paths) do
       if not document(path) then error(path .. " is not a Markdown file", 0) end
     end
-    local remarks = {}
-    for i, one in ipairs(type(a.remarks) == "table" and a.remarks or {}) do
-      if i <= MOST and type(one) == "table" then remarks[#remarks + 1] = one end
-    end
+    local remarks = remarks_for(a)
     local lost, why = zarya.open(paths, remarks)
     if not lost then error(why, 0) end
     s.shown = true
@@ -49,7 +69,10 @@ zarya.tool {
     if lost[1] then
       out[2] = "These quotes are not there, so their remarks have no place: «" .. table.concat(lost, "», «") .. "». Call show_document once more with the exact words, for these only."
     end
-    if #remarks < #(a.remarks or {}) then out[#out + 1] = "Only the first " .. MOST .. " remarks were taken." end
+    if type(a.remarks) == "table" and #remarks < #a.remarks then
+      out[#out + 1] = zarya.app.drafting and "Only open questions for the user in their own language appear in the spec margin. No need to resubmit skipped remarks."
+        or "Only the first " .. MOST .. " remarks were taken."
+    end
     out[#out + 1] = "Finish with two or three sentences about " .. (paths[2] and "the documents" or "the document") .. ". They stand above the text, so do not repeat the remarks there."
     return table.concat(out, " ")
   end,
@@ -58,7 +81,11 @@ zarya.tool {
 -- A model can forget to show what it has made.
 local function begin() s.shown, s.made, s.other = false, {}, false end
 if type(s.made) ~= "table" then begin() end
-zarya.on("task", begin)
+zarya.on("task", function(asked)
+  begin()
+  s.cyrillic = cyrillic(tostring(asked)) or (zarya.app.drafting and s.cyrillic) or false
+end)
+zarya.on("new", function() s.cyrillic = false end)
 zarya.on("result", function(done)
   if done.bad or done.name ~= "write" and done.name ~= "edit" then return end
   local path = type(done.args) == "table" and done.args.path

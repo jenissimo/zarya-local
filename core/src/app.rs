@@ -61,15 +61,43 @@ Enter twice   say it right now: the agent lets go of its step
 Tab           while a subagent works: who hears you
 Shift+Enter   new line
 Esc           cancel the question or stop the agent
-Ctrl+C        exit Zarya
+Ctrl+C        copy selection or exit Zarya if nothing is selected
 ↑ ↓           what you wrote before, or what still waits to be heard
 PgUp PgDn     scroll the conversation
+Ctrl+PgUp/Dn  previous or next user request
 Ctrl+O        open and close all cards
 /             commands, @ files: Tab completes
 !command      run it yourself, the agent sees the output. With !! it does not
 Alt+V         paste a picture or files from the clipboard
 Alt+1..3      send a suggestion
-Shift+mouse   mark text";
+Mouse drag    select text, Ctrl+Shift+C or Ctrl+Insert copies";
+
+/// Chat row positions from the last painted frame. Keep a scrolled view
+/// anchored while more output arrives, and resume following at the bottom.
+#[derive(Default)]
+struct History {
+    prompts: Vec<usize>,
+    bottom: usize,
+}
+
+impl History {
+    fn jump(&self, back: usize, up: bool) -> usize {
+        let top = self.bottom.saturating_sub(back);
+        let target = if up {
+            self.prompts.iter().rev().copied().find(|&p| p < top).unwrap_or(0)
+        } else {
+            self.prompts.iter().copied().find(|&p| p > top).unwrap_or(self.bottom)
+        };
+        self.bottom.saturating_sub(target)
+    }
+
+    fn layout(&mut self, back: usize, bottom: usize) -> usize {
+        let top = if back == 0 { bottom } else { self.bottom.saturating_sub(back).min(bottom) };
+        self.bottom = bottom;
+        self.prompts.clear();
+        top
+    }
+}
 
 /// What a subagent has done so far, for its card.
 #[derive(Default)]
@@ -149,6 +177,7 @@ struct App {
     edit: Edit,
     /// Rows between the end of the conversation and the bottom of the screen.
     back: usize,
+    history: History,
     model: Model,
     models: Vec<Model>,
     loading: Option<Load>,
@@ -266,6 +295,7 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
         blocks: Vec::new(),
         edit: Edit::default(),
         back: 0,
+        history: History::default(),
         agent,
         model,
         models,
@@ -532,9 +562,27 @@ impl App {
             Event::Reader => self.page_news(),
             Event::Read(path) => self.read(path),
             Event::Library(files) => self.desk.reader.borrow_mut().corpus(files),
-            Event::Input(Input::Mouse(mouse)) => if self.reads() { self.page_mouse(mouse) },
-            Event::Input(Input::Wheel(steps)) if self.reads() => self.page_mouse(reader::Mouse::Wheel(-steps * 3)),
-            Event::Input(Input::Wheel(steps)) => self.scroll(steps as isize * 3),
+            Event::Input(Input::Mouse(mouse)) => {
+                let reading = self.reads();
+                self.screen.mouse(mouse, reading);
+                if reading {
+                    // Keep links, notes and the reader's exact source selection
+                    // within one block. Across blocks use the visible grid.
+                    self.page_mouse(mouse);
+                    if let reader::Mouse::Release { x, y } = mouse
+                        && self.reads() && self.desk.reader.borrow_mut().picked_here(x, y) {
+                        self.screen.deselect();
+                    }
+                }
+            }
+            Event::Input(Input::Wheel(steps)) => {
+                self.screen.deselect();
+                if self.reads() {
+                    self.page_mouse(reader::Mouse::Wheel(-steps * 3));
+                } else {
+                    self.scroll(steps as isize * 3);
+                }
+            }
             Event::Input(Input::Resize) => {
                 let (w, h) = term::size();
                 if (w, h) != (self.screen.w, self.screen.h) {
@@ -578,8 +626,36 @@ impl App {
         self.notice = Some((text.replace('\n', " "), bad, Instant::now()));
     }
 
+    fn copy_selection(&mut self) -> bool {
+        let reading = self.reads();
+        let text = self.screen.selected_text().or_else(|| {
+            if reading { self.desk.reader.borrow().picked_text() } else { None }
+        });
+        let Some(text) = text else { return false };
+        if text.trim().is_empty() {
+            self.note(tr!("Select text with the mouse first"), false);
+        } else if let Err(why) = crate::clip::copy(&text) {
+            self.note(why, true);
+        } else {
+            self.note(tr!("Copied selection"), false);
+        }
+        self.screen.deselect();
+        if reading { self.desk.reader.borrow_mut().clear_pick(); }
+        true
+    }
+
     fn key(&mut self, key: Key) {
         // Global shortcuts stay available over the reader and extension panels.
+        if key.ctrl && !key.alt && (key.vk == b'C' as u16 || key.vk == 0x2d) {
+            if self.copy_selection() { return; }
+            if key.shift || key.vk == 0x2d {
+                return self.note(tr!("Select text with the mouse first"), false);
+            }
+        }
+        if self.screen.deselect() && key.code == Code::Esc && self.question.is_none() {
+            if self.reads() { self.desk.reader.borrow_mut().clear_pick(); }
+            return;
+        }
         // Stop before waking a worker so cancellation can't advance its batch.
         if key.ctrl && !key.alt && key.vk == b'C' as u16 {
             self.agent.stop();
@@ -685,6 +761,9 @@ impl App {
             }
             Code::Esc if self.running => self.agent.stop(),
             Code::Esc => {}
+            Code::PageUp | Code::PageDown if key.ctrl && !key.alt => {
+                self.back = self.history.jump(self.back, key.code == Code::PageUp);
+            }
             Code::PageUp => self.scroll(self.screen.h as isize / 2),
             Code::PageDown => self.scroll(-(self.screen.h as isize / 2)),
             Code::Enter if !key.shift && !key.alt && !key.more => {
@@ -1122,7 +1201,7 @@ impl App {
         }
         match step {
             Step::Turn => self.turns(),
-            Step::Inference(_) => {}
+            Step::Inference(_) | Step::Tokens(..) => {}
             Step::Loading(load) => self.loading = Some(load),
             Step::Loaded(end) => {
                 let load = self.loading.take();
@@ -1159,6 +1238,8 @@ impl App {
                 drop(answer.send(self.ext.did(done)));
             }
             Step::Ask { text, options, free, answer } => {
+                // A frozen selection must never cover a new permission prompt.
+                self.screen.deselect();
                 // Esc may already have stopped this turn while the request was in flight.
                 if self.running && self.agent.control().stopped() {
                     return drop(answer.send(None));
@@ -1513,13 +1594,16 @@ impl App {
         }
         let head = ext.height("header", w) + 1;
         let total = head + self.blocks.iter_mut().map(|b| b.height(w, theme, &self.look)).sum::<usize>();
-        self.back = self.back.min(total.saturating_sub(view));
-        let top = total.saturating_sub(view + self.back);
+        let top = self.history.layout(self.back, total.saturating_sub(view));
+        self.back = self.history.bottom - top;
         if top < head {
             ext.draw("header", screen, -(top as isize), head - 1, view);
         }
         let mut at = head;
         for block in &mut self.blocks {
+            if block.kind == Kind::User {
+                self.history.prompts.push(at);
+            }
             let rows = block.height(w, theme, &self.look);
             if at + rows > top && at < top + view {
                 block.draw(screen, theme, &self.look, top.saturating_sub(at), at.saturating_sub(top), view);
@@ -1571,6 +1655,7 @@ impl App {
 
     /// What lies over everything, and off it goes. `bare` means that nobody writes anything.
     fn put_out(&mut self, bare: bool) {
+        let reading = self.reads();
         let (screen, ext) = (&mut self.screen, &self.ext);
         screen.bare = ext.show(screen);
         if screen.bare && let Some(question) = self.question.as_mut().filter(|q| !q.free) {
@@ -1591,6 +1676,7 @@ impl App {
         ext.tell("ground", self.tube.as_ref().map_or(self.theme.back, |tube| tube.shade(self.theme.back)));
         let h = screen.h;
         ext.draw("last", screen, 0, h, h);
+        screen.highlight(reading);
         term::write(screen.frame());
         if let (Some(pressed), Some(trace)) = (self.pressed.take(), &mut self.trace) {
             let _ = writeln!(trace, "{:.3}", pressed.elapsed().as_secs_f64() * 1000.0);

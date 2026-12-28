@@ -122,6 +122,7 @@ names! { Do KEYS &str:
     Search "search" "/",
     Next "next" "n",
     Accept "accept" "a",
+    Revise "revise" "d",
     Old "old" "o",
     Revert "revert" "r",
     Browser "browser" "b",

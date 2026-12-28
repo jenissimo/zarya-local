@@ -145,6 +145,65 @@ class ToolProgress(unittest.TestCase):
                     app.ended()
                 app.shut()
 
+    def test_true_live_tps_thinking_answering_and_summary(self):
+        measured, answer, finish = Event(), Event(), Event()
+
+        def reply(_number, _body):
+            yield "reasoning_content", "Considering"
+            yield "reasoning_content", " this task."
+            if not measured.wait(10):
+                return
+            yield "zarya_tokens", 24
+            yield 0.5
+            yield "zarya_tokens", 124
+            if not answer.wait(10):
+                return
+            yield "content", "The answer."
+            yield 0.5
+            yield "zarya_tokens", 224
+            if not finish.wait(10):
+                return
+            yield "metrics", 250, {"predicted_n":249, "predicted_ms":1500}
+
+        url, requests = self.serve(reply)
+        with tempfile.TemporaryDirectory(prefix="zarya-rate-") as directory:
+            base = Path(directory).resolve()
+            work = base/"project"
+            work.mkdir()
+            env = {k:v for k,v in os.environ.items()
+                   if not k.startswith("ZARYA_") or k in ("ZARYA_LUA", "ZARYA_BASH")}
+            env.update({k:str(base) for k in ("USERPROFILE","HOME","TMP","TEMP","TMPDIR")})
+            env.update(ZARYA_HOME=str(base/"state"), ZARYA_LANG="en", ZARYA_URL=url, ZARYA_FX="calm")
+            with patch.dict(os.environ, env, clear=True):
+                app = console.Zarya(cols=96, rows=22, cwd=work)
+            try:
+                app.ready()
+                app.key("Answer the question.\r")
+                self.assertTrue(app.until("2 chunks", 8), app.screen())
+                self.assertNotIn("TPS", app.screen())
+                measured.set()
+                self.assertTrue(app.until(lambda s: "THINKING" in s and "124 tok" in s and "TPS" in s, 8), app.screen())
+                self.assertNotIn("chunks", app.screen())
+                app.resize(30, 16)
+                self.assertTrue(app.until(lambda s: "THINKING" in s and "TPS" in s, 5), app.screen())
+                answer.set()
+                self.assertTrue(app.until(lambda s: "ANSWERING" in s and "TPS" in s, 5), app.screen())
+                app.resize(96, 22)
+                self.assertTrue(app.until(lambda s: "224 tok" in s and "TPS" in s, 8), app.screen())
+                finish.set()
+                self.assertTrue(app.until(lambda s: "DONE" in s and "166 TPS" in s and "250 tok" in s, 8), app.screen())
+                self.assertEqual(len(requests), 1)
+                app.key("/exit\r")
+                self.assertTrue(app.ended(8000), app.screen())
+            finally:
+                measured.set()
+                answer.set()
+                finish.set()
+                if app.alive():
+                    app.close()
+                    app.ended()
+                app.shut()
+
     def test_draft_tokens_then_bash(self):
         self.exercise({"tokens":128, "draft_tokens":95}, "95 tok", bash=True)
 
@@ -198,9 +257,9 @@ class ToolProgress(unittest.TestCase):
                 self.assertTrue(app.until(lambda s: any("WRITE" in row and label in row
                                                           for row in s.splitlines()),10), app.screen())
                 if "tokens" in counters and "bytes" in counters:
-                    self.assertIn("tok/s",app.screen())
+                    self.assertIn("TPS",app.screen())
                     self.assertTrue(app.until("no data for",6),app.screen())
-                    self.assertNotIn("tok/s",app.screen())
+                    self.assertNotIn("TPS",app.screen())
                 self.assertNotIn(name, app.screen())
                 self.assertNotIn(content.strip(), app.screen())
                 self.assertFalse(target.exists())

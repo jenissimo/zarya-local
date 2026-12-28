@@ -18,6 +18,54 @@ fn text(order: Option<&Order>) -> (Left, bool) {
 }
 
 #[test]
+fn return_a_document_to_chat_for_revision_without_approval() {
+    for shown in [false, true] {
+        let mut d = plan((100, 29), shown);
+        d.see("d доработать");
+        if shown { d.see("a принять, делай"); }
+        // Kept notes are separate from the whole-document revision editor.
+        d.keys("wОбщая заметка<esc><down><enter>Уточни пример<esc>в");
+        d.see("что доработать во всём документе");
+        d.see("Enter в чат");
+        d.see("Esc отмена");
+        d.keys("  <enter>");
+        assert!(d.cursor.is_some() && d.orders.is_empty());
+        assert!(d.reader.next().is_none());
+        d.keys("Упрости весь текст.<shift+enter>Верни на проверку.<enter>");
+        let (left, accepted) = text(d.orders.last());
+        assert!(!accepted && !d.reader.is_open());
+        assert_eq!(left.revision, Some((d.folder.join("plan.md"), shown)));
+        assert_eq!(left.notes.len(), 3);
+        assert_eq!(left.notes[0].1, "Общая заметка");
+        assert_eq!(left.notes[1].1, "Уточни пример");
+        assert_eq!(left.notes[2].0, "plan.md, the document as a whole");
+        assert_eq!(left.notes[2].1, "Упрости весь текст.\nВерни на проверку.");
+        let words = letter(&left, accepted).unwrap();
+        assert!(words.starts_with("Please revise plan.md"));
+        assert!(words.contains("another review"));
+        assert!(!words.contains("go on and do the work"));
+        d.reader.open(&["plan.md".into()], shown).unwrap();
+        assert!(d.reader.next().is_none());
+        d.keys("<esc>");
+        let (left, accepted) = text(d.orders.last());
+        assert!(left.revision.is_none() && letter(&left, accepted).is_none());
+    }
+}
+
+#[test]
+fn cancelling_a_revision_preserves_notes_without_sending_feedback() {
+    let mut d = plan((110, 24), true);
+    d.keys("wKeep this<esc>dCancel this<esc>");
+    assert!(d.reader.next().is_none() && d.orders.is_empty());
+    d.miss("Cancel this");
+    d.keys("<esc>");
+    let (left, accepted) = text(d.orders.last());
+    assert!(!accepted && left.revision.is_none());
+    assert_eq!(left.notes.len(), 1);
+    assert_eq!(left.notes[0].1, "Keep this");
+}
+
+#[test]
 fn a_note_goes_out_at_once_or_waits() {
     let mut d = plan((100, 40), false);
     d.keys("<down><enter>");
@@ -275,6 +323,7 @@ fn words_are_marked_by_keys_and_by_mouse() {
         d.text[row].chars().zip(&d.inks[row]).filter(|(_, i)| i.bg != NONE).map(|(c, _)| c).collect()
     };
     assert_eq!(marked(&d), "абзац о б");
+    assert_eq!(d.reader.picked_text().as_deref(), Some("абзац о б"));
     d.keys("<shift+right><enter>Какой?<enter>");
     let message = d.reader.next().unwrap();
     assert!(message.contains("at the words «абзац о бы»"), "{message}");
@@ -284,6 +333,11 @@ fn words_are_marked_by_keys_and_by_mouse() {
     let (x, y) = d.see("длиннее");
     d.mouse(Mouse::Press { x, y }).mouse(Mouse::Drag { x: x + 3, y }).mouse(Mouse::Drag { x: x + 6, y }).mouse(Mouse::Release { x: x + 6, y });
     d.see("Enter заметка к выделенному");
+    assert_eq!(d.reader.picked_text().as_deref(), Some("длиннее"));
+    assert!(d.reader.picked_here(x + 6, y));
+    assert!(!d.reader.picked_here(0, y));
+    let (first, above) = d.see("Первый абзац");
+    assert!(!d.reader.picked_here(first, above));
     d.keys("<enter>Насколько?<enter>");
     assert!(d.reader.next().unwrap().contains("at the words «длиннее»"));
     // A click only moves the cursor.
@@ -291,6 +345,10 @@ fn words_are_marked_by_keys_and_by_mouse() {
     d.mouse(Mouse::Press { x, y }).mouse(Mouse::Release { x, y });
     assert!(d.text[y].contains('▌'));
     // Without a range the word under the cursor counts.
+    d.keys("v<right><right>");
+    assert_eq!(d.reader.picked_text().as_deref(), Some("выпустить"));
+    d.reader.clear_pick();
+    assert!(d.reader.picked_text().is_none());
     d.keys("v<right><right><enter>Когда?<enter>");
     d.reader.step(Step::End { ok: true });
     assert!(d.reader.next().unwrap().contains("at the words «выпустить»"));

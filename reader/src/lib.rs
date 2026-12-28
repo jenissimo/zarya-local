@@ -102,6 +102,12 @@ pub enum Mouse {
     Wheel(i32),
 }
 
+enum Exit {
+    Close,
+    Revise,
+    Accept,
+}
+
 /// What the owner of the reader has to do.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Order {
@@ -750,15 +756,20 @@ impl Reader {
 
     /// Closes the reader as Esc does. The last of the orders is `Close`.
     pub fn close(&mut self) -> Vec<Order> {
-        self.end(false);
+        self.end(Exit::Close);
         std::mem::take(&mut self.orders)
     }
 
-    fn end(&mut self, accepted: bool) {
+    fn end(&mut self, exit: Exit) {
         if !self.is_open() {
             return;
         }
+        let accepted = matches!(exit, Exit::Accept);
         let mut left = Left::default();
+        if matches!(exit, Exit::Revise) {
+            let page = &self.pages[self.now];
+            left.revision = Some((page.path.clone(), page.shown));
+        }
         let any = self.pages.iter().any(|p| p.shown);
         for (i, page) in self.pages.iter_mut().enumerate() {
             let name = talk::name(&self.root, &page.path);

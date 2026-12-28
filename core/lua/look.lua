@@ -131,6 +131,17 @@ local function size(n)
   return tr("{} B", ("%.0f"):format(n))
 end
 
+function share.tps(n)
+  return (n < 10 and "%.1f TPS" or "%.0f TPS"):format(n)
+end
+
+function share.output(app)
+  if app.active and (app.live_tokens or 0) == 0 and (app.pieces or 0) > 0 then
+    return tr("{} chunk|{} chunks", app.pieces)
+  end
+  if (app.tokens or 0) > 0 then return tr("{} tok", app.tokens) end
+end
+
 -- Drafts count generated tool tokens when available, otherwise argument bytes.
 -- A running command counts output bytes. Neither number is a percentage.
 local TOOL = { draft = { "drafting", GOLD }, run = { "running", PINK },
@@ -143,24 +154,37 @@ local function tool_status(c, app, t)
   local amount = tokens and tr("{} tok", t.draft_tokens) or size(t.bytes)
   local quiet = active and t.quiet > 3000
   local elapsed = clock(t.ms)
+  local speed = drafting and app.tps
+  if not speed and tokens and t.tokens == 0 and t.token_rate and t.quiet < 1000 and t.speed > 0 then
+    speed = t.speed
+  end
+  local rate = speed and share.tps(speed)
   local name = t.name:upper()
-  if #name > 18 then name = name:sub(1,17) .. "…" end
   local pad = c.w >= 24 and " " or ""
   local gap = c.w >= 42 and "  " or " "
   local left = len(pad)
   -- Some backends know only the byte size and the reply-wide token count.
   if drafting and not tokens and t.tokens > 0 then
     local both = amount .. " · " .. tr("{} tok", t.tokens)
-    if len(both) + len(name) + 4 * left + 2 * len(gap) + len(elapsed) <= c.w then amount = both end
+    if len(both) + len(name) + 4 * left + 3 * len(gap) + len(elapsed) + len(rate or "") <= c.w then amount = both end
   end
+  -- Keep TPS visible in a split terminal before allocating room to elapsed time.
   local room = c.w - 4 * left - len(gap) - len(amount)
-  if len(name) > room then name = name:sub(1, math.max(1, room - 1)) .. "…" end
+  if rate then
+    room = room - len(rate) - len(gap)
+    if room < math.min(5, #name) then
+      room = room + len(amount) + len(gap)
+      amount = ""
+    end
+  end
+  room = math.min(18, room)
+  if #name > room then name = name:sub(1, math.max(1, room - 1)) .. "…" end
   local label = pad .. name .. pad
   local x = c:text(left, 0, label, 0x07060f, true, mode[2])
   local right = c.w - left
   local function metric(value, color)
     local at = right - len(value)
-    if at < x + len(gap) + len(amount) + len(gap) then return false end
+    if at < x + len(gap) + len(amount) + (amount ~= "" and len(gap) or 0) then return false end
     c:text(at, 0, value, color)
     right = at - len(gap)
     return true
@@ -170,9 +194,10 @@ local function tool_status(c, app, t)
     if not metric(tr("no data for {}s", age), AMBER) then metric(tr("…{}s", age), AMBER) end
     metric(elapsed, MUTED)
   else
+    if rate then metric(rate, MINT) end
     metric(elapsed, MUTED)
-    if active and t.quiet < 1000 and t.speed >= 1 then
-      metric((tokens or t.token_rate) and tr("{} tok/s", ("%.0f"):format(t.speed)) or tr("{}/s", size(t.speed)), MINT)
+    if not rate and active and not t.token_rate and t.quiet < 1000 and t.speed >= 1 then
+      metric(tr("{}/s", size(t.speed)), MINT)
     end
   end
   right = right - len(amount)
@@ -205,6 +230,10 @@ zarya.slot("status", 1, function(c, app)
   end
   local label = " " .. tr(app.phase == "draft" and DRAFT[app.draft] or phase[1]) .. " "
   local x = c:reveal(1, 0, label, solved, 2, app.active and 0x07060f or color, true, app.active and color or nil)
+  if app.tps then
+    local rate = share.tps(app.tps)
+    if x + len(rate) + 2 <= c.w then x = c:text(x + 1, 0, rate, MINT, true) end
+  end
   local right = clock(app.elapsed)
   local function add(text)
     if x + len(right) + len(text) + 5 <= c.w then right = right .. " · " .. text end
@@ -212,8 +241,8 @@ zarya.slot("status", 1, function(c, app)
   if (app.tool_failed or 0) > 0 then add(tr("errors {}", app.tool_failed)) end
   if (app.tool_count or 0) > 0 then add(tr("calls {}", app.tool_count)) end
   if app.queued > 0 then add(tr("{} waiting", app.queued)) end
-  if app.active and (app.pieces or 0) > 0 then add(tr("{} chunk|{} chunks", app.pieces))
-  elseif (app.tokens or 0) > 0 then add(tr("{} tok", app.tokens)) end
+  local amount = share.output(app)
+  if amount then add(amount) end
   if app.turn > 1 then add(tr("turn {}", app.turn)) end
   local at = c.w - len(right) - 1
   if app.crew and at - x > 5 then c:text(x + 1, 0, zarya.tail(app.crew, at - x - 2), TEXT) end

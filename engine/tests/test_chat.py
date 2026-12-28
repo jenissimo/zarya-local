@@ -59,7 +59,7 @@ class Chat(unittest.TestCase):
         draft = [100, 3, 101, 10] + [11] * 33 + [12]
         stream = iter(intro + draft + [102, 100, 3, 101, 5, 103])
         events = self.fmt.events(stream, self.spec, progress=True)
-        self.assertEqual(next(events), {"reasoning_content":"thought"})
+        self.assertEqual(next(events), {"reasoning_content":"thought", "zarya_tokens":len(intro)})
         for n in (1, 16, 32):
             self.assertEqual(next(events), {"tool_progress":dict(name="save",index=0,
                                                               tokens=len(intro)+3+n,draft_tokens=n)})
@@ -69,6 +69,14 @@ class Chat(unittest.TestCase):
                                                          tokens=len(intro)+len(draft)+5,draft_tokens=1)})
         self.assertEqual(next(events)["tool_calls"][0]["index"],1)
         self.assertEqual(list(events),[])
+
+    def test_text_progress_counts_generated_ids_instead_of_chunks(self):
+        ids = [2,101] + [7]*9 + [102,100,1,101] + [6]*9
+        events = list(self.fmt.events(ids,self.spec,progress=True))
+        self.assertEqual([event.pop("zarya_tokens") for event in events], [10,12,23,24])
+        self.assertEqual(events, self.events(ids))
+        self.assertEqual(events[0], {"reasoning_content":"thought"*8})
+        self.assertEqual(events[-1], {"content":"ok"})
 
     def test_progress_is_not_a_tool_call(self):
         # Even a complete ATEM payload cannot be committed without its end marker.

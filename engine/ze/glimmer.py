@@ -125,6 +125,15 @@ class Glimmer:
 
     def events(self, stream, spec, *, progress=False):
         to, header, text, i = None, [], [], 0
+
+        def words(value, count):
+            delta = {"reasoning_content" if to == "self" else "content": value}
+            if progress:
+                # Cumulative output IDs, including routing markers. A single
+                # decoded piece may span many tokens or a Unicode boundary.
+                delta["zarya_tokens"] = count
+            return delta
+
         for total, token in enumerate(stream, 1):
             tag = self.markers.get(token)
             if tag is None:
@@ -143,7 +152,7 @@ class Glimmer:
                     if to in RESERVED and len(text) >= 8:
                         value = self.tok.decode(text, skip_special_tokens=False)
                         if not value.endswith("\ufffd"):
-                            yield {"reasoning_content" if to == "self" else "content": value}
+                            yield words(value, total)
                             text.clear()
             elif tag == "start":
                 if to is not None or header:
@@ -162,7 +171,7 @@ class Glimmer:
                 value = self.tok.decode(text, skip_special_tokens=False)
                 if to in RESERVED:
                     if value:
-                        yield {"reasoning_content" if to == "self" else "content": value}
+                        yield words(value, total)
                 else:
                     call = parse_call(to, value, spec)
                     yield {"tool_calls": [dict(call, index=i)]}
@@ -171,4 +180,4 @@ class Glimmer:
                 to = None
         # Truncated calls must never be executed.
         if text and to in RESERVED:
-            yield {"reasoning_content" if to == "self" else "content": self.tok.decode(text, skip_special_tokens=False)}
+            yield words(self.tok.decode(text, skip_special_tokens=False), total)

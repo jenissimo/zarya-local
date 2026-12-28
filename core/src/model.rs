@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 pub enum Piece<'a> {
     Think(&'a str),
     Text(&'a str),
+    /// Cumulative accepted output tokens for this request, independent of SSE framing.
+    Tokens(u64),
     /// Progress only. This never creates an executable tool call.
     Call(Draft),
 }
@@ -175,7 +177,9 @@ pub fn ask(address: &str, body: &str, thoughts: u64, control: &Control, piece: &
     let mut metrics = Metrics::default();
     let mut first = None;
     let end = talk(address, body, thoughts, control, &mut |part| {
-        first.get_or_insert_with(|| start.elapsed().as_secs_f64());
+        if !matches!(part, Piece::Tokens(_)) {
+            first.get_or_insert_with(|| start.elapsed().as_secs_f64());
+        }
         piece(part);
     }, &mut reply, &mut metrics);
     control.keep(None);
@@ -252,6 +256,7 @@ fn read_stream(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Pi
     let (mut line, mut look) = (String::new(), WINDOW);
     let mut progress = Instant::now();
     let mut previous = None;
+    let mut tokens = 0;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -283,6 +288,15 @@ fn read_stream(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Pi
             return Err(if event["error"]["code"].as_u64().is_some_and(|code| code >= 500) { Trouble::Link(why) } else { Trouble::Unread(why) });
         }
         take(&event, reply, piece)?;
+        // Telemetry is separate from message text, tool arguments and final usage.
+        // A repeated or decreasing counter cannot keep a stalled stream alive.
+        if let Some(n) = event["choices"][0]["delta"]["zarya_tokens"].as_u64()
+            .filter(|&n| n > tokens && n <= 1 << 30)
+        {
+            tokens = n;
+            piece(Piece::Tokens(n));
+            progress = Instant::now();
+        }
         // Usage can arrive across several chunks. A completion count alone
         // must not replace the estimate of the whole prompt in Talk.
         if let Some(written) = metrics.completion {
@@ -310,7 +324,7 @@ fn read_stream(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Pi
                 return Ok(());
             }
         }
-        // Nobody says how many tokens there are before the end. Muse writes 3.4 letters with one.
+        // Even when total output counts are available, they include control and tool tokens.
         if thoughts > 0 && reply.think.len() as u64 * 10 > thoughts * 34 && reply.text.trim().is_empty() && reply.calls.is_empty() && reply.draft.is_empty() && reply.finish.is_empty() {
             reply.finish = THOUGHTS.into();
             return Ok(());
@@ -598,6 +612,25 @@ mod tests {
     }
     fn finish() -> Value {
         json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})
+    }
+
+    #[test]
+    fn streaming_token_counters_are_metadata_only_and_monotone() {
+        let mut wire = String::new();
+        for value in [json!(3), json!(3), json!(-1), json!(u64::MAX), json!("9"), json!(2), json!(19)] {
+            let event = json!({"choices":[{"delta":{"zarya_tokens":value}}]});
+            wire.push_str(&format!("data: {event}\n\n"));
+        }
+        let end = json!({"choices":[{"delta":{"content":"hello","zarya_tokens":36},"finish_reason":"stop"}]});
+        wire.push_str(&format!("data: {end}\n\n{DONE}"));
+        let (mut reply, mut metrics) = (Reply::default(), Metrics::default());
+        let mut counts = vec![];
+        let mut on_piece = |piece: Piece<'_>| if let Piece::Tokens(n) = piece { counts.push(n); };
+        assert!(read_stream(wire.as_bytes(), 0, &mut on_piece, &mut reply, &mut metrics, Duration::from_secs(60)).is_ok());
+        assert_eq!(counts, [3, 19, 36]);
+        assert_eq!(reply.text, "hello");
+        assert!(reply.think.is_empty() && reply.calls.is_empty());
+        assert_eq!((reply.context, reply.written), (0, 0));
     }
 
     #[test]

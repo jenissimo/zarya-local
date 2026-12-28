@@ -18,6 +18,8 @@ pub struct Desk {
     came: Option<Instant>,
     /// The agent works on a note from the margin.
     note: bool,
+    /// Reopen the document after feedback, retaining its approval status.
+    revision: Option<(PathBuf, bool)>,
     /// The documents in the list are from here: the project, or a folder that the user has named.
     folder: PathBuf,
     /// Where the notes survive a crash. Not in a private chat.
@@ -34,7 +36,7 @@ impl Desk {
         }
         let reader = Rc::new(RefCell::new(reader));
         ext.desk(reader.clone());
-        Desk { reader, open: false, came: None, note: false, folder: project.into(), file }
+        Desk { reader, open: false, came: None, note: false, revision: None, folder: project.into(), file }
     }
 
     pub fn full(&self) -> bool {
@@ -153,7 +155,15 @@ impl App {
                         letter.push_str("\nThe user approved the specification in the reader. The draft phase is over. Read SPEC.md, apply the user's notes first, implement and verify the result. Do not ask for a workflow again.");
                     }
                     let names = left.files.join(", ");
-                    let mut shown = if accepted { tr!("Accepted: {}", names) } else { tr!("Notes on {}", names) };
+                    let mut shown = if let Some(revision) = left.revision {
+                        if draft {
+                            // The host already reopens SPEC.md after a fresh read.
+                            self.agent.control().spec.lock().unwrap().request_review();
+                        } else {
+                            self.desk.revision = Some(revision);
+                        }
+                        tr!("Revise {}", names)
+                    } else if accepted { tr!("Accepted: {}", names) } else { tr!("Notes on {}", names) };
                     for (place, text) in &left.notes {
                         shown += &format!("\n✎ {}\n{text}", short(place));
                     }
@@ -185,6 +195,13 @@ impl App {
 
     /// The task is over. The document that it has made comes up, unless the user is busy with something else.
     pub(super) fn present(&mut self, good: bool) {
+        if let Some((path, shown)) = self.desk.revision.take()
+            && good && !self.desk.open && !self.drafting() {
+            let opened = self.desk.reader.borrow_mut().open(&[path], shown);
+            if let Err(why) = opened {
+                self.note(why, true);
+            }
+        }
         if self.desk.open || !self.desk.full() {
             return;
         }

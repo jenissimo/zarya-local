@@ -6,7 +6,7 @@ use crate::look::{BOLD, Color, Do, Ink, NONE, STRIKE, Sign, Size};
 use crate::page::{Change, Note, Page, State, Stop};
 use crate::list::{Goal, LINKED, List, Tree};
 use crate::rows::{self, Cell, Row, dawn, deco, short, wide};
-use crate::{Code, Counts, Key, Mouse, Order, Reader, draw, html, talk};
+use crate::{Code, Counts, Exit, Key, Mouse, Order, Reader, draw, html, talk};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -76,6 +76,8 @@ pub struct Ui {
     pub tree: Tree,
     /// The note that is being written.
     pub field: Option<(u32, Field)>,
+    /// Enter sends this temporary whole-document note back to the chat.
+    pub(crate) revising: bool,
     /// What is being typed after `/`, and where the user was before.
     query: Option<(String, usize, i64)>,
     pub found: String,
@@ -314,7 +316,12 @@ impl Reader {
         };
         let mut out: Vec<Row> = vec![];
         if note.whole && !note.card {
-            out.extend(words(look.t("about the whole document"), dim, room));
+            let title = if writing.is_some() && self.ui.revising {
+                look.t("revision request for the whole document")
+            } else {
+                look.t("about the whole document")
+            };
+            out.extend(words(title, dim, room));
         }
         if note.gone && !note.quote.is_empty() {
             let mut row = Row::new();
@@ -769,9 +776,9 @@ impl Reader {
         let here = page.here();
         let mut left: Vec<(String, &str)> = vec![];
         let last = if self.ui.field.is_some() {
-            left.push(("Enter".into(), look.t("send")));
+            left.push(("Enter".into(), if self.ui.revising { look.t("send to chat") } else { look.t("send") }));
             left.push(("Shift+Enter".into(), look.t("new line")));
-            look.t("keep for later")
+            if self.ui.revising { look.t("cancel") } else { look.t("keep for later") }
         } else if let Some(pick) = &self.ui.pick {
             left.push(("Enter".into(), if pick.from.is_some() { look.t("note on the selection") } else { look.t("note on the word") }));
             left.push((if pick.from.is_some() { "← → ↑ ↓".into() } else { format!("Shift+→, {}", key(Do::Select)) }, look.t("select")));
@@ -829,7 +836,8 @@ impl Reader {
             left.push(("Tab".into(), look.t("section")));
             left.push((key(Do::Search), look.t("find")));
             let shown = self.pages.iter().filter(|p| p.shown).count();
-            left.truncate(if shown > 0 { 3 } else { 4 });
+            left.truncate(if shown > 0 { 2 } else { 3 });
+            left.push((key(Do::Revise), look.t("revise")));
             if shown > 0 {
                 left.push((key(Do::Accept), if shown > 1 { look.t("accept all, do it") } else { look.t("accept, do it") }));
             }
@@ -860,6 +868,7 @@ impl Reader {
             ("Enter".into(), look.t("note on the paragraph or section, answer to the agent; Enter sends, Esc keeps it until you close")),
             (k(Do::Select), look.t("select words: arrows move, Shift extends, Ctrl jumps by words; the mouse works too")),
             (k(Do::Whole), look.t("note on the whole document")),
+            (k(Do::Revise), look.t("request changes to the whole document and return to chat without accepting")),
             (k(Do::Drop), look.t("remove the note")),
             ("1 – 4".into(), look.t("answer a question of the agent with one of its options")),
             (k(Do::Next), look.t("what waits for you: questions, then new answers, then changes; the next match while you search")),
@@ -1122,10 +1131,23 @@ impl Reader {
     }
 
     pub(crate) fn close_field(&mut self, send: bool) {
+        if self.ui.revising && send && self.ui.field.as_ref().is_some_and(|(_, field)| field.text().is_empty()) {
+            return;
+        }
         let Some((id, field)) = self.ui.field.take() else { return };
         self.stale();
         self.ui.frozen.clear();
-        self.write(id, &field.text(), send);
+        if std::mem::take(&mut self.ui.revising) {
+            if send {
+                // Keep this note with any pending margin drafts. Closing
+                // collects them all in one letter before next() can run.
+                self.write(id, &field.text(), false);
+                return self.end(Exit::Revise);
+            }
+            self.discard(id);
+        } else {
+            self.write(id, &field.text(), send);
+        }
         if self.late {
             self.reload();
         }
@@ -1276,7 +1298,7 @@ impl Reader {
         }
         let is = |d: Do| letter != '\0' && self.look.letter(d).starts_with(letter);
         match key.code {
-            Code::Char('c' | 'с') if key.ctrl => self.end(false),
+            Code::Char('c' | 'с') if key.ctrl => self.end(Exit::Close),
             Code::Esc => {
                 if self.ui.peek.is_some() {
                     self.remeasure();
@@ -1284,7 +1306,7 @@ impl Reader {
                 } else if !self.ui.found.is_empty() {
                     self.ui.found.clear();
                 } else {
-                    self.end(false);
+                    self.end(Exit::Close);
                 }
             }
             Code::Enter if self.page_now().stops[self.page_now().at] == Stop::Linked => self.follow_here(),
@@ -1319,7 +1341,7 @@ impl Reader {
             }
             _ if is(Do::Down) => self.step_by(1),
             _ if is(Do::Up) => self.step_by(-1),
-            _ if is(Do::Close) => self.end(false),
+            _ if is(Do::Close) => self.end(Exit::Close),
             _ if is(Do::Search) => self.ui.query = Some((String::new(), self.page_now().at, self.page_now().top)),
             _ if is(Do::Help) => self.ui.help = true,
             _ if is(Do::Next) => {
@@ -1332,7 +1354,7 @@ impl Reader {
             }
             _ if is(Do::Accept) => {
                 if self.pages.iter().any(|p| p.shown) {
-                    self.end(true);
+                    self.end(Exit::Accept);
                 }
             }
             _ if is(Do::Old) => self.peek(),
@@ -1354,6 +1376,15 @@ impl Reader {
                 self.orders.push(Order::Edit { path: page.path.clone(), line });
             }
             _ if is(Do::Unfold) => self.fold(),
+            _ if is(Do::Revise) => {
+                // A dedicated note leaves any previously kept whole note
+                // untouched. Stay by the paragraph the user was reading.
+                let block = self.page_now().here().unwrap_or(0);
+                let id = self.add(self.now, block, 0, 0, true);
+                self.pages[self.now].at = self.page_now().stop(Stop::Block(block));
+                self.ui.revising = true;
+                self.open_field(id);
+            }
             _ if is(Do::Whole) => {
                 let kept = self.page_now().notes.iter().rev().find(|n| n.whole && !n.card && !n.draft.is_empty()).map(|n| n.id);
                 let id = kept.unwrap_or_else(|| self.add(self.now, 0, 0, 0, true));
@@ -1440,6 +1471,37 @@ impl Reader {
     }
 
     // ------------------------------------------------------------ marking words
+
+    /// Copy exactly the source words that Enter would attach to a note,
+    /// without the cursor bar, annotation cards or visual line wrapping.
+    pub fn picked_text(&self) -> Option<String> {
+        let pick = self.ui.pick.as_ref()?;
+        let page = self.pages.get(self.now)?;
+        if page.here() != Some(pick.block) {
+            return None;
+        }
+        let text = &page.doc.blocks.get(pick.block as usize)?.text;
+        if !text.is_char_boundary(pick.at as usize) || pick.from.is_some_and(|at| !text.is_char_boundary(at as usize)) {
+            return None;
+        }
+        let range = picked(text, pick);
+        text.get(range.start as usize..range.end as usize).filter(|s| !s.is_empty()).map(String::from)
+    }
+
+    pub fn clear_pick(&mut self) {
+        self.ui.press = None;
+        self.ui.pick = None;
+    }
+
+    /// A drag can cross a paragraph boundary even though a note belongs
+    /// to just one block. The host can then copy the visible range instead.
+    pub fn picked_here(&mut self, x: usize, y: usize) -> bool {
+        let Some(block) = self.ui.pick.as_ref().map(|p| p.block) else { return false };
+        self.layout();
+        let left = self.ui.view.contents + self.ui.view.left + GUTTER;
+        (left..left + self.ui.view.column).contains(&x)
+            && matches!(self.hit(x, y), Some((_, Some((n, _)))) if n == block)
+    }
 
     fn start_pick(&mut self) {
         let page = self.page_now();

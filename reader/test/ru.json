@@ -26,6 +26,10 @@
   "← → move the diagram: {} of {}": "← → двигают схему: {} из {}",
 
   "about the whole document": "к документу целиком",
+  "revise": "доработать",
+  "send to chat": "в чат",
+  "revision request for the whole document": "что доработать во всём документе",
+  "request changes to the whole document and return to chat without accepting": "вернуть документ на доработку и перейти в чат без утверждения",
   "new answer": "новый ответ",
   "… more in the chat": "… дальше в чате",
   "{} · {} s": "{} · {} с",

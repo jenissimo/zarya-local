@@ -309,7 +309,9 @@ zarya.command("matrix", "digital rain over the screen while the agent works", fu
     if app.loading then
       label, note = tr "LOADING THE MODEL", app.loading.name .. "  " .. clock(app.loading.seconds * 1000)
     elseif phase then
-      label, note = tr(phase[1]), clock(app.elapsed) .. tr(" · turn {}", max(1, app.turn)) .. " · " .. tr("{} tok", app.written)
+      local amount = share.output(app)
+      label, note = tr(phase[1]), (app.tps and share.tps(app.tps) .. " · " or "") .. clock(app.elapsed)
+        .. tr(" · turn {}", max(1, app.turn)) .. (amount and " · " .. amount or "")
     end
     if was ~= label then was, since = label, t end
     rain(c, t + 9000, clamp(t / 700) * 0.85)

@@ -82,6 +82,12 @@ impl Draft {
         true
     }
 
+    /// A document sent back for revisions needs a new read even if the
+    /// reviewer ultimately keeps the same wording.
+    pub fn request_review(&mut self) {
+        self.reviewed = None;
+    }
+
     pub fn reminder(&self, root: &Path) -> String {
         match () {
             _ if !self.active() || self.ready(root) => "",
@@ -292,6 +298,9 @@ mod tests {
         assert!(!d.ready(&root));
         d.review(&root, &path, "# v1\ntext");
         assert!(d.ready(&root));
+        d.request_review();
+        assert!(!d.approve(&root));
+        d.review(&root, &path, "# v1\ntext");
         d.completed("edit", &json!({}), &root, &root);
         assert!(!d.ready(&root));
         d.review(&root, &path, "# v1\ntext");

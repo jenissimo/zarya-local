@@ -66,7 +66,8 @@ zarya.on("result", function(done)
 end)
 zarya.on("crew", function(role) if role then note("crew", tostring(role)) end end)
 zarya.on("settled", function()
-  note("end", tr("{} tok", zarya.app.written or 0) .. " · " .. clock(zarya.app.elapsed or 0))
+  local amount = share.output(zarya.app)
+  note("end", (amount and amount .. " · " or "") .. clock(zarya.app.elapsed or 0))
   log.fleet = {}
 end)
 
@@ -210,7 +211,9 @@ local function agent(c, x, y, w, h, app)
     c:reveal(x + 3, y + i, cut(("%02d %s"):format(i, tr(share.phases[step][1])), w - 9), 1, 0, on and INK or FAINT, on)
   end
   for n = 1, w - 2 do c:over(x + n, y + 5, 0x2500, mix(INK, EDGE, 0.6)) end
-  c:reveal(x + 3, y + 6, cut(tr("{} tok", app.written) .. tr(" · turn {}", max(1, app.turn)) .. " · " .. tr("{} tok/s", ("%.0f"):format(app.active and app.rate or 0)), w - 6), 1, 0, SOFT)
+  local amount = share.output(app)
+  local info = (app.tps and share.tps(app.tps) .. " · " or "") .. (amount or clock(app.elapsed)) .. tr(" · turn {}", max(1, app.turn))
+  c:reveal(x + 3, y + 6, cut(info, w - 6), 1, 0, SOFT)
   local name = tr "context"
   local part, wide = app.context / max(1, app.limit), w - 13 - len(name)
   c:reveal(x + 3, y + 7, name, 1, 0, FAINT)
@@ -240,7 +243,7 @@ end
 
 local speed = { at = 0, before = 0 }
 local function signal(c, x, y, w, h, app, t)
-  share.panel(c, x, y, w, h, "04 " .. tr "signal", tr("{} tok/s", ("%.0f"):format(app.active and app.rate or 0)))
+  share.panel(c, x, y, w, h, "04 " .. tr "signal", app.tps and share.tps(app.tps) or nil)
   if t - speed.at >= 150 or t < speed.at then
     speed[#speed + 1] = max(0, app.written - speed.before)
     speed.at, speed.before = t, app.written

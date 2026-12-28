@@ -43,8 +43,10 @@ class SpecFlow(unittest.TestCase):
             return instance
 
         with patch.object(console, "ThreadingHTTPServer", server):
-            url, self.requests = console.serve(
-                lambda i, body: [replies[i-1] if i <= len(replies) else ("content", "Unexpected turn.")])
+            def answer(i, _body):
+                reply = replies[i-1] if i <= len(replies) else ("content", "Unexpected turn.")
+                return reply if isinstance(reply, list) else [reply]
+            url, self.requests = console.serve(answer)
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("ZARYA_") or k in ("ZARYA_LUA", "ZARYA_BASH")}
         env.update({k: str(base) for k in ("USERPROFILE", "HOME", "TMP", "TEMP", "TMPDIR")})
@@ -157,8 +159,82 @@ class SpecFlow(unittest.TestCase):
         self.assertTrue(any("let the judge look" in str(m.get("content", ""))
                             for req in self.requests[6:] for m in req["messages"]))
 
+    def test_return_a_whole_spec_to_chat_then_review_again(self):
+        revised = "# Reading list\n\nSort all books by author.\n"
+        patch = ("tool", "write", {"path":"SPEC.md", "content":revised})
+        self.launch(WRITE, READ, REVIEWED,
+                    [("reasoning_content", "Rechecking the proposed order"), .7, READ],
+                    BUILD, patch, READ, REVIEWED, BUILD, DONE)
+        self.app.key("/spec Create a reading list.\r")
+        self.reader()
+        self.quiet_key("d")
+        self.app.key("discard_this\x1b")
+        self.see("accept, do it")
+        self.assertEqual(len(self.requests), 3)
+        self.app.key("d")
+        self.app.key("Sort by author in all views.\r")
+        self.see("THINKING", "Rechecking the proposed order")
+        self.assertNotIn("accept, do it", self.app.screen())
+        feedback = self.requests[3]["messages"][-1]["content"]
+        self.assertIn("Sort by author in all views.", feedback)
+        self.assertNotIn("discard_this", feedback)
+        self.see("SPEC.md", "accept, do it", "Sort all books by author")
+        self.assertEqual(self.spec.read_text(encoding="utf-8"), revised)
+        self.assertFalse(self.product.exists())
+        self.assertEqual(len(self.requests), 8)
+        self.quiet_key("a")
+        self.see("DONE", DONE[1])
+        self.assertEqual(self.product.read_text(), "built")
+
     def test_interview_and_implementation_are_separate(self):
         self.interview(protect=False)
+
+    def test_spec_margins_drop_decision_logs_and_untranslated_questions(self):
+        marks = [
+            {"quote":"Reading list","text":"Я уже выбрал формат."},
+            {"quote":"Reading list","text":"Which format?"},
+            {"quote":"order chosen","text":"Какой порядок выбрать?"},
+        ]
+        self.launch(WRITE, READ, ("tool", "show_document", {"paths":["SPEC.md"], "remarks":marks}), REVIEWED)
+        self.app.key("/spec Создай список книг.\r")
+        self.reader()
+        self.assertNotIn("Я уже выбрал", self.app.screen())
+        self.assertNotIn("Which format?", self.app.screen())
+        self.app.key("\x1b")
+        self.see("1 remark")
+        self.assertEqual(len(self.requests), 4)
+
+    def test_ctrl_page_keys_move_between_requests_without_sending_a_draft(self):
+        lines = "\n".join(f"Row number {i}" for i in range(60))
+        self.launch(*[("content", f"{lines}\nEnd of response {n}") for n in range(3)])
+        for n in range(3):
+            self.app.key(f"User request {n}\r")
+            self.see("DONE", f"End of response {n}")
+        self.app.key("preserve my draft")
+        self.see("preserve my draft")
+        for n in (2, 1, 0):
+            self.app.key("\x1b[5;5~")
+            self.see(f"User request {n}", "preserve my draft")
+        for n in (1, 2):
+            self.app.key("\x1b[6;5~")
+            self.see(f"User request {n}", "preserve my draft")
+        self.app.key("\x1b[6;5~")
+        self.see("End of response 2", "preserve my draft")
+        self.assertEqual(len(self.requests), 3)
+
+    def test_drag_and_escape_in_chat_without_writing_to_the_clipboard(self):
+        self.launch(("content", "Выделить текст"))
+        self.app.key("Show the phrase.\r")
+        self.see("DONE", "Выделить текст")
+        rows = self.app.screen().splitlines()
+        y = next(i for i, row in enumerate(rows) if "Выделить" in row)
+        x = rows[y].index("Выделить")
+        before = self.app.grid.g[y][x][2]
+        self.app.key(f"\x1b[<0;{x+1};{y+1}M\x1b[<32;{x+7};{y+1}M\x1b[<0;{x+7};{y+1}m")
+        self.assertTrue(self.app.until(lambda _: self.app.grid.g[y][x][2] != before))
+        self.app.key("\x1b")
+        self.assertTrue(self.app.until(lambda _: self.app.grid.g[y][x][2] == before))
+        self.assertEqual(len(self.requests), 1)
 
     def test_interview_with_project_protection(self):
         self.interview(protect=True)

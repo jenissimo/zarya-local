@@ -181,10 +181,14 @@ def serve(answer):
             def out(data):
                 data = ("data: " + (data if isinstance(data, str) else json.dumps(data)) + "\n\n").encode(); self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data)); self.wfile.flush()
             pieces = calls = 0; tokens = 1000; finished = False
+            completion, timing = None, {}
             try:
                 for piece in answer(len(asked), body):
                     if isinstance(piece, (int, float)): time.sleep(piece); continue
                     if piece[0] == "context": tokens = piece[1]; continue
+                    if piece[0] == "metrics":
+                        completion, timing = piece[1], {"timings": piece[2]}
+                        continue
                     pieces += 1
                     if piece[0] == "error": out({"error": {"message": piece[1], "code": piece[2]}}); break
                     if piece[0] == "break": self.wfile.flush(); self.connection.shutdown(2); return
@@ -199,7 +203,8 @@ def serve(answer):
                     out({"choices": [{"index": 0, "delta": {piece[0]: piece[1]}}]})
                 if not finished:
                     out({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if calls else "stop"}]})
-                out({"choices": [], "usage": {"prompt_tokens": tokens, "completion_tokens": pieces}}); out("[DONE]"); self.wfile.write(b"0\r\n\r\n")
+                out({"choices": [], "usage": {"prompt_tokens": tokens, "completion_tokens": pieces if completion is None else completion}, **timing})
+                out("[DONE]"); self.wfile.write(b"0\r\n\r\n")
             except OSError: body["cut"] = True
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler); server.daemon_threads = True

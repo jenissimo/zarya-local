@@ -70,6 +70,28 @@ impl Tube {
     }
 }
 
+/// A click alone is not a selection. Keep the frame under the mouse on
+/// button-down so newly streamed lines cannot change the copied text.
+struct Drag {
+    cells: Vec<Cell>,
+    origin: usize,
+    tip: usize,
+    held: bool,
+    moved: bool,
+    reader: bool,
+}
+
+impl Drag {
+    fn range(&self) -> std::ops::Range<usize> {
+        let mut from = self.origin.min(self.tip);
+        let mut end = self.origin.max(self.tip) + 1;
+        // A double-width character belongs to both its cells.
+        if self.cells[from].ch == 0 { from = from.saturating_sub(1); }
+        if self.cells.get(end).is_some_and(|cell| cell.ch == 0) { end += 1; }
+        from..end
+    }
+}
+
 pub struct Screen {
     pub w: usize,
     pub h: usize,
@@ -78,6 +100,7 @@ pub struct Screen {
     /// No cursor at all.
     pub bare: bool,
     shown: Vec<Cell>,
+    drag: Option<Drag>,
     shown_cursor: (usize, usize),
     out: Vec<u8>,
 }
@@ -86,7 +109,58 @@ impl Screen {
     pub fn new(w: usize, h: usize) -> Screen {
         // The first frame differs from this everywhere.
         let unknown = Cell { ch: 1, ..BLANK };
-        Screen { w, h, cells: vec![BLANK; w * h], cursor: (0, 0), bare: false, shown: vec![unknown; w * h], shown_cursor: (usize::MAX, 0), out: Vec::new() }
+        Screen { w, h, cells: vec![BLANK; w * h], cursor: (0, 0), bare: false, shown: vec![unknown; w * h], drag: None, shown_cursor: (usize::MAX, 0), out: Vec::new() }
+    }
+
+    pub fn mouse(&mut self, mouse: reader::Mouse, reader: bool) {
+        use reader::Mouse;
+        if self.w == 0 || self.h == 0 { return; }
+        let at = |x: usize, y: usize| y.min(self.h - 1) * self.w + x.min(self.w - 1);
+        match mouse {
+            Mouse::Press { x, y } => {
+                let origin = at(x, y);
+                self.drag = Some(Drag { cells: self.shown.clone(), origin, tip: origin, held: true, moved: false, reader });
+            }
+            Mouse::Drag { x, y } | Mouse::Release { x, y } => {
+                if let Some(drag) = self.drag.as_mut().filter(|d| d.held && d.reader == reader) {
+                    drag.tip = at(x, y);
+                    drag.moved |= drag.tip != drag.origin;
+                    drag.held = !matches!(mouse, Mouse::Release { .. });
+                    if !drag.held && !drag.moved { self.drag = None; }
+                }
+            }
+            Mouse::Wheel(_) => self.drag = None,
+        }
+    }
+
+    pub fn deselect(&mut self) -> bool {
+        self.drag.take().is_some_and(|drag| drag.moved)
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let drag = self.drag.as_ref().filter(|d| d.moved)?;
+        let range = drag.range();
+        let mut text = String::new();
+        for y in range.start / self.w..=(range.end - 1) / self.w {
+            let start = range.start.max(y * self.w);
+            if start != range.start { text.push('\n'); }
+            let row = &drag.cells[start..range.end.min((y + 1) * self.w)];
+            let end = row.iter().rposition(|cell| cell.ch > 32).map_or(0, |i| i + 1);
+            text.extend(row[..end].iter().filter_map(|c| char::from_u32(c.ch)).filter(|ch| !ch.is_control()));
+        }
+        Some(text)
+    }
+
+    pub fn highlight(&mut self, reader: bool) {
+        self.drag.take_if(|d| d.reader != reader);
+        if let Some(drag) = self.drag.as_ref().filter(|d| d.moved) {
+            self.cells.copy_from_slice(&drag.cells);
+            for cell in &mut self.cells[drag.range()] {
+                cell.fg = 0x101824;
+                cell.bg = 0x9fe3ff;
+            }
+            self.bare = true;
+        }
     }
 
     pub fn clear(&mut self) {
@@ -190,5 +264,52 @@ impl reader::Paper for Screen {
         if x < self.w && y < self.h {
             self.cells[y * self.w + x] = Cell { ch: ch as u32, fg: ink.fg, bg: ink.bg, attr: ink.attr };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Screen, Style, NONE};
+    use reader::Mouse::*;
+
+    #[test]
+    fn drag_in_both_directions_keeps_the_screen_that_was_read() {
+        let mut s = Screen::new(10, 3);
+        let style = Style::new(5);
+        s.text(0, 0, "1 Привет", style);
+        s.text(0, 1, "  мир", style);
+        s.text(0, 2, "ещё...", style);
+        s.frame();
+        s.mouse(Press { x: 2, y: 2 }, false);
+        assert_eq!(s.selected_text(), None);
+        s.mouse(Drag { x: 0, y: 1 }, false);
+        s.mouse(Release { x: 2, y: 0 }, false);
+        s.clear();
+        s.text(0, 1, "next", style);
+        s.highlight(false);
+        assert_eq!(s.cells[2].bg, 0x9fe3ff);
+        assert_eq!(s.cells[1].bg, NONE);
+        assert_eq!(s.selected_text().as_deref(), Some("Привет\n  мир\nещё"));
+        assert!(s.deselect());
+        s.mouse(Press { x: 2, y: 0 }, false);
+        s.mouse(Release { x: 2, y: 2 }, false);
+        assert_eq!(s.selected_text().as_deref(), Some("Привет\n  мир\nещё"));
+        s.highlight(true);
+        assert_eq!(s.selected_text(), None);
+    }
+
+    #[test]
+    fn click_keeps_reader_actions_and_wide_glyphs_copy_once() {
+        let mut s = Screen::new(8, 1);
+        s.text(0, 0, "я空中x", Style::new(1));
+        s.frame();
+        s.mouse(Press { x: 1, y: 0 }, true);
+        s.mouse(Release { x: 1, y: 0 }, true);
+        assert_eq!(s.selected_text(), None);
+        s.mouse(Press { x: 2, y: 0 }, true);
+        s.mouse(Release { x: 3, y: 0 }, true);
+        assert_eq!(s.selected_text().as_deref(), Some("空中"));
+        s.mouse(Wheel(-1), true);
+        assert_eq!(s.selected_text(), None);
     }
 }
