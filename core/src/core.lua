@@ -395,6 +395,8 @@ local function settle()
   dress()
 end
 function core.color(name) return theme[name] end
+--- A color of the look by its name, such as "text", "dim", "code" or "accent". Nothing if the look has none.
+lib.color = core.color
 function core.reading()
   local out = { colors = {}, sizes = {}, signs = {}, keys = {} }
   for _, name in ipairs(order) do
@@ -560,6 +562,27 @@ function core.card(name, args)
     return nil
   end
   return lib.tr(tostring(get("title") or name)), tostring(get("what") or ""), tonumber(tool.rows) or 6
+end
+
+-- A tool can draw its result into its card, see lua/tools.lua.
+local sheet = setmetatable({}, Canvas)
+function core.paints(name)
+  local one = tools()[name]
+  return one ~= nil and type(one.tool.paint) == "function"
+end
+--- Returns the rows that it takes, or nothing if the card shows the text as it is.
+function core.paint(name, text, open, cells, w, h)
+  local one = tools()[name]
+  if not one or not one.tool.paint then return end
+  local c = sheet
+  c.cells, c.stride, c.x, c.y, c.w, c.h, c.top, c.bottom = ffi.cast("zarya_cell*", cells), w, 0, 0, w, h, 0, h
+  local ok, rows = pcall(one.tool.paint, c, text, open)
+  if ok then return tonumber(rows) end
+  -- The tool itself still works. Once is enough, every new width would say it again.
+  if not one.tool.blamed then
+    one.tool.blamed = true
+    report(one.module, tostring(rows))
+  end
 end
 
 -- One call at a time, but a subagent works inside of one.

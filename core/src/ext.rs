@@ -1,8 +1,8 @@
 //! Extensions in Lua. A saved file takes effect at once; a broken one leaves the old version at work.
 use crate::agent::{Fold, How, Next};
-use crate::chat::{Mark, Theme};
+use crate::chat::{Mark, Paint, Theme};
 use crate::flow::Letter;
-use crate::screen::Screen;
+use crate::screen::{Cell, Screen, Style, width};
 use crate::tools::Done;
 use crate::wall::Access;
 use mlua::{Function, LightUserData, Lua, Table};
@@ -11,6 +11,24 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+/// The most rows that a tool can draw into its card.
+const TALL: usize = 512;
+
+/// A row that an extension has drawn. Its letters take the columns that it gave them.
+fn line(cells: &[Cell]) -> Vec<(char, Style)> {
+    let end = cells.iter().rposition(|cell| *cell != Cell::default()).map_or(0, |at| at + 1);
+    let (mut out, mut x) = (Vec::with_capacity(end), 0);
+    while x < end {
+        let cell = &cells[x];
+        let ch = char::from_u32(cell.ch).filter(|&ch| width(ch) > 0).unwrap_or(' ');
+        let half = cells.get(x + 1).is_some_and(|next| next.ch == 0);
+        let ch = if width(ch) == 2 && !half { '·' } else { ch };
+        out.push((ch, Style { fg: cell.fg, bg: cell.bg, attr: cell.attr }));
+        x += width(ch);
+    }
+    out
+}
 
 pub struct Ext {
     core: Table,
@@ -311,6 +329,25 @@ impl Ext {
         self.call("card", (name, self.args(args))).unwrap_or((name.into(), String::new(), 6.0))
     }
 
+    /// What draws the results of this tool, if it does that itself. A tool that is saved again draws them anew.
+    pub fn paint(&self, name: &str) -> Option<Paint> {
+        if !self.call::<bool>("paints", name)? {
+            return None;
+        }
+        let (paint, name): (Function, String) = (self.core.get("paint").ok()?, name.into());
+        Some(Box::new(move |text, w, open| {
+            let mut h = 32;
+            loop {
+                let mut cells = vec![Cell::default(); w * h];
+                let rows = paint.call::<Option<f64>>((&name[..], text, open, LightUserData(cells.as_mut_ptr().cast()), w, h)).ok()??.max(0.0) as usize;
+                if rows <= h || h == TALL {
+                    return Some(cells.chunks(w).take(rows).map(line).collect());
+                }
+                h = rows.min(TALL);
+            }
+        }))
+    }
+
     /// Begins a call. What comes back is done by the agent, and `did` takes the result.
     pub fn act(&self, name: &str, args: &Value) -> Next {
         self.next(self.call("act", (name, self.args(args))))
@@ -424,6 +461,59 @@ fn value(from: &mlua::Value) -> Value {
         mlua::Value::Table(t) if t.raw_len() > 0 => t.sequence_values::<mlua::Value>().flatten().map(|v| value(&v)).collect(),
         mlua::Value::Table(t) => Value::Object(t.pairs::<String, mlua::Value>().flatten().map(|(k, v)| (k, value(&v))).collect()),
         _ => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tests of the charts are in Lua, like the charts.
+    #[test]
+    fn charts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lua = unsafe { Lua::unsafe_new() };
+        lua.globals().set("CHART", root.join("lua/chart.lua").display().to_string()).unwrap();
+        if let Err(why) = lua.load(std::fs::read_to_string(root.join("test/chart.lua")).unwrap()).set_name("@chart").exec() {
+            panic!("{why}");
+        }
+    }
+
+    #[test]
+    fn a_tool_draws_into_its_card() {
+        const TOOLS: &str = r#"
+            local function tool(name, paint) zarya.tool { name = name, description = "x", run = function() end, paint = paint } end
+            tool("plain")
+            tool("broken", function() error "no ink" end)
+            tool("shy", function() end)
+            tool("box", function(c, text, open)
+              for y = 0, 39 do c:text(0, y, text .. y, 7, true) end
+              c:put(3, 1, 0x65e5) c:put(4, 1, 0) c:put(6, 1, 0x65e5) c:put(7, 1, 65) c:put(c.w, 0, 66)
+              return open and 40 or 2
+            end)
+        "#;
+        let dir = std::env::temp_dir().join(format!("zarya-paint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("box.lua"), TOOLS).unwrap();
+        let mut ext = Ext::new(vec![dir.clone()]).unwrap();
+        assert!(ext.sync().iter().all(|said| !said.1));
+        let text = |rows: Option<Vec<Vec<(char, Style)>>>| rows.unwrap().iter().map(|row| row.iter().map(|cell| cell.0).collect::<String>()).collect::<Vec<_>>();
+        assert!(ext.paint("plain").is_none() && ext.paint("nobody").is_none());
+        let paint = ext.paint("box").unwrap();
+        // A wide letter without room for its second half becomes a dot.
+        assert_eq!(text(paint("ab", 9, false)), ["ab0", "ab1\u{65e5} \u{b7}A"]);
+        // More rows than the first canvas has.
+        let all = text(paint("ab", 9, true));
+        assert_eq!((all.len(), &all[39][..]), (40, "ab39"));
+        // A new version of the file draws from now on.
+        std::fs::write(dir.join("box.lua"), TOOLS.replace("text .. y", "'new'")).unwrap();
+        ext.sync();
+        assert_eq!(text(paint("ab", 9, false))[0], "new");
+        // Without a picture the card shows the text. The reason is told once.
+        let (shy, broken) = (ext.paint("shy").unwrap(), ext.paint("broken").unwrap());
+        assert!(shy("a", 9, false).is_none() && broken("a", 9, false).is_none() && broken("a", 8, false).is_none());
+        assert_eq!(std::iter::from_fn(|| ext.report()).filter(|said| said.contains("no ink")).count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

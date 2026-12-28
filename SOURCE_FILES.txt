@@ -27,6 +27,7 @@ core/get-git.ps1
 core/lang/ru.json
 core/lua/access.lua
 core/lua/ask.lua
+core/lua/chart.lua
 core/lua/crew.lua
 core/lua/crt.lua
 core/lua/documents.lua
@@ -95,6 +96,8 @@ core/src/term.rs
 core/src/tools.rs
 core/src/tr.rs
 core/src/wall.rs
+core/test/chart.lua
+core/test/chart.py
 core/test/console.py
 core/test/guard.lua
 core/test/keeper.lua

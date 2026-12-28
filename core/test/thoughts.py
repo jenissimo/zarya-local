@@ -22,10 +22,10 @@ def heads(screen):
     return [line for line in screen.splitlines() if HEAD.match(line)]
 
 
-@unittest.skipUnless(os.name == "nt", "ConPTY needs Windows")
-class Thoughts(unittest.TestCase):
+class Client(unittest.TestCase):
+    """A client in a folder of its own, with a model by script."""
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="zarya-thoughts-", ignore_cleanup_errors=True)
+        directory = tempfile.TemporaryDirectory(prefix="zarya-client-", ignore_cleanup_errors=True)
         self.addCleanup(directory.cleanup)
         self.base = Path(directory.name).resolve()
         self.work = self.base / "project"
@@ -49,11 +49,14 @@ class Thoughts(unittest.TestCase):
         with patch.object(console, "ThreadingHTTPServer", server):
             self.url, self.requests = console.serve(reply)
 
-    def start(self, fx="calm", cols=90, rows=24, args=()):
+    def env(self, **more):
         env = {k: v for k, v in os.environ.items() if not k.startswith("ZARYA_") or k in ("ZARYA_LUA", "ZARYA_BASH")}
         env.update({k: str(self.base) for k in ("USERPROFILE", "HOME", "TMP", "TEMP", "TMPDIR")})
-        env.update(ZARYA_HOME=str(self.base / "state"), ZARYA_LANG="en", ZARYA_URL=self.url, ZARYA_FX=fx)
-        with patch.dict(os.environ, env, clear=True):
+        env.update(ZARYA_HOME=str(self.base / "state"), ZARYA_LANG="en", ZARYA_URL=self.url)
+        return {**env, **more}
+
+    def start(self, fx="calm", cols=90, rows=24, args=(), **more):
+        with patch.dict(os.environ, self.env(ZARYA_FX=fx, **more), clear=True):
             app = console.Zarya(cols=cols, rows=rows, cwd=self.work, args=args)
 
         def end():
@@ -77,6 +80,9 @@ class Thoughts(unittest.TestCase):
     def click(self, app, x, y):
         app.key(f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m")
 
+
+@unittest.skipUnless(os.name == "nt", "ConPTY needs Windows")
+class Thoughts(Client):
     def test_live_folded_open_and_kept(self):
         more, answer = self.gate(), self.gate()
         thought = "".join(f"step {i} считаем\n" for i in range(1, 9))
@@ -134,7 +140,7 @@ class Thoughts(unittest.TestCase):
         # An old conversation has the thoughts, but not how long they took.
         app = self.start(args=("-c",))
         self.wait(app, lambda s: "Second answer." in s and "second plan" in s)
-        self.assertEqual(heads(app.screen())[-1], " ▾ Thoughts")
+        self.assertRegex(heads(app.screen())[-1], r"^ ▾ Thoughts +fold: click or Ctrl\+T$")
         app.key("/thoughts fold\r")
         self.wait(app, lambda s: "second plan" not in s and "▸ Thoughts  ready" in s and "so the last step is clear" in s)
         app.key("/thoughts sideways\r")
@@ -167,6 +173,28 @@ class Thoughts(unittest.TestCase):
         self.click(app, 5, before)
         self.wait(app, lambda s: "late 3" not in s)
         self.assertEqual(row_of(app.screen(), "late end"), before, app.screen())
+        # Any row of it folds it. When its head is out of sight, the head comes to the mouse.
+        self.click(app, 5, before)
+        self.wait(app, lambda s: "late 3" in s)
+        self.click(app, 9, row_of(app.screen(), "late 3"))
+        self.wait(app, lambda s: "late 3" not in s)
+        self.assertEqual(row_of(app.screen(), "late end"), before, app.screen())
+        self.click(app, 5, before)
+        self.wait(app, lambda s: "late 3" in s)
+        for _ in range(12):
+            if "▴ fold" in app.screen() and "▾ Thought for" not in app.screen():
+                break
+            app.key("\x1b[<65;5;5M")
+            time.sleep(.15)
+        self.assertNotIn("▾ Thought for", app.screen())
+        # The field is no part of it.
+        self.click(app, 5, 27)
+        time.sleep(.3)
+        last = row_of(app.screen(), "▴ fold")
+        self.assertIsNotNone(last, app.screen())
+        self.click(app, 2, last)
+        self.wait(app, lambda s: "▴ fold" not in s and "late end" in s)
+        self.assertEqual(row_of(app.screen(), "late end"), last, app.screen())
         # All at once, cards too.
         app.key("\x0f")
         self.wait(app, lambda s: "▸ Thought" not in s)

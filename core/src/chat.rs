@@ -53,8 +53,13 @@ pub struct Theme {
 
 type Line = Vec<(char, Style)>;
 
+/// Draws the result of a tool for a width, folded or open. Nothing if the card has to show the text itself.
+pub type Paint = Box<dyn Fn(&str, usize, bool) -> Option<Vec<Line>>>;
+
 /// Rows of a thought that is still going on. All of it is one key away.
 pub const PEEK: usize = 4;
+/// An open thought with more rows than this can be folded at its end too.
+const LONG: usize = 10;
 /// The last rows may still wait for their turn, so more of them are laid out than are shown.
 const SPARE: usize = 12;
 /// How long a block takes to fold, in milliseconds, and how many of its rows take part in it.
@@ -103,6 +108,7 @@ pub struct Block {
     pub kind: Kind,
     pub text: String,
     pub card: Option<Box<Card>>,
+    paint: Option<Paint>,
     /// What the user wants with this one alone. Without it the theme decides.
     open: Option<bool>,
     thought: Option<Thought>,
@@ -132,13 +138,23 @@ pub struct Block {
 impl Block {
     pub fn new(kind: Kind, text: impl Into<String>) -> Block {
         Block {
-            kind, text: text.into(), card: None, open: None, thought: None, born: None, ended: None, height: None, lines: None, shown: 0, note: None,
+            kind, text: text.into(), card: None, paint: None, open: None, thought: None, born: None, ended: None, height: None, lines: None, shown: 0, note: None,
             grows: false, peek: false, answer: None, flow: None, fed: 0, cells: 0, turn: None,
         }
     }
 
     pub fn call(card: Card) -> Block {
         Block { card: Some(Box::new(card)), ..Block::new(Kind::Call, "") }
+    }
+
+    /// The tool draws its result itself.
+    pub fn painted(self, paint: Option<Paint>) -> Block {
+        Block { paint, ..self }
+    }
+
+    /// Whether what it shows is a picture.
+    fn picture(&self) -> bool {
+        self.paint.is_some() && self.card.as_ref().is_some_and(|card| card.state == State::Good && !card.body.is_empty())
     }
 
     /// A thought begins. `base` and `tokens` are what the engine had counted before its first word and with it.
@@ -199,7 +215,7 @@ impl Block {
         self.grows
     }
 
-    fn opened(&self, theme: &Theme) -> bool {
+    pub fn opened(&self, theme: &Theme) -> bool {
         self.open.unwrap_or(if self.kind == Kind::Think { theme.thoughts } else { theme.open })
     }
 
@@ -235,6 +251,8 @@ impl Block {
         }
         if self.opened(theme) {
             self.flows(false);
+            // Its last row comes now.
+            self.forget();
         } else {
             self.turn(now, lively);
             self.flow = None;
@@ -242,9 +260,12 @@ impl Block {
         self.grows = false;
     }
 
-    /// Whether a click on this row of it folds and unfolds it.
+    /// Whether a click on this row of it folds and unfolds it. Any row of a thought does: its head may be far above the screen.
     pub fn handle(&self, row: isize) -> bool {
-        let folds = self.kind == Kind::Think || self.card.as_ref().is_some_and(|card| !card.body.trim().is_empty() || card.what.lines().count() > 4);
+        if self.kind == Kind::Think {
+            return (0..self.shown as isize - 1).contains(&row);
+        }
+        let folds = self.card.as_ref().is_some_and(|card| !card.body.trim().is_empty() || card.what.lines().count() > 4);
         folds && (row == 0 || self.note.is_some_and(|note| note as isize == row))
     }
 
@@ -394,7 +415,7 @@ impl Block {
             mark(if state.is_some() { "card" } else { "said" }, born, false);
         }
         if let Some(ended) = self.ended.filter(|ended| now - ended < 1200.0) {
-            mark(if state.is_some() { "done" } else { "answered" }, ended, state == Some(State::Bad));
+            mark(if self.picture() { "picture" } else if state.is_some() { "done" } else { "answered" }, ended, state == Some(State::Bad));
         }
     }
 
@@ -420,13 +441,14 @@ impl Block {
         }
         put(&mut line, &name, Style::new(theme.dim));
         let left = w.saturating_sub(used(&line));
-        if self.grows {
-            let hint = "Ctrl+T ";
-            if left > hint.len() + 2 {
-                put(&mut line, &" ".repeat(left - hint.len()), faint);
-                put(&mut line, hint, faint);
+        if self.grows || open {
+            let hint = if self.grows { "Ctrl+T ".into() } else { tr!("fold: click or Ctrl+T") + " " };
+            let long: usize = hint.chars().map(width).sum();
+            if left > long + 2 {
+                put(&mut line, &" ".repeat(left - long), faint);
+                put(&mut line, &hint, faint);
             }
-        } else if !open && left > 16 {
+        } else if left > 16 {
             let (words, mut room) = (last_words(&self.text), left - 4);
             put(&mut line, "  ", faint);
             for ch in words.chars() {
@@ -445,7 +467,8 @@ impl Block {
         let open = self.opened(theme);
         self.peek = self.kind == Kind::Think && self.grows && !open;
         if let Some(card) = &self.card {
-            let (lines, note) = card.layout(w, theme, open);
+            let picture = self.paint.as_ref().filter(|_| self.picture()).and_then(|paint| paint(&card.body, w.saturating_sub(3).max(1), open));
+            let (lines, note) = card.layout(w, theme, open, picture);
             self.note = note;
             return lines;
         }
@@ -518,6 +541,10 @@ impl Block {
         for line in &mut lines[1..] {
             line.splice(0..0, [(' ', style); 3]);
         }
+        // Who has read a long one to its end does not see the head any more.
+        if open && !self.grows && lines.len() > LONG {
+            lines.push(format!(" ▴ {}", tr!("fold")).chars().map(|ch| (ch, style)).collect());
+        }
         lines.push(Line::new());
         lines
     }
@@ -546,7 +573,7 @@ pub fn spent(seconds: f64) -> String {
 
 impl Card {
     /// Its lines, and which of them tells how much is hidden.
-    fn layout(&self, w: usize, theme: &Theme, open: bool) -> (Vec<Line>, Option<usize>) {
+    fn layout(&self, w: usize, theme: &Theme, open: bool, picture: Option<Vec<Line>>) -> (Vec<Line>, Option<usize>) {
         let color = match self.state {
             State::Runs => theme.head,
             State::Good => theme.rule,
@@ -589,7 +616,9 @@ impl Card {
         let most = if open { usize::MAX } else { self.rows.unsigned_abs() };
         let mut rows: Vec<Line> = Vec::new();
         let mut left = 0;
-        if !body.is_empty() && most > 0 {
+        if let Some(picture) = picture {
+            rows = picture;
+        } else if !body.is_empty() && most > 0 {
             let total = body.split('\n').count();
             let mut used = 0;
             let mut add = |raw: &str, rows: &mut Vec<Line>| {
@@ -710,7 +739,12 @@ mod tests {
         assert_eq!(rows(&mut block, &THEME, 48, 9000.0)[0], " ▸ Thought for 3.5 s · 42 tok  Мы берём 空中 в…");
         // One alone, whatever the others do.
         block.toggle(&THEME, 9000.0, false);
-        assert_eq!(rows(&mut block, &THEME, 70, 9000.0)[..4], [" ▾ Thought for 3.5 s · 42 tok", "   one", "", "   two"]);
+        let open = rows(&mut block, &THEME, 70, 9000.0);
+        assert!(open[0].starts_with(" ▾ Thought for 3.5 s · 42 tok  ") && open[0].ends_with("  fold: click or Ctrl+T"), "{open:?}");
+        assert_eq!(open[1..4], ["   one", "", "   two"]);
+        // Any row folds it again, but not the space below it.
+        assert!(block.handle(0) && block.handle(3) && block.handle(7) && !block.handle(8) && !block.handle(-1));
+        assert_eq!(rows(&mut block, &THEME, 40, 9000.0)[0], " ▾ Thought for 3.5 s · 42 tok");
         block.follow();
         assert_eq!(rows(&mut block, &THEME, 70, 9000.0).len(), 2);
         block.follow();
@@ -744,7 +778,17 @@ mod tests {
         assert!(!block.moves());
         block.toggle(&THEME, 3000.0, true);
         let steps: Vec<usize> = (0..30).map(|i| rows(&mut block, &THEME, 40, 3000.0 + i as f64 * 10.0).len()).collect();
-        assert!(steps[0] == 2 && steps[29] == 32 && steps.windows(2).all(|two| two[0] <= two[1]), "{steps:?}");
+        assert!(steps[0] == 2 && steps[29] == 33 && steps.windows(2).all(|two| two[0] <= two[1]), "{steps:?}");
+        assert_eq!(rows(&mut block, &THEME, 40, 4000.0)[30..], ["   row 29", " ▴ fold", ""]);
+    }
+
+    #[test]
+    fn a_long_thought_that_stays_open_gets_its_last_row_at_the_end() {
+        let theme = Theme { thoughts: true, ..THEME };
+        let mut block = thinking(&(0..20).map(|i| format!("row {i}\n")).collect::<String>());
+        assert_eq!(rows(&mut block, &theme, 40, 1100.0)[20..], ["   row 19", ""]);
+        block.over(&theme, 2000.0, true);
+        assert_eq!(rows(&mut block, &theme, 40, 2001.0)[20..], ["   row 19", " ▴ fold", ""]);
     }
 
     #[test]

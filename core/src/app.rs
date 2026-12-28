@@ -76,7 +76,7 @@ Ctrl+T        open and close the last thoughts on the screen
 !command      run it yourself, the agent sees the output. With !! it does not
 Alt+V         paste a picture or files from the clipboard
 Alt+1..3      send a suggestion
-Mouse click   on the first row of a card or of thoughts opens and closes it
+Mouse click   on thoughts or on the first row of a card opens and closes them
 Mouse drag    select text, Ctrl+Shift+C or Ctrl+Insert copies";
 
 /// Chat row positions from the last painted frame. Keep a scrolled view
@@ -187,6 +187,8 @@ struct App {
     history: History,
     /// The blocks of the last frame with their first rows, which may lie above the screen.
     seen: Vec<(usize, isize)>,
+    /// How many rows of the screen the conversation has.
+    view: usize,
     /// A block that is being folded, and the row where it has to stay.
     hold: Option<(usize, isize)>,
     /// All animations are on, and how long a new letter stays fresh in them.
@@ -316,6 +318,7 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
         back: 0,
         history: History::default(),
         seen: Vec::new(),
+        view: 0,
         hold: None,
         lively: false,
         pace: None,
@@ -971,9 +974,13 @@ impl App {
     }
 
     fn click(&mut self, y: isize) {
+        if y >= self.view as isize {
+            return;
+        }
         let hit = |&&(i, top): &&(usize, isize)| self.blocks.get(i).is_some_and(|block| block.handle(y - top));
         if let Some(&(i, top)) = self.seen.iter().find(hit) {
-            self.toggle(i, top);
+            // When the head is above the screen, it comes to the mouse: what follows the block stays near.
+            self.toggle(i, if top < 0 && self.blocks[i].opened(&self.theme) { y } else { top });
         }
     }
 
@@ -1026,7 +1033,7 @@ impl App {
                 Old::Call(seen) => {
                     let (title, what, rows) = self.ext.card(&seen.name, &seen.args);
                     let state = if seen.bad { State::Bad } else { State::Good };
-                    Block::call(Card { title, what, body: seen.view.unwrap_or_default(), state, side: spent(seen.seconds), rows: rows as isize })
+                    Block::call(Card { title, what, body: seen.view.unwrap_or_default(), state, side: spent(seen.seconds), rows: rows as isize }).painted(self.ext.paint(&seen.name))
                 }
             };
             self.blocks.push(block);
@@ -1337,7 +1344,8 @@ impl App {
             Step::Call { call, args, answer } => {
                 self.phase = "act";
                 let (title, what, rows) = self.ext.card(&call.name, &args);
-                self.add(Block::call(Card { title, what, body: String::new(), state: State::Runs, side: String::new(), rows: rows as isize }));
+                let paint = self.ext.paint(&call.name);
+                self.add(Block::call(Card { title, what, body: String::new(), state: State::Runs, side: String::new(), rows: rows as isize }).painted(paint));
                 let _ = answer.send(hooks::call(&self.ext, &call, &args));
             }
             Step::Act { name, args, answer } => drop(answer.send(self.ext.act(&name, &args))),
@@ -1707,6 +1715,7 @@ impl App {
         };
         // The conversation, a question, the status, a line, the field, a line, the footer.
         let view = low.saturating_sub(ask.len());
+        self.view = view;
         for (y, row) in ask.iter().enumerate() {
             let mut x = 0;
             for &(ch, style) in row {
