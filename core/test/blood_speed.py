@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Paired Windows client benchmark. Local model stub, real tool execution and recovery."""
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -94,16 +95,18 @@ def bench(exes, pairs, unique, utilities=None):
                 (work / "target.txt").write_bytes(original)
                 home = root / f"history-{pair}-{which}"
                 home.mkdir()
-                url, requests = serve(lambda n, body, index=which: answer(n, body, index))
                 env = {k: v for k, v in os.environ.items()
                        if not k.upper().startswith("ZARYA_") or k.upper() == "ZARYA_BASH"}
-                env.update(ZARYA_HOME=str(home), ZARYA_URL=url, ZARYA_WALL="1",
+                env.update(ZARYA_HOME=str(home), ZARYA_WALL="1",
                            ZARYA_REQUIRE_SANDBOX="1", ZARYA_LANG="en", ZARYA_RISK_JUDGE="0",
                            TEMP=tmp, TMP=tmp, TMPDIR=tmp, LC_ALL="C.UTF-8")
-                start = time.perf_counter()
-                run = subprocess.run([exe, "--protect", "--json", "-p", "Inspect the test fixtures and update the rows."],
-                                     env=env, cwd=work, capture_output=True, stdin=subprocess.DEVNULL, timeout=90)
-                elapsed = (time.perf_counter() - start) * 1000
+                with ExitStack() as cleanup:
+                    url, requests = serve(lambda n, body, index=which: answer(n, body, index), cleanup=cleanup)
+                    env["ZARYA_URL"] = url
+                    start = time.perf_counter()
+                    run = subprocess.run([exe, "--protect", "--json", "-p", "Inspect the test fixtures and update the rows."],
+                                         env=env, cwd=work, capture_output=True, stdin=subprocess.DEVNULL, timeout=90)
+                    elapsed = (time.perf_counter() - start) * 1000
                 if run.returncode:
                     raise RuntimeError(f"{exe.name}: {run.returncode} {run.stderr[-600:]!r} {run.stdout[-450:]!r}")
                 events = [json.loads(line) for line in run.stdout.splitlines()]

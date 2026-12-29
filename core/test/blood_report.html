@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Заря · профиль двух клиентов</title>
+<style>
+*{box-sizing:border-box}html{color-scheme:dark;--bg:#101318;--box:#171d24;--txt:#eef0ed;--dim:#abb8c8;--line:#2d3743;--a:#ffb069;--b:#65ded1}
+body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1110px;padding:30px 28px 60px;margin:auto}
+header,.row,nav,.keys,.switch{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+header,.row{justify-content:space-between}
+strong,button,select,td,code,.numeric{font-variant-numeric:tabular-nums}
+.logo{display:flex;gap:10px;align-items:center;font:700 16px ui-monospace,monospace;letter-spacing:.14em}
+.logo svg{width:26px;color:#ff8257}.eyebrow{font-size:12px;letter-spacing:.12em;color:var(--dim);text-transform:uppercase}
+.keys span:before{content:'';display:inline-block;width:10px;height:10px;margin-right:7px;border-radius:3px;background:currentColor}
+.a{color:var(--a)}.b{color:var(--b)}.dim,summary,small{color:var(--dim)}.warn{color:#ffb488}
+h1{font-size:clamp(26px,4vw,43px);line-height:1.1;letter-spacing:-.036em;margin:38px 0 12px}
+h2{font-size:20px;letter-spacing:-.025em;margin:0}p{max-width:880px;margin:8px 0 14px}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}
+nav{margin:24px 0 16px;gap:6px;border-bottom:1px solid var(--line)}
+button,select{font:inherit;color:var(--txt);background:var(--box);border:1px solid var(--line);cursor:pointer;padding:7px 12px;border-radius:7px}
+nav button{color:var(--dim);padding:10px 15px;border:0;border-radius:7px 7px 0 0;background:none;border-bottom:3px solid transparent}
+nav button[aria-pressed=true]{color:var(--b);background:var(--box);border-color:var(--b)}
+button:hover,select:hover{background:#263340}button:focus-visible,summary:focus-visible,select:focus-visible{outline:2px solid #80dacf;outline-offset:2px}
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:20px}
+.card,section{padding:20px;background:var(--box);border:1px solid var(--line);border-radius:12px}
+.card b{font-size:clamp(20px,2.2vw,29px);letter-spacing:-.04em;font-variant-numeric:tabular-nums}
+.card .row{gap:6px;justify-content:flex-start;margin:4px 0}.arrow{color:#8996a6;margin:0 3px}
+section{margin-top:14px}section>.row{margin-bottom:12px}.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;text-align:right;font-size:14px;white-space:nowrap}
+td,th{padding:8px 10px;border-bottom:1px solid var(--line)}th{font-weight:500;color:var(--dim)}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+td:last-child,th:last-child{padding-right:0}tr:last-child td{border-bottom:0}
+.group th{padding:16px 0 5px;color:var(--txt);font-size:12px;text-transform:uppercase;letter-spacing:.13em}
+.mini{height:6px;border-radius:2px;min-width:1px}.mini+.mini{margin-top:4px}.scale{width:21%}
+.spark{position:relative;margin-top:9px;background:#11161c;border-radius:8px;padding:10px 12px}
+#plot{display:block;width:100%;height:auto}#pairs button{font-size:13px;padding:3px 8px}
+#pairs tr.current td{background:#212d36}#pairs tr.current td:first-child{padding-left:6px}
+.seq{display:grid;grid-template-columns:55px minmax(0,1fr) 73px;align-items:center;gap:9px;margin:13px 0}
+.track{display:flex;height:22px;background:#0e141b;border-radius:4px;overflow:hidden}.frag{height:100%;border-right:1px solid #1118}
+.seq strong{text-align:right}.switch{gap:8px}summary{cursor:pointer}details{margin-top:15px}
+footer{border-top:1px solid var(--line);margin-top:28px;padding-top:12px;font-size:13px}
+@media(max-width:720px){main{padding:14px 12px}section,.card{padding:14px}.cards{grid-template-columns:1fr}.card .row{margin:0}.card b{font-size:24px}.scale{display:none}nav{gap:1px}nav button{padding:7px}.keys{gap:10px}td,th{padding:7px 5px}table{font-size:13px}.row{gap:7px}.logo{font-size:14px}}
+</style>
+<main>
+<header><div class="logo"><svg viewBox="0 0 26 26" aria-hidden="true"><path d="M11 0h4v5l5-3 3 3-3 5h6v5h-6l3 5-3 3-5-3v6h-4v-6l-5 3-3-3 3-5H0v-5h6L3 5l3-3 5 3z" fill="currentColor"/><path fill="#ffe3aa" d="M9 9h8v8H9z"/></svg>ЗАРЯ <span class="eyebrow">/ профилирование</span></div>
+<div class="keys"><span class="a">Rust · исходный</span><span class="b">Blood + Rust · новый</span></div></header>
+<h1>Одна задача, два клиента</h1>
+<p class="dim">100 000 событий JSONL. Посчитать ошибки по четырём сервисам, сохранить результат и прочитать его обратно. Входной файл должен остаться неизменным.</p>
+<nav id="modes" aria-label="Условия измерения"></nav>
+<div class="row"><span id="context" class="dim"></span><span id="status" class="numeric"></span></div>
+<div id="cards" class="cards"></div>
+<section><div class="row"><h2>Каждая пара запусков</h2><small>Время от старта до выхода · прогрев исключён</small></div>
+<div class="scroll"><table id="pairs"></table></div>
+<div id="trace"></div>
+<div id="graph"><div class="row"><h2 id="caption">Память</h2><div class="switch">
+<select id="metric" aria-label="Параметр графика"><option value="1">Рабочий набор</option><option value="2">Частная память</option><option value="3">Рабочий набор дерева</option><option value="4">Частная память дерева</option></select></div></div>
+<div class="spark"><svg id="plot" viewBox="0 0 930 235" role="img" aria-label="Память во время выполнения задачи"></svg></div></div>
+<details><summary>Длительность отдельных вызовов в выбранной паре</summary><div class="scroll"><table id="steps"></table></div></details>
+</section>
+<section><div class="row"><h2>Все измерения</h2><select id="stat" aria-label="Статистика"><option value="median">Медиана</option><option value="mean">Среднее</option><option value="max">Максимум</option><option value="min">Минимум</option></select></div>
+<div class="scroll"><table id="matrix"></table></div>
+<p class="dim" id="notes"></p>
+</section>
+<section><h2>Как читать результаты</h2>
+<p>Порядок клиентов меняется после каждой пары. Каждый старт получает чистый каталог и историю. В сводных числах участвуют только пары, в которых оба клиента прошли проверку файлов, завершения и PSEC. Неудачные попытки видны в списке.</p>
+<p>Пик рабочего набора и пик частной памяти клиента сообщает Windows. Первый показывает резидентные страницы, второй — обязательства системы по выделению частной памяти. Дерево включает замеченные дочерние процессы. Сумма рабочих наборов может дважды учитывать общие страницы. Короткие процессы могут попасть между отсчётами.</p>
+<p>Время CPU суммируется по потокам. Счётчики ввода-вывода Windows включают каналы и сокеты. Физическая нагрузка на диск отдельно не измерялась. Видеопамять и датчики относятся ко всей карте. Память сервера модели показана отдельно. Эти величины нельзя складывать.</p>
+<p>В живом режиме модель сама выбирает действия. Объём генерации, доля принятых токенов, кэш и температура влияют на результат. Скорость декодирования за попытку равна сумме токенов, делённой на сумму времени генерации. На графике памяти время отсчитывается с подключения измерителя к процессу.</p>
+<details><summary>Контрольные суммы и ожидаемый результат</summary><div id="identity"></div></details>
+</section><footer class="dim">Zarya · Windows x64 · локальный отчёт</footer>
+</main>
+<script type="application/json" id="source">PROFILE_DATA</script>
+<script>
+const series=JSON.parse(document.getElementById('source').textContent);
+const $=id=>document.getElementById(id), safe=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const fmt=(x,n=1)=>Number.isFinite(x)?x.toLocaleString('ru-RU',{maximumFractionDigits:n}):'—';
+const mib=x=>x==null?null:x/1048576, sec=x=>x==null?null:x/1000;
+const delta=(a,b)=>a&&Number.isFinite(b)?(b>a?'+':'')+fmt(100*(b/a-1))+'%':'—';
+function stat(nums,what='median'){
+ const s=nums.filter(Number.isFinite).sort((a,b)=>a-b),n=s.length;
+ if(!n)return null;
+ if(what==='min')return s[0]; if(what==='max')return s[n-1];
+ if(what==='mean')return s.reduce((a,b)=>a+b,0)/n;
+ return (s[Math.floor(n/2)]+s[Math.floor((n-1)/2)])/2;
+}
+function label(h,i){
+ const t=h.live?'Glimmer · xhigh':'Сценарий · 7 вызовов';
+ return t+(h.shared_lua?' · общий Lua':'')+(h.counters_only?' без опроса':'')+(h.counters_only===undefined?' · пилот':'');
+}
+let current=0,selected=1,pairs,valid,h;
+const diff=(fn,what='median')=>[0,1].map(c=>stat(valid.map(p=>fn(p[c])),what));
+const heading='<tr><th>Показатель</th><th class="a">Rust</th><th class="b">Blood + Rust</th><th>Изменение</th><th class="scale"></th></tr>';
+function bars(a,b){
+ let max=Math.max(a,b,.00001);
+ return '<td class="scale">'+[a,b].map((v,i)=>'<div class="mini" style="width:'+Math.min(100,100*v/max)+'%;background:var(--'+(i?'b':'a')+')"></div>').join('')+'</td>';
+}
+function matrix(){
+ let t=heading;
+ function group(s){t+='<tr class="group"><th colspan="5">'+s+'</th></tr>'}
+ function line(label,fn,n=1){
+  const [a,b]=diff(fn,$('stat').value);
+  if(a==null&&b==null)return;
+  t+='<tr><td>'+label+'</td><td>'+fmt(a,n)+'</td><td>'+fmt(b,n)+'</td><td>'+delta(a,b)+'</td>'+bars(a,b)+'</tr>';
+ }
+ group('Время · мс');
+ line('От запуска до выхода',r=>r.wall_ms);
+ line('Создание процесса',r=>r.spawned_ms,2);
+ line('До первого запроса',r=>r.arrivals_ms[0]);
+ line('Первый фрагмент модели¹',r=>h.live?r.metrics.ttft_ms:null);
+ line('Все запросы к модели',r=>r.metrics.model_ms);
+ line('Подготовка запроса',r=>r.metrics.prompt_ms);
+ line('Декодирование',r=>r.metrics.decode_ms);
+ line('Инструменты',r=>r.metrics.tool_ms);
+ line('До появления непустого файла',r=>r.first_output_ms);
+ line('После появления файла',r=>r.first_output_ms==null?null:r.wall_ms-r.first_output_ms);
+ const names=new Set(valid.flat(1).flatMap(r=>Object.keys(r.metrics.tools)));
+ group('Инструменты · сумма за попытку, мс');
+ for(let name of [...names].sort())line(safe(name),r=>r.metrics.tools[name]??0,2);
+ group('Работа агента');
+ line('Запросы',r=>r.metrics.model_calls);
+ line('Вызовы инструментов',r=>r.metrics.tool_calls);
+ line('Ошибки инструментов',r=>r.metrics.failed_tools);
+ line('Возвраты на доработку',r=>r.metrics.reminders);
+ if(h.live){
+  line('Сгенерировано токенов',r=>r.metrics.generated_tokens);
+  line('Декодирование, ток/с',r=>r.metrics.decode_tps);
+  line('Принято черновиков, %',r=>r.metrics.acceptance_pct);
+  line('Вход с повторами, токены',r=>r.metrics.prompt_tokens);
+  line('В т. ч. кэш, токены',r=>r.metrics.cached_tokens);
+ }
+ group('Клиент · Windows');
+ line('Пик рабочего набора, МиБ',r=>mib(r.profiler.peak_ws_bytes),2);
+ line('Пик частной памяти, МиБ',r=>mib(r.profiler.peak_private_bytes),2);
+ line('CPU пользователя, мс',r=>r.profiler.cpu_user_ms);
+ line('CPU ядра, мс',r=>r.profiler.cpu_kernel_ms);
+ line('CPU всего, мс',r=>r.profiler.cpu_user_ms+r.profiler.cpu_kernel_ms);
+ line('Чтение, МиБ',r=>mib(r.profiler.read_bytes),2);
+ line('Запись, МиБ',r=>mib(r.profiler.write_bytes),2);
+ line('Операции чтения',r=>r.profiler.read_ops);
+ line('Операции записи',r=>r.profiler.write_ops);
+ line('Пик потоков',r=>r.profiler.peak_threads);
+ line('Пик дескрипторов',r=>r.profiler.peak_handles);
+ line('Размер EXE, МиБ',r=>mib(h.client_bytes[r.client]),2);
+ line('Состояние на диске, МиБ',r=>mib(r.state_bytes),2);
+ if(!h.counters_only){
+  group('Наблюдения за процессами');
+  line('Пик рабочего набора дерева, МиБ',r=>mib(r.profiler.peak_tree_ws_bytes));
+  line('Пик частной памяти дерева, МиБ',r=>mib(r.profiler.peak_tree_private_bytes));
+  line('Дочерних процессов',r=>r.profiler.children_seen);
+  line('CPU дочерних процессов, мс',r=>r.profiler.child_cpu_user_ms+r.profiler.child_cpu_kernel_ms);
+  line('Число отсчётов',r=>r.profiler.observations);
+  line('Время опроса на отсчёт, мс',r=>r.profiler.sample_wall_ms/r.profiler.observations,2);
+ }
+ if(h.live&&!h.counters_only){
+  group('Сервер и видеокарта');
+  for(const [key,title] of Object.entries({server_ws_peak_mib:'Рабочий набор сервера, МиБ',server_private_peak_mib:'Частная память сервера, МиБ',vram_peak_mib:'Пик VRAM, МиБ',gpu_util_pct:'Загрузка GPU, %',power_mean_w:'Средняя мощность, Вт',temp_peak_c:'Макс. температура, °C',clock_mean_mhz:'Частота SM, МГц'}))line(title,r=>r.gpu?.[key]);
+ }
+ $('matrix').innerHTML=t;
+}
+function pairTable(){
+ let html='<tr><th>Пара</th><th class="a">Rust</th><th class="b">Blood + Rust</th><th>Δ</th><th>Вызовы</th><th>'+(h.live?'Токены':'Совпадение')+'</th><th>Проверка</th></tr>';
+ pairs.forEach((p,i)=>{
+  const a=p[0],b=p[1],ok=a.ok&&b.ok;
+  const show=r=>fmt(sec(r.wall_ms),3)+' с';
+  html+='<tr class="'+(i+1===selected?'current':'')+'"><td><button data-p="'+(i+1)+'" aria-pressed="'+(i+1===selected)+'">№ '+(i+1)+'</button></td><td>'+show(a)+'</td><td>'+show(b)+'</td><td>'+delta(a.wall_ms,b.wall_ms)+'</td><td>'+fmt(a.metrics.tool_calls,0)+' / '+fmt(b.metrics.tool_calls,0)+'</td><td>'+(h.live?fmt(a.metrics.generated_tokens)+' / '+fmt(b.metrics.generated_tokens):(ok?'да':'проверить'))+'</td><td class="'+(ok?'':'warn')+'">'+(ok?'2 из 2':(a.ok?'Rust':b.ok?'Blood':'0 из 2'))+'</td></tr>';
+ });
+ $('pairs').innerHTML=html;
+ $('pairs').querySelectorAll('button').forEach(b=>b.onclick=()=>{selected=+b.dataset.p;pairTable();detail()});
+}
+function detail(){
+ const p=pairs[selected-1], end=Math.max(1,...p.map(r=>r.wall_ms));
+ const errors=p.map(r=>Object.keys(r.checks).filter(k=>!r.checks[k]).map(safe).join(', '));
+ $('trace').innerHTML='<p class="dim">Пара № '+selected+' · вызовы по порядку завершения. Яркие участки обозначают инструменты, приглушённые — запросы к модели. Паузы не расставлены по времени.</p>'+p.map((r,c)=>{
+  const color=c?'b':'a';
+  const sum=r.metrics.steps.reduce((s,f)=>s+f.ms,0);
+  const segments=r.metrics.steps.map(f=>'<span class="frag" title="'+safe(f.kind)+' · '+fmt(f.ms)+' мс" style="width:'+100*f.ms/Math.max(end,sum)+'%;background:var(--'+color+');opacity:'+(f.kind==='inference'?'.46':'1')+'"></span>').join('');
+  return '<div class="seq"><b class="'+color+'">'+(c?'Blood':'Rust')+'</b><div class="track">'+segments+'</div><strong>'+fmt(sec(r.wall_ms),2)+' с</strong></div>'+(errors[c]?'<p class="warn">Не пройдены проверки '+errors[c]+'</p>':'');
+ }).join('');
+ const row=f=>f?'<td>'+safe(f.kind)+'</td><td>'+fmt(f.ms,2)+'</td><td>'+(f.ok===false?'ошибка':f.ok?'ок':'—')+'</td>':'<td colspan="3"></td>';
+ let table='<tr><th>№</th><th class="a">Rust</th><th>мс</th><th>Статус</th><th class="b">Blood</th><th>мс</th><th>Статус</th></tr>';
+ for(let i=0;i<Math.max(...p.map(r=>r.metrics.steps.length));i++)table+='<tr><td>'+(i+1)+'</td>'+p.map(r=>row(r.metrics.steps[i])).join('')+'</tr>';
+ $('steps').innerHTML=table;
+ $('graph').hidden=h.counters_only||!p.some(r=>r.plot.length);
+ const k=+$('metric').value;
+ const top=Math.max(5,Math.ceil(Math.max(0,...p.flatMap(r=>r.plot.map(s=>s[k])))/5)*5);
+ let svg='';
+ for(let i=0;i<=4;i++){
+  let x=58+i*210,y=190-i*42;
+  svg+='<path d="M58 '+y+'H898" stroke="#323c48"/><text x="49" y="'+(y+5)+'" fill="#abb8c8" text-anchor="end">'+fmt(top*i/4)+'</text><text x="'+x+'" y="216" text-anchor="middle" fill="#abb8c8">'+fmt(end*i/4000,2)+' с</text>';
+ }
+ svg+='<text x="4" y="14" fill="#abb8c8">МиБ</text>';
+ p.forEach((r,c)=>{
+  let path=r.plot.map((s,i)=>(i?'L':'M')+(58+840*Math.min(1,s[0]/end)).toFixed(2)+' '+(190-168*s[k]/top).toFixed(2)).join('');
+  svg+='<path d="'+path+'" stroke="var(--'+(c?'b':'a')+')" stroke-width="2.2" fill="none" stroke-linejoin="round"/>';
+ });
+ $('plot').innerHTML=svg;
+ $('caption').textContent='Память · пара № '+selected;
+}
+function display(index){
+ current=index;const s=series[index];h=s.header;selected=1;
+ document.querySelectorAll('nav button').forEach((b,i)=>b.setAttribute('aria-pressed',i===index));
+ pairs=Array.from({length:h.pairs},(_,i)=>[0,1].map(c=>s.rows.find(r=>r.pair===i+1&&r.client===c)));
+ valid=pairs.filter(p=>p.every(r=>r.ok));
+ $('context').textContent=(h.live?'Модель выбирает действия':'Локальный сервер воспроизводит семь вызовов')+' · '+(h.counters_only?'только счётчики при выходе':h.counters_only===undefined?'пилот с дорогим опросом':'опрос каждые 20 мс');
+ $('status').textContent='Проверку прошли '+valid.length+' из '+pairs.length+' пар';
+ $('cards').innerHTML=[['Время задачи, с',r=>sec(r.wall_ms)],['Время инструментов, мс',r=>r.metrics.tool_ms],['Пик памяти клиента, МиБ',r=>mib(r.profiler.peak_ws_bytes)]].map(([title,fn])=>{
+  const [a,b]=diff(fn);
+  return '<div class="card"><div class="dim">'+title+'</div><div class="row"><b class="a">'+fmt(a,2)+'</b><span class="arrow">→</span><b class="b">'+fmt(b,2)+'</b></div><small>Медиана · '+delta(a,b)+'</small></div>';
+ }).join('');
+ const missed=s.rows.filter(r=>r.pair&&(Object.keys(r.profiler.diagnostics).length||r.gpu?.errors.length)).length;
+ const pending=[0,1].map(i=>s.rows.filter(r=>r.pair&&r.client===i&&r.metrics.preservation_unverified).length);
+ $('notes').textContent=(h.live?'¹ От начала первого запроса до первого фрагмента, включая рассуждение. Уведомления о непроверенной сохранности данных у Rust и Blood — '+pending.join(' и ')+'. ':'')+(missed?'В '+missed+' запусках некоторые счётчики были недоступны. ':'')+'Каждая строка агрегируется независимо. Суммы длительностей могут перекрываться.';
+ $('identity').innerHTML=['Rust','Blood + Rust'].map((nm,i)=>'<p>'+nm+' · '+fmt(h.client_bytes[i],0)+' байт<br><code>'+safe(h.sha256[i])+'</code></p>').join('')+'<p>Входной файл<br><code>'+safe(h.input_sha256)+'</code></p><p>Эталон<br><code>'+safe(JSON.stringify(h.counts))+'</code></p>';
+ matrix();pairTable();detail();
+}
+series.forEach((s,i)=>{const b=document.createElement('button');b.textContent=label(s.header,i);b.onclick=()=>display(i);$('modes').appendChild(b)});
+$('metric').onchange=detail;$('stat').onchange=matrix; display(0);
+</script>
+</html>

@@ -4,6 +4,32 @@ The full experimental agent enters through [main.blood](../client/main.blood). T
 
 The [standalone private chat](../standalone/README.md) builds without the Rust host. It uses Blood, static LuaJIT and a running local server. It shares the model protocol with the full agent. Project tools, managed startup, the journal and the graphical terminal are still exclusive to the full agent.
 
+### When to compare releases
+
+The final comparison is deferred until the full agent can run from a clean build
+without Cargo, rustc, the Rust session archive or a prebuilt Rust reader. A single
+executable alone is insufficient because it can contain statically linked Rust.
+Keep LuaJIT and the CUDA engine. Verify protected tool execution, permissions,
+recovery, private sessions, resume, the reader and interactive controls before
+running a release comparison. Until then, rely on correctness and isolation tests.
+
+The [optional profiler](../test/blood_profile.py) lives outside normal builds and
+checks. Its fixed scenario exercises seven real tools on synthetic JSONL data
+with a scripted local responder. Its live scenario gives the same task to a
+running loopback model. The latter can choose different tools and generate
+different token counts. Retain failed attempts, alternate run order, exclude
+the first pair as warm-up and check the input bytes and independently counted
+output. Keep the tool directory and model settings common to both clients.
+Use a shared trusted Lua resource tree to isolate client changes when both
+versions support the same plug-in API. Also check each release's own defaults.
+
+The [offline viewer](../test/blood_report.py) reads local profiles of the same
+client pair. The Windows counters refer to the main process. Descendant memory
+is sampled and can miss short jobs. IO counts include pipes and sockets. GPU
+samples cover the device, server memory covers only the supplied processes.
+Use the counters-only control to detect interference from sampling. The viewer
+embeds input metadata, so only process trusted local logs.
+
 | Area | Implemented in Blood | Host responsibility |
 | --- | --- | --- |
 | CLI and agent | Arguments, headless events, task loop, retries, stop conditions, Intent and Spec gates | Operator input, synchronization, plug-ins, I/O and dispatch |

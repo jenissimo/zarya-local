@@ -172,7 +172,7 @@ class Zarya:
             subprocess.run([r"C:\Program Files\Google\Chrome\Application\chrome.exe", "--headless=new", "--disable-gpu", "--hide-scrollbars", "--window-size=%d,%d" % (self.grid.cols * 9.4 + 4, self.grid.rows * 20), "--user-data-dir=" + profile, "--screenshot=" + str(path), page.as_uri()], capture_output=True, timeout=40)
 
 
-def serve(answer):
+def serve(answer, *, cleanup=None):
     """A model by script: `answer(number, body)` yields (kind, text), ("tool", name, arguments) or a number of seconds to wait. Returns the address and the requests."""
     asked = []
 
@@ -212,7 +212,12 @@ def serve(answer):
             except OSError: body["cut"] = True
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler); server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    thread = threading.Thread(target=server.serve_forever, args=(0.02 if cleanup else 0.5,), daemon=True)
+    thread.start()
+    if cleanup is not None:
+        cleanup.callback(thread.join)
+        cleanup.callback(server.server_close)
+        cleanup.callback(server.shutdown)
     return "127.0.0.1:%d/v1" % server.server_port, asked
 
 

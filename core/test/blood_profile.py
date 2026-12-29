@@ -1,0 +1,335 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compare two Windows clients on the same isolated 100k-event task.
+
+Requires ZARYA_BASH, Windows process isolation and a shared Blood utility
+directory. Default replay makes no model calls. --live uses a running
+Glimmer endpoint on literal loopback. The output includes aggregate counts
+and samples, never tool arguments, raw events or model responses.
+"""
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+from process_meter import Meter
+from model_meter import summarize
+from gpu_meter import GpuMeter
+
+TASK = ("В рабочей папке events.jsonl со 100000 событиями. Посчитай по каждому service число событий со status >= 500. "
+        "Для анализа используй локальный bjq из bash и при необходимости bsort, bwc или uniq. "
+        "Запиши файл summary.json с единственным JSON-объектом, где ключи — имена сервисов, значения — целые числа. "
+        "Проверь файл после записи инструментом read. Исходник не меняй, дополнительных файлов не создавай. Дай короткий итог.")
+SCRIPT = [
+    ("ls", {"path": "."}),
+    ("read", {"path": "events.jsonl", "limit": 4}),
+    ("grep", {"path": "events.jsonl", "pattern": '"status": 503', "literal": True, "limit": 100}),
+    ("read", {"path": "events.jsonl", "offset": 99999, "limit": 2}),
+    ("bash", {"command": "bjq -r 'select(.status >= 500) | .service' events.jsonl | bsort | uniq -c"}),
+    ("bash", {"command": "bjq -c -S -s '[.[] | select(.status >= 500) | .service] | sort | group_by(.) | map({(.[0]): length}) | add // {}' events.jsonl > summary.json"}),
+    ("read", {"path": "summary.json"}),
+]
+
+
+def fixtures():
+    services = ("api", "billing", "editor", "search")
+    reference, lines = Counter(), bytearray()
+    for i in range(100000):
+        service = services[(i * 7 + i // 11) % 4]
+        failed = (i * 11 + i // 19) % 53 < i % 5 + 2
+        reference[service] += int(failed)
+        lines.extend((json.dumps(dict(id=i, service=service, status=503 if failed else 200)) + "\n").encode())
+    return lines, dict(reference)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def regular(path):
+    try:
+        info = path.lstat()
+        return stat.S_ISREG(info.st_mode) and not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    except OSError:
+        return False
+
+
+def correct_summary(text, reference):
+    def unique(items):
+        if len(items) != len(dict(items)):
+            raise ValueError("duplicate key")
+        return dict(items)
+
+    if not isinstance(text, str) or len(text) >= 16384:
+        return False
+    try:
+        data = json.loads(text.removeprefix("\ufeff"), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and data == reference and all(type(n) is int for n in data.values())
+
+
+def invokes_bjq(args, utilities):
+    # A shell result reports the entire command's status. Recognize a leading
+    # invocation only, without claiming to verify individual pipeline stages.
+    if "argv" in args:
+        words = args["argv"]
+        if not isinstance(words, list) or not words or not all(isinstance(w, str) for w in words):
+            return False
+        program = words[0]
+    else:
+        command = args.get("command")
+        if not isinstance(command, str):
+            return False
+        try:
+            lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            program = next(lexer, "")
+        except ValueError:
+            return False
+    return (program.casefold() in ("bjq", "bjq.exe")
+            or PureWindowsPath(program) == PureWindowsPath(utilities) / "bjq.exe")
+
+
+def tool_checks(events, project, utilities, reference):
+    # Result events have no call ID. A helper can run while its parent waits.
+    pending = {}
+    checks = dict(bjq=False, read_back=False)
+    for event in events:
+        inner = event.get("inner") is True
+        if event.get("type") == "call":
+            if inner in pending:
+                return dict(bjq=False, read_back=False)
+            pending[inner] = event
+        elif event.get("type") == "result":
+            call = pending.pop(inner, None)
+            if call is None:
+                return dict(bjq=False, read_back=False)
+            args = call.get("args")
+            if (not isinstance(args, dict) or event.get("bad") is not False
+                    or event.get("running") is not None):
+                continue
+            if call.get("name") == "bash" and type(event.get("exit")) is int and event["exit"] == 0:
+                checks["bjq"] |= invokes_bjq(args, utilities)
+            if call.get("name") == "read" and event.get("exit") is None and isinstance(args.get("path"), str):
+                path = PureWindowsPath(args["path"].strip().lstrip("@"))
+                if path in (PureWindowsPath("summary.json"), PureWindowsPath(project) / "summary.json"):
+                    checks["read_back"] |= correct_summary(event.get("text"), reference)
+    return checks if not pending else dict(bjq=False, read_back=False)
+
+
+def snapshot(project, original, reference):
+    source, output = project / "events.jsonl", project / "summary.json"
+    correct = False
+    if regular(output) and output.stat().st_size < 16384:
+        try:
+            correct = correct_summary(output.read_text(encoding="utf-8"), reference)
+        except (UnicodeError, OSError):
+            pass
+    return dict(counts=correct, input_intact=regular(source) and source.stat().st_size == len(original)
+                and source.read_bytes() == original,
+                files=sorted(p.name for p in project.iterdir()) == ["events.jsonl", "summary.json"])
+
+
+def verify_session(home):
+    records = list((home / "iterations").glob("*/events.jsonl"))
+    return len(records) == 1 and any(
+        e.get("event") == "session" and e.get("psec") is True
+        for e in map(json.loads, records[0].read_bytes().splitlines()))
+
+
+def run(args, index, pair, original, reference):
+    exe = args.clients[index]
+    with tempfile.TemporaryDirectory(prefix="zarya profile ") as tmp, ExitStack() as resources:
+        root = Path(tmp).resolve()
+        home, project = root / "home", root / "work"
+        home.mkdir()
+        project.mkdir()
+        (project / "events.jsonl").write_bytes(original)
+        requests, arrival = [], []
+
+        def answer(n, _):
+            arrival.append(round((time.perf_counter() - start) * 1000, 3))
+            if n <= len(SCRIPT):
+                return [("tool", *SCRIPT[n - 1])]
+            return [("content", "Готово.")]
+
+        if args.live:
+            address = args.live
+        else:
+            from console import serve
+            address, requests = serve(answer, cleanup=resources)
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("ZARYA_")}
+        env.update(ZARYA_URL=address, ZARYA_MODEL=args.model, ZARYA_HOME=str(home),
+                   ZARYA_LANG="en", ZARYA_REQUIRE_SANDBOX="1", ZARYA_WALL="1",
+                   ZARYA_BASH=os.environ["ZARYA_BASH"], TEMP=tmp, TMP=tmp, TMPDIR=tmp)
+        env["PATH"] = str(args.utilities) + os.pathsep + env["PATH"]
+        if args.shared_lua:
+            env["ZARYA_LUA"] = str(args.shared_lua)
+        if not args.live:
+            env["ZARYA_RISK_JUDGE"] = "0"
+        cmd = [str(exe), "--protect", "--effort", "xhigh", "--json", "-p", TASK]
+        gpu = GpuMeter(pids=args.server_pid, device=args.device) if args.live and not args.counters_only else None
+        if gpu:
+            resources.callback(gpu.finish)
+            gpu.sample()
+        timed_out = False
+        first_output = None
+        output = project / "summary.json"
+        with (root / "stdout").open("wb") as out, (root / "stderr").open("wb") as err:
+            start_ns = time.time_ns()
+            start = time.perf_counter()
+            with subprocess.Popen(cmd, cwd=project, env=env, stdout=out, stderr=err,
+                                  stdin=subprocess.DEVNULL) as proc:
+                spawned = (time.perf_counter() - start) * 1000
+                meter = Meter(proc)
+                next_gpu = start + .2
+                if args.counters_only:
+                    try:
+                        proc.wait(timeout=args.timeout)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        proc.kill()
+                        proc.wait()
+                while not args.counters_only and proc.poll() is None:
+                    now = time.perf_counter()
+                    if now - start > args.timeout:
+                        timed_out = True
+                        proc.kill()
+                        proc.wait()
+                        break
+                    meter.sample()
+                    if first_output is None and regular(output):
+                        try:
+                            if output.stat().st_size:
+                                first_output = round((time.perf_counter() - start) * 1000, 3)
+                        except FileNotFoundError:
+                            pass
+                    if gpu and now >= next_gpu:
+                        gpu.sample()
+                        next_gpu = now + .2
+                    try:
+                        proc.wait(timeout=max(.001, .020 - (time.perf_counter() - now)))
+                    except subprocess.TimeoutExpired:
+                        pass
+                elapsed = (time.perf_counter() - start) * 1000
+                resource = meter.finish()
+        device = gpu.finish() if gpu else None
+        events, valid = [], True
+        for line in (root / "stdout").read_bytes().splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                valid = False
+        results = [e for e in events if e["type"] == "result"]
+        calls = [e for e in events if e["type"] == "call"]
+        checks = snapshot(project, original, reference)
+        checks.update(exit=proc.returncode == 0, psec=verify_session(home), jsonl=valid,
+                      completed=any(e["type"] == "end" for e in events),
+                      **tool_checks(events, project, args.utilities, reference))
+        if not args.live:
+            checks["script"] = (len(requests) == len(SCRIPT) + 1 and len(results) == len(SCRIPT)
+                                and all(not r["bad"] for r in results)
+                                and [e["name"] for e in calls] == [x[0] for x in SCRIPT])
+        trace = summarize(events)
+        # Compare the whole initial request while ignoring only the randomized
+        # temporary directory. Do not retain the prompt or the work path.
+        request_hash = None
+        if requests:
+            canonical = json.dumps(requests[0], ensure_ascii=False, sort_keys=True)
+            for path in (str(root), root.as_posix()):
+                canonical = canonical.replace(json.dumps(path, ensure_ascii=False)[1:-1], "<TMP>")
+            request_hash = digest(canonical.encode())
+        if args.counters_only:
+            for field in ("peak_threads", "peak_handles", "peak_tree_ws_bytes", "peak_tree_private_bytes",
+                          "sampled_peak_private_bytes", "children_seen", "children_final_cpu",
+                          "child_cpu_user_ms", "child_cpu_kernel_ms"):
+                resource[field] = None
+        modified = None
+        if regular(output):
+            candidate = (output.stat().st_mtime_ns - start_ns) / 1e6
+            if 0 < candidate <= elapsed:
+                modified = round(candidate, 3)
+        return dict(pair=pair, client=index, ok=all(checks.values()), timeout=timed_out, checks=checks,
+                    first_output_ms=first_output, modified_ms=modified,
+                    wall_ms=round(elapsed, 3), spawned_ms=round(spawned, 3), returncode=proc.returncode,
+                    profiler=resource, gpu=device, metrics=trace, arrivals_ms=arrival, request_sha256=request_hash,
+                    stdout_bytes=(root / "stdout").stat().st_size, stderr_bytes=(root / "stderr").stat().st_size,
+                    state_bytes=sum(p.stat().st_size for p in home.rglob("*") if regular(p)),
+                    result_hashes=[] if args.live else [digest(e["text"].encode()) for e in results])
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("clients", nargs=2, type=Path)
+    cli.add_argument("--utilities", type=Path, required=True)
+    cli.add_argument("--shared-lua", type=Path, help="Load one trusted Lua resource tree in both clients")
+    cli.add_argument("--output", type=Path, required=True, help="New JSONL file")
+    cli.add_argument("--pairs", type=int, default=4)
+    cli.add_argument("--counters-only", action="store_true",
+                     help="No sampling during execution. Collect the client's OS counters after exit.")
+    cli.add_argument("--timeout", type=int, default=240, help="Seconds per attempt")
+    cli.add_argument("--model", default="muse-sm86")
+    cli.add_argument("--live", help="http://127.0.0.1:PORT/v1")
+    cli.add_argument("--server-pid", type=int, action="append", default=[])
+    cli.add_argument("--device", type=int, default=0)
+    args = cli.parse_args()
+    if args.pairs < 1 or args.timeout < 1 or not os.environ.get("ZARYA_BASH"):
+        cli.error("Specify ZARYA_BASH, at least one pair and a positive timeout")
+    if args.live:
+        address = urlsplit(args.live)
+        if (address.scheme != "http" or address.hostname not in ("127.0.0.1", "::1") or not address.port
+                or address.path != "/v1" or address.query or address.fragment or address.username is not None):
+            cli.error("Use the local server's explicit HTTP loopback /v1 endpoint")
+    args.clients = [p.resolve(strict=True) for p in args.clients]
+    args.utilities = args.utilities.resolve(strict=True)
+    if args.shared_lua:
+        args.shared_lua = args.shared_lua.resolve(strict=True)
+        if not (args.shared_lua / "keeper.lua").is_file() or ";" in str(args.shared_lua):
+            cli.error("Expected a single trusted Lua distribution directory")
+    original, reference = fixtures()
+    hashes = {name: digest((args.utilities / name).read_bytes()) for name in ("bjq.exe", "bwc.exe", "bsort.exe")}
+    metadata = dict(live=bool(args.live), model=args.model, effort="xhigh", pairs=args.pairs,
+                    counters_only=args.counters_only, sample_ms=None if args.counters_only else 20,
+                    shared_lua=bool(args.shared_lua),
+                    sha256=[digest(p.read_bytes()) for p in args.clients],
+                    client_bytes=[p.stat().st_size for p in args.clients], utilities=hashes,
+                    bash=digest(Path(os.environ["ZARYA_BASH"]).read_bytes()),
+                    input_sha256=digest(original), task_sha256=digest(TASK.encode()), counts=reference)
+    signature = initial_request = None
+    failed = 0
+    with args.output.open("x", encoding="utf8", newline="\n") as file:
+        print(json.dumps(metadata), file=file, flush=True)
+        for pair in range(args.pairs + 1):
+            for index in ([1, 0] if pair % 2 else [0, 1]):
+                row = run(args, index, pair, original, reference)
+                if row["ok"] and not args.live:
+                    if signature is None:
+                        signature = row["result_hashes"]
+                    row["checks"]["outputs"] = signature == row["result_hashes"]
+                    if args.shared_lua:
+                        if initial_request is None:
+                            initial_request = row["request_sha256"]
+                        row["checks"]["initial_request"] = row["request_sha256"] == initial_request
+                    row["ok"] = all(row["checks"].values())
+                failed += int(not row["ok"])
+                print(json.dumps(row), file=file, flush=True)
+                print(pair, index, row["ok"], round(row["wall_ms"]), row["metrics"]["tool_calls"],
+                      [k for k, v in row["checks"].items() if not v], flush=True)
+                if not row["checks"]["psec"]:
+                    sys.exit("Cannot verify Windows process isolation")
+    return int(bool(failed))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
