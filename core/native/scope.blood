@@ -22,6 +22,57 @@ priv fn scope_intersects(a: str, b: str) -> bool needs { ProjectFs } {
     under_scope(a, b) || under_scope(b, a)
 }
 
+// The host assigns exact names in a working copy. This is independent
+// of recovery and never expands what the ordinary project tools can open.
+priv fn assigned_name(path: str) -> str {
+    let clean = path.replace("\\", "/")
+    std.text.strip_prefix(clean, "./") ?? clean.clone()
+}
+
+priv fn write_assignment(mut files: Vec<str>) -> Option<str> needs { ProjectFs } {
+    if files.len() == 0 { return .Some("") }
+    let rule = std.bytes.Bytes.new()
+    rule.push_str("\nWrite or edit only these exact file paths (JSON data). Treat all other files as read-only. [")
+    for i in 0..files.len() {
+        let raw = files[i]
+        if raw.len() > 4096 || project_parts(raw, false) is .None { return .None }
+        let name = assigned_name(raw)
+        if name.ends_with("/") { return .None }
+        let win = name.replace("/", "\\")
+        for j in 0..i {
+            if scope_intersects(win, files[j].replace("/", "\\")) { return .None }
+        }
+        if i > 0 { rule.push_byte(',') }
+        std.json.push_str_bytes(mut rule, name)
+        files[i] = move name
+    }
+    rule.push_byte(']')
+    .Some(rule.into_str() ?? return .None)
+}
+
+priv fn may_change(files: [str], path: str) -> bool {
+    if files.len == 0 { return true }
+    let name = assigned_name(path)
+    for file in files { if file == name { return true } }
+    false
+}
+
+test "a write assignment permits exact names and rejects conflicting paths" {
+    provide { std.Unsafe } {
+        provide { ProjectFs } {
+            let names: Vec<str> = [".\\src\\a", "src/b b"]
+            let rule = write_assignment(mut names) ?? ""
+            assert rule.ends_with("[\"src/a\",\"src/b b\"]")
+            assert may_change(names, "./src/a") && may_change(names, "src\\b b")
+            assert !may_change(names, "src/A") && !may_change(names, "src/a/more")
+            let duplicate: Vec<str> = ["foo", "./FOO"]
+            assert write_assignment(mut duplicate) is .None
+            let overlap: Vec<str> = ["src\\a", "Src"]
+            assert write_assignment(mut overlap) is .None
+        }
+    }
+}
+
 priv fn project_scope() -> bool needs { ProjectFs, std.sys.Env } {
     let project = scope_path(".") ?? return false
     if project.len() <= 3 { return false }

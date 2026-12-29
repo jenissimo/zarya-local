@@ -86,6 +86,67 @@ class Changes(unittest.TestCase):
         self.assertEqual(results[2], calls[1][1]["content"])
         self.assertEqual((self.work / path).read_bytes(), results[2].encode())
 
+    def test_allow_write_matches_exact_files_but_keeps_shared_reads(self):
+        shared = self.work / "shared.txt"
+        shared.write_bytes(b"reference")
+        original = self.doc.read_bytes()
+        nested = "код/ещё/новый.txt"
+        argv = ("--allow-write", ".\\" + self.file.replace("/", "\\"), "--allow-write", "./" + nested, "-p", "-")
+        results = self.exchange(
+            ("read", {"path": shared.name}), write(shared.name, "lost"), edit(shared.name, ("reference", "lost")),
+            edit(self.file.upper(), ("before", "wrong case")), write(nested + ".bak", "wrong suffix"),
+            edit("./" + self.file, ("before", "updated")), write(nested.replace("/", "\\"), "новый"), argv=argv)
+        self.assertEqual(results[0], "reference")
+        for result in results[1:5]:
+            self.assertTrue(result.startswith("error: file outside assigned write scope"), result)
+        for result in results[5:]:
+            self.assertFalse(result.startswith("error: "), result)
+        self.assertEqual(shared.read_bytes(), b"reference")
+        self.assertEqual(self.doc.read_bytes(), original.replace(b"before", b"updated"))
+        self.assertEqual((self.work / nested).read_bytes(), "новый".encode())
+        self.assertFalse((self.work / (nested + ".bak")).exists())
+        rule = self.requests[0][2]["messages"][0]["content"].splitlines()[-1]
+        self.assertEqual(json.loads(rule[rule.index("["):]), [self.file, nested])
+
+    def test_allow_write_cannot_grant_a_case_alias_or_create_under_one(self):
+        before = agent.files(self.root)
+        existing = self.file.upper()
+        new = "ПАПКА/new/child"
+        results = self.exchange(edit(existing, ("before", "lost")), write(new, "lost"),
+                                argv=("--allow-write", existing, "--allow-write", new, "-p", "-"))
+        self.assertTrue(all(text.startswith("error: ") for text in results), results)
+        self.assertEqual(agent.files(self.root), before)
+        self.assertFalse((self.doc.parent / "new").exists())
+
+    def test_allow_write_rejects_entire_batch_before_first_call(self):
+        before = agent.files(self.root)
+        for denied in (edit(self.file, ("before", "lost")), write("other.txt", "lost")):
+            with self.subTest(tool=denied[0]):
+                calls = [agent.function(i, f"step-{i}", name, json.dumps(args))
+                         for i, (name, args) in enumerate((write("new/file", "must not run"), denied))]
+                self.responses.append(wire.http(wire.event({"tool_calls": calls}) + agent.TOOL_END + wire.DONE))
+                out, _ = wire.Chat.client(self, "--allow-write", "new/file", "--json", "-p", "-",
+                                          stdin=agent.QUESTION, code=1)
+                self.assertFalse(self.responses)
+                self.assertFalse(any(json.loads(line)["type"] in ("call", "result") for line in out.splitlines()))
+                self.assertEqual(agent.files(self.root), before)
+
+    def test_allow_write_invalid_scope_and_incompatible_modes_fail_before_request(self):
+        before = agent.files(self.root)
+        grant = ("--allow-write", self.file)
+        wire.Chat.client(self, "--allow-write", code=1)
+        for path in ("", ".", "../outside", "a/../b", "folder/", "a//b", ".git/config", ".env",
+                     "file:stream", "aux.txt", "src/*", str(self.doc), self.file.upper(),
+                     self.file + "/more", "--private", "--allow-write"):
+            with self.subTest(path=path):
+                wire.Chat.client(self, *grant, "--allow-write", path, "-p", "-", stdin=agent.QUESTION, code=1)
+        for mode in ("--read-only", "--private", "--incognito", "--chat"):
+            for flags in ((mode, *grant), (*grant, mode)):
+                with self.subTest(flags=flags):
+                    wire.Chat.client(self, *flags, "-p", "-", stdin=agent.QUESTION, code=1)
+        self.assertFalse(self.requests)
+        self.assertEqual(agent.files(self.root), before)
+
     def test_existing_safety_requests_are_not_silently_ignored(self):
         for key, value in [("USERPROFILE", str(self.work)),
                            ("ZARYA_HOME", str(self.work / "state")), ("PROGRAMDATA", str(self.work))]:

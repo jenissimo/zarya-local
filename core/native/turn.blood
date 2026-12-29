@@ -12,7 +12,7 @@ priv struct ProjectCall {
     error: str
 }
 
-priv fn instructions(a: Answer, read_only: bool, sandbox: bool) -> Option<Vec<ProjectCall>> needs { SseHost } {
+priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str]) -> Option<Vec<ProjectCall>> needs { SseHost } {
     let batch: Vec<ProjectCall> = []
     let doc = std.json.Doc.new()
     for i in 0..a.calls.len() {
@@ -32,6 +32,9 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool) -> Option<Vec<Pr
             else { tool_arguments(name, doc.root(), mut input) }
         if changing && error == "" && project_parts(change.path, false) is .None {
             error = "error: expected an ordinary project-relative file path"
+        }
+        if changing && error == "" && !may_change(writable, change.path) {
+            error = "error: file outside assigned write scope"
         }
         if error != "" && a.calls.len() > 1 { return .None }
         batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, error })
@@ -177,7 +180,8 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             answer = FinalAnswer { text, fields, finish: stream.answer.finish.clone() }
             return ""
         }
-        let batch = instructions(stream.answer, settings.read_only, settings.sandbox) ?? return "Invalid tool call batch."
+        let batch = instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear())
+            ?? return "Invalid tool call batch."
         calls += batch.len()
         if calls > 128 { return "Project tool call limit reached." }
         if head.events && !event_line(mut head, .Answer, fields, stream.answer.text.view_of(), stream.answer.finish, "") { return "Cannot write the task output." }
@@ -206,7 +210,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 else if c.name == "bash" && settings.sandbox && !settings.read_only { run_check(c.check, false, mut status, mut stop, mut trial) }
                 else {
                     let ok = false
-                    let text = project_tool(c, settings.read_only, state, mut versions, mut ok)
+                    let text = project_tool(c, settings, state, mut versions, mut ok)
                     status.bad = !ok
                     text
                 }
@@ -255,7 +259,8 @@ test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs
             let args = std.bytes.Bytes.new()
             args.push_str("{\"path\":\"я\"}")
             a.calls.push(SseCall { id: "\"x", name, args })
-            let .Some(batch) = instructions(a, true, false) else { assert false; return }
+            let writable: Vec<str> = []
+            let .Some(batch) = instructions(a, true, false, writable) else { assert false; return }
             assert batch[0].valid
             let row = assistant_row(a, batch.view_linear())
             let doc = std.json.Doc.new()

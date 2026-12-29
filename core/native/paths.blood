@@ -233,6 +233,7 @@ priv fn project_protected() -> Option<Vec<Vec<u16>>> needs { ProjectFs, std.sys.
 priv struct ProjectRoot {
     path: str
     closed: Vec<Vec<u16>>
+    exact: bool = false
 }
 
 priv fn project_root() -> Option<ProjectRoot> needs { ProjectFs, std.sys.Env } {

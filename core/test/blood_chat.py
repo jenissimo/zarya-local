@@ -112,6 +112,7 @@ class Chat(unittest.TestCase):
             with self.subTest(option=option):
                 self.client(option, stdin="should not be sent\n", code=1)
         self.client("--allow", str(self.work), "-p", "no access", code=1)
+        self.client("--allow-write", "a.txt", "-p", "no access", code=1)
         self.client("--compare", "base", "latest", code=1)
         self.client("--extract", "id", "recovered", code=1)
         self.assertEqual(self.requests, [])

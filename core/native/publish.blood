@@ -59,6 +59,7 @@ priv fn publish_parent(project: ProjectRoot, mut view: ProjectView, names: [str]
         if create && publish_absent(wide) && ProjectWrite.mkdir(wide, 0) == 0 { return false }
         let child = project_open(view.path, project.closed.view_linear(), true, mut view.size) ?? return false
         view.handles.push(child)
+        if project.exact && !(project_final(child) ?? return false).ends_with("\\$name") { return false }
     }
     true
 }
@@ -226,6 +227,7 @@ priv fn project_publish(project: ProjectRoot, path: str, old: Option<str>, conte
         previous = .Some(id)
     } else if !publish_absent(dest) { return false }
     defer { if original != 0 { let _ = ProjectFs.close(original) } }
+    if project.exact && original != 0 && !(project_final(original) ?? return false).ends_with("\\$clean") { return false }
     let stage = publish_sibling(project, view.path) ?? return false
     let (pin, fresh) = publish_stage(stage, content) ?? return false
     let installed = false

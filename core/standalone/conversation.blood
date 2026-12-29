@@ -78,6 +78,7 @@ priv struct Options {
     read_only: bool
     sandbox: bool = false
     protect: bool = false
+    writable: Vec<str> = []
 }
 
 @derive(Copy)
@@ -91,6 +92,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     let read_only = chat_only
     let sandbox = false
     let protect = false
+    let writable: Vec<str> = []
     let task: Option<str> = .None
     let model = std.sys.Env.var("ZARYA_MODEL") ?? "muse-sm86"
     let effort = std.sys.Env.var("ZARYA_EFFORT") ?? "xhigh"
@@ -101,6 +103,15 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         if !chat_only && arg == "--read-only" { read_only = true; continue }
         if !chat_only && arg == "--sandbox" { sandbox = true; continue }
         if !chat_only && arg == "--protect" { protect = true; continue }
+        if !chat_only && arg == "--allow-write" {
+            let path = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
+            if path == "" || path.starts_with("-") || writable.len() >= 128 {
+                fail Exit { code: fail_chat(help) }
+            }
+            writable.push(move path)
+            i += 1
+            continue
+        }
         match argument_step(mut flags, arg, false) {
             .Next => {
                 if (flags.events && (chat_only || flags.chat || flags.private_chat)) ||
@@ -121,7 +132,9 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
             _ => fail Exit { code: fail_chat(help) },
         }
     }
-    if (sandbox || protect) && (flags.private_chat || flags.chat || read_only) { fail Exit { code: fail_chat(help) } }
+    if (sandbox || protect || writable.len() > 0) && (flags.private_chat || flags.chat || read_only) {
+        fail Exit { code: fail_chat(help) }
+    }
     if !read_only && !flags.private_chat && !flags.chat && (std.sys.Env.var("ZARYA_PROTECT") ?? "") == "1" {
         protect = true
     }
@@ -137,7 +150,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         task = read_task()
         if task is .None { fail Exit { code: fail_chat("Unable to read UTF-8 input.") } }
     }
-    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect }
+    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable }
 }
 
 priv fn private_session(settings: Options) -> u8

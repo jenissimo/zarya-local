@@ -33,6 +33,7 @@ $env:ZARYA_URL = 'http://127.0.0.1:18089/v1'
 out/native/zarya.exe --read-only -p 'Find the project entry point and explain how it handles input.'
 out/native/zarya.exe --json --read-only -p 'Inspect the build instructions.'
 out/native/zarya.exe --sandbox -p 'Check the text fixtures using Git Bash.'
+out/native/zarya.exe --protect --allow-write src/parser.c --allow-write tests/parser.txt -p 'Fix parsing and add a case.'
 out/native/zarya.exe -p 'Create an example under examples and read it back.'
 out/native/zarya.exe --private
 ~~~
@@ -100,6 +101,14 @@ Use exactly one of `command` for Git Bash or `argv` for an executable. Arguments
 When commands fail, the client can add a fixed PSEC hint about launch permissions, a possible loader failure, file access or external networking. A hint leaves the reported exit status intact. It does not grant permission or trigger a replay. In particular, a silent Windows exit with `0xC0000142` alone does not establish which side effects occurred. Check the files before repeating a command.
 
 The Git Bash wrapper acknowledges startup before evaluating the command. It removes the transport variable first. Only a silent `0xC0000142` before this acknowledgement, with a fully drained pipe and confirmed job termination, permits another shell launch. All three attempts share the command timeout. The client never retries an acknowledged command or a direct argv invocation.
+
+## Assigning files to a worker
+
+Use a separate working copy containing only that worker's inputs. Supply one `--allow-write FILE` per assigned destination, up to 128 files. With no assignments the normal project editing rules apply. For an empty assignment use `--read-only`. The host should construct the argument list directly from a trusted manifest and check the returned changes before merging them.
+
+The client tells the model the exact names and checks every edit and write before running a batch. Names are relative and case sensitive. Slashes and backslashes are equivalent and a leading `./` is optional. An assignment grants no directory or wildcard access. Invalid, duplicate and overlapping names stop the task. New files can create their parent folders. The client checks the spelling of existing directories and files before publishing.
+
+Assignments limit project writes only. File tools can still read other accessible inputs. Commands with `--sandbox` still have read-only project access. `--protect` snapshots the entire eligible working copy, including shared inputs. Neither the original checkout nor a writable dependency cache belongs in a worker's view.
 
 ## Editing and limits
 
