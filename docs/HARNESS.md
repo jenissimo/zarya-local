@@ -2,6 +2,12 @@
 
 Start a coding session in a trusted project with `zarya --protect`. The Windows wizard enables recovery when you select a project. The CLI accepts `--trust-project` to load the project's instructions for a single session. Read [security](../SECURITY.md) and [recovery](RECOVERY.md) before running commands against valuable files.
 
+## Windows tool encoding
+
+For Git Bash and direct program calls on Windows, Zarya defaults Python child processes to UTF-8 mode. This covers nested pipes, including a test runner reading a subprocess with `text=True`. It also changes the default for Python text files opened without an encoding. Specify an encoding explicitly for legacy files. Existing files are never converted by this setting.
+
+An existing `PYTHONUTF8` setting or an explicit non-UTF-8 `PYTHONIOENCODING` takes precedence. Set `PYTHONUTF8=0` before starting Zarya to keep the Windows locale default. Python's isolated mode and programs that replace their own environment can ignore the setting. The host console, system code page and inference server settings stay unchanged.
+
 ## What happens when space runs out
 
 The client budgets every batch of tool results against the remaining window. Long reads return a range and the next line offset when possible. Search for a distinctive name before reading an entire file. If a single line is too long, inspect a smaller range. A shortened view cannot authorize a full replacement. A precise edit still works. The display and the model can show different amounts of the same output.

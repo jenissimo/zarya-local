@@ -30,6 +30,10 @@ const BUILDS: &[&str] = &[
 /// Bash on Windows cuts long arguments without a word, so the command travels in a variable and leaves it before it runs.
 /// Windows gives this code when a program could not even load. Behind the wall it happens to one start in a hundred.
 const STILLBORN: i32 = 0xC000_0142u32 as i32;
+// The shell acknowledges startup before it can execute the user's command.
+// A NUL can be removed even if the acknowledgement shares a read with output.
+// As in the sandbox probe, never wait indefinitely for a broken launcher.
+const STARTUP: Duration = Duration::from_secs(5);
 const RUNNER: &str = "eval -- \"unset ZARYA_COMMAND; $ZARYA_COMMAND\"";
 
 pub struct Shell {
@@ -65,12 +69,47 @@ struct Job {
 struct State {
     out: Output,
     heard: Instant,
-    /// Nobody can write into the pipe any more.
+    starting: bool,
+    /// The reader saw EOF before the result was published, with no gaps.
     closed: bool,
     late: bool,
     stopped: bool,
     evidence: Option<Evidence>,
     end: Option<i32>,
+}
+
+impl State {
+    fn new(command: &str, starting: bool) -> Self {
+        Self {
+            out: Output::default(), heard: Instant::now(), starting, closed: false, late: false,
+            stopped: false, evidence: Evidence::for_command(command), end: None,
+        }
+    }
+
+    fn payload<'a>(&mut self, data: &'a mut [u8]) -> &'a [u8] {
+        if self.starting && let Some(at) = data.iter().position(|&byte| byte == 0) {
+            self.starting = false;
+            // Keep even a startup warning on stderr before the acknowledgement.
+            data.copy_within(..at, 1);
+            return &data[1..];
+        }
+        data
+    }
+
+    fn awaiting_start(&self, age: Duration) -> bool {
+        self.starting && age < STARTUP
+    }
+
+    fn read_eof(&mut self) {
+        // After LINGER the reader drains and discards late output. An EOF
+        // then cannot rule out a discarded startup acknowledgement.
+        if self.end.is_none() { self.closed = true; }
+    }
+
+    fn failed_to_start(&self) -> bool {
+        self.starting && self.closed && !self.stopped && !self.late
+            && self.end == Some(STILLBORN) && self.out.bytes == 0
+    }
 }
 
 /// The end of what a command has printed. Everything is in a file as soon as it is more than the model gets to see.
@@ -253,11 +292,17 @@ impl Job {
     /// Two threads: one reads until nobody can write any more, one waits for the end.
     fn start(id: u32, command: &str, program: &Program, argv: Option<&[&str]>, wall: Option<&Wall>, caches: &[(&'static str, String)], cwd: &Path, limit: Duration) -> std::io::Result<Arc<Job>> {
         let mut vars: Vec<_> = program.vars.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        let starting = cfg!(windows) && argv.is_none() && wall.is_some();
+        let runner;
         let args = match argv {
             Some(words) => &words[1..],
             None => {
                 vars.push(("ZARYA_COMMAND", command));
-                &["-c", RUNNER][..]
+                let script = if starting {
+                    runner = format!(r"builtin printf '\0' && {RUNNER}");
+                    runner.as_str()
+                } else { RUNNER };
+                &["-c", script][..]
             }
         };
         if wall.is_some() {
@@ -268,30 +313,42 @@ impl Job {
             vars.push(("LANG", "C.UTF-8"));
         }
         let (child, mut pipe) = Child::start(&program.path, args, cwd, &vars, wall)?;
-        let evidence = Evidence::for_command(command);
-        let state = State { out: Output::default(), heard: Instant::now(), closed: false, late: false, stopped: false, evidence, end: None };
+        let state = State::new(command, starting);
         let job = Arc::new(Job { id, command: command.into(), walled: wall.is_some(), born: Instant::now(), child, state: Mutex::new(state), news: Condvar::new() });
         let reads = job.clone();
         std::thread::spawn(move || {
             let mut room = vec![0; 32 * 1024];
-            while let Ok(n @ 1..) = pipe.read(&mut room) {
+            loop {
+                let n = match pipe.read(&mut room) {
+                    Ok(0) => {
+                        reads.state.lock().unwrap().read_eof();
+                        break;
+                    }
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break, // Missing output can never prove a failed launch.
+                };
                 let mut state = reads.state.lock().unwrap();
                 // What a server prints later belongs to nobody, but somebody has to read it.
                 if state.end.is_some() || state.out.bytes > FLOOD {
                     continue;
                 }
+                let data = state.payload(&mut room[..n]);
+                if data.is_empty() {
+                    reads.news.notify_all();
+                    continue;
+                }
                 state.heard = Instant::now();
                 if let Some(evidence) = &mut state.evidence {
-                    evidence.push(&room[..n]);
+                    evidence.push(data);
                 }
-                state.out.push(&room[..n]);
+                state.out.push(data);
                 if state.out.bytes > FLOOD {
                     state.stopped = true;
                     reads.child.kill();
                 }
                 reads.news.notify_all();
             }
-            reads.state.lock().unwrap().closed = true;
             reads.news.notify_all();
         });
         let waits = job.clone();
@@ -457,8 +514,7 @@ impl Shell {
             Some(words) => direct::resolve(words[0], &self.cwd)?,
             None => Program { path: guard.bash.clone(), vars: vec![] },
         };
-        // A native tool may return STILLBORN after doing work. Never replay it.
-        let mut tries = if argv.is_some() { 1 } else { 3 };
+        let mut tries = 3;
         loop {
             let guard = self.guard.as_ref().ok_or("There is no bash.")?;
             let wall = guard.wall.as_ref().filter(|_| !own);
@@ -468,15 +524,21 @@ impl Shell {
                     format!("Could not start {}: {e}", program.path.display())
                 })?;
             let result = self.follow(job.clone(), limit, control, tell, |job, state| {
+                // A zero quiet interval used to expose a failed launch as a
+                // background job before we could observe the loader status.
+                if state.awaiting_start(job.born.elapsed()) {
+                    return None;
+                }
                 if state.heard.elapsed().as_secs_f64() >= quiet {
                     return Some(format!("no output for the last {:.0} s", state.heard.elapsed().as_secs_f64()));
                 }
                 (job.born.elapsed().as_secs_f64() >= patience).then(|| "and it still prints".into())
             });
-            // Bash itself never came to life, so nothing of the command has run.
+            // Never replay a native program, a command the shell could have
+            // started, or a job already returned to the background.
             let state = job.state.lock().unwrap();
             tries -= 1;
-            if tries == 0 || state.end != Some(STILLBORN) || state.out.bytes > 0 {
+            if tries == 0 || result.is_ok() || control.stopped() || control.hurried() || !state.failed_to_start() {
                 drop(state);
                 self.count = id;
                 // A long-lived service can outlive many tasks. Forgetting an
@@ -719,6 +781,50 @@ mod completion_tests {
     }
 
     #[test]
+    fn only_an_unacknowledged_loader_failure_can_be_retried() {
+        let mut state = State::new("bash check.sh", true);
+        assert!(state.awaiting_start(Duration::ZERO));
+        assert!(!state.awaiting_start(STARTUP));
+        state.end = Some(STILLBORN);
+        // A delayed reader may still have the acknowledgement in its pipe.
+        assert!(!state.failed_to_start());
+        state.read_eof();
+        assert!(!state.failed_to_start());
+        let mut state = State::new("bash check.sh", true);
+        state.read_eof();
+        state.end = Some(STILLBORN);
+        assert!(state.failed_to_start());
+        state.stopped = true;
+        assert!(!state.failed_to_start());
+        state.stopped = false;
+        state.late = true;
+        assert!(!state.failed_to_start());
+        state.late = false;
+        state.end = Some(2);
+        assert!(!state.failed_to_start());
+        state.end = Some(STILLBORN);
+        // Even a completely silent command can already have done work.
+        assert!(state.payload(&mut [0]).is_empty());
+        assert!(!state.awaiting_start(Duration::ZERO));
+        assert!(!state.failed_to_start());
+        let mut direct = State::new("tool", false);
+        direct.closed = true;
+        direct.end = Some(STILLBORN);
+        assert!(!direct.failed_to_start());
+    }
+
+    #[test]
+    fn startup_acknowledgement_is_not_output_or_evidence() {
+        let mut state = State::new("bash check.sh", true);
+        assert_eq!(state.payload(&mut b"warning\n\0first\0line".to_vec()), b"warning\nfirst\0line");
+        assert_eq!(state.payload(&mut b"\0second".to_vec()), b"\0second");
+        let mut state = State::new("bash check.sh", true);
+        assert_eq!(state.payload(&mut b"\0first".to_vec()), b"first");
+        let mut direct = State::new("tool", false);
+        assert_eq!(direct.payload(&mut b"\0first".to_vec()), b"\0first");
+    }
+
+    #[test]
     fn permission_advice_is_separate_from_jobs_and_evidence() {
         let (_files, mut shell) = Fixture::new("sleep 0.25\necho 'cannot stage file (errno 13)'\nexit 2\n");
         let control = Control::default();
@@ -727,7 +833,7 @@ mod completion_tests {
         assert_eq!(started.running, Some(1));
         assert_eq!(shell.take_diagnostic(), None);
         let result = shell.job("wait", Some(1), Some(5.0), &control, &|_| {}).err().unwrap();
-        assert!(result.contains("cannot stage file (errno 13)"));
+        assert!(result.contains("cannot stage file (errno 13)"), "{result:?}");
         assert!(result.ends_with("Command exited with code 2"));
         assert!(!result.contains("sandbox"));
         let expected = shell.walled().then_some("permission");

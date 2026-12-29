@@ -81,6 +81,23 @@ mod win {
 
     enum Launch { Shell, Detached, Guarded }
 
+    // A Python runner decodes its own subprocess pipes before our terminal
+    // decoder sees anything. UTF-8 mode covers both ends, including text=True.
+    // Scope this default to tool processes. Respect inherited encoding choices.
+    fn python_text_mode(env: &mut BTreeMap<OsString, OsString>) {
+        for (key, value) in env.iter() {
+            if key.eq_ignore_ascii_case(OsStr::new("PYTHONUTF8")) { return; }
+            if key.eq_ignore_ascii_case(OsStr::new("PYTHONIOENCODING")) {
+                let value = value.to_string_lossy();
+                let encoding = value.split(':').next().unwrap_or_default();
+                if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("utf-8") && !encoding.eq_ignore_ascii_case("utf8") {
+                    return;
+                }
+            }
+        }
+        env.insert("PYTHONUTF8".into(), "1".into());
+    }
+
     fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
         text.as_ref().encode_wide().chain([0]).collect()
     }
@@ -183,6 +200,9 @@ mod win {
                 .filter(|(key, _)| !vars.iter().any(|(name, _)| key.eq_ignore_ascii_case(OsStr::new(name))))
                 .collect();
             whole.extend(vars.iter().map(|(name, value)| (name.into(), value.into())));
+            if matches!(mode, Launch::Shell) {
+                python_text_mode(&mut whole);
+            }
             let mut block: Vec<u16> = Vec::new();
             for (name, value) in whole {
                 block.extend(name.encode_wide().chain([b'=' as u16]).chain(value.encode_wide()).chain([0]));

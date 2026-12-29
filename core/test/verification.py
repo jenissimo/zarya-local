@@ -248,7 +248,7 @@ class Verification(unittest.TestCase):
                 else:
                     self.assertEqual(turns, len(offsets))
 
-    def run_case(self, prompt, files, turns):
+    def run_case(self, prompt, files, turns, *, python_env=None):
         def respond(i, _body):
             # If a review unexpectedly loops, let it end and fail the count below.
             return turns[i - 1] if i <= len(turns) else [("content", "Nothing changed.")]
@@ -262,6 +262,9 @@ class Verification(unittest.TestCase):
                 path.write_bytes(content.encode("utf-8"))
             url, requests = serve(respond)
             env = {k: v for k, v in os.environ.items() if not k.startswith("ZARYA_") or k == "ZARYA_BASH"}
+            if python_env is not None:
+                env = {k: v for k, v in env.items() if k.upper() not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+                env.update(python_env)
             env.update(ZARYA_URL=url, ZARYA_LUA=str(CORE / "lua"), ZARYA_HOME=str(Path(root) / "home"))
             proc = subprocess.run([str(EXE), "--json", "--private", "-p", prompt],
                                   cwd=work, env=env, capture_output=True, timeout=30)
@@ -273,6 +276,43 @@ class Verification(unittest.TestCase):
             self.assertEqual(len(messages), len(turns),
                              [(m["role"], m["content"][:160]) for m in messages])
             return messages, [event for event in events if event["type"] == "result"]
+
+    @unittest.skipUnless(os.name == "nt", "Windows pipe encoding")
+    def test_nested_python_pipes_are_utf8_in_bash_and_argv(self):
+        # The inner pipe is decoded by the test runner before Zarya sees it.
+        script = r'''import subprocess, sys
+text = "Ошибка · 試験 🌅"
+cmd = [sys.executable, "-c", "import sys; print(sys.argv[1]); print(sys.argv[1], file=sys.stderr)", text]
+raw = subprocess.run(cmd, capture_output=True, check=True)
+assert raw.stderr.strip() == text.encode("utf-8"), (sys.stdout.encoding, raw.stderr)
+for options in ({"encoding": "utf-8"}, {"text": True}):
+    child = subprocess.run(cmd, capture_output=True, check=True, **options)
+    assert child.stdout.strip() == child.stderr.strip() == text
+print(text)
+'''
+        direct = ("tool", "bash", {"argv": [sys.executable, "probe.py"]})
+        for config in ({}, {"PYTHONIOENCODING": "utf-8"}):
+            with self.subTest(config=config):
+                _, results = self.run_case("Read the diagnostic.", {"probe.py": script},
+                    [[direct], [bash("python probe.py")], [("content", "Read.")]], python_env=config)
+                self.assertEqual(len(results), 2)
+                for result in results:
+                    self.assertFalse(result["bad"], result["text"])
+                    self.assertIn("Ошибка · 試験 🌅", result["text"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows pipe encoding")
+    def test_explicit_python_encoding_is_preserved(self):
+        script = """import os, sys
+print(os.environ.get('PYTHONUTF8', 'unset'), sys.stdout.encoding)
+"""
+        for config, expected in (({"PYTHONUTF8": "0"}, "0 "),
+                                 ({"PYTHONIOENCODING": "cp1251:strict"}, "unset cp1251")):
+            with self.subTest(config=config):
+                probe = ("tool", "bash", {"argv": [sys.executable, "-c", script]})
+                _, results = self.run_case("Check the environment.", {},
+                    [[probe], [("content", "Read.")]], python_env=config)
+                self.assertFalse(results[0]["bad"], results[0]["text"])
+                self.assertIn(expected, results[0]["text"])
 
     def test_preservation_against_a_real_interrupted_update(self):
         # Exercise the actual argv path. Only the disposable workspace contains this data.

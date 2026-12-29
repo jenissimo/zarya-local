@@ -147,6 +147,23 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(alias.read_bytes(), b"metal")
         self.assertEqual(exe, self.ensure("metal"))
 
+    def test_archive_names_follow_windows_rules_on_every_host(self):
+        for name in ("CON", "prn.txt", "Aux.dll", "nUl.so.1", "com1", "COM9.dll", "lPt1.a.b", "LPT9",
+                     "COM¹.txt", "LPT²", "CONIN$", "conout$.dll", "NUL .bin", "a:stream", "other."):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Unsafe runtime archive name"):
+                runtime._leaf(name)
+        for name in ("console.exe", "auxiliary.dll", "COM10.dll", "LPT11", "lib.nul.dylib", "ggml-cuda.dll"):
+            with self.subTest(name=name):
+                self.assertEqual(runtime._leaf(name), name)
+
+    def test_reserved_device_in_tar_member_or_link_target(self):
+        for member in (("cOm2.dylib", b"x"), ("lib.dylib", "lpt8.1.dylib")):
+            with self.subTest(member=member):
+                self.pin("metal", mac(("llama-server", b"x"), member))
+                with self.assertRaisesRegex(ValueError, "Unsafe runtime archive name"):
+                    self.ensure("metal")
+                self.assertEqual({p.name for p in self.cache.iterdir()}, {runtime.ASSETS["metal"][0].name})
+
     def test_unsafe_windows_members(self):
         symlink = zipfile.ZipInfo("unsafe.dll")
         symlink.external_attr = (stat.S_IFLNK | 0o777) << 16

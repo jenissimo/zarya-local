@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import hashlib
 from http.client import HTTPException, HTTPSConnection
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import shutil
 import stat
@@ -145,8 +145,11 @@ def _download(cache, asset):
 
 def _leaf(name):
     # Both release formats are flat after stripping the single macOS prefix.
+    # Enforce Windows device names on every host, even with multiple suffixes.
+    # The ASCII allowlist already excludes spaces, '$' and superscript digits.
     if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", name)
-            or name.endswith(".") or PureWindowsPath(name).is_reserved()):
+            or name.endswith(".")
+            or re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9]", name.partition(".")[0].upper())):
         raise ValueError(f"Unsafe runtime archive name {name!r}")
     return name
 
