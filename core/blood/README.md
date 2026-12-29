@@ -1,13 +1,20 @@
-# Blood in the Windows chat client
+# Building and testing the Blood port on Windows
 
-The optional Cargo feature `blood` runs two parts of the chat UI in [Blood](https://blood-lang.org/). The default client builds without the Blood toolchain.
+The experimental client enters through [main.blood](../client/main.blood). The executable contains a Blood runtime and a [Rust session host](../host/abi.rs). Building it still requires Cargo. The host owns the Windows sandbox, project journal, LuaJIT and reader bindings, managed model processes, sockets, and parts of the interactive UI. Glimmer, DFlash2 and CUDA stay in the existing local inference engine.
 
-* [flow.blood](flow.blood) accepts a count of new screen letters and a frame time in milliseconds. It smooths the gaps between bursts, counts hidden and shown letters, and flushes pending letters when streaming stops. Rust owns the history of visible letters, the screen layout and the LuaJIT overlay.
-* [decode.blood](decode.blood) accepts cumulative engine token counts and signed nanoseconds from a per-reply origin. A two-second window sampled at least 100 ms apart fits 21 entries including both endpoints. Blood reports live tokens per second after 300 ms and returns zero for a missing or stale rate. Rust still computes the final per-task rate from successful engine timings.
+| Area | Implemented in Blood | Host responsibility |
+| --- | --- | --- |
+| CLI and agent | Arguments, headless events, task loop, retries, stop conditions, Intent and Spec gates | Operator input, synchronization, plug-ins, I/O and dispatch |
+| Model | Request formatting, HTTP framing, SSE events, token timing, repetition limits, history budgets and summary selection | Sockets, timeouts, cancellation, message ownership and journal |
+| Tools | Read windows, literal grep, glob compilation and common masks, edit planning, result limits and test evidence | Directory traversal, full regular expressions, filesystem identity, atomic replacement and shell |
+| Recovery | Manifest path rules, permission and evidence decisions, completion and reminder policy | OS grants, durable snapshots, version checks, incident state and recovery |
+| Terminal | Editor and history transitions, activity, timing, colours, cascade, ANSI frame encoding | Unicode widths, frame buffers, terminal handles, keyboard and mouse |
 
-The [Rust bridge](../src/blood.rs) owns all storage. Each call borrows one C-compatible record for its duration and checks the current thread's Blood trap code immediately. No text, model data, Lua objects or handles cross the boundary. The package has no dependencies and requests no host capabilities. The agent loop, tool permissions, inference protocol and LuaJIT extensions are unchanged.
+[driver.blood](driver.blood) runs a synchronous task on the agent thread. Calls into the host borrow an opaque context for the duration of that task. A nested job receives its own context. [sse.blood](sse.blood) consumes the response incrementally via callbacks. Neither module keeps foreign pointers after return. Treat Blood and the native host as a single trusted executable. The library requests no ambient capabilities, but its allowlisted native callbacks have host privileges. The child-process sandbox and filesystem checks remain mandatory wherever the original client required them.
 
-## Build a local client
+The regular Cargo build is a reference implementation. The optional `blood` and `blood-static` Cargo features exercise the same Blood modules from a Rust entry point and support differential tests. The client build below places the entry point in Blood. All three modes use the same model endpoint and LuaJIT resources.
+
+## Build the comparison client with a DLL
 
 Tested on Windows x64 with Blood 0.0.26, LLVM Clang 21 and the MSVC Rust toolchain. Install [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and put `blood.exe` and `clang.exe` on PATH. Alternatively set `BLOOD_CC` to the full path to `clang.exe`. Start at the repository root and use an unused prefix.
 
@@ -59,6 +66,30 @@ Pop-Location
 
 The [build script](../build.rs) requests `--release --emit staticlib --lto off` and links `zarya_blood.lib` into the client. This installation needs the usual LuaJIT resources but no adjacent Blood DLL. The installed [Blood MIT notice](../../LICENSES/Blood-MIT.txt) applies to the embedded runtime too. Include `--blood-static "$compiler"` with `tools/project.py check` to run the full suite against this configuration. Use a fresh shell for the stock toolchain so it locates its own standard library.
 
+## Build the client with a Blood entry point
+
+Use the compiler, standard library and LLVM environment prepared above. Build into a new prefix each time. The builder stages the two Blood source directories together and links the session archive into the executable. Its Windows runtime dependencies include the MSVC runtime and UCRT. It needs no separate Zarya, LuaJIT or Blood DLL.
+
+~~~powershell
+python -B tools/blood_client.py --compiler "$compiler" --prefix out/client
+out/client/zarya.exe --version
+python -B tools/project.py demo --prefix out/client
+python -B tools/project.py check --prefix out/client --blood-static "$compiler" --wall
+~~~
+
+The wall test needs a compatible Windows process isolation setup and Git Bash. Set `ZARYA_BASH` to the full path of the installed Bash executable when needed. Supply `--lua` with the LuaJIT executable to run additional Lua tests. Run from a clean developer shell with a populated Cargo cache to add `--offline`.
+
+### Optional command-line tools
+
+Use an unmodified checkout at [e975acb](https://github.com/jenissimo/blood/commit/e975acbb70b0aa16cc4bdb0e93d776b2dd29716d) as input. The builder checks the revision, source digest, toolchain and license. Run the tool builder with the stock Blood 0.0.26 and its own standard library.
+
+~~~powershell
+python -B tools/blood_tools.py --source ../blood-coff --prefix out/client
+python -B core/test/blood_tools.py out/client/zarya.exe
+~~~
+
+The sibling `blood-bin` directory is appended only to child PATHs. Existing executables retain priority. The seven explicit command names are `bjq`, `bgrep`, `bfd`, `bsort`, `bwc`, `bsed` and `bdiff`. Flag support, output and exit status can differ from other utilities. Do not alias them globally. This build targets x64 Windows. The runtime and optional utilities carry the [Blood MIT license](../../LICENSES/Blood-MIT.txt).
+
 ## Compare the implementations
 
 ~~~powershell
@@ -74,6 +105,6 @@ Pop-Location
 python -B tools/check_sources.py
 ~~~
 
-The feature tests run the current Rust reference and the linked Blood implementation in one process on the same synthetic traces. They compare hidden counts before and after each frame, completion, letter indices and ages, accepted token totals and exact optional rates. Inputs include empty chunks, overlapping bursts, time reversals, expiration boundaries, duplicate counts and repeated wraps of the sampling window. No model or network server is necessary.
+The feature tests compare the two implementations in one process on the same inputs. They cover partial and cancelled turns, retries, time windows, Unicode, history folding, malformed JSON, test evidence, interrupted writes, and workflow gates. A library trap is checked immediately on return. Fatal traps in the native executable or aborts in a release build terminate the process. Test-mode unwinding is handled at the callback boundary.
 
-The compiler and runtime are pre-alpha. This feature is for local evaluation. A runtime trap fails the call with an assertion. Other platforms and binary distribution of the experimental build have not been validated.
+See [performance measurements](MEASUREMENTS.md) for the paired client test and its limitations. The compiler and runtime are pre-alpha. The experimental client is built locally. Distribution on other machines and platforms has not been validated.

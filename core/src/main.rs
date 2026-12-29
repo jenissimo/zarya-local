@@ -283,17 +283,44 @@ fn start() -> i32 {
     run(loaded, launch, safety)
 }
 
-fn run(loaded: Resources, launch: Launch, safety: protection::Options) -> i32 {
-    let mut empty = None;
-    let code = session(loaded, launch, safety, &mut empty);
-    if let Some(dir) = empty {
-        // Only goes if the chat has left nothing in it, and the folder above only if there are no other chats.
-        let _ = std::fs::remove_dir(&dir).and_then(|_| std::fs::remove_dir(dir.parent().unwrap_or(&dir)));
-    }
-    code
+// The native Blood client may keep the prepared task across ABI calls.
+// Finish the private server and dispose of empty chat folders on either path.
+#[derive(Default)]
+struct Cleanup {
+    chat_folder: Option<PathBuf>,
+    private: Option<(Vec<server::Model>, PathBuf)>,
 }
 
-fn session(loaded: Resources, launch: Launch, safety: protection::Options, chat_folder: &mut Option<PathBuf>) -> i32 {
+impl Cleanup {
+    fn finish(&mut self, mut code: i32) -> i32 {
+        if let Some((models, secret)) = self.private.take() {
+            let forgotten = server::forget(&models);
+            let _ = std::fs::remove_dir_all(&secret);
+            if !forgotten {
+                eprintln!("{}", tr!("The private server did not confirm shutdown"));
+                code = 1;
+            }
+        }
+        if let Some(dir) = self.chat_folder.take() {
+            // Remove the chat and its parent only if empty.
+            let _ = std::fs::remove_dir(&dir).and_then(|_| std::fs::remove_dir(dir.parent().unwrap_or(&dir)));
+        }
+        code
+    }
+}
+
+fn run(loaded: Resources, launch: Launch, safety: protection::Options) -> i32 {
+    let mut cleanup = Cleanup::default();
+    let code = match prepare(loaded, launch, safety, &mut cleanup) {
+        Ok(task) => head::run(task),
+        Err(code) => code,
+    };
+    cleanup.finish(code)
+}
+
+// A prepared task belongs to the caller. Interactive and recovery operations
+// complete here and return their final process status instead.
+fn prepare(loaded: Resources, launch: Launch, safety: protection::Options, cleanup: &mut Cleanup) -> Result<head::Task, i32> {
     let Resources { born, looks, mut trouble } = loaded;
     let Launch { flags, task, wanted, effort, mut more } = launch;
     let Flags { events, mut chat, last, pick, private_chat: private, unload, trust_project, .. } = flags;
@@ -303,7 +330,7 @@ fn session(loaded: Resources, launch: Launch, safety: protection::Options, chat_
     }
     if !looks.iter().any(|dir| dir.is_dir()) {
         eprintln!("{}", tr!("The folder with the tools is missing: {}", looks.first().map(|dir| dir.display().to_string()).unwrap_or_default()));
-        return 1;
+        return Err(1);
     }
     let ext = ext::Ext::new(looks.clone()).expect("core.lua");
     let mut cwd = wall::real(&std::env::current_dir().unwrap_or_default());
@@ -323,7 +350,7 @@ fn session(loaded: Resources, launch: Launch, safety: protection::Options, chat_
     if chat {
         // A chat goes on in the folder it had.
         cwd = resume.as_ref().and_then(|path| talk::folder(path)).unwrap_or(cwd);
-        *chat_folder = Some(cwd.clone());
+        cleanup.chat_folder = Some(cwd.clone());
     }
     if !(private && chat) {
         more.extend(state::folders(&cwd).into_iter().filter(|dir| !wall::never(dir)));
@@ -333,8 +360,8 @@ fn session(loaded: Resources, launch: Launch, safety: protection::Options, chat_
     let mut access = wall::Access::new(&cwd, &more, &looks, Some(state::home().join("cache")).filter(|_| !private), task.is_none());
     let protection = match safety.prepare(&cwd, &mut access, private.then_some(&secret), chat, task.is_some() || unload || last || pick) {
         Ok(protection::Mode::Run(value)) => value,
-        Ok(protection::Mode::Reported(value)) => { println!("{value}"); return 0; }
-        Err(reason) => { eprintln!("{reason}"); return 1; }
+        Ok(protection::Mode::Reported(value)) => { println!("{value}"); return Err(0); }
+        Err(reason) => { eprintln!("{reason}"); return Err(1); }
     };
     ext.tell("attended", task.is_none());
     ext.tell("protected", protection.is_some());
@@ -359,7 +386,7 @@ fn session(loaded: Resources, launch: Launch, safety: protection::Options, chat_
         // Somebody else takes care of this one.
         if unload {
             eprintln!("{}", tr!("ZARYA_URL is set. Stop the external server where you started it."));
-            return 1;
+            return Err(1);
         }
         if private {
             eprintln!("{}", tr!("ZARYA_URL is set. Private mode disables local history only. The external server controls its cache and logs."));
@@ -367,16 +394,16 @@ fn session(loaded: Resources, launch: Launch, safety: protection::Options, chat_
         let id = wanted.clone().unwrap_or("muse-sm86".into());
         let Some(address) = external_endpoint(&address) else {
             eprintln!("{}", tr!("Use a local HTTP endpoint such as http://127.0.0.1:18089/v1 for ZARYA_URL. TLS and credentials are unsupported."));
-            return 1;
+            return Err(1);
         };
         models = vec![server::Model { name: id.clone(), names: vec![id.clone()], id, efforts: Vec::new(), effort: "xhigh".into(), limit: limit.unwrap_or(262_144), address, more: String::new(), quick: std::env::var("ZARYA_QUICK").ok(), server: None }];
     }
     if models.is_empty() {
         eprintln!("{}", tr!("No model configured. Set ZARYA_URL to a running local server, for example http://127.0.0.1:18089/v1, or configure a managed installation."));
-        return 1;
+        return Err(1);
     }
     if unload {
-        return match server::clear(&models, None) {
+        return Err(match server::clear(&models, None) {
             Ok(()) => {
                 println!("{}", tr!("The model is unloaded."));
                 0
@@ -385,7 +412,7 @@ fn session(loaded: Resources, launch: Launch, safety: protection::Options, chat_
                 eprintln!("{why}");
                 1
             }
-        };
+        });
     }
     let last_used = state::setting("model");
     let found = match &wanted {
@@ -394,12 +421,12 @@ fn session(loaded: Resources, launch: Launch, safety: protection::Options, chat_
     };
     let Some(mut model) = found.cloned() else {
         eprintln!("{}", tr!("There is no such model. There are: {}", models.iter().map(|m| &m.names[0][..]).collect::<Vec<_>>().join(", ")));
-        return 1;
+        return Err(1);
     };
     if let Some(effort) = effort {
         if !model.efforts.is_empty() && !model.efforts.contains(&effort) {
             eprintln!("{}", tr!("{} can think like this: {}", model.name, model.efforts.join(", ")));
-            return 1;
+            return Err(1);
         }
         // Whichever it will be in the end.
         models.iter_mut().chain([&mut model]).filter(|m| m.efforts.is_empty() || m.efforts.contains(&effort)).for_each(|m| m.effort = effort.clone());
@@ -425,24 +452,17 @@ fn session(loaded: Resources, launch: Launch, safety: protection::Options, chat_
             task.clear();
             let _ = std::io::stdin().read_to_string(&mut task);
         }
-        let servers = private.then(|| setup.models.clone());
-        let code = head::run(setup, ext, task, events, resume);
-        if let Some(models) = servers {
-            let forgotten = server::forget(&models);
-            let _ = std::fs::remove_dir_all(&secret);
-            if !forgotten {
-                eprintln!("{}", tr!("The private server did not confirm shutdown"));
-                return 1;
-            }
+        if private {
+            cleanup.private = Some((setup.models.clone(), secret));
         }
-        return code;
+        return Ok(head::Task { setup, ext, task, events, resume });
     }
     #[cfg(windows)]
-    return app::run(setup, ext, looks, trouble, born, app::Start { sessions: Some(sessions).filter(|_| !private), resume, pick, chat });
+    return Err(app::run(setup, ext, looks, trouble, born, app::Start { sessions: Some(sessions).filter(|_| !private), resume, pick, chat }));
     #[cfg(unix)]
     {
         let _ = (born, trouble, resume, pick, private);
         println!("{}", tr::word(HELP.trim_end()));
-        1
+        Err(1)
     }
 }

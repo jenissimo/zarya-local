@@ -11,7 +11,16 @@ priv extern service Native {
     fn close(s: Session) = "zarya_close"
     fn message(s: Session, text: [u8], error: bool) = "zarya_message"
     fn option(s: Session, name: [u8], remaining: u64, first: [u8], second: [u8]) -> i32 = "zarya_option"
-    fn run(s: Session, flags: Flags, present: u8, task: [u8], model: [u8], effort: [u8]) -> u8 = "zarya_session"
+    fn prepare(s: Session, flags: Flags, present: u8, task: [u8], model: [u8], effort: [u8], mut job: Prepared) = "zarya_prepare"
+    fn start(s: Session) -> bool = "zarya_head_start"
+    fn restore(s: Session) -> bool = "zarya_restore"
+    fn expand(s: Session) -> bool = "zarya_expand"
+    fn order(s: Session) -> bool = "zarya_order"
+    fn next(s: Session) -> Signal = "zarya_next"
+    fn reply(s: Session, kind: Signal) -> bool = "zarya_reply"
+    fn publish(s: Session, kind: Signal) -> i8 = "zarya_publish"
+    fn note(s: Session) -> bool = "zarya_note"
+    fn finish(s: Session, code: u8) -> u8 = "zarya_finish"
 }
 
 priv fn acquire(mut session: Option<Session>) -> Session needs { Native } {
@@ -75,6 +84,10 @@ pub fn main() -> u8 {
         if task is .Some(_) { present |= 1 }
         if model is .Some(_) { present |= 2 }
         if effort is .Some(_) { present |= 4 }
-        Native.run(acquire(mut session), flags, present, value(task), value(model), value(effort))
+        let s = acquire(mut session)
+        let job = Prepared {}
+        Native.prepare(s, flags, present, value(task), value(model), value(effort), mut job)
+        let code = if job.ready { headless(s, job) } else { job.code }
+        Native.finish(s, code)
     }
 }

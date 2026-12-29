@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+// One LuaJIT VM on the main thread. The host places values on the current
+// Lua stack and owns their lifetimes. Keep allocating or executing Lua under
+// loadbuffer or pcall so that Lua exceptions never cross a Blood frame.
+@repr(transparent) @derive(Copy)
+pub struct LuaState {
+    priv address: u64
+}
+
+priv extern service LuaJit {
+    fn load(vm: LuaState, source: [u8], name: std.ffi.CStr) -> i32 = "luaL_loadbuffer"
+    fn invoke(vm: LuaState, args: i32, results: i32, handler: i32) -> i32 = "lua_pcall"
+    fn top(vm: LuaState) -> i32 = "lua_gettop"
+    fn duplicate(vm: LuaState, index: i32) = "lua_pushvalue"
+    fn lookup(vm: LuaState, table: i32) = "lua_rawget"
+    fn replace(vm: LuaState, index: i32) = "lua_replace"
+    fn remove(vm: LuaState, index: i32) = "lua_remove"
+}
+
+// Return a table or leave a single error on the stack. The caller is
+// responsible for raising that error only after this function returns.
+@export("zarya_lua_load")
+pub fn load_core(vm: LuaState, source: [u8], name: std.ffi.CStr) -> i32 {
+    provide { LuaJit } {
+        let status = LuaJit.load(vm, source, name)
+        if status != 0 { return status }
+        LuaJit.invoke(vm, 0, 1, 0)
+    }
+}
+
+// The protected caller supplies [core, name, ...args] and spare stack
+// capacity. core is a plain table. Lookup cannot invoke a metamethod.
+// Preserve all returned values, including nil and strings containing NUL.
+@export("zarya_lua_call")
+pub fn invoke_core(vm: LuaState) -> i32 {
+    provide { LuaJit } {
+        let count = LuaJit.top(vm)
+        if count < 2 { return -1 }
+        LuaJit.duplicate(vm, 2)
+        LuaJit.lookup(vm, 1)
+        LuaJit.replace(vm, 2)
+        LuaJit.remove(vm, 1)
+        LuaJit.invoke(vm, count - 2, -1, 0)
+    }
+}

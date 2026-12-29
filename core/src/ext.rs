@@ -42,11 +42,31 @@ pub struct Ext {
     lua: Lua,
 }
 
+// Only the Blood executable links LuaJIT directly. Cargo tests and the
+// comparison library keep the original mlua calls as a reference.
+#[cfg(zarya_host)]
+unsafe extern "C" {
+    fn zarya_lua_load(vm: *mut mlua::ffi::lua_State, source: *const u8, len: usize, name: *const std::ffi::c_char) -> i32;
+    fn zarya_lua_call(vm: *mut mlua::ffi::lua_State) -> i32;
+}
+
 impl Ext {
     pub fn new(dirs: Vec<PathBuf>) -> mlua::Result<Ext> {
         // FFI lets extensions draw straight into the cells. They are the user's own code, like the plugins of an editor.
         let lua = unsafe { Lua::unsafe_new() };
+        #[cfg(not(zarya_host))]
         let core: Table = lua.load(include_str!("core.lua")).set_name("=core").eval()?;
+        #[cfg(zarya_host)]
+        let core: Table = unsafe {
+            // SAFETY: exec_raw locks the same VM and restores its top. The
+            // source and name are static, and the return value is one table.
+            let source = include_bytes!("core.lua");
+            lua.exec_raw((), |vm| {
+                if zarya_lua_load(vm, source.as_ptr(), source.len(), c"=core".as_ptr()) != 0 {
+                    mlua::ffi::lua_error(vm);
+                }
+            })?
+        };
         #[cfg(all(windows, feature = "blood"))]
         core.set("blood_tools", crate::direct::blood_bin().is_some())?;
         core.set("setting", lua.create_function(|lua, (name, more): (String, mlua::Variadic<mlua::Value>)| {
@@ -68,6 +88,20 @@ impl Ext {
     }
 
     fn call<R: mlua::FromLuaMulti>(&self, name: &str, args: impl mlua::IntoLuaMulti) -> Option<R> {
+        #[cfg(zarya_host)]
+        unsafe {
+            // SAFETY: the callee receives a table, key and all arguments.
+            // exec_raw reserves three slots and owns stack restoration.
+            // Keep the closure free of destructors across lua_error.
+            return self.lua.exec_raw((&self.core, name, args), |vm| {
+                match zarya_lua_call(vm) {
+                    0 => (),
+                    -1 => unreachable!("missing Lua call frame"),
+                    _ => { mlua::ffi::lua_error(vm); }
+                }
+            }).ok();
+        }
+        #[cfg(not(zarya_host))]
         self.core.get::<Function>(name).and_then(|f| f.call(args)).ok()
     }
 

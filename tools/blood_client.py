@@ -36,7 +36,8 @@ def host(target, offline, dev):
         cargo.append('--release')
     if offline:
         cargo.append('--offline')
-    run([*cargo, '--', '--cfg', 'zarya_host', '--cfg', 'zarya_portable', '--allow', 'dead_code'], cwd=CORE)
+    run([*cargo, '--', '--cfg', 'zarya_host', '--cfg', 'zarya_portable',
+         '--check-cfg', 'cfg(zarya_host)', '--check-cfg', 'cfg(zarya_portable)', '--allow', 'dead_code'], cwd=CORE)
     return target / ('debug' if dev else 'release') / 'zarya_host.lib'
 
 

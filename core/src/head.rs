@@ -116,84 +116,202 @@ fn rust_event(h: &mut Head, event: &mut Event, inner: bool, line: &mut Vec<u8>) 
     json_line(&mut data, inner, line);
 }
 
-/// Prints the last answer, or with `events` everything that happens, one JSON object in a line. The task can go on from an earlier conversation.
-pub fn run(setup: Setup, ext: Ext, task: String, events: bool, resume: Option<PathBuf>) -> i32 {
-    // A prompt expansion alone cannot enforce a review. Never run this
-    // command unattended, even if a local prompt has the same name.
-    if task.split_whitespace().next() == Some("/intent") {
-        eprintln!("{}", tr!("/intent requires an interactive terminal. Open Zarya without -p."));
-        return 2;
+pub struct Task {
+    pub setup: Setup,
+    pub ext: Ext,
+    pub task: String,
+    pub events: bool,
+    pub resume: Option<PathBuf>,
+}
+
+impl Task {
+    pub fn interactive_only(&self) -> bool {
+        self.task.split_whitespace().next() == Some("/intent")
     }
-    let (send, receive) = channel();
-    let agent = Agent::start(setup, move |step| {
-        let _ = send.send(step);
-    });
-    if let Some(path) = resume {
-        agent.order(Order::Open(path));
+}
+
+// The host keeps the typed channel payloads, including every response sender.
+// A consumer can select a response or output only for the pending step.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Signal {
+    Closed, Quiet, Hire, Fired, Inference, Answer, Call, Folding, Fold, Loading, Loaded,
+    Note, Ask, Guard, Act, Did, Result, Circle, Restored, Finish, End,
+}
+
+pub struct Session {
+    ext: Ext,
+    agent: Agent,
+    receive: std::sync::mpsc::Receiver<Step>,
+    resume: Option<PathBuf>,
+    task: Option<String>,
+    expanded: Option<(String, String)>,
+    output: Output,
+    pending: Option<Step>,
+    inner: bool,
+    replied: bool,
+}
+
+impl Session {
+    pub fn start(job: Task) -> Self {
+        let Task { setup, ext, task, events, resume } = job;
+        let (send, receive) = channel();
+        let agent = Agent::start(setup, move |step| { let _ = send.send(step); });
+        let output = Output { head: Head { events, ..Head::default() }, last: String::new(), line: Vec::new() };
+        Self {
+            ext, agent, receive, resume, task: Some(task), expanded: None, output,
+            pending: None, inner: false, replied: false,
+        }
     }
-    // The /name of a prompt or a skill stands for its text, like on the screen.
-    let (mut text, mut asked) = (task.clone(), task);
-    let command = asked.strip_prefix('/').map(|line| line.split_once(char::is_whitespace).unwrap_or((line, "")));
-    if let Some((full, shown)) = command.filter(|(name, args)| ext.run(name, args.trim()).0).and_then(|_| ext.sent()) {
-        (text, asked) = (full, shown);
+
+    pub fn restore(&mut self) -> bool {
+        let Some(path) = self.resume.take() else { return false };
+        self.agent.order(Order::Open(path));
+        true
     }
-    ext.emit("task", asked.as_str().into());
-    let how = How { system: ext.prompt(), tools: ext.tools(), fold: ext.fold(None), thoughts: ext.thoughts() };
-    agent.order(Order::Task { asked, text, how });
-    let mut output = Output { head: Head { events, ..Head::default() }, last: String::new(), line: Vec::new() };
-    for step in receive {
+
+    pub fn expand(&mut self) -> bool {
+        let Some(line) = self.task.as_deref().and_then(|s| s.strip_prefix('/')) else { return false };
+        let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if self.ext.run(name, args.trim()).0 { self.expanded = self.ext.sent(); }
+        true
+    }
+
+    pub fn order(&mut self) -> bool {
+        if self.resume.is_some() { return false; }
+        let Some(task) = self.task.take() else { return false };
+        let (text, asked) = self.expanded.take().unwrap_or_else(|| (task.clone(), task));
+        let ext = &self.ext;
+        ext.emit("task", asked.as_str().into());
+        let how = How { system: ext.prompt(), tools: ext.tools(), fold: ext.fold(None), thoughts: ext.thoughts() };
+        self.agent.order(Order::Task { asked, text, how });
+        true
+    }
+
+    pub fn next(&mut self) -> Signal {
+        if self.pending.is_some() || self.task.is_some() { return Signal::Closed; }
+        let Ok(step) = self.receive.recv() else { return Signal::Closed };
         let (step, inner) = match step {
             Step::Inner(step) => (*step, true),
             step => (step, false),
         };
-        let mut say = |event| output.say(event, inner);
-        match step {
-            Step::Hire { role, system, tools, answer } => {
-                let _ = answer.send(ext.hire(&role, &system, tools));
-                say(Event::Hire(role));
-            }
-            Step::Fired => ext.fired(),
-            Step::Inference(event) => say(Event::Inference(event)),
-            Step::Reply { text, finish, context, written } => say(Event::Answer(text, finish, context, written)),
-            Step::Call { call, mut args, answer } => {
-                let _ = answer.send(hooks::call(&ext, &call, &args));
-                // The readable card label isn't part of the replayable call.
+        self.inner = inner;
+        self.replied = false;
+        let kind = match &step {
+            Step::Hire { .. } => Signal::Hire,
+            Step::Fired => Signal::Fired,
+            Step::Inference(_) => Signal::Inference,
+            Step::Reply { .. } => Signal::Answer,
+            Step::Call { .. } => Signal::Call,
+            Step::Folding { .. } => Signal::Folding,
+            Step::Folded { .. } => Signal::Fold,
+            Step::Loading(_) => Signal::Loading,
+            Step::Loaded(Ok(_)) => Signal::Loaded,
+            Step::Notice(..) => Signal::Note,
+            Step::Ask { .. } => Signal::Ask,
+            Step::Guard(_) => Signal::Guard,
+            Step::Act { .. } => Signal::Act,
+            Step::Did { .. } => Signal::Did,
+            Step::Result { .. } => Signal::Result,
+            Step::Circle { .. } => Signal::Circle,
+            Step::Restored { .. } => Signal::Restored,
+            Step::Finish { .. } => Signal::Finish,
+            Step::End(_) => Signal::End,
+            _ => return Signal::Quiet,
+        };
+        self.pending = Some(step);
+        kind
+    }
+
+    pub fn reply(&mut self, kind: Signal) -> bool {
+        if self.replied { return false; }
+        let Some(step) = self.pending.as_mut() else { return false };
+        let ext = &self.ext;
+        match (kind, step) {
+            (Signal::Hire, Step::Hire { role, system, tools, answer }) =>
+                drop(answer.send(ext.hire(role, system, tools.take()))),
+            (Signal::Fired, Step::Fired) => ext.fired(),
+            (Signal::Call, Step::Call { call, args, answer }) => drop(answer.send(hooks::call(ext, call, args))),
+            (Signal::Folding, Step::Folding { asked, changed, notes, answer }) =>
+                drop(answer.send(ext.folded(asked, changed, notes))),
+            // This channel can never submit an operator approval.
+            (Signal::Ask, Step::Ask { answer, .. }) => drop(answer.send(None)),
+            (Signal::Guard, Step::Guard(trouble)) => ext.tell("walled", trouble.is_none() && cfg!(windows)),
+            (Signal::Act, Step::Act { name, args, answer }) => drop(answer.send(ext.act(name, args))),
+            (Signal::Did, Step::Did { done, answer }) => drop(answer.send(ext.did(std::mem::take(done)))),
+            (Signal::Result, Step::Result { done, seconds, answer }) => drop(answer.send(hooks::result(ext, done, *seconds))),
+            (Signal::Circle, Step::Circle { steps, times, again, same, answer }) =>
+                drop(answer.send(hooks::circle(ext, steps, *times, *again, *same))),
+            (Signal::Finish, Step::Finish { reply, running, answer }) => drop(answer.send(hooks::finish(ext, reply, running))),
+            _ => return false,
+        }
+        self.replied = true;
+        if !matches!(kind, Signal::Hire | Signal::Call | Signal::Guard | Signal::Result) { self.pending = None; }
+        true
+    }
+
+    // -1 continues, 0 or 1 ends the stream. A mismatched dispatch fails closed.
+    pub fn publish(&mut self, kind: Signal) -> i8 {
+        if !self.replied && matches!(kind, Signal::Hire | Signal::Call | Signal::Guard | Signal::Result) {
+            return 1;
+        }
+        let Some(step) = self.pending.take() else { return 1 };
+        let event = match (kind, step) {
+            (Signal::Hire, Step::Hire { role, .. }) => Event::Hire(role),
+            (Signal::Inference, Step::Inference(event)) => Event::Inference(event),
+            (Signal::Answer, Step::Reply { text, finish, context, written }) => Event::Answer(text, finish, context, written),
+            (Signal::Call, Step::Call { call, mut args, .. }) => {
+                // The readable card label is not part of the replayable call.
                 if call.name == "bash" && args.get("argv").is_some() {
                     args = serde_json::from_str(&call.args).unwrap_or(args);
                 }
-                say(Event::Call(call.id, call.name, args));
+                Event::Call(call.id, call.name, args)
             }
-            Step::Folding { asked, changed, notes, answer } => drop(answer.send(ext.folded(&asked, &changed, &notes))),
-            Step::Folded { before, after, notes } => say(Event::Fold(before, after, notes)),
-            Step::Loading(load) => say(Event::Loading(load.name, load.usual)),
-            Step::Loaded(Ok(seconds)) => say(Event::Loaded(seconds)),
-            Step::Notice(text, _) => say(Event::Note(text)),
-            // Nobody is here to answer.
-            Step::Ask { answer, .. } => drop(answer.send(None)),
-            Step::Guard(trouble) => {
-                ext.tell("walled", trouble.is_none() && cfg!(windows));
-                say(Event::Guard(trouble));
-            }
-            Step::Act { name, args, answer } => drop(answer.send(ext.act(&name, &args))),
-            Step::Did { done, answer } => drop(answer.send(ext.did(done))),
-            Step::Result { done, seconds, answer } => {
-                let _ = answer.send(hooks::result(&ext, &done, seconds));
-                say(Event::Result(done, seconds));
-            }
-            Step::Circle { steps, times, again, same, answer } => drop(answer.send(hooks::circle(&ext, &steps, times, again, same))),
-            Step::Restored { context, .. } => say(Event::Restored(context)),
-            Step::Finish { reply, running, answer } => {
-                let _ = answer.send(hooks::finish(&ext, &reply, &running));
-            }
-            Step::End(end) => {
-                say(Event::End(end.err()));
-                return output.head.code.into();
-            }
-            _ => {}
-        }
-        while let Some(text) = ext.said().or_else(|| ext.report()) {
-            say(Event::Note(text));
-        }
+            (Signal::Fold, Step::Folded { before, after, notes }) => Event::Fold(before, after, notes),
+            (Signal::Loading, Step::Loading(load)) => Event::Loading(load.name, load.usual),
+            (Signal::Loaded, Step::Loaded(Ok(seconds))) => Event::Loaded(seconds),
+            (Signal::Note, Step::Notice(text, _)) => Event::Note(text),
+            (Signal::Guard, Step::Guard(trouble)) => Event::Guard(trouble),
+            (Signal::Result, Step::Result { done, seconds, .. }) => Event::Result(done, seconds),
+            (Signal::Restored, Step::Restored { context, .. }) => Event::Restored(context),
+            (Signal::End, Step::End(end)) => Event::End(end.err()),
+            _ => return 1,
+        };
+        self.output.say(event, self.inner);
+        self.output.head.code
     }
-    1
+
+    pub fn note(&mut self) -> bool {
+        let Some(text) = self.ext.said().or_else(|| self.ext.report()) else { return false };
+        self.output.say(Event::Note(text), self.inner);
+        true
+    }
+}
+
+/// Reference driver for the Rust executable. The native Blood executable
+/// drives the same channel operations directly from client/session.blood.
+pub fn run(job: Task) -> i32 {
+    if job.interactive_only() {
+        eprintln!("{}", tr!("/intent requires an interactive terminal. Open Zarya without -p."));
+        return 2;
+    }
+    let (restore, expand) = (job.resume.is_some(), job.task.starts_with('/'));
+    let mut s = Session::start(job);
+    if restore && !s.restore() || expand && !s.expand() || !s.order() { return 1; }
+    loop {
+        let kind = s.next();
+        match kind {
+            Signal::Closed => return 1,
+            Signal::Quiet => {}
+            Signal::Fired | Signal::Folding | Signal::Ask | Signal::Act | Signal::Did | Signal::Circle | Signal::Finish => {
+                if !s.reply(kind) { return 1; }
+            }
+            _ => {
+                if matches!(kind, Signal::Hire | Signal::Call | Signal::Guard | Signal::Result) && !s.reply(kind) { return 1; }
+                let code = s.publish(kind);
+                if code >= 0 { return code.into(); }
+            }
+        }
+        while s.note() {}
+    }
 }

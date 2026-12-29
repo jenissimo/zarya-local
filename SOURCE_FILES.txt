@@ -24,6 +24,7 @@ core/agents/planner.md
 core/agents/reviewer.md
 core/agents/scout.md
 core/agents/worker.md
+core/blood/MEASUREMENTS.md
 core/blood/README.md
 core/blood/activity.blood
 core/blood/agent.blood
@@ -52,8 +53,10 @@ core/blood/stream.blood
 core/blood/talk.blood
 core/build.rs
 core/client/help.txt
+core/client/lua.blood
 core/client/main.blood
 core/client/package.blood
+core/client/session.blood
 core/get-git.ps1
 core/host/abi.rs
 core/lang/ru.json
@@ -160,6 +163,7 @@ core/test/blood_speed.py
 core/test/blood_tools.py
 core/test/chart.lua
 core/test/chart.py
+core/test/client_session.py
 core/test/console.py
 core/test/download.lua
 core/test/guard.lua

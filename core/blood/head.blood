@@ -1,6 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 // One stream for a task and its subagents. Request numbers and the first
 // loading notice are shared, but a child cannot replace the final answer.
+@repr(u8) @derive(Copy, Eq)
+pub enum Signal {
+    Closed, Quiet, Hire, Fired, Inference, Answer, Call, Folding, Fold, Loading, Loaded,
+    Note, Ask, Guard, Act, Did, Result, Circle, Restored, Finish, End,
+}
+
+@derive(Copy, Eq)
+pub enum Delivery { Closed, Quiet, Decline, Reply, ReplyThenPublish, Publish, End }
+
+pub fn delivery(kind: Signal) -> Delivery {
+    match kind {
+        .Closed => .Closed,
+        .Quiet => .Quiet,
+        .Ask => .Decline,
+        .Fired | .Folding | .Act | .Did | .Circle | .Finish => .Reply,
+        .Hire | .Call | .Guard | .Result => .ReplyThenPublish,
+        .Inference | .Answer | .Fold | .Loading | .Loaded | .Note | .Restored => .Publish,
+        .End => .End,
+    }
+}
+
+test "headless hooks run before visible events and nobody can approve a question" {
+    assert delivery(.Ask) == .Decline && delivery(.Closed) == .Closed
+    assert delivery(.Call) == .ReplyThenPublish && delivery(.Result) == .ReplyThenPublish
+    assert delivery(.Hire) == .ReplyThenPublish && delivery(.Guard) == .ReplyThenPublish
+    assert delivery(.Act) == .Reply && delivery(.Did) == .Reply
+    assert delivery(.Finish) == .Reply && delivery(.End) == .End
+}
+
 @repr(C) @derive(Copy)
 pub struct Head {
     pub requests: u64 = 0
