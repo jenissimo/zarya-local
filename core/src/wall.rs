@@ -360,15 +360,44 @@ impl Wall {
 }
 
 #[cfg(windows)]
-pub use win::Wall;
+/// Every folder at the top of the drives, because a grant for the drive itself does not reach them.
+fn tops() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const FIXED: u32 = 3;
+    let drives = (b'A'..=b'Z').map(|letter| format!("{}:\\", letter as char));
+    let drives: Vec<PathBuf> = drives.filter(|root| unsafe { GetDriveTypeW(root.encode_utf16().chain([0]).collect::<Vec<_>>().as_ptr()) } == FIXED).map(PathBuf::from).collect();
+    let folders = drives.iter().flat_map(|root| std::fs::read_dir(root).into_iter().flatten().flatten());
+    // What even the user cannot list would spoil the whole policy.
+    let folders = folders.filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir())).map(|entry| entry.path()).filter(|dir| std::fs::read_dir(dir).is_ok());
+    (folders.collect(), drives)
+}
 
 #[cfg(windows)]
+fn sandbox_paths(access: &Access) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let rules = &access.0;
+    let mut open = access.open();
+    // A folder that does not exist would spoil the policy.
+    open.extend(rules.cache.iter().filter(|dir| std::fs::create_dir_all(dir).is_ok()).cloned());
+    let (tops, drives) = tops();
+    let read: Vec<PathBuf> = tops.into_iter().chain(rules.kept.iter().cloned()).filter(|dir| !open.contains(dir)).collect();
+    let deny: Vec<_> = rules.secret.iter().filter(|path| path.exists()).cloned().collect();
+    (open, read, deny, drives)
+}
+
+#[cfg(all(windows, zarya_host))]
+#[path = "../windows/policy.rs"]
+mod policy;
+#[cfg(all(windows, zarya_host))]
+pub use policy::Wall;
+#[cfg(all(windows, not(zarya_host)))]
+pub use win::Wall;
+
+#[cfg(all(windows, not(zarya_host)))]
 mod win {
     use super::*;
     use std::ffi::c_void;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
     /// Rights for the programs started with it. They keep them when it is closed.
@@ -422,25 +451,8 @@ mod win {
         }
     }
 
-    /// Every folder at the top of the drives, because a grant for the drive itself does not reach them.
-    fn tops() -> (Vec<PathBuf>, Vec<PathBuf>) {
-        const FIXED: u32 = 3;
-        let drives = (b'A'..=b'Z').map(|letter| format!("{}:\\", letter as char));
-        let drives: Vec<PathBuf> = drives.filter(|root| unsafe { GetDriveTypeW(root.encode_utf16().chain([0]).collect::<Vec<_>>().as_ptr()) } == FIXED).map(PathBuf::from).collect();
-        let folders = drives.iter().flat_map(|root| std::fs::read_dir(root).into_iter().flatten().flatten());
-        // What even the user cannot list would spoil the whole policy.
-        let folders = folders.filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir())).map(|entry| entry.path()).filter(|dir| std::fs::read_dir(dir).is_ok());
-        (folders.collect(), drives)
-    }
-
     fn policy(access: &Access) -> Vec<u8> {
-        let rules = &access.0;
-        let mut open = access.open();
-        // A folder that does not exist would spoil the policy.
-        open.extend(rules.cache.iter().filter(|dir| std::fs::create_dir_all(dir).is_ok()).cloned());
-        let (tops, drives) = tops();
-        let read: Vec<PathBuf> = tops.into_iter().chain(rules.kept.iter().cloned()).filter(|dir| !open.contains(dir)).collect();
-        let deny: Vec<_> = rules.secret.iter().filter(|path| path.exists()).cloned().collect();
+        let (open, read, deny, drives) = sandbox_paths(access);
         flat(&open, &read, &deny, &drives)
     }
 

@@ -142,7 +142,7 @@ fn ignored(rules: &[Rule], path: &str, name: &str, folder: bool) -> bool {
 }
 
 /// Only the user's document browser and completion menu walk without agent permissions.
-fn walk(root: &Path, control: &Control, access: Option<&Access>, visit: &mut dyn FnMut(&Path, &str, bool) -> bool) {
+fn walk(root: &Path, control: &Control, access: Option<&Access>, leaves: Option<&Filter>, visit: &mut dyn FnMut(&Path, &str, bool) -> bool) {
     let mut found = Vec::new();
     // Rules of the folders above count up to the root of the repository.
     if let Some(top) = root.ancestors().find(|dir| {
@@ -155,20 +155,30 @@ fn walk(root: &Path, control: &Control, access: Option<&Access>, visit: &mut dyn
             rules(dir, 0, &(between + "/"), &mut found, access);
         }
     }
-    step(root, "", &mut found, control, access, visit);
+    step(root, "", &mut found, control, access, leaves, visit);
 }
 
-fn step(dir: &Path, at: &str, found: &mut Vec<Rule>, control: &Control, access: Option<&Access>, visit: &mut dyn FnMut(&Path, &str, bool) -> bool) -> bool {
+fn step(dir: &Path, at: &str, found: &mut Vec<Rule>, control: &Control, access: Option<&Access>,
+        leaves: Option<&Filter>, visit: &mut dyn FnMut(&Path, &str, bool) -> bool) -> bool {
     let known = found.len();
     rules(dir, at.len(), "", found, access);
     let mut entries: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e)).collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut goes_on = true;
     for (name, entry) in entries {
+        if control.stopped() {
+            goes_on = false;
+            break;
+        }
         // Links are not followed, so the walk cannot run in a circle.
         let folder = entry.file_type().is_ok_and(|t| t.is_dir());
         let path = format!("{at}{name}");
         if NEVER.contains(&&name[..]) || ignored(found, &path, &name, folder) {
+            continue;
+        }
+        // Reject nonmatching leaves before resolving their physical paths.
+        // Every directory still needs an access check and may contain matches.
+        if !folder && leaves.is_some_and(|f| !f.takes(&path)) {
             continue;
         }
         let full = entry.path();
@@ -177,7 +187,8 @@ fn step(dir: &Path, at: &str, found: &mut Vec<Rule>, control: &Control, access: 
         if access.is_some_and(|a| !a.may_read(&full)) {
             continue;
         }
-        goes_on = !control.stopped() && visit(&full, &path, folder) && (!folder || step(&full, &(path + "/"), found, control, access, visit));
+        goes_on = !control.stopped() && visit(&full, &path, folder)
+            && (!folder || step(&full, &(path + "/"), found, control, access, leaves, visit));
         if !goes_on {
             break;
         }
@@ -189,7 +200,7 @@ fn step(dir: &Path, at: &str, found: &mut Vec<Rule>, control: &Control, access: 
 /// The Markdown files below the folder, with whole paths.
 pub fn documents(root: &Path, most: usize) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    walk(root, &Control::default(), None, &mut |full, path, folder| {
+    walk(root, &Control::default(), None, None, &mut |full, path, folder| {
         let kind = path.rsplit_once('.').map_or("", |(_, kind)| kind);
         if !folder && (kind.eq_ignore_ascii_case("md") || kind.eq_ignore_ascii_case("markdown")) {
             files.push(full.to_path_buf());
@@ -202,7 +213,7 @@ pub fn documents(root: &Path, most: usize) -> Vec<PathBuf> {
 /// Everything below the folder that git would not leave out, as it is and in lower case.
 pub fn all(root: &Path, most: usize) -> Vec<(String, String)> {
     let mut names = Vec::new();
-    walk(root, &Control::default(), None, &mut |_, path, folder| {
+    walk(root, &Control::default(), None, None, &mut |_, path, folder| {
         let path = path.to_string() + if folder { "/" } else { "" };
         names.push((path.clone(), path.to_lowercase()));
         names.len() < most
@@ -218,8 +229,8 @@ pub fn find(root: &Path, pattern: &str, limit: usize, control: &Control, access:
     let start = root.to_string_lossy().replace('\\', "/") + "/";
     let filter = Filter::new(pattern.replace('\\', "/").strip_prefix(&start).unwrap_or(pattern), true)?;
     let (mut names, mut more) = (Vec::new(), false);
-    walk(root, control, Some(access), &mut |_, path, folder| {
-        if filter.takes(path) {
+    walk(root, control, Some(access), Some(&filter), &mut |_, path, folder| {
+        if !folder || filter.takes(path) {
             more = names.len() == limit;
             if !more {
                 names.push(path.to_string() + if folder { "/" } else { "" });
@@ -293,7 +304,7 @@ pub fn grep(root: &Path, want: &Want, control: &Control, access: &Access) -> Res
         !hits.more
     };
     if root.is_dir() {
-        walk(root, control, Some(access), &mut |full, path, folder| folder || filter.as_ref().is_some_and(|f| !f.takes(path)) || look(full, path));
+        walk(root, control, Some(access), filter.as_ref(), &mut |full, path, folder| folder || look(full, path));
     } else {
         look(root, &root.file_name().unwrap_or_default().to_string_lossy());
     }
@@ -546,6 +557,7 @@ mod tests {
             ("src/hidden/private.rs", "match"),
             ("src/skip/file.rs", "match"),
             ("src/deep/generated.rs", "match"),
+            ("src/deep/private.RS", "match"),
             ("src/deep/Заря.RS", "match"),
             ("src/deep/save.tmp", "visible"),
             ("src/deep/discard.tmp", "ignored"),
@@ -558,6 +570,16 @@ mod tests {
         let src = root.join("src");
         let mut access = Access::new(&root, &[], &[], None, false);
         access.protect_store(&src.join("hidden")).unwrap();
+        // The glob also accepts this private file and an alias into a private subtree.
+        access.protect_store(&src.join("deep/private.RS")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("hidden/private.rs", src.join("alias.RS")).unwrap();
+        #[cfg(windows)]
+        {
+            let link = std::process::Command::new("cmd").current_dir(&src)
+                .args(["/d", "/c", "mklink", "/J", "alias.RS", "hidden"]).output().unwrap();
+            assert!(link.status.success(), "{link:?}");
+        }
         // A private ignore file may neither remove a result nor be listed.
         access.protect_store(&src.join("deep/.gitignore")).unwrap();
         let control = Control::default();
@@ -566,10 +588,13 @@ mod tests {
         assert_eq!(query("*.tmp").unwrap(), "deep/save.tmp");
         assert_eq!(query("!.gitignore").unwrap(), "deep/\ndeep/save.tmp\ndeep/Заря.RS");
         assert_eq!(query("**/.gitignore").unwrap(), ".gitignore");
-        let want = Want { pattern: "match", glob: Some("**/*.RS"), any_case: false, literal: true, context: 0, limit: 10 };
+        let want = Want { pattern: "match", glob: Some("**/*.RS"), any_case: false, literal: true, context: 0, limit: 1 };
+        assert_eq!(grep(&src, &want, &control, &access).unwrap().text, "deep/Заря.RS:1: match");
+        let want = Want { limit: 10, ..want };
         assert_eq!(grep(&src, &want, &control, &access).unwrap().text, "deep/Заря.RS:1: match");
         control.stop();
         assert_eq!(query("*").unwrap_err(), "Operation aborted");
+        assert_eq!(query("*.absent").unwrap_err(), "Operation aborted");
         assert!(grep(&src, &want, &control, &access).is_err_and(|e| e == "Operation aborted"));
         std::fs::remove_dir_all(root).unwrap();
     }

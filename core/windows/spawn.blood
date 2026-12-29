@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+// Windows x64. A tool must inherit exactly two handles and enter both
+// the security environment and the owning job before its first instruction.
+// This entry point is never used to launch the model or a detached service.
+@repr(C) @derive(Copy)
+pub struct WinChild {
+    pub process: u64 = 0
+    pub job: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct WinCreated {
+    process: u64 = 0
+    thread: u64 = 0
+    pid: u32 = 0
+    tid: u32 = 0
+}
+
+@repr(C)
+priv struct WinStartup {
+    size: u32 = 112
+    reserved: u64 = 0
+    desktop: u64 = 0
+    title: u64 = 0
+    position: [u32; 7] = [0; 7]
+    flags: u32 = 0x100
+    show: u16 = 0
+    reserved_length: u16 = 0
+    extra: u64 = 0
+    input: u64
+    output: u64
+    error: u64
+    attributes: u64
+}
+
+@repr(C)
+priv struct WinJobLimits {
+    per_process: u64 = 0
+    per_job: u64 = 0
+    flags: u32 = 0x2000
+    // The remaining basic limits, IO counters and memory limits are zero.
+    tail: [u32; 31] = [0; 31]
+}
+
+priv extern service WinLaunch {
+    fn error() -> u32 = "GetLastError"
+    fn close(h: u64) -> i32 = "CloseHandle"
+    fn current() -> u64 = "GetCurrentProcess"
+    fn duplicate(parent: u64, original: u64, target: u64, mut copy: u64, access: u32, inherit: i32, options: u32) -> i32 = "DuplicateHandle"
+    fn job(security: u64, name: u64) -> u64 = "CreateJobObjectW"
+    fn limit(job: u64, kind: u32, mut limits: WinJobLimits, size: u32) -> i32 = "SetInformationJobObject"
+    fn membership(process: u64, job: u64, mut inside: i32) -> i32 = "IsProcessInJob"
+    fn assign(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    fn memory(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn release(addr: u64) -> u64 = "LocalFree"
+    fn prepare(addr: u64, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList"
+    fn set(addr: u64, flags: u32, attribute: u64, value: u64, size: u64, previous: u64, used: u64) -> i32 = "UpdateProcThreadAttribute"
+    fn dispose(addr: u64) = "DeleteProcThreadAttributeList"
+    fn start(@ptr exe: [u16], @ptr mut command: [u16], process_security: u64, thread_security: u64,
+             inherit: i32, flags: u32, @ptr env: [u16], @ptr cwd: [u16], mut startup: WinStartup,
+             mut made: WinCreated) -> i32 = "CreateProcessW"
+    fn resume(thread: u64) -> u32 = "ResumeThread"
+    fn stop(process: u64, exit_code: u32) -> i32 = "TerminateProcess"
+}
+
+priv fn win_failure() -> u32 needs { WinLaunch } {
+    let code = WinLaunch.error()
+    if code == 0 { 31 } else { code }
+}
+
+priv fn win_string(s: [u16]) -> bool {
+    if s.len < 2 || s[s.len - 1] != 0 { return false }
+    for i in 0..s.len - 1 { if s[i] == 0 { return false } }
+    true
+}
+
+// All pointers stored by UpdateProcThreadAttribute must remain valid and
+// stable until DeleteProcThreadAttributeList. Reserve four aligned slots
+// immediately before the list in the same native allocation.
+priv fn win_start(exe: [u16], mut command: [u16], env: [u16], cwd: [u16],
+                  input: u64, output: u64, psec: u64, mut result: WinChild) -> u32
+    needs { WinLaunch, std.Unsafe }
+{
+    result = WinChild {}
+    if input == 0 || output == 0 || psec == 0 || !win_string(exe) || !win_string(command)
+        || !win_string(cwd) || command.len > 32767 || env.len < 2 || env[env.len - 1] != 0
+        || env[env.len - 2] != 0 { return 87 }
+    if std.mem.size_of<WinStartup>() != 112 || std.mem.size_of<WinCreated>() != 24
+        || std.mem.size_of<WinJobLimits>() != 144 { return 87 }
+    let parent = WinLaunch.current()
+    let reader = 0u64
+    let writer = 0u64
+    if WinLaunch.duplicate(parent, input, parent, mut reader, 0, 1, 2) == 0 { return win_failure() }
+    defer { let _ = WinLaunch.close(reader) }
+    if WinLaunch.duplicate(parent, output, parent, mut writer, 0, 1, 2) == 0 { return win_failure() }
+    defer { let _ = WinLaunch.close(writer) }
+    let job = WinLaunch.job(0, 0)
+    if job == 0 { return win_failure() }
+    let keep = false
+    defer { if !keep { let _ = WinLaunch.close(job) } }
+    let limits = WinJobLimits {}
+    if WinLaunch.limit(job, 9, mut limits, 144) == 0 { return win_failure() }
+    let size = 0u64
+    let _ = WinLaunch.prepare(0, 3, 0, mut size)
+    if size == 0 || size > 1048576 { return 87 }
+    let block = WinLaunch.memory(0x40, size + 32)
+    if block == 0 { return 8 }
+    defer { let _ = WinLaunch.release(block) }
+    let list = block + 32
+    let slots = std.ffi.MutPtr.from_raw<u64>(block)
+    slots.write(reader)
+    slots.add(1).write(writer)
+    slots.add(2).write(job)
+    slots.add(3).write(psec)
+    if WinLaunch.prepare(list, 3, 0, mut size) == 0 { return win_failure() }
+    defer WinLaunch.dispose(list)
+    if WinLaunch.set(list, 0, 0x20002, block, 16, 0, 0) == 0
+        || WinLaunch.set(list, 0, 0x2000d, block + 16, 8, 0, 0) == 0
+        || WinLaunch.set(list, 0, 0x20023, block + 24, 8, 0, 0) == 0 { return win_failure() }
+    let startup = WinStartup { input: reader, output: writer, error: writer, attributes: list }
+    let made = WinCreated {}
+    // CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT |
+    // CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED.
+    if WinLaunch.start(exe, mut command, 0, 0, 1, 0x08080404, env, cwd, mut startup, mut made) == 0 {
+        return win_failure()
+    }
+    defer {
+        let _ = WinLaunch.close(made.thread)
+        if !keep {
+            let _ = WinLaunch.stop(made.process, 1)
+            let _ = WinLaunch.close(made.process)
+        }
+    }
+    // PSEC can discard the job attribute. Verify membership while suspended.
+    let inside = 0i32
+    if WinLaunch.membership(made.process, job, mut inside) == 0 { return win_failure() }
+    if inside == 0 {
+        if WinLaunch.assign(job, made.process) == 0 { return win_failure() }
+        if WinLaunch.membership(made.process, job, mut inside) == 0 || inside == 0 { return 5 }
+    }
+    if WinLaunch.resume(made.thread) != 1 { return win_failure() }
+    result = WinChild { process: made.process, job }
+    keep = true
+    0
+}
+
+// The host has resolved the executable and approved the working directory.
+// A NUL after every item represents empty arguments without any quoting.
+// No text in this envelope is a command to be parsed by a shell.
+priv fn unpack_win(data: [u8]) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let at = 0u64
+    while at < data.len {
+        let end = std.bytes.find_byte(data, at, data.len, 0)
+        if end == data.len { return .None }
+        let word = std.bytes.to_str(data[at..end]) ?? return .None
+        words.push(word)
+        at = end + 1
+    }
+    .Some(words)
+}
+
+@export("zarya_win_tool")
+pub fn launch_protected(program: [u8], arguments: [u8], bindings: [u8], directory: [u8], adjacent: [u8],
+                        input: u64, output: u64, psec: u64, mut result: WinChild) -> u32 {
+    result = WinChild {}
+    if psec == 0 { return 5 }
+    let path = std.bytes.to_str(program) ?? return 87
+    let folder = std.bytes.to_str(directory) ?? return 87
+    let exe = win_wide(path) ?? return 87
+    let cwd = win_wide(folder) ?? return 87
+    let bin: Option<str> = .None
+    if adjacent.len > 0 { bin = .Some(std.bytes.to_str(adjacent) ?? return 87) }
+    let args = unpack_win(arguments) ?? return 87
+    let command = win_command(path, args.view_linear()) ?? return 87
+    let vars = unpack_win(bindings) ?? return 87
+    if vars.len() % 2 != 0 { return 87 }
+    let entries: Vec<(str, str)> = []
+    let i = 0u64
+    while i < vars.len() {
+        entries.push((vars[i].clone(), vars[i + 1].clone()))
+        i += 2
+    }
+    provide { std.Unsafe } {
+        provide { WinLaunch, std.sys.SystemEnv } {
+            let env = win_environment(entries.view_linear(), true, bin) ?? return 87
+            let n = command.len()
+            win_start(exe.view_linear(), mut command.slice_mut(0, n), env.view_linear(),
+                      cwd.view_linear(), input, output, psec, mut result)
+        }
+    }
+}
+
+test "Windows launch cannot silently drop security or accept a truncated path" {
+    let text: [u16; 2] = [65, 0]
+    let bad: [u16; 3] = [65, 0, 0]
+    let line: [u16; 2] = [65, 0]
+    let child = WinChild { process: 1, job: 1 }
+    provide { std.Unsafe } {
+        provide { WinLaunch } {
+            assert win_start(text, mut line, bad, text, 1, 1, 0, mut child) == 87
+            assert child.process == 0 && child.job == 0
+            assert win_start(bad, mut line, bad, text, 1, 1, 1, mut child) == 87
+        }
+    }
+    assert unpack_win("no terminator") is .None
+    let .Some(words) = unpack_win("\x00a\x00\x00") else { assert false; return }
+    assert words.len() == 3 && words[0] == "" && words[1] == "a" && words[2] == ""
+}

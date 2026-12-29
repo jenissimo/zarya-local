@@ -27,7 +27,13 @@ Package {
             "zarya_authorize", "zarya_assess", "zarya_conclude",
             "zarya_chat_layout", "zarya_chat_view", "zarya_chat_draw", "zarya_chat_fresh",
             "zarya_risk",
-            "zarya_output", "zarya_printed"
+            "zarya_output", "zarya_printed",
+            "GetLastError", "CloseHandle", "GetCurrentProcess", "DuplicateHandle", "CreateJobObjectW",
+            "SetInformationJobObject", "IsProcessInJob", "AssignProcessToJobObject",
+            "LocalAlloc", "LocalFree", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute",
+            "DeleteProcThreadAttributeList", "CreateProcessW", "ResumeThread", "TerminateProcess",
+            "zarya_win_tool",
+            "LoadLibraryExW", "GetProcAddress", "FreeLibrary", "zarya_win_sandbox_open", "zarya_win_sandbox_close"
         ]
         windows: Link {
             lib_dirs: ["lib"]

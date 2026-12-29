@@ -200,6 +200,11 @@ core/test/thoughts.py
 core/test/tool_progress.py
 core/test/tools.json
 core/test/verification.py
+core/test/windows_host.py
+core/windows/command.blood
+core/windows/policy.rs
+core/windows/sandbox.blood
+core/windows/spawn.blood
 docs/CACHE.md
 docs/DIAGNOSTICS.md
 docs/EVALUATION.md

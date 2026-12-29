@@ -1,6 +1,6 @@
 # Building and testing the Blood port on Windows
 
-The full experimental agent enters through [main.blood](../client/main.blood). The executable contains a Blood runtime and a [Rust session host](../host/abi.rs). Building it still requires Cargo. The host owns the Windows sandbox, project journal, LuaJIT and reader bindings, managed model processes, sockets, and parts of the interactive UI. Glimmer, DFlash2 and CUDA stay in the existing local inference engine.
+The full experimental agent enters through [main.blood](../client/main.blood). The executable contains a Blood runtime and a [Rust session host](../host/abi.rs). Building it still requires Cargo. The host owns access grants, project journals, parts of the LuaJIT and reader bindings, managed model processes, sockets, and parts of the interactive UI. Glimmer, DFlash2 and CUDA stay in the existing local inference engine.
 
 The [standalone private chat](../standalone/README.md) builds without the Rust host. It uses Blood, static LuaJIT and a running local server. It shares the model protocol with the full agent. Project tools, managed startup, the journal and the graphical terminal are still exclusive to the full agent.
 
@@ -10,6 +10,7 @@ The [standalone private chat](../standalone/README.md) builds without the Rust h
 | Model | Request formatting, HTTP framing, SSE events, token timing, repetition limits, history budgets and summary selection | Sockets, timeouts, cancellation, message ownership and journal |
 | Tools | Read windows, literal grep, glob compilation and common masks, edit planning, result limits, command classification, log cleanup and test evidence | Directory traversal, full regular expressions, filesystem identity, atomic replacement, legacy code pages, local executable checks and shell |
 | Recovery | Manifest path rules, permission and evidence decisions, completion and reminder policy | OS grants, durable snapshots, version checks, incident state and recovery |
+| Windows tools in the native client | PSEC policy encoding and lifetime, argv quoting, environment filtering, protected process and job creation | Approved roots and executable paths, pipes, process supervision, operator and managed launches |
 | Terminal | Editor and history transitions, chat layout and drawing, activity, timing, colours, cascade, ANSI frame encoding | Unicode widths, frame buffers, terminal handles, keyboard and mouse |
 
 [driver.blood](driver.blood) runs a synchronous task on the agent thread. Calls into the host borrow an opaque context for the duration of that task. A nested job receives its own context. [sse.blood](sse.blood) consumes the response incrementally via callbacks. Neither module keeps foreign pointers after return. Treat Blood and the native host as a single trusted executable. The library requests no ambient capabilities, but its allowlisted native callbacks have host privileges. The child-process sandbox and filesystem checks remain mandatory wherever the original client required them.
@@ -70,16 +71,18 @@ The [build script](../build.rs) requests `--release --emit staticlib --lto off` 
 
 ## Build the client with a Blood entry point
 
-Use the compiler, standard library and LLVM environment prepared above. Build into a new prefix each time. The builder stages the two Blood source directories together and links the session archive into the executable. Its Windows runtime dependencies include the MSVC runtime and UCRT. It needs no separate Zarya, LuaJIT or Blood DLL.
+Use the compiler, standard library and LLVM environment prepared above. Build into a new prefix each time. The builder stages the shared core, client and Windows modules together and links the session archive into the executable. Its Windows runtime dependencies include the MSVC runtime and UCRT. It needs no separate Zarya, LuaJIT or Blood DLL.
 
 ~~~powershell
-python -B tools/blood_client.py --compiler "$compiler" --prefix out/client
+python -B tools/blood_client.py --compiler "$compiler" --prefix out/client --test
 out/client/zarya.exe --version
 python -B tools/project.py demo --prefix out/client
 python -B tools/project.py check --prefix out/client --blood-static "$compiler" --wall
 ~~~
 
 The wall test needs a compatible Windows process isolation setup and Git Bash. Set `ZARYA_BASH` to the full path of the installed Bash executable when needed. Supply `--lua` with the LuaJIT executable to run additional Lua tests. Run from a clean developer shell with a populated Cargo cache to add `--offline`.
+
+The native Windows client refuses model commands when PSEC initialization or the probe fails. Its policy accepts local absolute paths, rejects UNC, and uses an explicit drive root only for listing. An explicit operator setting of `ZARYA_WALL=0` preserves the existing unprotected mode unless `ZARYA_REQUIRE_SANDBOX=1` is set. The Rust and Cargo library builds retain their previous defaults. This difference applies to the native executable built by `tools/blood_client.py` only.
 
 ### Optional command-line tools
 
@@ -88,6 +91,7 @@ Use an unmodified checkout at [e975acb](https://github.com/jenissimo/blood/commi
 ~~~powershell
 python -B tools/blood_tools.py --source ../blood-coff --prefix out/client
 python -B core/test/blood_tools.py out/client/zarya.exe
+python -B core/test/windows_host.py out/client/zarya.exe
 ~~~
 
 The sibling `blood-bin` directory is appended only to child PATHs. Existing executables retain priority. The seven explicit command names are `bjq`, `bgrep`, `bfd`, `bsort`, `bwc`, `bsed` and `bdiff`. Flag support, output and exit status can differ from other utilities. Do not alias them globally. This build targets x64 Windows. The runtime and optional utilities carry the [Blood MIT license](../../LICENSES/Blood-MIT.txt).

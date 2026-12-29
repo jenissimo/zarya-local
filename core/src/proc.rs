@@ -81,6 +81,23 @@ mod win {
 
     enum Launch { Shell, Detached, Guarded }
 
+    // The native Blood executable owns protected CreateProcessW. The caller
+    // lends the pipe and PSEC handles, retaining both originals.
+    #[cfg(zarya_host)]
+    #[repr(C)]
+    #[derive(Default)]
+    struct Started { process: u64, job: u64 }
+
+    #[cfg(zarya_host)]
+    unsafe extern "C" {
+        fn zarya_win_tool(
+            exe: *const u8, exe_len: usize, args: *const u8, units: usize,
+            vars: *const u8, size: usize, cwd: *const u8, cwd_len: usize,
+            bin: *const u8, bin_len: usize,
+            input: u64, output: u64, security: u64, result: &mut Started,
+        ) -> u32;
+    }
+
     // A Python runner decodes its own subprocess pipes before our terminal
     // decoder sees anything. UTF-8 mode covers both ends, including text=True.
     // Scope this default to tool processes. Respect inherited encoding choices.
@@ -190,6 +207,42 @@ mod win {
         fn launch(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], wall: Option<&Wall>, writer: OwnedHandle, mode: Launch) -> io::Result<Child> {
             let ours = !matches!(mode, Launch::Detached);
             let nothing = File::open("NUL")?;
+            #[cfg(zarya_host)]
+            if let (Launch::Shell, Some(policy)) = (&mode, wall) {
+                if !program.is_absolute() || !program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "Protected tools require an absolute .exe path"));
+                }
+                let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid protected tool arguments");
+                let exe = program.to_str().ok_or_else(invalid)?;
+                let dir = cwd.to_str().ok_or_else(invalid)?;
+                let bin = crate::direct::blood_bin().unwrap_or(Path::new("")).to_str().ok_or_else(invalid)?;
+                let pack = |parts: &[&str]| -> io::Result<Vec<u8>> {
+                    let mut data = Vec::new();
+                    for word in parts {
+                        if word.contains('\0') { return Err(invalid()); }
+                        data.extend_from_slice(word.as_bytes());
+                        data.push(0);
+                    }
+                    Ok(data)
+                };
+                let arguments = pack(args)?;
+                let bindings = pack(&vars.iter().flat_map(|&(k,v)| [k,v]).collect::<Vec<_>>())?;
+                let mut result = Started::default();
+                // SAFETY: these buffers, handles and the caller-owned PSEC
+                // object remain live until the synchronous call returns.
+                let code = unsafe {
+                    zarya_win_tool(exe.as_ptr(), exe.len(), arguments.as_ptr(), arguments.len(),
+                        bindings.as_ptr(), bindings.len(), dir.as_ptr(), dir.len(), bin.as_ptr(), bin.len(),
+                        nothing.as_raw_handle() as u64, writer.as_raw_handle() as u64,
+                        policy.handle() as u64, &mut result)
+                };
+                crate::blood::check_trap();
+                if code != 0 { return Err(io::Error::from_raw_os_error(code as i32)); }
+                if result.process == 0 || result.job == 0 {
+                    return Err(io::Error::other("Missing protected process handles"));
+                }
+                return Ok(Child { process: result.process as HANDLE, job: result.job as HANDLE });
+            }
             let mut line = quoted(&program.display().to_string());
             for arg in args {
                 line.push(' ');

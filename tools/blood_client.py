@@ -59,12 +59,17 @@ def build(args):
                 if source.name != 'package.blood':
                     shutil.copyfile(source, stage / source.name)
         shutil.copyfile(CORE / 'client/package.blood', stage / 'package.blood')
+        for name in ('command.blood', 'spawn.blood', 'sandbox.blood'):
+            shutil.copyfile(CORE / 'windows' / name, stage / name)
         version = tomllib.loads((CORE / 'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
         help_text = (CORE / 'client/help.txt').read_text(encoding='utf-8').rstrip('\n')
         (stage / 'info.blood').write_text(
             f'priv const VERSION: str = {json.dumps(version)}\npriv const HELP: str = {json.dumps(help_text)}\n',
             encoding='utf-8')
         exe = stage / 'zarya.exe'
+        if args.test:
+            run([compiler, 'test', '--offline', '--dev' if args.dev else '--release'],
+                cwd=stage, env={**os.environ, 'BLOOD_TOOLCHAIN': 'local'})
         run([compiler, 'build', 'main', '--offline', '--dev' if args.dev else '--release',
              '--lto', 'off', '-o', exe], cwd=stage, env={**os.environ, 'BLOOD_TOOLCHAIN': 'local'})
         prefix.mkdir(parents=True)
@@ -89,6 +94,7 @@ if __name__ == '__main__':
     parser.add_argument('--target', type=Path, default=ROOT / 'target/blood-client')
     parser.add_argument('--offline', action='store_true')
     parser.add_argument('--dev', action='store_true')
+    parser.add_argument('--test', action='store_true', help='Test the staged Blood client and Windows modules')
     try:
         build(parser.parse_args())
     except (OSError, ValueError, subprocess.SubprocessError) as err:

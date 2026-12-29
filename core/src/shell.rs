@@ -547,6 +547,12 @@ impl Shell {
         if !own && !self.walled() && std::env::var("ZARYA_REQUIRE_SANDBOX").as_deref() == Ok("1") {
             return Err("Not run: ZARYA_REQUIRE_SANDBOX=1 requires Windows PSEC for agent commands. Use native file tools or ask the user.".into());
         }
+        // A rejected path or failed probe in the new policy encoder must
+        // never silently turn a protected tool into an unrestricted process.
+        #[cfg(all(windows, zarya_host))]
+        if !own && !self.walled() && std::env::var("ZARYA_WALL").as_deref() != Ok("0") {
+            return Err("Not run: Windows PSEC did not initialize. Use native file tools or ask the user.".into());
+        }
         let id = self.count + 1;
         let limit = timeout.unwrap_or(FORGOTTEN);
         let (quiet, patience) = if own { (f64::MAX, f64::MAX) } else { (self.quiet, if is_build(command) { self.build } else { self.patience }) };
