@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The effects over the whole screen in a real console. What each of them does is checked in juice.lua."""
 import os
+import re
 import time
 import unittest
 
@@ -8,6 +9,24 @@ import console
 import thoughts
 
 FIELD = 3
+
+
+def without_elapsed(row):
+    # Only the right-aligned duration may vary. Preserve the final column
+    # even when a run crosses from two to three digits or into seconds.
+    if not row.startswith("▌ $ "):
+        return row
+    return re.sub(r"(?<= )\d+(?:\.\d+)? m?s$", lambda m: "T".rjust(len(m[0])), row)
+
+
+class ElapsedColumn(unittest.TestCase):
+    def test_duration_width_can_change_but_alignment_must_not(self):
+        command = "▌ $ echo broken 空中; exit 3"
+        expected = command + "T".rjust(24)
+        for duration in ("95 ms", "107 ms", "1.4 s"):
+            self.assertEqual(without_elapsed(command + duration.rjust(24)), expected)
+            self.assertNotEqual(without_elapsed(command + duration.rjust(23)), expected)
+        self.assertEqual(without_elapsed("▌ output 95 ms"), "▌ output 95 ms")
 
 
 @unittest.skipUnless(os.name == "nt", "ConPTY needs Windows")
@@ -51,7 +70,7 @@ class Juice(thoughts.Client):
                 app.key("\r")
                 self.wait(app, lambda s: "DONE" in s and "that is all." in s, 20)
                 rows = [row for row in self.still(app).split("\n")[8:-5] if row.strip()]
-                screens.append([thoughts.re.sub(r"[\d.]+ m?s", "T", row) for row in rows])
+                screens.append([without_elapsed(row) for row in rows])
                 self.leave(app)
         for other in screens[1:]:
             self.assertEqual(other, screens[0])
