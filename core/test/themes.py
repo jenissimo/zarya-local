@@ -12,7 +12,7 @@ import console
 @unittest.skipUnless(os.name == "nt", "Needs ConPTY")
 class Themes(unittest.TestCase):
     def start(self, fx, rows=28, lang="en"):
-        tmp = tempfile.TemporaryDirectory(prefix="zarya-theme-", ignore_cleanup_errors=True)
+        tmp = tempfile.TemporaryDirectory(prefix="zarya-theme-")
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         work = root / "project"
@@ -24,9 +24,37 @@ class Themes(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             app = console.Zarya(cols=88, rows=rows, cwd=work)
         self.addCleanup(app.shut)
-        self.addCleanup(lambda: app.alive() and (app.close() or app.ended()))
+        self.addCleanup(self.leave, app)
         app.ready()
         return app
+
+    def leave(self, app):
+        # Let the shell release its working directory before Windows cleans
+        # up the project, even when the palette is still open.
+        if app.alive():
+            if "/17" in app.screen():
+                app.key("\x1b")
+                app.until(lambda s: "/17" not in s, 2)
+            app.key("/exit\r")
+            if not app.ended(5000):
+                app.close()
+                self.assertTrue(app.ended(3000))
+
+    def test_localized_wordmark_in_chat_and_scenes(self):
+        for lang, brand, other, top in (("en", "ZARYA", "ЗАРЯ", "███████  ▄███▄"),
+                                       ("ru", "ЗАРЯ", "ZARYA", "▄██████▄")):
+            with self.subTest(lang=lang):
+                app = self.start("calm", lang=lang)
+                self.assertTrue(app.until(lambda s: brand + " │" in s and top in s), app.screen())
+                self.assertNotIn(other, app.screen())
+                app.key("\x1b[19~")
+                self.assertTrue(app.until(lambda s: "zarya · orbit" in s and brand in s.splitlines()[1]), app.screen())
+                self.assertNotIn(other, app.screen())
+                app.key("\x1b[19~")
+                self.assertTrue(app.until(brand + " │"), app.screen())
+                app.resize(36, 24)
+                self.assertTrue(app.until("▰▰ " + brand), app.screen())
+                self.assertNotIn(other, app.screen())
 
     def test_cascade_and_cancel(self):
         app = self.start("full")

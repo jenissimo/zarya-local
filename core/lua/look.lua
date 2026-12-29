@@ -13,16 +13,27 @@ zarya.theme {
 local mix, ramp, hash, len = zarya.mix, zarya.ramp, zarya.hash, zarya.len
 local function gradient(n) return function(i) return ramp(DAWN, i / math.max(1, n - 1)) end end
 
-local FONT = {
+-- Keep both wordmarks under 40 cells so an 80-column header still
+-- has room for the project details. The intro uses the same glyphs.
+local BRAND = zarya.tr "ZARYA"
+local A = { "..###..", ".#####.", ".##.##.", "##...##", "##...##", "#######", "#######", "##...##", "##...##", "##...##" }
+local FONT = BRAND == "ZARYA" and {
+  { "#######", "#######", ".....##", "....##.", "...##..", "..##...", ".##....", "##.....", "#######", "#######" },
+  A,
+  { "######.", "#######", "##...##", "##...##", "#######", "######.", "##.##..", "##..##.", "##...##", "##...##" },
+  { "##...##", "##...##", ".##.##.", ".##.##.", "..###..", "..###..", "..###..", "..###..", "..###..", "..###.." },
+  A,
+} or {
   { ".######.", "########", "##....##", "......##", "..#####.", "..#####.", "......##", "##....##", "########", ".######." },
   { "...##...", "..####..", "..####..", ".##..##.", ".##..##.", "##....##", "########", "########", "##....##", "##....##" },
   { "#######.", "########", "##....##", "##....##", "########", "#######.", "##......", "##......", "##......", "##......" },
   { ".#######", "########", "##....##", "##....##", "########", ".#######", "..###.##", ".###..##", "###...##", "##....##" },
 }
-local LOGO, share, tr = #FONT * 10 - 2, zarya.share, zarya.tr
+local PITCH = BRAND == "ZARYA" and 8 or 10
+local LOGO, share, tr = (#FONT - 1) * PITCH + #FONT[1][1], zarya.share, zarya.tr
 local function lit(x, y)
-  local letter = FONT[math.floor(x / 10) + 1]
-  local at = x % 10 + 1
+  local letter = FONT[math.floor(x / PITCH) + 1]
+  local at = x % PITCH + 1
   return letter and letter[y + 1] and letter[y + 1]:sub(at, at) == "#"
 end
 local function shade(x, y) return ramp({ CREAM, GOLD, CORAL, PINK, VIOLET }, 0.08 + y / 9 * 0.78 + x / LOGO * 0.1) end
@@ -77,7 +88,7 @@ zarya.slot("header", 8, function(c, app)
       end
     end
   else
-    c:text(1, 3, "▰▰ ЗАРЯ", gradient(7), true)
+    c:text(1, 3, "▰▰ " .. BRAND, gradient(3 + len(BRAND)), true)
   end
   for x = 0, c.w - 1 do
     local near = 1 - math.abs(x - c.w / 2) / (c.w / 2)
@@ -430,7 +441,7 @@ zarya.slot("footer", 1, function(c, app)
   if app.private then
     x = c:text(x, 0, " " .. tr "PRIVATE" .. " ", 0x07060f, true, MINT) + 1
   end
-  x = c:text(x, 0, "ЗАРЯ", gradient(4), true)
+  x = c:text(x, 0, BRAND, gradient(len(BRAND)), true)
   x = c:text(x, 0, " │ ", DIM)
   x = c:text(x, 0, app.model, TEXT)
   if c.w >= 90 then x = c:text(x, 0, " " .. app.effort, MUTED) end

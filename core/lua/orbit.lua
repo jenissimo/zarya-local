@@ -455,7 +455,7 @@ local function start(orbit, arg)
     c:reveal(min(floor((W - len(name)) / 2), W - len(live) - 5 - len(name)), 0, name, 1, 0, SOFT)
     c:reveal(W - len(live) - 1, 0, live, 1, 0, SOFT)
     c:over(W - len(live) - 3, 0, 0x25cf, mix(INK, GOLD, 0.45 + 0.55 * abs(sin(t * 0.003))))
-    x = c:reveal(1, 1, " ЗАРЯ ", 1, 0, INK, true, CREAM)
+    x = c:reveal(1, 1, " " .. tr "ZARYA" .. " ", 1, 0, INK, true, CREAM)
     local time = os.date "%H:%M:%S"
     c:reveal(x + 2, 1, cut(app.model .. " · " .. app.effort, W - x - 14), 1, 0, FAINT)
     c:reveal(W - #time - 1, 1, time, 1, 0, SOFT)
