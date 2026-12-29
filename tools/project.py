@@ -171,7 +171,7 @@ def check(args):
     if args.lua:
         for suite in ('keeper','guard','themes','download'):
             run([args.lua,CORE/'test'/(suite+'.lua')],cwd=ROOT,env=env,timeout=60)
-        for suite in ('chart','juice'):
+        for suite in ('chart','juice','orbit'):
             run([args.lua,CORE/'test'/(suite+'.lua')],cwd=CORE,env=env,timeout=60)
 
 

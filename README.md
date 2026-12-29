@@ -52,6 +52,8 @@ The rest of the screen answers too. Typed letters glow and get hotter with speed
 
 On Windows press **F8** to open or close `/orbit` without sending your draft. Questions and permission requests pause Orbit and take keyboard focus. Arrow keys select an option and Enter confirms it. Orbit resumes after an answer. Esc cancels the question and returns to the conversation.
 
+If the globe looks tall, press **→** in Orbit to widen it. **←** narrows it. The setting persists. You can also specify a terminal cell's pixel dimensions with `/orbit 10x23` or its height divided by its width with `/orbit 2.3`. Use `/orbit auto` to return to the console's reported proportions. When the terminal hides its font metrics, Orbit assumes a cell twice as tall as it is wide.
+
 The optional Windows [radio](plugins/radio/README.md) composes music for the same states in 16 live styles. When `/radio` is playing, Orbit displays eight frequency bands from the audio stream. In `/fx full` the music also lights up the planet's rim. Build and install the radio plugin separately.
 
 ### Charts

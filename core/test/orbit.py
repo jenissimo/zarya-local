@@ -109,6 +109,26 @@ class Orbit(thoughts.Client):
         self.wait(app, "describe the task")
         self.leave(app)
 
+    def test_cell_calibration_and_return_to_editor(self):
+        self.serve(lambda *_: [])
+        app = self.start(cols=128, rows=36)
+        app.key("/orbit 10x23\r")
+        self.wait(app, "2.30  ·  F8")
+        app.key("\x1b[C")
+        self.wait(app, "2.35  ·  F8")
+        app.key(F8)
+        self.wait(app, lambda s: ORBIT not in s)
+        app.key(F8)
+        self.wait(app, "2.35  ·  F8")
+        app.key("\x1b[D")
+        self.wait(app, "2.30  ·  F8")
+        app.key("hello")
+        self.wait(app, lambda s: "hello" in s and ORBIT not in s)
+        self.assertFalse(self.requests)
+        app.key("\x7f" * 5)
+        self.wait(app, "describe the task")
+        self.leave(app)
+
 
 if __name__ == "__main__":
     unittest.main()

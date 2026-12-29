@@ -373,6 +373,7 @@ local function api(module)
   --- A picture above everything else: { frame, key, w, h, quiet, done }. `frame(c, t, app)` gets its age in milliseconds and
   --- returns true as long as it goes on. `key(name, char)` returns true if the key was for the picture, any other one closes it.
   --- `w` and `h` up to 1 are a share of the screen. A quiet one leaves the keyboard to the field.
+  --- `pass_chars` lets the editor receive an unhandled character even with a key handler.
   function z.show(show)
     -- A transient banner (e.g. after folder access) must not replace the
     -- interactive screen that was suspended for the question.
@@ -502,7 +503,7 @@ function core.key(name, char)
     if ok and on then return true end
   end
   finish()
-  return name ~= "other" and (show.key ~= nil or name ~= "char")
+  return name ~= "other" and (name ~= "char" or (show.key ~= nil and not show.pass_chars))
 end
 function core.title()
   for i = #order, 1, -1 do

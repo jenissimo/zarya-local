@@ -107,6 +107,7 @@ do
   assert(moved)
   local folder = arg[2]:match("^(.*)[/\\]src[/\\]core.lua$") .. "/lua"
   core.tr = function(text) return text end
+  core.setting = function() end
   for _,name in ipairs({"look.lua","orbit.lua"}) do
     local f = assert(io.open(folder .. "/" .. name,"rb"))
     local why = core.load(name,f:read("*a"),1,folder)

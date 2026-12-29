@@ -500,6 +500,14 @@ mod tests {
     }
 
     #[test]
+    fn orbit_projection() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lua = unsafe { Lua::unsafe_new() };
+        lua.globals().set("ORBIT_ROOT", root.display().to_string()).unwrap();
+        lua.load(std::fs::read_to_string(root.join("test/orbit.lua")).unwrap()).set_name("@orbit").exec().unwrap();
+    }
+
+    #[test]
     fn a_tool_draws_into_its_card() {
         const TOOLS: &str = r#"
             local function tool(name, paint) zarya.tool { name = name, description = "x", run = function() end, paint = paint } end

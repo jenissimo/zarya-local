@@ -1,5 +1,6 @@
 {
  "English": "Русский",
+ "Use /orbit 10x23, /orbit 2.3 or /orbit auto": "Укажи /orbit 10x23, /orbit 2.3 или /orbit auto",
  "manage downloads with /network session HOST, /network revoke HOST or /network clear": "доступ к загрузкам · /network session ХОСТ, /network revoke ХОСТ или /network clear",
  "Allow this host for this task": "Разрешить этот хост до конца задачи",
  "Allow all {} hosts for this task\n{}": "Разрешить все хосты до конца задачи (их {})\n{}",

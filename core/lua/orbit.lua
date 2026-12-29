@@ -74,6 +74,7 @@ end)
 -- ---------------------------------------------------------------- the planet
 local MW, MH = 192, 96
 local land, cloud, rows = ffi.new("float[?]", MW * MH), ffi.new("float[?]", MW * MH), 0
+local towns = ffi.new("float[?]", MW * MH)
 local function corner(x, y, z) return hash(x + y * 57, z + y * 13) end
 local function noise(x, y, z)
   local X, Y, Z = floor(x), floor(y), floor(z)
@@ -97,30 +98,64 @@ local function survey(ms)
       local x, z = cos(lon) * r, sin(lon) * r
       local h = noise(x * 1.6 + 9, y * 1.6 + 4, z * 1.6 + 7) * 0.5 + noise(x * 3.4 + 5, y * 3.4 + 8, z * 3.4 + 3) * 0.28 + noise(x * 7.5 + 2, y * 7.5 + 9, z * 7.5 + 6) * 0.15
       land[rows * MW + u] = max(clamp((h - 0.47) * 16), clamp((abs(y) - 0.93) * 20))
+      -- The same lights travel with the land, with more along the coasts.
+      local at = rows * MW + u
+      if abs(y) < 0.9 and land[at] > 0.38 and hash(at, 5) < 0.17 - 0.08 * land[at] then
+        towns[at] = 0.5 + hash(at, 73) * 0.5
+      end
       cloud[rows * MW + u] = clamp((noise(x * 2.6 + 31, y * 6 + 17, z * 2.6 + 23) * 0.6 + noise(x * 8 + 11, y * 14 + 41, z * 8 + 37) * 0.4 - 0.54) * 5)
     end
     rows = rows + 1
   end
 end
 
---- What every cell of the window looks at. Only the size of the window changes it.
+-- The projection uses physical distances. ConPTY cannot see the viewer's
+-- font. A manual calibration is in pixels (width x height) or height/width.
+local function valid(n)
+  if type(n) == "number" and n >= 0.5 and n <= 4 then return n end
+end
+local function read_aspect(text)
+  local x, y = text:gsub("×", "x"):match("^(%d+)%s*[xX]%s*(%d+)$")
+  if x then
+    if tonumber(x) > 0 then return valid(tonumber(y) / tonumber(x)) end
+  elseif text:match("^%d+[.,]?%d*$") then
+    return valid(tonumber((text:gsub(",", "."))))
+  end
+end
+local aspect_key = "orbit_cell_aspect"
+local manual = not zarya.app.private and valid(zarya.setting(aspect_key)) or nil
+local function aspect(app)
+  return manual or valid(app.cell_aspect) or 2
+end
+local function remember(value)
+  manual = value
+  if not zarya.app.private then zarya.setting(aspect_key, value or "auto") end
+end
+
+--- A cell samples the same sphere, regardless of the terminal's font.
 local shape = {}
 local TILT = 0.38
-local function plan(w, h)
-  if shape.w == w and shape.h == h then return shape end
-  local r, n = min(h * 0.37, w * 0.185), w * h
-  local s = { w = w, h = h, r = r, cx = (w - 1) / 2, cy = (h - 1) / 2, x = ffi.new("float[?]", n), y = ffi.new("float[?]", n), z = ffi.new("float[?]", n), u = ffi.new("int32_t[?]", n), v = ffi.new("int32_t[?]", n) }
+local function plan(w, h, ratio)
+  if shape.w == w and shape.h == h and shape.ratio == ratio then return shape end
+  local r, n = min(h, w / ratio) * 0.36, w * h
+  local s = { w = w, h = h, ratio = ratio, r = r, rx = r * ratio, cx = (w - 1) / 2, cy = (h - 1) / 2,
+    x = ffi.new("float[?]", n), y = ffi.new("float[?]", n), z = ffi.new("float[?]", n),
+    u = ffi.new("float[?]", n), v = ffi.new("int32_t[?]", n), edge = ffi.new("float[?]", n) }
   for y = 0, h - 1 do
     for x = 0, w - 1 do
-      local i, dx, dy = y * w + x, (x - s.cx) / (2 * r), (y - s.cy) / r
+      local i, dx, dy = y * w + x, (x - s.cx) / s.rx, (y - s.cy) / r
       local d = dx * dx + dy * dy
       s.x[i], s.y[i] = dx, dy
+      -- Signed distance to the limb in cells along the ellipse normal.
+      local step = sqrt((dx / s.rx) ^ 2 + (dy / r) ^ 2)
+      s.edge[i] = (1 - d) / max(0.001, 2 * step)
       if d <= 1 then
         local z = sqrt(1 - d)
         local across, up = dx * cos(TILT) + dy * sin(TILT), dy * cos(TILT) - dx * sin(TILT)
-        s.z[i], s.u[i], s.v[i] = z, floor((math.atan2(across, z) / (2 * pi) + 1) * MW), min(MH - 1, floor((math.asin(max(-1, min(1, up))) / pi + 0.5) * MH))
+        s.z[i], s.u[i], s.v[i] = z, (math.atan2(across, z) / (2 * pi) + 1) * MW, min(MH - 1, floor((math.asin(max(-1, min(1, up))) / pi + 0.5) * MH))
       else
         s.z[i] = -sqrt(d)
+        s.u[i] = math.atan2(dy, dx) / (2 * pi)
       end
     end
   end
@@ -149,46 +184,77 @@ local function listen(t, app)
 end
 
 local seen = {}
-local function planet(c, x0, y0, w, h, t, heat, light)
-  local s = plan(w, h)
+-- Sample continuously in longitude. Wrap within this latitude row, including
+-- when a highlight crosses the seam of the equirectangular texture.
+local function sample(map, row, u)
+  local a = floor(u)
+  local left = map[row + a % MW]
+  return left + (map[row + (a + 1) % MW] - left) * (u - a)
+end
+local NIGHT = { 0x261f4a, 0x43428a, 0x7777ca, 0xa793f8 }
+local SEA = { 0x444080, 0x496de3, ICE, 0xfff2dc }
+local SUNRISE = { 0x503787, 0xba4e9d, CORAL, GOLD, CREAM }
+local function planet(c, x0, y0, w, h, t, heat, light, ratio)
+  local s = plan(w, h, ratio)
   for i = 1, #SIGNS do seen[i] = 0 end
-  local turn, drift = floor(t / 260), floor(t / 190)
+  local turn, drift = t / 260, t / 190
   -- The sun goes around in a minute and begins behind the edge.
   local a = t * 0.000105 + 2.05
   local lx, ly, lz = sin(a) * 0.96, -0.28, cos(a) * 0.96
   local behind = clamp(-lz * 3)
   local sx, sy, line = lx * 1.32, ly * 1.32, 0.5 / s.r
+  local half = 1 / sqrt(2 + 2 * lz + 0.001)
+  local bass = meter.glow and bands[1] or 0
   for y = 0, h - 1 do
     for x = 0, w - 1 do
       local i = y * w + x
       local dx, dy, z = s.x[i], s.y[i], s.z[i]
-      local b, city, aurora = 0, false, 0
+      local b, city, aurora, color, bg = 0, false, 0
+      local rim = clamp(1 - abs(s.edge[i]) * 0.86)
       if z >= 0 then
         local v, l = s.v[i], dx * lx + dy * ly + z * lz
+        local ground, veil, lamps = 0, 0, 0
         if v < rows then
-          local at = v * MW + (s.u[i] + turn) % MW
-          local ground, veil = land[at], cloud[v * MW + (s.u[i] + drift) % MW]
-          b = sqrt(clamp(l * 1.15 + 0.05)) * (0.24 + 0.4 * ground + 0.36 * veil)
-          -- The sea shines where it mirrors the sun.
-          if ground < 0.5 and l > 0 then b = b + max(0, (dx * lx + dy * ly + z * (lz + 1)) / sqrt(2 + 2 * lz + 0.001)) ^ 60 * 0.7 end
-          if l < -0.04 and ground > 0.6 and hash(at, 5) < 0.04 + 0.2 * heat then
-            city, b = true, 0.55 + 0.35 * hash(at, floor(t / 240))
-          end
+          local row, u = v * MW, s.u[i] + turn
+          ground = sample(land, row, u)
+          veil = sample(cloud, row, s.u[i] + drift)
+          lamps = sample(towns, row, u) * clamp(-l * 5) * (0.64 + heat * 0.85)
         end
-        b = b + (1 - z) ^ 3 * clamp(l + 0.5) * 0.6
+        -- A cool, dim night hemisphere keeps the globe legible at new
+        -- moon. Independent cloud drift and the sea glint catch the dawn.
+        local day = sqrt(clamp(l * 1.12 + 0.035))
+        local dusk = clamp(1 - abs(l) * 5)
+        local glint = l > 0 and (1 - ground) * max(0, (l + z) * half) ^ 48 or 0
+        local texture = 0.54 * ground + 0.46 * veil
+        local shade = 0.13 + 0.49 * texture + 0.15 * (1 - z)
+        b = 0.065 + texture * 0.2 + day * (0.28 + texture * 0.59) + glint * 0.6 + dusk * 0.16
+        color = mix(ramp(NIGHT, shade), ramp(SEA, b), day)
+        color = mix(color, ramp(SUNRISE, b), clamp(day * ground + dusk * 0.78 + glint))
+        local air = (1 - z) ^ 3 * clamp(l + 0.7) + rim * 0.65
+        b = b + air * 0.54
+        color = mix(color, ramp(GLOW, clamp(l + 0.55)), clamp(air))
+        local under = mix(0x0c0c20, 0x21204a, shade)
+        under = mix(under, color, 0.13 * day + 0.09 * dusk + 0.09 * rim)
+        bg = mix(INK, under, light * clamp(s.edge[i] + 0.5))
+        if lamps > 0.23 and rim < 0.75 then
+          city, b = true, 0.37 + lamps * 0.64
+          color = mix(AMBER, CREAM, lamps)
+        end
       else
         local d = -z
         if d < 1.4 then
           local k = (1.4 - d) / 0.4
-          b = k * k * (clamp((dx * lx + dy * ly) / d * 0.8 + 0.12) * 0.62 + behind * 0.24)
-          -- Bass lights up the limb. The spectrum shapes a second, cooler
-          -- band over the dark side. Artistically independent of token heat.
+          local facing = clamp((dx * lx + dy * ly) / d * 0.8 + 0.12)
+          b = k * k * (facing * 0.54 + behind * 0.13) + rim * 0.36
+          -- Sample the spectrum around the circumference instead of
+          -- mirroring it across the poles. Keep the halo outside the limb.
           if meter.glow then
-            local p = min(6.9999, max(0, (dx / d + 1) * 3.5))
+            local p = (s.u[i] * 8 + 4 + t / 6100) % 8
             local band = floor(p) + 1
-            local level = bands[band] + (bands[band + 1] - bands[band]) * (p - floor(p))
-            aurora = level * clamp(1 - abs(d - 1.01 - 0.27 * level) * 11) * clamp(1 - b * 1.7)
-            b = b + aurora * 0.74 + k ^ 5 * bands[1] * 0.48
+            local level = bands[band] + (bands[band % 8 + 1] - bands[band]) * (p - floor(p))
+            local wave = sin(2 * pi * s.u[i] * 5 + t * 0.0018)
+            aurora = level * clamp(1 - abs(d - 1.07 - 0.12 * level - 0.023 * wave) * 11) * (1 - facing)
+            b = b + aurora * 0.54 + k ^ 5 * bass * 0.29
           end
         end
         if behind > 0 then
@@ -197,15 +263,17 @@ local function planet(c, x0, y0, w, h, t, heat, light)
         end
       end
       -- A flare across the lens.
-      if behind > 0 and abs(dy - sy) < line and sx * sx + sy * sy > 0.9 then b = b + behind * 0.5 / (1 + abs(dx - sx) * 3.4) end
+      if z < 0 and behind > 0 and abs(dy - sy) < line and sx * sx + sy * sy > 0.9 then b = b + behind * 0.5 / (1 + abs(dx - sx) * 3.4) end
       if b > 0.03 then b = b + (hash(i, 3) - 0.5) * 0.07 end
       b = clamp(b) * light
       local sign = min(10, floor(b * 10) + 1)
       if sign > 1 then
         seen[sign] = seen[sign] + 1
-        local color = city and mix(AMBER, CREAM, b - 0.3) or ramp(GLOW, b)
+        color = color and mix(INK, color, light) or ramp(GLOW, b)
         if aurora > 0 then color = mix(color, ramp(AURORA, b), aurora * 1.5) end
-        c:over(x0 + x, y0 + y, city and (b > 0.75 and 42 or 43) or SIGNS[sign], color, b > 0.78)
+        c:over(x0 + x, y0 + y, city and (b > 0.75 and 42 or 43) or SIGNS[sign], color, b > 0.78, bg)
+      elseif bg then
+        c:over(x0 + x, y0 + y, 32, INK, false, bg)
       elseif z < -1.04 and hash(i, 7) > 0.986 then
         local power = (0.35 + 0.65 * hash(i, 8)) * (0.6 + 0.4 * sin(t * 0.002 + i)) * light
         c:over(x0 + x, y0 + y, hash(i, 9) > 0.85 and 43 or 46, mix(INK, CREAM, power))
@@ -221,7 +289,7 @@ local function planet(c, x0, y0, w, h, t, heat, light)
       local px, deep = cos(at) * 1.28, sin(at) * 1.28
       local py, pz = sin(tilt) * deep, cos(tilt) * deep
       if pz > 0 or px * px + py * py > 1.03 then
-        c:over(x0 + s.cx + px * 2 * s.r, y0 + s.cy + py * s.r, k == 0 and 35 or k < 3 and 43 or 46, mix(INK, k == 0 and CREAM or n == 0 and ICE or PINK, (1 - k / 9) * light), k == 0)
+        c:over(x0 + s.cx + px * s.rx, y0 + s.cy + py * s.r, k == 0 and 35 or k < 3 and 43 or 46, mix(INK, k == 0 and CREAM or n == 0 and ICE or PINK, (1 - k / 9) * light), k == 0)
       end
     end
   end
@@ -327,9 +395,20 @@ local function stream(c, x, y, w, h)
   end
 end
 
-zarya.command("orbit", "F8 · the dawn from orbit and the instruments of the agent, over the screen while it works", function()
+zarya.command("orbit", "F8 · the dawn from orbit and the instruments of the agent, over the screen while it works", function(arg)
+  if arg and arg ~= "" then
+    local ratio = read_aspect(arg)
+    if arg ~= "auto" and not ratio then return tr "Use /orbit 10x23, /orbit 2.3 or /orbit auto" end
+    remember(ratio)
+  end
   local heat, frames, began = 0, {}, nil
-  zarya.show { frame = function(c, t, app)
+  zarya.show { pass_chars = true, key = function(name)
+    if name == "left" or name == "right" then
+      local units = floor(aspect(zarya.app) * 20 + 0.5) + (name == "left" and -1 or 1)
+      remember(max(10, min(80, units)) / 20)
+      return true
+    end
+  end, frame = function(c, t, app)
     local W, H = c.w, c.h
     if W < 40 or H < 14 then return false end
     survey(rows == 0 and 2 or 6)
@@ -354,7 +433,7 @@ zarya.command("orbit", "F8 · the dawn from orbit and the instruments of the age
     listen(t, app)
     local function window(w, h)
       share.panel(c, 0, 2, w, h, "01 " .. tr "viewport", w - 2 .. "×" .. h - 2)
-      planet(c, 1, 3, w - 2, h - 2, t, heat, clamp(t / 900))
+      planet(c, 1, 3, w - 2, h - 2, t, heat, clamp(t / 900), aspect(app))
       local mini = meter.style and H < 26
       c:reveal(2, h, cut(tr("night lights {}%", floor(heat * 100 + 0.5)) .. "   " .. tr("satellites {}", #log.fleet + 1), w - (mini and 14 or 4)), 1, 0, FAINT)
       if mini then
@@ -389,7 +468,7 @@ zarya.command("orbit", "F8 · the dawn from orbit and the instruments of the age
     local label = app.loading and tr "LOADING THE MODEL" or phase and tr(phase[1]) or tr "WAITING FOR A TASK"
     x = c:reveal(0, H - 1, " " .. label .. " ", 1, 0, INK, true, app.phase == "fail" and ALERT or CREAM)
     if phase then x = c:reveal(x + 1, H - 1, clock(app.elapsed), 1, 0, SOFT) end
-    local way = "F8 · " .. tr "any key takes you back"
+    local way = ("← →  %.2f  ·  F8 / Esc"):format(aspect(app))
     if W - len(way) - 1 > x + 2 then c:reveal(W - len(way) - 1, H - 1, way, 1, 0, FAINT) end
     return true
   end }

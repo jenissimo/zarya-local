@@ -128,6 +128,22 @@ pub fn size() -> (usize, usize) {
     }
 }
 
+/// Height / width of a glyph cell, not the dimensions of the glyph's ink.
+/// A pseudoconsole's hidden host has no knowledge of the viewer's font.
+pub fn cell_aspect() -> Option<f64> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    unsafe {
+        let window = GetConsoleWindow();
+        if window.is_null() || IsWindowVisible(window) == 0 { return None; }
+        let mut font: CONSOLE_FONT_INFOEX = zeroed();
+        font.cbSize = std::mem::size_of_val(&font) as u32;
+        if GetCurrentConsoleFontEx(handle(STD_OUTPUT_HANDLE), 0, &mut font) == 0 { return None; }
+        let size = font.dwFontSize;
+        if size.X <= 0 || size.Y <= 0 { return None; }
+        Some(f64::from(size.Y) / f64::from(size.X))
+    }
+}
+
 pub fn write(mut bytes: &[u8]) {
     while !bytes.is_empty() {
         let mut done = 0;

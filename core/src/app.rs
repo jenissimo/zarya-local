@@ -306,6 +306,7 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
         });
     }
     let (w, h) = term::size();
+    ext.tell("cell_aspect", term::cell_aspect());
     let mut app = App {
         theme: ext.theme(),
         looks: 0,
@@ -614,6 +615,7 @@ impl App {
             }
             Event::Input(Input::Resize) => {
                 let (w, h) = term::size();
+                self.ext.tell("cell_aspect", term::cell_aspect());
                 if (w, h) != (self.screen.w, self.screen.h) {
                     self.screen = Screen::new(w, h);
                     term::write(b"\x1b[0m\x1b[2J");
