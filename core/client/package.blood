@@ -39,7 +39,8 @@ Package {
             "zarya_win_left", "zarya_win_kill", "zarya_win_release",
             "WSASocketW", "WSAGetLastError", "ioctlsocket", "connect", "WSAPoll", "getsockopt",
             "setsockopt", "closesocket", "send", "recv", "zarya_win_connect", "zarya_win_send",
-            "zarya_win_recv"
+            "zarya_win_recv",
+            "zarya_literal_page"
         ]
         windows: Link {
             lib_dirs: ["lib"]

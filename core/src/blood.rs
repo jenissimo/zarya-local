@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn zarya_feed(pace: &mut Pace, letters: u64, now: f64);
     fn zarya_step(pace: &mut Pace, now: f64, live: bool) -> u64;
     fn zarya_literal(data: *const u8, size: usize, needle: *const u8, len: usize, rows: *mut u64, words: usize) -> u64;
+    fn zarya_literal_page(data: *const u8, size: usize, first: bool, eof: bool, breaks: &mut u64) -> u64;
     #[cfg(windows)]
     fn zarya_sample(window: &mut Window, n: u64, at: i64);
     #[cfg(windows)]
@@ -69,6 +70,17 @@ pub fn literal_batch(data: &[u8], needle: &[u8], rows: &mut [[u64; 3]]) -> Resul
         return Err("Blood literal search failed");
     }
     Ok(count as usize)
+}
+
+/// Complete prefix and line count for the next page. None denotes a binary file.
+pub fn literal_page(data: &[u8], first: bool, eof: bool) -> Result<Option<(usize, usize)>, &'static str> {
+    let mut breaks = 0;
+    // SAFETY: only reads data and writes one disjoint local scalar.
+    let n = unsafe { zarya_literal_page(data.as_ptr(), data.len(), first, eof, &mut breaks) };
+    if trap_code() != 0 || breaks > n || n != u64::MAX && n > data.len() as u64 {
+        return Err("Blood literal page failed");
+    }
+    Ok((n != u64::MAX).then_some((n as usize, breaks as usize)))
 }
 
 // A trap can look like a frame with no newly visible letters.

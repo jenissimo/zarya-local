@@ -473,10 +473,16 @@ zarya.on("result", function(r)
       notes[#notes+1] = '[zarya: For Windows programs call bash with argv only, one literal argument per entry. Example {"argv":["cl.exe","/nologo","source file.c","/Fe:demo.exe"]}. MSVC x64 is auto-detected. Check for partial outputs before retrying.]'
     end
     local runs, checked, built = tries(command, argv)
+    local masks_exit = probe and not argv and masked(command)
+    if masks_exit then
+      notes[#notes+1] = "[zarya: Preservation check not counted. A pipeline or a later shell command can hide the test's exit status. "
+        .. "Do not repeat this compound command or change the real data. If safe, run one standalone test on disposable data with preservation_check. "
+        .. "The test must fail on any missed assertion. Otherwise report the limitation.]"
+    end
     if runs or r.running then
       observe(r, { checked = checked, built = built, revision = s.revision, command = command, ignored = not runs,
         probe = probe, data_revision = s.preservation.revision, modifying = modifying,
-        masked = probe and not argv and masked(command),
+        masked = masks_exit,
         filtered = not argv and command:find("|", 1, true) ~= nil }, notes)
     end
     if quick_repair and runs then
@@ -635,7 +641,8 @@ zarya.on("finish", function(f)
   if unverified and not s.helper and #f.running == 0 and p.reminded ~= p.revision and p.reminders < MAX_GAPS then
     p.reminded, p.reminders = p.revision, p.reminders + 1
     asks[#asks+1] = "Check data preservation on this revision if allowed. Use disposable data. Force a failure partway through the real operation before commit, confirm it fired, reopen and compare the old state, then retry. "
-      .. "Collect any modifying jobs first. Run the check directly with bash, setting preservation_check to the fault and expected state. If blocked or prohibited, report the unverified risk and finish. Never risk real data."
+      .. "Collect any modifying jobs first. Run one standalone test directly with bash, setting preservation_check to the fault and expected state. "
+      .. "A pipeline or a sequence of shell commands cannot certify the result. If blocked or prohibited, report the unverified risk and finish. Never risk real data."
     notes[#notes+1] = zarya.tr "data preservation needs a failure test"
   end
   gap = gap or unverified

@@ -19,6 +19,7 @@ Package {
         "zarya_authorize", "zarya_assess", "zarya_conclude",
         "zarya_chat_layout", "zarya_chat_view", "zarya_chat_draw", "zarya_chat_fresh",
         "zarya_risk",
-        "zarya_output", "zarya_printed"
+        "zarya_output", "zarya_printed",
+        "zarya_literal_page"
     ] }
 }

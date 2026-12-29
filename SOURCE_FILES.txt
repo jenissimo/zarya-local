@@ -114,6 +114,7 @@ core/src/blood_checks.rs
 core/src/blood_edit.rs
 core/src/blood_editor.rs
 core/src/blood_find.rs
+core/src/blood_grep_tests.rs
 core/src/blood_head.rs
 core/src/blood_http.rs
 core/src/blood_output.rs

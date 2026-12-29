@@ -285,9 +285,17 @@ pub fn grep(root: &Path, want: &Want, control: &Control, access: &Access) -> Res
         if control.stopped() {
             return false;
         }
-        if std::fs::metadata(full).is_ok_and(|m| m.len() > HUGE) {
+        let metadata = std::fs::metadata(full);
+        if metadata.as_ref().is_ok_and(|m| m.len() > HUGE) {
             huge += 1;
             return true;
+        }
+        #[cfg(feature = "blood")]
+        if literal && metadata.is_ok_and(|m| m.is_file() && m.len() > PAGE as u64) {
+            if let Ok(file) = std::fs::File::open(full) {
+                failed = scan_reader(file, name, want, &mut hits, control).err();
+            }
+            return failed.is_none() && !hits.more && !control.stopped();
         }
         if let Ok(data) = std::fs::read(full)
             && !data[..data.len().min(8192)].contains(&0)
@@ -397,8 +405,49 @@ fn scan(data: &[u8], name: &str, regex: &bytes::Regex, want: &Want, hits: &mut H
 
 #[cfg(feature = "blood")]
 fn scan_literal(data: &[u8], name: &str, want: &Want, hits: &mut Hits, control: &Control) -> Result<(), &'static str> {
+    scan_page(data, 0, name, want, hits, control)
+}
+
+#[cfg(feature = "blood")]
+const PAGE: usize = 512 * 1024;
+
+#[cfg(feature = "blood")]
+fn scan_reader(mut reader: impl std::io::Read, name: &str, want: &Want, hits: &mut Hits, control: &Control) -> Result<(), &'static str> {
+    use std::io::Read;
+    let before = (hits.lines.len(), hits.bytes, hits.count, hits.more, hits.cut);
+    let mut buf = Vec::with_capacity(PAGE);
+    let (mut total, mut line) = (0, 0);
+    while !hits.more && !control.stopped() {
+        let carry = buf.len();
+        let limit = (HUGE + 1 - total).min(PAGE as u64);
+        // read_to_end on Take fills even when Read returns short blocks.
+        // Restore earlier files if this file fails or grows beyond the cap.
+        buf.reserve(limit as usize);
+        let read = reader.by_ref().take(limit).read_to_end(&mut buf);
+        let Some(n) = read.ok().filter(|&n| n as u64 <= HUGE - total) else {
+            hits.lines.truncate(before.0);
+            (hits.bytes, hits.count, hits.more, hits.cut) = (before.1, before.2, before.3, before.4);
+            break;
+        };
+        let eof = (n as u64) < limit;
+        let Some((end, breaks)) = crate::blood::literal_page(&buf[carry..], total == 0, eof)? else { break };
+        total += n as u64;
+        if end != 0 || eof {
+            let used = carry + end;
+            scan_page(&buf[..used], line, name, want, hits, control)?;
+            if eof || hits.more { break; }
+            line += breaks;
+            buf.copy_within(used.., 0);
+            buf.truncate(n - end);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "blood")]
+fn scan_page(data: &[u8], mut line: usize, name: &str, want: &Want, hits: &mut Hits, control: &Control) -> Result<(), &'static str> {
     let mut rows = [[0u64; 3]; 128];
-    let (mut start, mut line) = (0, 0);
+    let mut start = 0;
     while start < data.len() && !control.stopped() {
         // One extra result distinguishes an exact fit from a truncated answer.
         let cap = (want.limit - hits.count).saturating_add(1).min(rows.len());
@@ -422,6 +471,10 @@ fn scan_literal(data: &[u8], name: &str, want: &Want, hits: &mut Hits, control: 
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "blood"))]
+#[path = "blood_grep_tests.rs"]
+mod blood_grep_tests;
 
 #[cfg(test)]
 mod tests {

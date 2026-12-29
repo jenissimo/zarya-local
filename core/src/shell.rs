@@ -596,6 +596,9 @@ impl Shell {
                 self.observing.push_back((job, own));
                 return result;
             }
+            // The unacknowledged shell never started the command. Do not
+            // attach a loader hint from this attempt to a later running job.
+            self.diagnostic = None;
         }
     }
 
