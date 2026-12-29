@@ -18,6 +18,7 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str])
     for i in 0..a.calls.len() {
         let c = a.calls[i]
         let name = c.name.to_str() ?? return .None
+        if !replay_label(c.id, 512) || !replay_label(name, 128) { return .None }
         let changing = name == "edit" || name == "write"
         if c.args.len() > (if changing { CHANGE_ARGS } else { 65536u64 }) { return .None }
         let args = c.args.to_str() ?? return .None
@@ -54,6 +55,10 @@ priv fn assistant_row(a: Answer, batch: [ProjectCall]) -> str {
         data.push_str(",\"reasoning_content\":")
         std.json.push_str_bytes(mut data, a.think.view_of())
     }
+    if batch.len == 0 {
+        data.push_byte('}')
+        return data.into_str() ?? ""
+    }
     data.push_str(",\"tool_calls\":[")
     for i in 0..batch.len() {
         let c = batch[i]
@@ -87,6 +92,16 @@ priv fn run_project(settings: Options, config: ChatConfig, task: str) -> u8
     let head = Head { events: settings.flags.events }
     let pins: Vec<u64> = []
     defer project_release(pins)
+    let log = SessionLog {}
+    let past: Vec<str> = []
+    let aborted: Vec<str> = []
+    let issue = session_prepare(settings, mut log, mut pins, mut past, mut aborted)
+    if issue != "" { return project_end(mut head, issue) }
+    let history: Vec<str> = [chat_row("system", config.system)]
+    for i in 0..past.len() { history.push(std.mem.replace(mut past[i], "")) }
+    past.clear()
+    for id in aborted { history.push(result_row(id, "Operation aborted")) }
+    history.push(chat_row("user", task))
     let state = Recovery {}
     if settings.protect {
         if (std.sys.Env.var("ZARYA_RISK_JUDGE") ?? "") == "1" {
@@ -98,7 +113,8 @@ priv fn run_project(settings: Options, config: ChatConfig, task: str) -> u8
         }
     }
     let answer = FinalAnswer {}
-    let error = project_loop(settings, config, task, mut head, mut state, mut answer)
+    let error = project_loop(settings, config, task, mut head, mut state, mut answer, mut history,
+                             mut log, mut pins, aborted.view_linear())
     if !recovery_finish(mut state, false) {
         return project_end(mut head, "Cannot save the final recovery point. Check the project before proceeding.")
     }
@@ -120,13 +136,15 @@ priv struct FinalAnswer {
 }
 
 priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head: Head, mut state: Recovery,
-                     mut answer: FinalAnswer) -> str
+                     mut answer: FinalAnswer, mut history: Vec<str>, mut log: SessionLog, mut pins: Vec<u64>,
+                     aborted: [str]) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock }
 {
-    let history: Vec<str> = [chat_row("system", config.system), chat_row("user", task)]
     let schema = if settings.read_only { INSPECT_SCHEMA } else if settings.sandbox { SANDBOX_SCHEMA } else { AGENT_SCHEMA }
-    let bytes = history[0].len() + history[1].len() + schema.len()
+    let bytes = schema.len()
+    for row in history { bytes += row.len() }
+    let first = true
     let versions = Versions {}
     let trail: Vec<u64> = []
     let calls = 0u64
@@ -134,6 +152,10 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         let turn = Budget {}
         answer_budget(settings.limit, bytes / 3 + 8 * history.len(), 48000, mut turn)
         if bytes > CHAT_INPUT_LIMIT || turn.answer <= 1 { return "Project task exceeds the configured context." }
+        if first {
+            if !session_first(mut log, mut pins, task, aborted, history[history.len() - 1]) { return SESSION_ERROR }
+            first = false
+        }
         let body = request_json(history.view_linear(), RequestOptions {
             model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
             effort: config.effort.clone(), tools: schema.clone(),
@@ -155,6 +177,8 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         }
         let fields = Fields { first: stream.answer.stream.context, second: stream.answer.stream.previous.completion }
         if stream.answer.calls.len() == 0 {
+            let empty: Vec<ProjectCall> = []
+            let saved = if settings.save { assistant_row(stream.answer, empty) } else { "" }
             let text = chat_reply(mut stream) ?? return "Expected a final response."
             if settings.protect && settings.sandbox && !state.reminded && state.suites.len() > 0 {
                 if !recovery_finish(mut state, true) {
@@ -171,12 +195,14 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                     }
                     if head.events && !event_line(mut head, .Note, Fields {}, why, "", "") { return "Cannot write the task output." }
                     if head.events { state.announced = why.clone() }
+                    if !session_message(mut log, draft) || !session_message(mut log, review) { return SESSION_ERROR }
                     history.push(move draft)
                     history.push(move review)
                     bytes += extra
                     continue
                 }
             }
+            if !session_message(mut log, saved) { return SESSION_ERROR }
             answer = FinalAnswer { text, fields, finish: stream.answer.finish.clone() }
             return ""
         }
@@ -186,13 +212,14 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if calls > 128 { return "Project tool call limit reached." }
         if head.events && !event_line(mut head, .Answer, fields, stream.answer.text.view_of(), stream.answer.finish, "") { return "Cannot write the task output." }
         let row = assistant_row(stream.answer, batch.view_linear())
+        if !session_message(mut log, row) { return SESSION_ERROR }
         bytes += row.len()
         history.push(move row)
         versions.turn += 1
         for i in 0..batch.len() {
             let c = batch[i]
             if head.events && !event_line(mut head, .Call, Fields {}, c.id, c.name, event_arguments(c)) { return "Cannot write the task output." }
-            let began = if head.events { std.sys.Clock.now() } else { 0u64 }
+            let began = if head.events || settings.save { std.sys.Clock.now() } else { 0u64 }
             let status = Fields { bad: true }
             let stop = false
             let tracked = settings.protect && c.error == "" && (c.name == "edit" || c.name == "write" || c.name == "bash")
@@ -225,12 +252,13 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 }
                 result.push(note)
             }
-            if head.events {
+            let reply = result_row(c.id, result)
+            if head.events || settings.save {
                 let seconds = event_seconds(began, std.sys.Clock.now())
-                if !event_line(mut head, .Result, status, result, "", seconds) { return "Cannot write the task output." }
+                if !session_result(mut log, reply, c, status.bad, seconds) { return SESSION_ERROR }
+                if head.events && !event_line(mut head, .Result, status, result, "", seconds) { return "Cannot write the task output." }
             }
             if stop { return "Cannot confirm that all sandbox processes stopped." }
-            let reply = result_row(c.id, result)
             bytes += reply.len()
             history.push(move reply)
             // IDs change on every retry. A committed change breaks a cycle.

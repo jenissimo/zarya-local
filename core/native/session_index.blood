@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: Apache-2.0
+// A project session index is a preview, never an authorization to reopen
+// the path. The caller pins the directory and revalidates the chosen file.
+priv struct SessionItem {
+    name: str
+    asked: str
+    modified: u64
+}
+
+// Rust lowercases the full path before hashing. Blood's scalar lowercase
+// mapping needs separate handling for dotted I and word-final Greek sigma.
+priv fn index_cased(project: str, position: u64, forward: bool) -> bool {
+    let at = position
+    while (forward && at < project.len()) || (!forward && at > 0) {
+        if !forward { at = project.floor_char_boundary(at - 1) }
+        let ch = std.text.decode_char(project, at)
+        if forward { at += ch.len }
+        if ch.c == 39 || ch.c == 46 || ch.c == 0x2019 || std.text.char_width(ch.c) == 0 { continue }
+        return std.text.lower_char(ch.c) != std.text.upper_char(ch.c)
+    }
+    false
+}
+
+priv fn index_lower(project: str) -> str {
+    if !project.contains("Σ") { return std.text.lower(project.replace("İ", "i\u{307}")) }
+    let text = ""
+    let at = 0u64
+    while at < project.len() {
+        let ch = std.text.decode_char(project, at)
+        if ch.c == 0x130 { text.push("i\u{307}") }
+        else if ch.c == 0x3a3 && index_cased(project, at, false) && !index_cased(project, at + ch.len, true) {
+            text.push("ς")
+        } else { text.push_char(std.text.lower_char(ch.c)) }
+        at += ch.len
+    }
+    text
+}
+
+@overflow(wrap)
+priv fn session_label(project: str) -> str {
+    let lower = index_lower(project)
+    let hash = 0xcbf29ce484222325u64
+    for i in 0..lower.len() { hash = (hash ^ lower.byte(i).to_u64()) * 0x100000001b3u64 }
+    let end = project.len()
+    while end > 3 && (project.byte(end - 1) == '\\' || project.byte(end - 1) == '/') { end -= 1 }
+    let leaf = check_basename(project[..end].clone(), true)
+    let prefix = ""
+    let count = 0u64
+    let at = 0u64
+    while at < leaf.len() && count < 24 {
+        let ch = std.text.decode_char(leaf, at)
+        if std.text.is_alphanumeric(ch.c) {
+            prefix.push_char(ch.c)
+            count += 1
+        }
+        at += ch.len
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(prefix)
+    out.push_byte('-')
+    out.push_hex(hash, 16, .Lower)
+    out.into_str() ?? ""
+}
+
+// Rust uses yyyy-MM-dd HH-mm-ss.jsonl. The native writer appends a
+// six-digit fractional second and a decimal Windows process ID.
+priv fn session_name(name: str) -> bool {
+    let n = name.len()
+    if (n != 25 && (n < 34 || n > 43)) || !name.ends_with(".jsonl") { return false }
+    let stem = n - 6
+    for i in 0..stem {
+        let c = name.byte(i)
+        if i == 10 { if c != ' ' { return false } }
+        else if i == 4 || i == 7 || i == 13 || i == 16 || i == 19 || i == 26 {
+            if c != '-' { return false }
+        } else if !std.text.is_ascii_digit(c) { return false }
+    }
+    if stem > 19 {
+        let pid = std.num.parse_u64(name[27..stem]) ?? return false
+        if pid == 0 || pid > 0xffffffff { return false }
+    }
+    let year = std.num.parse_u64(name[..4]) ?? return false
+    let month = std.num.parse_u64(name[5..7]) ?? return false
+    let day = std.num.parse_u64(name[8..10]) ?? return false
+    let hour = std.num.parse_u64(name[11..13]) ?? return false
+    let minute = std.num.parse_u64(name[14..16]) ?? return false
+    let second = std.num.parse_u64(name[17..19]) ?? return false
+    if year == 0 || month == 0 || month > 12 || hour > 23 || minute > 59 || second > 59 { return false }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days = match month {
+        2 => if leap { 29u64 } else { 28u64 },
+        4 | 6 | 9 | 11 => 30u64,
+        _ => 31u64,
+    }
+    day > 0 && day <= days
+}
+
+priv struct SessionPrefix {
+    rows: u64 = 0
+    asked: Option<str> = .None
+}
+
+// Reject a second header and ambiguous keys, including escaped duplicates.
+// Match the folder from the file itself even if the directory label matched.
+priv fn index_row(mut prefix: SessionPrefix, project: str, line: [u8]) -> bool needs { ProjectFs, SseHost } {
+    if prefix.rows >= 20 || prefix.asked is .Some(_) { return false }
+    let doc = std.json.Doc.new()
+    if decode(mut doc, line, detached_sink()) != .Ok { return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    prefix.rows += 1
+    if prefix.rows == 1 {
+        if root.len() != 1 { return false }
+        let folder = (root.get("folder") ?? return false).as_str() ?? return false
+        return psec_path(folder, false) && program_same(folder, project)
+    }
+    if root.get("folder") is .Some(_) { return false }
+    let fields = root.fields()
+    let message = false
+    let question = false
+    while fields.next(root) is .Some(field) {
+        if field.key_eq("asked") {
+            if question { return false }
+            question = true
+        } else if field.key_eq("m") {
+            if message { return false }
+            message = true
+        }
+    }
+    if !question { return true }
+    let msg = root.get("m") ?? return false
+    if !msg.is_object() || (msg.get("role") ?? return false).as_str() != .Some("user") { return false }
+    let asked = (root.get("asked") ?? return false).as_str() ?? return false
+    // The first question can be a whole document. Only expose a preview
+    // in the list. Replay reads the complete original from the file.
+    if asked.len() > 512 {
+        let end = asked.floor_char_boundary(512)
+        let preview = asked[..end].clone()
+        prefix.asked = .Some("$preview…")
+    } else { prefix.asked = .Some(move asked) }
+    true
+}
+
+// Split on LF before decoding UTF-8. A scalar, escape or CRLF can cross
+// reads. Stop immediately at the first question or the twentieth line.
+priv fn index_chunk(mut prefix: SessionPrefix, mut partial: std.bytes.Bytes, project: str, data: [u8]) -> bool
+    needs { ProjectFs, SseHost }
+{
+    let at = 0u64
+    while at < data.len && prefix.rows < 20 && prefix.asked is .None {
+        let end = std.bytes.find_byte(data, at, data.len, 10)
+        partial.push_bytes(data[at..end])
+        if end == data.len { break }
+        if !index_row(mut prefix, project, partial.view_of()) { return false }
+        partial.clear()
+        at = end + 1
+    }
+    true
+}
+
+// A writer may be appending to the same file. Read only the original
+// prefix and allow append sharing. A sharing violation must not let -c
+// silently continue a different session.
+priv fn index_candidate(dir: str, project: str, name: str, mut items: Vec<SessionItem>) -> bool
+    needs { ProjectFs, SseHost }
+{
+    if !session_name(name) { return true }
+    let path = store_name(secret_join(dir, name)) ?? return true
+    let h = ProjectFs.open(path, 0x81, 3, 0, 3, 0x00200000, 0)
+    if h == std.u64.MAX {
+        let error = ProjectFs.error()
+        return error != 32 && error != 33
+    }
+    if h == 0 { return false }
+    defer { let _ = ProjectFs.close(h) }
+    let before = store_metadata(h, path, false) ?? return true
+    let prefix = SessionPrefix {}
+    let partial = std.bytes.Bytes.new()
+    let block: [u8; 4096] = [0; 4096]
+    let left = if before.size < CHAT_INPUT_LIMIT { before.size } else { CHAT_INPUT_LIMIT }
+    while left > 0 && prefix.rows < 20 && prefix.asked is .None {
+        let size = if left < 4096 { left.to_u32() } else { 4096u32 }
+        let n = 0u32
+        if ProjectFs.read(h, mut block, size, mut n, 0) == 0 {
+            let error = ProjectFs.error()
+            return error != 32 && error != 33
+        }
+        if n == 0 || n > size { return true }
+        left -= n.to_u64()
+        if !index_chunk(mut prefix, mut partial, project, block[..n.to_u64()]) { return true }
+    }
+    let asked = prefix.asked ?? return true
+    let after = store_metadata(h, path, false) ?? return true
+    if after.size < before.size { return true }
+    items.push(SessionItem { name: name.clone(), asked, modified: after.modified })
+    true
+}
+
+priv fn index_batch(data: [u8], dir: str, project: str, mut items: Vec<SessionItem>) -> bool
+    needs { ProjectFs, SseHost }
+{
+    let at = 0u64
+    loop {
+        if at + 68 > data.len { return false }
+        let next = std.bytes.load_u32_le(data, at).to_u64()
+        let attrs = std.bytes.load_u32_le(data, at + 56)
+        let length = std.bytes.load_u32_le(data, at + 60).to_u64()
+        if length == 0 || length % 2 != 0 || at + 68 + length > data.len { return false }
+        if length >= 50 && length <= 86 && project_attrs(attrs, false) {
+            let units: Vec<u16> = []
+            for i in 0..length / 2 { units.push(std.bytes.load_u16_le(data, at + 68 + i * 2)) }
+            // A lone surrogate is not a different spelling of a valid name.
+            let name = std.sys.utf16_slice_to_utf8(units) ?? ""
+            if name.len() == length / 2 && !index_candidate(dir, project, name, mut items) { return false }
+        }
+        if next == 0 { return true }
+        if next % 8 != 0 || next < 68 + length || at + next >= data.len { return false }
+        at += next
+    }
+}
+
+priv fn index_order(mut items: Vec<SessionItem>) {
+    items.sort_by(|a: SessionItem, b: SessionItem| -> std.Ordering {
+        b.modified.cmp(a.modified).then(std.bytes.cmp(b.name, a.name))
+    })
+}
+
+priv fn session_list(dir: str, project: str) -> Option<Vec<SessionItem>> needs { ProjectFs, SseHost } {
+    if !psec_path(project, false) { return .None }
+    let path = store_name(dir) ?? return .None
+    let h = ProjectFs.open(path, 0x81, 3, 0, 3, 0x02200000, 0)
+    if h == std.u64.MAX || h == 0 { return .None }
+    defer { let _ = ProjectFs.close(h) }
+    if store_metadata(h, path, true) is .None { return .None }
+    let items: Vec<SessionItem> = []
+    let batch = std.bytes.Bytes.new()
+    batch.resize(65536, 0)
+    loop {
+        if ProjectFs.list(h, 14, mut batch.slice_mut(0, 65536), 65536) == 0 {
+            if ProjectFs.error() != 18 { return .None }
+            break
+        }
+        if !index_batch(batch.view_of(), dir, project, mut items) { return .None }
+    }
+    index_order(mut items)
+    .Some(move items)
+}
+
+test "session labels match Rust path hashing and retain 24 alphanumeric scalars" {
+    assert session_label("X:\\Fixture\\Mini-Lang_42") == "MiniLang42-ec96b519a5c9350b"
+    assert session_label("X:\\Fixture\\Моя Заря") == "МояЗаря-4572c499bcccec8c"
+    assert session_label("C:\\test\\1234567890АБВГДЕЖЗИЙabcdefgh") == "1234567890АБВГДЕЖЗИЙabcd-e97be92149c72382"
+    assert session_label("C:\\test\\__") == "-3fbf5875657a8fd2"
+    assert session_label("C:\\İzmir\\ΣΟΣ") == "ΣΟΣ-4d387f6bec7cd03c"
+}
+
+test "session names accept both writers and reject paths, invalid timestamps and extensions" {
+    assert session_name("2024-02-29 23-59-59.jsonl")
+    assert session_name("2026-12-30 00-00-01-000001-4294967295.jsonl")
+    assert session_name("2026-12-30 00-00-01-000000-1.jsonl")
+    for text in ["../2024-02-29 23-59-59.jsonl", "2025-02-29 23-59-59.jsonl", "2024-02-29 24-00-00.jsonl",
+                 "2024-02-29 00-00-00.jsonl:ADS", "2024-02-29 00-00-00-000000-4294967296.jsonl",
+                 "2024-02-29 00-00-00-000000-0.jsonl", "2024-02-29 00-00-00-1-4.jsonl", "session.jsonl"] {
+        assert !session_name(text)
+    }
+}
+
+test "session list orders descending modification times and names" {
+    let items: Vec<SessionItem> = []
+    for i in ["a", "c", "b"] {
+        items.push(SessionItem { name: i.clone(), asked: "", modified: if i == "a" { 4u64 } else { 3u64 } })
+    }
+    index_order(mut items)
+    assert items[0].name == "a" && items[1].name == "c" && items[2].name == "b"
+}
+
+test "session preview handles fragmented UTF-8 and rejects wrong or ambiguous folders" {
+    provide { std.Unsafe } {
+        provide { ProjectFs, SseHost } {
+            let project = "D:\\Я"
+            let data: [u8] = "{\"folder\":\"d:\\\\я\"}\r\n{\"asked\":\"первый\",\"m\":{\"role\":\"user\"}}\nnot json\n"
+            let prefix = SessionPrefix {}
+            let partial = std.bytes.Bytes.new()
+            for i in 0..data.len {
+                assert index_chunk(mut prefix, mut partial, project, data[i..i + 1])
+            }
+            assert prefix.asked == .Some("первый") && prefix.rows == 2
+            for bad in ["{\"folder\":\"D:\\\\other\"}", "{\"folder\":\"D:\\\\Я\",\"\\u0066older\":\"D:\\\\Я\"}",
+                        "{\"folder\":\"D:\\\\Я\\u0000\"}"] {
+                let other = SessionPrefix {}
+                assert !index_row(mut other, project, bad)
+            }
+        }
+    }
+}

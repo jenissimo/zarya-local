@@ -116,10 +116,13 @@ core/native/report_detail.blood
 core/native/reports.blood
 core/native/restore.blood
 core/native/scope.blood
+core/native/session.blood
+core/native/session_index.blood
 core/native/setup.lua
 core/native/store.blood
 core/native/tools.blood
 core/native/tools.json
+core/native/transcript.blood
 core/native/turn.blood
 core/native/versions.blood
 core/prompts/check.md
@@ -234,6 +237,7 @@ core/test/native_iterations.py
 core/test/native_recovery.py
 core/test/native_safety.py
 core/test/native_sandbox.py
+core/test/native_sessions.py
 core/test/network.py
 core/test/orbit.lua
 core/test/orbit.py

@@ -56,7 +56,9 @@ class NativeAgent(unittest.TestCase):
     def setUp(self):
         # Reuse the same HTTP/1.1 fixture and isolated HOME as the chat tests.
         wire.Chat.setUp(self)
-        self.env.update(APPDATA=str(self.home), LOCALAPPDATA=str(self.home),
+        # These isolated tool fixtures assert that *nothing* is persisted.
+        # native_sessions.py exercises the normal, durable project mode.
+        self.env.update(APPDATA=str(self.home), LOCALAPPDATA=str(self.home), ZARYA_NO_SESSION="1",
                         ZARYA_TRACE=str(self.root / "trace"))
         self.file = "папка/пример 1.txt"
         (self.work / "папка").mkdir()

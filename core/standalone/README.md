@@ -2,7 +2,7 @@
 
 This is a separately named build of the conversation path. Blood owns argument parsing, the conversation in memory, the TCP connection, HTTP framing, SSE parsing and the console. It runs the embedded [prompt.lua](../lua/prompt.lua) in a short-lived LuaJIT state and uses the general rules and model identity. The restricted prompt describes a chat with no project access. The client cannot execute model tool calls, read project guides, run commands or grant permissions.
 
-The [project client](../native/README.md) can inspect and edit project files in a separate build. Pass `--read-only` to limit it to inspection. The [full agent](../blood/README.md) still provides the sandbox, permission prompts, protected commands, managed model lifecycle, resume, reader and terminal UI.
+The [project client](../native/README.md) can inspect and edit project files, resume sessions and run read-only sandbox checks in a separate build. Pass `--read-only` to limit it to inspection and `--no-session` to avoid saving a project conversation. The [full agent](../blood/README.md) still provides permission prompts, writable commands, managed model lifecycle, reader and terminal UI.
 
 ## Build and verify
 

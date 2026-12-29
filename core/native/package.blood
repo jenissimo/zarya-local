@@ -12,7 +12,7 @@ Package {
             "lua_tonumber", "lua_type", "memcpy",
             "CreateFileW", "GetFinalPathNameByHandleW",
             "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFullPathNameW",
-            "GetSystemTimePreciseAsFileTime", "GetCurrentProcessId",
+            "GetSystemTimePreciseAsFileTime", "GetLocalTime", "GetCurrentProcessId",
             "GetLastError", "CloseHandle", "ReadFile", "CompareStringOrdinal", "SetFilePointerEx",
             "DeviceIoControl", "QueryDosDeviceW",
             "CreateDirectoryW", "WriteFile", "FlushFileBuffers", "MoveFileExW",

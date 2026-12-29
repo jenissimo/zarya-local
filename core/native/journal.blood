@@ -4,6 +4,7 @@
 // process lock, never a model request or an inspection of the workspace.
 priv extern service JournalClock {
     fn time(mut ticks: u64) = "GetSystemTimePreciseAsFileTime"
+    fn local(@ptr mut fields: [u16]) = "GetLocalTime"
     fn pid() -> u32 = "GetCurrentProcessId"
 }
 
@@ -29,7 +30,7 @@ priv fn journal_hash(data: [u8]) -> str {
     std.enc.hex_str_in(digest, .Lower)
 }
 
-priv fn journal_folder(mut pins: Vec<u64>) -> Option<str> needs { ProjectFs, ProjectWrite, std.sys.Env } {
+priv fn store_roots(mut pins: Vec<u64>) -> Option<(str, str)> needs { ProjectFs, ProjectWrite, std.sys.Env } {
     let project = project_root() ?? return .None
     let profile = std.sys.Env.var("USERPROFILE") ?? return .None
     let raw = std.sys.Env.var("ZARYA_HOME") ?? secret_join(profile, ".zarya")
@@ -38,6 +39,11 @@ priv fn journal_folder(mut pins: Vec<u64>) -> Option<str> needs { ProjectFs, Pro
     if !psec_path(state, false) || scope_intersects(project.path, state) { return .None }
     if !store_folder(project.path, false, mut pins) { return .None }
     let root = project_resolve(project.path) ?? return .None
+    .Some((root, state))
+}
+
+priv fn journal_folder(mut pins: Vec<u64>) -> Option<str> needs { ProjectFs, ProjectWrite, std.sys.Env } {
+    let (root, state) = store_roots(mut pins) ?? return .None
     let identity = std.text.lower(root.replace("İ", "i\u{307}"))
     let dir = secret_join(secret_join(state, "iterations"), journal_hash(identity))
     for part in ["objects", "trees", "points"] {

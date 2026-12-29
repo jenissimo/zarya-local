@@ -20,6 +20,7 @@ python -B core/test/native_evidence.py out/native/zarya.exe
 # Optional cross-checks with a separate build of the full hybrid client
 python -B core/test/native_recovery.py out/native/zarya.exe out/full/zarya.exe
 python -B core/test/native_iterations.py out/native/zarya.exe out/full/zarya.exe
+python -B core/test/native_sessions.py out/native/zarya.exe out/full/zarya.exe
 ~~~
 
 The integration tests use a temporary Windows project, real junctions and hard links, and a scripted local model. They exercise fragmented SSE, multiple calls, history, output, loop detection, path restrictions, competing file changes, alternate streams and private chat without loading weights.
@@ -38,7 +39,22 @@ out/native/zarya.exe -p 'Create an example under examples and read it back.'
 out/native/zarya.exe --private
 ~~~
 
-The default model is muse-sm86 at xhigh effort. Paths must be relative to the working directory on a supported local drive. The client rejects broad system, profile and state roots. No guide, startup script or plug-in is read automatically. By default only the final answer goes to stdout. The client keeps its history in memory. The server receives the prompt, selected file contents, tool outputs and prior assistant turns, and can retain them. Use only a trusted loopback server.
+The default model is muse-sm86 at xhigh effort. Paths must be relative to the working directory on a supported local drive. The client rejects broad system, profile and state roots. No guide, startup script or plug-in is read automatically. By default only the final answer goes to stdout. The server receives the prompt, selected file contents, tool outputs and prior assistant turns, and can retain them. Use only a trusted loopback server.
+
+## Project conversations
+
+**Project tasks now save local history by default**, including read-only tasks. The files under `ZARYA_HOME/sessions` (by default `%USERPROFILE%\.zarya\sessions`) contain plain JSON Lines with user messages, assistant text and reasoning, tool calls and their results. Protect this directory like the project itself.
+
+~~~powershell
+out/native/zarya.exe --sessions
+out/native/zarya.exe -c -p 'What would you verify next?'
+out/native/zarya.exe --resume '2026-12-30 08-10-02.jsonl' -p 'Continue the review.'
+out/native/zarya.exe --read-only --no-session -p 'Inspect the tests in memory only.'
+~~~
+
+`--sessions` works offline and returns names and first-question previews in descending modification order. The preview stops at a UTF-8 boundary within 512 bytes. `--continue` (`-c`) opens the newest listed session. `--resume` (`-r`) takes an exact filename from that list. The project directory must match the recorded header. A busy writer, a damaged record or a missing selection stops the request. An interrupted tool batch receives an aborted result for each pending call. Resuming does not execute saved calls or restore file permissions and read coverage. Use a fresh read before overwriting a file.
+
+Use `--no-session` or `ZARYA_NO_SESSION=1` for tasks that must leave no conversation log. The tool-free private chat modes and scoped workers with `--allow-write` always omit the log. All these modes reject continuation. Project snapshots and their audit records are independent and remain enabled when using `--protect`. The session log is limited to 32 MiB and 65,536 lines. The active request must still fit the configured model context. Large projects may need a fresh session.
 
 ## Recovery
 
@@ -112,7 +128,7 @@ Assignments limit project writes only. File tools can still read other accessibl
 
 ## Editing and limits
 
-The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for the independent risk judge, commands that write project files, background jobs, network requests, permissions, persistent sessions, managed startup, the reader and the terminal UI. Those features still use the Rust session host.
+The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for the independent risk judge, commands that write project files, background jobs, network requests, permissions, managed startup, the reader and the terminal UI. Those features still use the Rust session host.
 
 An existing file needs a complete read in an earlier response before `write`, or a previous successful write in the same task. A partial or clipped result grants no permission to overwrite the entire file. A targeted `edit` can select a unique block directly. After an observation, both tools check the SHA-256 digest of the original bytes. Write refuses to empty a populated file. Each change is limited to 1 MiB of accumulated JSON arguments and 8 MiB of resulting text. Large calls must arrive in fragments within the event limit. Schema errors reject a multi-call response before any writes. File operations then commit individually, so a later filesystem error does not undo an earlier success.
 

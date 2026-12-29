@@ -37,30 +37,37 @@ priv fn store_metadata(h: u64, path: [u16], folder: bool) -> Option<StoreMeta> n
 }
 
 priv fn store_folder(path: str, create: bool, mut pins: Vec<u64>) -> bool needs { ProjectFs, ProjectWrite } {
+    open_store_folder(path, create, mut pins) == .Present
+}
+
+// Listing history must distinguish a first run from an unsafe path without
+// creating any directories just to answer the query.
+priv fn open_store_folder(path: str, create: bool, mut pins: Vec<u64>) -> StoreState needs { ProjectFs, ProjectWrite } {
     let clean = path.replace("/", "\\")
-    if !psec_path(clean, false) || !project_local(clean) { return false }
+    if !psec_path(clean, false) || !project_local(clean) { return .Failed }
     let fresh: Vec<u64> = []
     let keep = false
     defer { if !keep { project_release(fresh) } }
     let at = 3u64
     while at < clean.len() {
         let end = std.bytes.find_byte(clean, at, clean.len(), '\\')
-        let name = store_name(clean[..end].clone()) ?? return false
+        let name = store_name(clean[..end].clone()) ?? return .Failed
         // Share read/write to allow publication into a pinned directory,
         // withhold delete sharing to prevent renaming it out from under us.
         let h = ProjectFs.open(name, 0x81, 3, 0, 3, 0x02200000, 0)
-        if h == std.u64.MAX && create && ProjectFs.error() == 2 {
-            if ProjectWrite.mkdir(name, 0) == 0 && ProjectFs.error() != 183 { return false }
+        if h == std.u64.MAX && ProjectFs.error() == 2 {
+            if !create { return .Missing }
+            if ProjectWrite.mkdir(name, 0) == 0 && ProjectFs.error() != 183 { return .Failed }
             h = ProjectFs.open(name, 0x81, 3, 0, 3, 0x02200000, 0)
         }
-        if h == 0 || h == std.u64.MAX { return false }
+        if h == 0 || h == std.u64.MAX { return .Failed }
         fresh.push(h)
-        if store_metadata(h, name, true) is .None { return false }
+        if store_metadata(h, name, true) is .None { return .Failed }
         at = end + 1
     }
     for h in fresh { pins.push(h) }
     keep = true
-    true
+    .Present
 }
 
 priv fn store_lock(path: str) -> Option<u64> needs { ProjectFs, ChildPipe, std.sys.Clock } {
@@ -169,6 +176,10 @@ priv fn store_append(path: str, line: [u8]) -> bool needs { ProjectFs, ProjectWr
         if ProjectFs.seek(h, -1, 0, 2) == 0 || ProjectFs.read(h, mut last, 1, mut got, 0) == 0
             || got != 1 || last[0] != 10 { return false }
     }
+    store_write_record(h, line)
+}
+
+priv fn store_write_record(h: u64, line: [u8]) -> bool needs { ProjectWrite } {
     let at = 0u64
     while at < line.len {
         let n = 0u32

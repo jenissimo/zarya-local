@@ -79,6 +79,8 @@ priv struct Options {
     sandbox: bool = false
     protect: bool = false
     writable: Vec<str> = []
+    save: bool = false
+    resume: str = ""
 }
 
 @derive(Copy)
@@ -93,6 +95,8 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     let sandbox = false
     let protect = false
     let writable: Vec<str> = []
+    let ephemeral = chat_only || (std.sys.Env.var("ZARYA_NO_SESSION") ?? "") == "1"
+    let resume = ""
     let task: Option<str> = .None
     let model = std.sys.Env.var("ZARYA_MODEL") ?? "muse-sm86"
     let effort = std.sys.Env.var("ZARYA_EFFORT") ?? "xhigh"
@@ -101,6 +105,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         let arg = args[i]
         i += 1
         if !chat_only && arg == "--read-only" { read_only = true; continue }
+        if !chat_only && arg == "--no-session" { ephemeral = true; continue }
         if !chat_only && arg == "--sandbox" { sandbox = true; continue }
         if !chat_only && arg == "--protect" { protect = true; continue }
         if !chat_only && arg == "--allow-write" {
@@ -115,8 +120,14 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         match argument_step(mut flags, arg, false) {
             .Next => {
                 if (flags.events && (chat_only || flags.chat || flags.private_chat)) ||
-                   flags.last || flags.pick || flags.trust_project || flags.unload {
+                   (chat_only && (flags.last || flags.pick)) || flags.trust_project || flags.unload {
                     fail Exit { code: fail_chat(help) }
+                }
+                if arg == "-r" || arg == "--resume" {
+                    if resume != "" { fail Exit { code: fail_chat(help) } }
+                    resume = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
+                    if resume == "" || resume.starts_with("-") { fail Exit { code: fail_chat(help) } }
+                    i += 1
                 }
             },
             .Task => {
@@ -135,6 +146,10 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     if (sandbox || protect || writable.len() > 0) && (flags.private_chat || flags.chat || read_only) {
         fail Exit { code: fail_chat(help) }
     }
+    let save = !ephemeral && !flags.private_chat && !flags.chat && writable.len() == 0
+    if (flags.pick && flags.last) || (!save && (flags.last || flags.pick)) {
+        fail Exit { code: fail_chat(help) }
+    }
     if !read_only && !flags.private_chat && !flags.chat && (std.sys.Env.var("ZARYA_PROTECT") ?? "") == "1" {
         protect = true
     }
@@ -150,7 +165,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         task = read_task()
         if task is .None { fail Exit { code: fail_chat("Unable to read UTF-8 input.") } }
     }
-    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable }
+    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, save, resume }
 }
 
 priv fn private_session(settings: Options) -> u8
