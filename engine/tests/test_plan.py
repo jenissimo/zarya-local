@@ -333,6 +333,11 @@ class AdmissionTests(unittest.TestCase):
                                                        layers_per_group=1))
             self.assertEqual((p.gpu_weights_mib, p.required_free_mib), (5948, 8181))
             window = plan.mapped(base, layers=32, window=True)
+            self.assertEqual(p.json(draft_block=8)["prefill_step"], 32)
+            self.assertEqual(window.json(draft_block=6)["prefill_step"], 32)
+            self.assertEqual(window.json(draft_block=8)["prefill_step"], 64)
+            self.assertEqual(window.json(draft_block=8)["mlx_cache_mib"], 64)
+            self.assertEqual(window.json(draft_block=6)["mlx_cache_mib"], 16)
             self.assertEqual((window.gpu_weights_mib, window.required_free_mib), (5948, 8181))
             self.assertEqual(window.json()["mlx_cache_mib"], 16)
             self.assertEqual(window.layer_placement(), dict(mapped_gpu_layers=32, window_gpu_layers=20,

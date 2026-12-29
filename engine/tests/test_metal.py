@@ -167,10 +167,17 @@ class VerificationRuntime(FakeRuntime):
         if capture_layers is not None:
             if tuple(capture_layers) != (1, 13, 25, 37, 49):
                 raise AssertionError("Unexpected capture layers")
-            return rows[0], rows[0]
+            class Hidden(list):
+                def __getitem__(self, key):
+                    if isinstance(key, tuple):
+                        return super().__getitem__(key[1])
+                    return super().__getitem__(key)
+
+            return Hidden(rows[0]), rows[0]
 
     def head(self, hidden):
         calls = self.calls
+        calls.append(("head", list(hidden)))
 
         class Scores:
             shape = (1, len(hidden), metal.VOCAB)
@@ -330,6 +337,56 @@ class VerificationTests(unittest.TestCase):
                                  [block - 1, block - 1, 1, block])
                 self.assertEqual(engine.last["finish"], "length")
                 self.assert_committed(engine, [1, 2, 3, *replies[:-1]])
+
+    def test_matrix_prefill_includes_anchor_and_projects_one_row(self):
+        for length in (2, 32, 33, 64, 65, 2047):
+            with self.subTest(length=length):
+                rt, engine, draft = self.backend([21], block=8)
+                ids = [7] * (length - 1) + [19]
+                self.assertEqual(list(engine.generate(ids, 1)), [21])
+                rows = [v for k, v in rt.calls if k == "prefill"]
+                self.assertEqual(rows, [ids[i:i+metal.PREFILL_STEP] for i in range(0, length, metal.PREFILL_STEP)])
+                self.assertEqual([v for k, v in rt.calls if k == "draw"], [0])
+                self.assertEqual([v for k, v in rt.calls if k == "head"], [[19]])
+                self.assert_committed(engine, ids)
+
+    def test_window_prefill_reuses_prefix_and_restarts_after_cancel(self):
+        rt, engine, draft = self.backend([21, 22, 23], block=8)
+        engine.cfg = metal.Config(backend="tcq", target="TCQ2", draft_block=8,
+                                  tcq_mapped=True, tcq_mapped_layers=36, tcq_window=True)
+        engine.mapped_bytes = 36 * plan.TCQ_LAYER_BYTES
+        self.enterContext(patch("ze.tcq_mapped.io_counters", return_value=None))
+        rt.mx.clear_cache = lambda: None
+        ids = [7] * 127 + [19]
+        self.assertEqual(list(engine.generate(ids, 1)), [21])
+        self.assert_committed(engine, ids)
+        self.assertEqual((engine.last["prefill_rows"], engine.last["prefill_passes"]), (128, 2))
+        self.assertEqual([len(v) for k, v in rt.calls if k == "prefill"], [64, 64])
+        stream = engine.generate(ids + [21, 15], 4)
+        self.assertEqual(next(stream), 22)
+        self.assertEqual(engine.last["reused"], 128)
+        self.assertEqual((engine.last["prefill_rows"], engine.last["prefill_passes"]), (2, 1))
+        self.assertEqual([v for k, v in rt.calls if k == "head"], [[19], [15]])
+        stream.close()
+        self.assert_committed(engine, [])
+        self.assertEqual(list(engine.generate([13], 1)), [23])
+        self.assertEqual(engine.last["prefill_s"], 0.)
+        self.assert_committed(engine, [13])
+
+    def test_matrix_tail_respects_token_limit_and_rotation(self):
+        for room, width in ((2, 2), (3, 2), (4, 4), (5, 5), (6, 6), (7, 6)):
+            with self.subTest(room=room):
+                replies = list(range(10, 11 + room))
+                _, engine, draft = self.backend(replies, replies[1:width], block=8)
+                self.assertEqual(list(engine.generate([17], len(replies))), replies)
+                self.assertEqual(draft.rounds, [(1, 10, width)])
+                self.assert_committed(engine, [17, *replies[:-1]])
+        ids = [13] * 2043
+        replies = [10, 11, 12, 13, 14, self.EOS]
+        _, engine, draft = self.backend(replies, [11, 12, 13], block=8)
+        self.assertEqual(list(engine.generate(ids, 16)), replies)
+        self.assertEqual(draft.rounds, [(2043, 10, 4)])
+        self.assertEqual((draft.offset, engine.last["kv"]), (0, 2048))
 
     def test_rejection_trims_rejected_input_and_never_samples_tail(self):
         replies = [10, 11, 12, 13, 14]

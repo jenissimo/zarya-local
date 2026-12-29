@@ -604,7 +604,7 @@ def _loaded(cfg, target, report, verified, selected):
             # With no streaming copies the decoder needs much less scratch.
             cache_mib = 64 if cfg.tcq_mapped else 192 if tcq else 128
             if mapped_draft:
-                cache_mib = selected.mapped_draft_cache_mib
+                cache_mib = selected.mapped_draft_cache_mib(cfg.draft_block)
             old_limit = mx.set_cache_limit(cache_mib * plan.MIB)
         if tcq:
             from . import tcq_files, tcq_metal
@@ -676,7 +676,7 @@ def _loaded(cfg, target, report, verified, selected):
         if cfg.vision:
             identity["vision_projector"] = apple_vision.PROFILE.sha256
         if tcq:
-            identity.update(kernel="matrix1" if cfg.draft_block == 8 else "simd2",
+            identity.update(kernel="matrix2" if cfg.draft_block == 8 else "simd2",
                             cached_layers=cached, draft_block=cfg.draft_block)
             if cfg.tcq_mapped:
                 identity["mapped"] = tcq_mapped.PACK.sha256
@@ -687,7 +687,7 @@ def _loaded(cfg, target, report, verified, selected):
                 identity["drafter"] = tcq_files.DRAFT.sha256
                 if mapped_draft:
                     identity["draft_mapped"] = tcq_mapped.DRAFT_PACK.sha256
-                    identity["prefill_step"] = plan.MAPPED_DRAFT_PREFILL
+                    identity["prefill_step"] = plan.mapped_prefill(cfg.draft_block, cfg.tcq_window)
         fingerprint = hashlib.sha256(
             json.dumps(identity, sort_keys=True).encode("utf-8")
         ).hexdigest()
@@ -1053,7 +1053,7 @@ class Backend:
             # Here a cancelled request has no speculative work in flight.
             # Keep every Metal pass within the same transient budget.
             if self.cfg.tcq_mapped and self.cfg.draft_block:
-                step = plan.MAPPED_DRAFT_PREFILL
+                step = plan.mapped_prefill(self.cfg.draft_block, self.cfg.tcq_window)
             elif self.cfg.mixed:
                 step = PREFILL_STEP
             elif self.cfg.backend == "cpu":
@@ -1062,10 +1062,16 @@ class Backend:
                 step = rt.run_request_step(self._model, self._cache, len(suffix), limit, PREFILL_STEP)
                 if not 0 < step <= PREFILL_STEP:
                     raise MetalError("Invalid prefill step")
-            for start in range(0, len(suffix) - 1, step):
+            # In matrix mode the final prompt row already has the hidden
+            # state needed for generation. Project just that row to logits.
+            joint = draft is not None and self.cfg.draft_block == 8 and len(suffix) > 1
+            stop = len(suffix) if joint else len(suffix) - 1
+            last_hidden = None
+            prefill_start = time.perf_counter()
+            for start in range(0, stop, step):
                 if start:
                     check_pressure()
-                chunk = suffix[start:min(len(suffix) - 1, start + step)]
+                chunk = suffix[start:min(stop, start + step)]
                 # Only KV is needed for these rows. Avoid projecting all of
                 # them to the 202048-token vocabulary.
                 tokens = mx.array([chunk], dtype=mx.int32)
@@ -1073,11 +1079,16 @@ class Backend:
                 if draft is None:
                     self._model.model(tokens, cache=self._cache, **extra)
                 else:
-                    _, captures = self._model.model(tokens, cache=self._cache, capture_layers=CAPTURE_LAYERS)
+                    hidden, captures = self._model.model(tokens, cache=self._cache, capture_layers=CAPTURE_LAYERS)
                     draft.append(captures)
-                    del captures
+                    if joint and start + len(chunk) == stop:
+                        last_hidden = hidden[:, -1:, :]
+                    del hidden, captures
                 mx.eval([layer.state for layer in self._cache])
 
+            if self.cfg.backend == "tcq":
+                info.update(prefill_rows=stop, prefill_passes=(stop + step - 1) // step,
+                            prefill_s=time.perf_counter() - prefill_start if stop else 0.)
             if self.cfg.tcq_mapped and len(suffix) > 1:
                 mx.clear_cache()
 
@@ -1098,16 +1109,25 @@ class Backend:
                     check_pressure()
                 # Do not speculate into rotating KV. The rest of a long
                 # request can still use the full target context.
-                if draft is not None and draft.offset >= MAX_CONTEXT:
+                if last_hidden is None and draft is not None and draft.offset >= MAX_CONTEXT:
                     draft.reset()
                     draft = None
-                if draft is None:
+                if last_hidden is not None:
+                    if draft.offset != len(prompt) or self._offsets() != [len(prompt)] * plan.TCQ_LAYERS:
+                        raise MetalError("TCQ2 and DFlash2 caches diverged during prefill")
+                    output = [draw(self._model.head(last_hidden)[:, 0, :], ())]
+                    last_hidden = None
+                elif draft is None:
                     row = mx.array([[current]], dtype=mx.int32)
                     logits = self._model(row, cache=self._cache)[:, -1, :]
                     output = [draw(logits, ())]
                 else:
                     room = min(limit - len(generated), MAX_CONTEXT - draft.offset)
                     width = self.cfg.draft_block if generated and room >= self.cfg.draft_block else 1
+                    # Verify a shorter block at the end of a capped answer
+                    # or just before KV rotation. Stay inside both bounds.
+                    if generated and self.cfg.draft_block == 8 and 2 <= room < 8:
+                        width = max(n for n in plan.TCQ_DRAFT_BLOCKS if n <= room)
                     output = self._verify(draft, current, width, draw, eos, info)
                 for current in output:
                     generated.append(current)

@@ -31,23 +31,28 @@ class ShortRowsTests(unittest.TestCase):
             self._check_shapes(mx, left, calls, 256)
             self._check_shapes(mx, left, calls, 4096)
             with patch.object(tcq_simd, "_matrix_kernel", return_value=kernel):
-                for n in (0, 7, 33):
+                for n in (0, 7, 65):
                     x = SimpleNamespace(dtype="half", shape=(1, n, 512), size=n * 512)
-                    with self.assertRaisesRegex(ValueError, "8 to 32"):
+                    with self.assertRaisesRegex(ValueError, "8 to 64"):
                         tcq_simd.project(mx, x, code, left, right, matrix=True)
                 for out, parts in ((256, 16), (4096, 4)):
                     code.shape = (out // 32, 32, 2, 16)
                     right.shape = (out,)
-                    for n in (8, 9, 16, 25, 32):
+                    for n in (8, 9, 16, 25, 32, 33, 47, 49, 64):
                         calls.clear()
                         x = SimpleNamespace(dtype="half", shape=(1, n, 512), size=n * 512)
                         got = tcq_simd.project(mx, x, code, left, right, matrix=True)
                         self.assertEqual(got, (1, n, out))
-                        _, mma, finish = calls
-                        self.assertEqual(dict(mma["template"])["BLOCKS"], (n + 7) // 8)
-                        self.assertEqual(mma["grid"], (2 * out, parts, 1))
-                        self.assertEqual(mma["threadgroup"], (32, 1, 1))
-                        self.assertEqual(mma["output_shapes"], [(parts, n, out)])
+                        pack, mma, finish = calls
+                        stripes = 1 if n <= 32 else 2
+                        blocks = (n + stripes * 8 - 1) // (stripes * 8)
+                        padded = stripes * blocks * 8
+                        self.assertEqual(dict(mma["template"])["BLOCKS"], blocks)
+                        rings = (4 if n == 8 else 2) if out >= 4096 else 1
+                        self.assertEqual(mma["grid"], (2 * out // rings, parts, stripes))
+                        self.assertEqual(mma["threadgroup"], (64, 1, 1))
+                        self.assertEqual(pack["output_shapes"], [(padded, 512)])
+                        self.assertEqual(mma["output_shapes"], [(parts, padded, out)])
                         self.assertEqual(dict(finish["template"])["PARTS"], parts)
 
     @unittest.skipUnless(os.environ.get("ZE_TEST_TCQ_METAL") == "1", "requires Apple Metal")
@@ -62,8 +67,8 @@ class ShortRowsTests(unittest.TestCase):
                 code = mx.array(rng.integers(0, 2**32, (out // 32, 32, 2, 16), dtype=np.uint32))
                 left = mx.array(rng.standard_normal(512, dtype=np.float32))
                 right = mx.array(rng.standard_normal(out, dtype=np.float32))
-                batch = mx.array(rng.standard_normal((1, 32, 512), dtype=np.float32))
-                for n in (8, 9, 17, 25, 31, 32):
+                batch = mx.array(rng.standard_normal((1, 64, 512), dtype=np.float32))
+                for n in (8, 9, 17, 25, 31, 32, 33, 47, 48, 49, 63, 64):
                     for dtype, limit in ((mx.float32, 1e-5), (mx.float16, 1e-3)):
                         with self.subTest(n=n, out=out, dtype=dtype):
                             x = batch[:, :n].astype(dtype)

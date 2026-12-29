@@ -233,7 +233,7 @@ def run(a):
                   context=a.context,vision=a.vision,native_available=bool(a.library and a.model),
                   gpu_layers=a.gpu_layers)
     p = tcq_placement(a, p)
-    details = p.json()
+    details = p.json(draft_block=options.get("draft_block", 0))
     if p.backend == "tcq":
         details.update(options)
         if options["tcq_cache"]:

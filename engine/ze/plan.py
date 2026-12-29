@@ -23,6 +23,9 @@ MLX4_GPU_WEIGHTS_MIB = 1435  # Selector codebooks are gathered by row on CPU.
 # still needs the full 1536 MiB allowance for Metal and reclaimable pages.
 MAPPED_DRAFT_PREFILL = 32
 MAPPED_DRAFT_CACHE_MIB = 16
+# Each 64-row MLP projection produces 19.5 MiB of FP32 partials.
+# Reuse these allocations within the existing 640 MiB scratch ceiling.
+MAPPED_MATRIX_CACHE_MIB = 64
 # One streamed layer has 115.375 MiB of packed weights, including three
 # 31.7 MiB matrices. Reuse freed buffers inside the same MLX scratch limit.
 MAPPED_DRAFT_STREAM_CACHE_MIB = 160
@@ -273,19 +276,20 @@ class Plan:
             return dict(gpu_layers=self.gpu_layers)
         return {}
 
-    @property
-    def mapped_draft_cache_mib(self):
+    def mapped_draft_cache_mib(self, draft_block=0):
+        if self.tcq_window and draft_block == 8:
+            return MAPPED_MATRIX_CACHE_MIB
         if self.tcq_mapped_layers < TCQ_LAYERS and not self.tcq_window:
             return MAPPED_DRAFT_STREAM_CACHE_MIB
         return MAPPED_DRAFT_CACHE_MIB
 
-    def json(self):
+    def json(self, *, draft_block=0):
         result = {**asdict(self), **self.layer_placement()}
         if self.tcq_mapped:
             result["required_free_mib"] = self.required_free_mib
             if self.draft:
-                result["prefill_step"] = MAPPED_DRAFT_PREFILL
-                result["mlx_cache_mib"] = self.mapped_draft_cache_mib
+                result["prefill_step"] = mapped_prefill(draft_block, self.tcq_window)
+                result["mlx_cache_mib"] = self.mapped_draft_cache_mib(draft_block)
         else:
             result.pop("tcq_mapped_layers")
         return result
@@ -321,6 +325,11 @@ class Plan:
         return self.required_free_mib <= d.host_free and (
             self.peak_device_mib <= d.gpu_free if not d.unified
             else self.peak_host_mib + self.reserve_mib <= d.host_total)
+
+
+def mapped_prefill(draft_block, window):
+    # Two 32-row stripes share one layer traversal and one window handoff.
+    return 64 if window and draft_block == 8 else MAPPED_DRAFT_PREFILL
 
 
 def estimate(device,backend,target,draft,context,vision=False,reasons=(),gpu_layers=0):
