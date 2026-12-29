@@ -750,7 +750,10 @@ mod tests {
             COUNT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&dir).unwrap();
-        let root = wall::real(&dir).join("project");
+        // macOS may spell the temp root through /var -> /private/var.
+        // Use the same physical parent for the workspace and its journal.
+        let dir = wall::real(&dir);
+        let root = dir.join("project");
         let home = dir.join("journal");
         fs::create_dir(&root).unwrap();
         fs::create_dir(&home).unwrap();
