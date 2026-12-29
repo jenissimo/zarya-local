@@ -7,6 +7,10 @@
 zarya.rule("When the task asks for a file or another concrete result, put a first complete version exactly where it is asked for as soon as you have one that works at all, then improve it there. "
   .. "You can be stopped at any moment, and then only what lies in its place counts.")
 
+zarya.rule("Test efficiently without reducing coverage. Run logic cases in one process against the real implementation with fresh case state. "
+  .. "Reserve separate launches for end-to-end behavior, isolation and required black-box cases. "
+  .. "Run tests directly with visible exit status. For slow failures, iterate on the smallest reproducer, then run the original suite on the final revision. Reuse current passing results.")
+
 local RETRIES = 2 -- in a row: a model that only sends empty answers would never stop otherwise
 -- Tokens of thinking at a stretch. The core itself stops an answer that goes round in circles. Of eleven real thoughts longer
 -- than 32 000 eight came to a step by themselves, so only what would be lost at the limit of an answer ends here.
@@ -51,14 +55,15 @@ local function begin(request)
   s.pushes = 0; s.retries, s.untried, s.asked = 0, {}, {}
   s.steps, s.audited, s.did = 0, false, false; s.circling = false; s.loose, s.checks = 0, false
   s.revision, s.gaps, s.reminded, s.pending, s.seen = 0, 0, nil, {}, {}
-  s.problem, s.test_first, s.red, s.hinted, s.reported = nil, false, false, false, false
+  s.test_first, s.red, s.hinted, s.reported = false, false, false, false
+  s.failed_checks, s.build_failed, s.focus_hint, s.full_hint = {}, false, false, false
   s.baseline_note, s.argv_hint = false, false
   local words = tostring(request or ""):lower()
   s.literal = words:find("function_calls", 1, true) or words:find("tool_call", 1, true) or words:find("xml", 1, true)
   s.markup_retry = false
   s.repaired, s.passed, s.before_edit, s.lean_hint = false, false, 0, false
 end
-if not s.pending then begin() end
+if not s.failed_checks then begin() end
 
 zarya.thoughts(MOST)
 zarya.on("task", begin)
@@ -74,7 +79,8 @@ zarya.on("crew", function(role)
     if helper ~= parent and helper.did then
       s.did, s.passed, s.red, s.revision = true, false, false, s.revision + 1
       s.repaired = s.repaired or helper.repaired
-      s.problem = s.problem or helper.problem
+      s.build_failed = s.build_failed or helper.build_failed
+      for cmd in pairs(helper.failed_checks) do s.failed_checks[cmd] = true end
       for path in pairs(helper.untried) do s.untried[path] = true end
     end
   end
@@ -200,42 +206,57 @@ end
 
 -- Only an equivalent command or the full suite for the same runner can
 -- discharge a known test failure. A successful unrelated filter proves little.
-local function runner(command)
-  -- Presentation after a pipe can differ. Keep the actual test selection
-  -- (including -k, filenames and cwd) intact. Never strip a compound command.
-  local source = command:gsub("%s+2>&1", " "):gsub("%s+$", "")
-  local before = source:match("^([^;&|\n]+)%s*|%s*tail%s+")
+local function runner(command, failed)
+  -- Keep selectors, working directory and flags intact. Normalize the
+  -- common stderr merge and simple output windows only.
+  local source = command:gsub("%s+2>&1%f[%D]", " "):gsub("%s+$", "")
+  local before = source:match("^([^;&|\n]+)%s*|%s*tail%f[%W][%s%d%-n]*$")
+  if failed then
+    -- A direct rerun can resolve a truncated failure. A prefix of the
+    -- output can never prove that the rest of the run passed.
+    -- A presentation pipeline can also end in a separate status display.
+    local first, view = source:match("^([^;&|\n]+)%s*|%s*(%a+)%f[%W]")
+    if view == "head" or view == "tail" then before = first end
+  end
   return (before or source):gsub("%s+$", "")
 end
 
 local function covers(previous, current)
-  previous, current = runner(previous), runner(current)
+  previous, current = runner(previous, true), runner(current, false)
   if previous == current then return true end
-  local cmd = " " .. current:match("^[^;&|\n]*"):gsub("%s+", " ") .. " "
+  if previous:find("[;&|\n]") or current:find("[;&|\n]") then return false end
+  local cmd = " " .. current:gsub("%s+", " ") .. " "
   if cmd:find(" %-k") or cmd:find(" %-p ") or cmd:find(" %-%-pattern") or cmd:find("::",1,true) then return false end
-  if previous:find("unittest",1,true) then
-    return cmd:find(" unittest discover ") or cmd:match(" unittest [%-qv ]*$")
+  local function same_runner(name)
+    local pattern = "^(.-)%f[%w]" .. name .. "%f[%W]"
+    local prefix = previous:match(pattern)
+    return prefix and current:match(pattern) == prefix
   end
-  if previous:find("pytest",1,true) then
+  if same_runner("unittest") then
+    return cmd:match(" unittest discover [%-qv ]*$") or cmd:match(" unittest [%-qv ]*$")
+  end
+  if same_runner("pytest") then
     local rest = cmd:match(" pytest (.*)")
-    return rest and (rest:gsub("%-[qvsx]+ ", ""):match("^%s*$") or rest:match("^tests/?%s*$"))
+    return rest and rest:gsub("%-[qvsx]+ ", ""):match("^%s*$")
   end
-  if previous:find("cargo test",1,true) then
-    return cmd:gsub("%-%-release ", ""):gsub("%-%-offline ", ""):match(" cargo test %s*$")
-  end
-  return false
+  return previous:match("^cargo test [^%-]") and cmd:match("^ cargo test %s*$")
 end
 
 local function observe(r, run, notes)
-  if not run or run.revision ~= s.revision then return end
+  if not run then return end
+  -- Count only time spent waiting for this invocation, including job polls.
+  run.waited = (run.waited or 0) + (r.seconds or 0)
   if type(r.running) == "number" then
+    run.order = s.steps
     s.pending[r.running] = run
     return
   end
+  if run.ignored or run.revision ~= s.revision then return end
   local result = verdict(r.text, r.bad, r.exit == 0 and not run.filtered)
   local suite = run.checked or result == "passed" or r.text:find("FAILED (", 1, true) ~= nil
+    or (r.bad and (r.text:find("%f[%d][1-9]%d* tests? failed%f[%A]") or r.text:find("%f[%d][1-9]%d* checks? failed%f[%A]")))
   if suite then s.loose, s.checks = 0, true end
-  if not s.did then return end
+  if not s.did and not suite then return end
   if s.test_first and not s.repaired and suite then
     s.red = result == "failed" and (r.text:find("FAIL:", 1, true) or r.text:find("failures=[1-9]")
       or r.text:find("AssertionError", 1, true)) ~= nil
@@ -252,17 +273,34 @@ local function observe(r, run, notes)
   end
   if result == "error" or result == "failed" or result == "empty" then
     s.passed = false
-    if suite or run.built then
-      -- A later build alone cannot resolve a failed test suite.
-      if not s.problem or suite then s.problem = { tests = suite, command = run.command } end
+    if suite then
+      -- A failing reproducer must not replace the original failed selection.
+      if result ~= "empty" or not next(s.failed_checks) then s.failed_checks[run.command] = true end
+      if not s.focus_hint and not stable_output and (s.repaired or not s.test_first) and run.waited >= SLOW
+          and r.bad and not run.filtered and result ~= "empty" and not r.text:match("^Not run:") then
+        s.focus_hint = true
+        notes[#notes+1] = "[zarya: This check was slow. If supported, select just the failing case or use a minimal reproducer while fixing it. "
+          .. "Keep the assertions and coverage. Once fixed, rerun the original suite on the final version if allowed.]"
+      end
+    elseif run.built then
+      s.build_failed = true
     end
   elseif suite or run.built then
-    if (not run.filtered or result == "passed") and (not s.problem or not s.problem.tests or
-        (suite and result == "passed" and covers(s.problem.command, run.command))) then
-      s.problem, s.untried = nil, {}
+    if result == "passed" then
+      for cmd in pairs(s.failed_checks) do
+        if covers(cmd, run.command) then s.failed_checks[cmd] = nil end
+      end
+      if s.focus_hint and not s.full_hint and next(s.failed_checks) then
+        s.full_hint = true
+        notes[#notes+1] = "[zarya: This pass leaves an earlier check unresolved. Rerun the original failed selection on the final version if allowed.]"
+      end
     end
-    s.passed = s.repaired and not s.helper and result == "passed"
-  elseif not s.problem then
+    if not run.filtered or result == "passed" then
+      s.build_failed = false
+      if not next(s.failed_checks) then s.untried = {} end
+    end
+    s.passed = s.repaired and not s.helper and result == "passed" and not next(s.failed_checks)
+  elseif not s.build_failed and not next(s.failed_checks) then
     s.untried = {}
   end
 end
@@ -381,8 +419,8 @@ zarya.on("result", function(r)
       notes[#notes+1] = '[zarya: For Windows programs call bash with argv only, one literal argument per entry. Example {"argv":["cl.exe","/nologo","source file.c","/Fe:demo.exe"]}. MSVC x64 is auto-detected. Check for partial outputs before retrying.]'
     end
     local runs, checked, built = tries(command, argv)
-    if runs then
-      observe(r, { checked = checked, built = built, revision = s.revision, command = command,
+    if runs or r.running then
+      observe(r, { checked = checked, built = built, revision = s.revision, command = command, ignored = not runs,
         filtered = not argv and command:find("|", 1, true) ~= nil }, notes)
     end
     if quick_repair and runs then
@@ -399,7 +437,13 @@ zarya.on("result", function(r)
     end
   elseif r.name == "job" then
     local id = tonumber((r.args or {}).id)
-    if not id then for key in pairs(s.pending) do id = math.max(id or 0, key) end end
+    -- Shell::follow moves a still-running job to the back after each poll.
+    -- The default job is the most recently returned one, even for stale runs.
+    if not id then
+      for key, pending in pairs(s.pending) do
+        if not id or pending.order > s.pending[id].order then id = key end
+      end
+    end
     if id and s.pending[id] then
       local run = s.pending[id]
       s.pending[id] = nil
@@ -499,11 +543,12 @@ zarya.on("finish", function(f)
   end
   local files = {}
   for name in pairs(s.untried) do files[#files + 1] = name end
-  local gap = s.problem or #files > 0
+  local problem = s.did and (s.build_failed or next(s.failed_checks))
+  local gap = problem or #files > 0
   if gap and s.reminded ~= s.revision and s.gaps < MAX_GAPS and #f.running == 0 then
     s.reminded, s.gaps = s.revision, s.gaps + 1
-    if s.problem then
-      asks[#asks+1] = "The last relevant check failed or ran no tests. Inspect that result. Repair a real defect, then rerun the affected check with visible status. "
+    if problem then
+      asks[#asks+1] = "A relevant check failed or ran no tests. Inspect that result. After repairs, rerun the original failed selection with visible status. A narrower pass covers only its own cases. "
         .. "Respect the user's limits. If this was expected, unrelated, or blocked, explain exactly what remains unverified and finish. Do not retry unchanged work."
       notes[#notes+1] = zarya.tr "a check failed or ran no tests"
     else

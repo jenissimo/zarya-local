@@ -168,12 +168,16 @@ class SpecFlow(unittest.TestCase):
         self.app.key("\t")
         self.see("zarya · highway")
         self.reader()
+        draft = self.requests[0]["messages"]
+        self.assertTrue(any("independent reference" in str(m["content"])
+                            and "black-box" in str(m["content"]) for m in draft if m["role"] == "user"))
         self.assertNotIn("zarya · highway", self.app.screen())
         self.quiet_key("a")
         self.see("zarya · highway")
         self.app.key("\x1b[19~")
         self.see("DONE", DONE[1])
         self.assertEqual(self.product.read_text(), "built")
+        self.assertIn("original suite on the final revision", self.requests[3]["messages"][0]["content"])
 
     def test_return_a_whole_spec_to_chat_then_review_again(self):
         revised = "# Reading list\n\nSort all books by author.\n"

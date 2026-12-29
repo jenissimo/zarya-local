@@ -10,6 +10,14 @@ The normal request keeps its selected effort. The summary uses low effort when s
 
 The client tracks repeated call and result pairs across compaction. Changing the read range or receiving new data counts as new evidence. The detector is a heuristic. A deliberate repeated inspection can still trigger it. Inspect the last result and narrow the next request. In JSON mode, a `fold` event with `fallback: true` means the replacement did not commit.
 
+## Fast test feedback
+
+When planning and writing tests, Zarya asks the agent to exercise many logic cases through the production code in one process with fresh state. End-to-end cases still exercise real interfaces and error handling. Required isolation, black-box runs and project instructions take priority. A spec should identify the full command and a focused retry where available.
+
+For a slow failed test command, Keeper suggests reproducing just the failing case during repairs. It adds the time spent waiting on the command and its job polls. The threshold is two seconds. The suggestion appears at most once per task and contains no command text from the tool. The agent chooses the appropriate selector. The host never runs or rewrites commands to apply the suggestion.
+
+Keeper remembers unresolved test selections across fixes. After a focused pass it can remind the agent to rerun the original suite on the final version. When checks are unavailable, the agent should report the gap. These reminders use command and output heuristics. They do not certify coverage or change the stricter evidence rules for `--protect`. Use a direct command with its original output and exit status.
+
 ## Local benchmark
 
 Run the [window exercise](../tools/context_bench.py) against a trusted local Glimmer endpoint configured with `ZARYA_URL` and `ZARYA_MODEL`. Use a server with at least the largest requested capacity. The client limits the prompt and response budget. Changing that limit alone does not reallocate the server's cache.

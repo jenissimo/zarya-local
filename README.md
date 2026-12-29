@@ -114,6 +114,8 @@ For a substantial new build with open decisions, the model is prompted to offer 
 
 In both draft modes the agent can inspect files and change only the project's `SPEC.md`. Shell commands and delegation stay blocked. The agent checks the spec against the request and reads back the final file. The reader then opens for comments. The agent uses the margins only for unresolved questions in your language.
 
+The [test strategy](docs/HARNESS.md#fast-test-feedback) groups logic cases in one process when safe and keeps real end-to-end tests for public interfaces. During repairs, the agent can focus on a failing case and then rerun the original suite on the final revision.
+
 Press **D** to request changes to the whole document. Type your feedback and press **Enter** to return to chat and follow the revision. The updated spec opens again after review. **Esc** in this field discards the unsent request. Press **A** to approve that version and start implementation with your notes. A changed file needs a new review.
 
 **Esc** closes the reader without approval. Open it again with `/gloss SPEC.md`, request revisions in chat, or use `/cancel-spec` to leave draft mode and keep the file. Draft mode belongs to this conversation in the running app. Starting a new chat or restoring a conversation resets it. Headless runs skip the interactive workflow.

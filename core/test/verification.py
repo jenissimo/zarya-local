@@ -294,6 +294,30 @@ exit 1
         self.assertEqual([i for i, m in enumerate(messages) if m["role"] == "user"], [0, 1, 2])
         self.assertTrue(messages[2]["content"].startswith("[Zarya host feedback]"))
 
+    def test_focused_repair_still_needs_original_suite(self):
+        # The test program is local. Its first run is deliberately expensive.
+        script = """if ! grep -q ready product; then
+    if [ "$1" = all ]; then sleep 2.1; fi
+    echo '1 check failed'
+    exit 1
+fi
+if [ "$1" = all ]; then echo '3 checks passed'; else echo '1 check passed'; fi
+"""
+        all_cases, one = bash("bash check.sh all"), bash("bash check.sh one")
+        messages, results = self.run_case(
+            "Fix the product and run all checks.", {"check.sh": script},
+            [[write("product", "broken\n")], [all_cases], [one],
+             [("tool", "edit", {"path": "product", "edits": [{"oldText": "broken", "newText": "ready"}]})],
+             [one], [("content", "Focused case passes.")], [all_cases], [("content", "All passed.")]],
+        )
+        self.assertEqual([r["bad"] for r in results], [False, True, True, False, False, False])
+        self.assertIn("minimal reproducer", messages[2]["content"])
+        self.assertTrue(messages[2]["content"].startswith("[Zarya host feedback]"))
+        self.assertNotIn("minimal reproducer", results[1]["text"])
+        self.assertIn("original failed selection", messages[5]["content"])
+        self.assertIn("narrower pass", messages[6]["content"])
+        self.assertIn("3 checks passed", results[-1]["text"])
+
     def test_persistent_failure_prompts_once(self):
         messages, results = self.run_case(
             "Fix x.py and run the tests.",

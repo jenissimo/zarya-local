@@ -45,6 +45,14 @@ class Reliability(unittest.TestCase):
         self.assertTrue(names.isdisjoint({"ask_user", "choose_workflow", "show_document", "fetch"}))
         self.assertNotIn("choose_workflow", req[0]["messages"][0]["content"])
 
+    def test_test_strategy_reaches_normal_and_protected_sessions(self):
+        for flags in ([], ["--protect"]):
+            _, req, _ = self.run_client([], *flags)
+            system = req[0]["messages"][0]["content"]
+            self.assertIn("real implementation with fresh case state", system)
+            self.assertIn("required black-box cases", system)
+            self.assertIn("original suite on the final revision", system)
+
     def test_project_trust_is_explicit_and_never_includes_ancestors(self):
         for flags in ([], ["--trust-project"]):
             _, req, _ = self.run_client([], *flags)
