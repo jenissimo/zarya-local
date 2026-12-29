@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+// The model reads tool definitions in their declared order. History rows,
+// schemas and server-specific option fragments are already JSON; only the
+// model, optional final user question and effort are plain UTF-8.
+@repr(C) @derive(Copy)
+pub struct Request {
+    pub most: u64
+    pub rows: u64
+    pub bytes: u64
+    pub ask: bool
+}
+
+priv struct Envelope {
+    before: std.bytes.Bytes
+    after: std.bytes.Bytes
+    reasoning: std.bytes.Bytes
+    history_end: u64
+    total: u64
+    tools: bool
+}
+
+priv fn envelope(r: Request, model: [u8], question: [u8], effort: [u8], tools: [u8],
+                 defaults: [u8], extra: [u8]) -> Envelope {
+    let before = std.bytes.Bytes.with_capacity(model.len() + 32)
+    before.push_str("{\"model\":")
+    std.json.push_str_bytes(mut before, model)
+    before.push_str(",\"messages\":[")
+    let after = std.bytes.Bytes.with_capacity(question.len() + 160)
+    if r.ask {
+        if r.rows != 0 { after.push_byte(',') }
+        after.push_str("{\"content\":")
+        std.json.push_str_bytes(mut after, question)
+        after.push_str(",\"role\":\"user\"}")
+    }
+    after.push_str("],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":")
+    after.push_u64(r.most)
+    let use_tools = !std.bytes.eq(tools, "[]")
+    if use_tools { after.push_str(",\"tools\":") }
+    let reasoning = std.bytes.Bytes.with_capacity(effort.len() + 24)
+    reasoning.push_str(",\"reasoning_effort\":")
+    std.json.push_str_bytes(mut reasoning, effort)
+    let history_end = before.len() + r.bytes + r.rows.saturating_sub(1)
+    let schema = if use_tools { tools.len() } else { 0u64 }
+    let total = history_end + after.len() + schema + reasoning.len() + defaults.len() + extra.len() + 1
+    Envelope { before, after, reasoning, history_end, total, tools: use_tools }
+}
+
+priv fn put_json(mut out: [u8], mut at: u64, src: [u8]) {
+    let _ = std.slice.copy_bytes(mut out[at..at + src.len()], src)
+    at += src.len()
+}
+
+priv fn finish_request(e: Envelope, tools: [u8], defaults: [u8], extra: [u8], mut out: [u8]) {
+    let at = e.history_end
+    put_json(mut out, mut at, e.after.view_of())
+    if e.tools { put_json(mut out, mut at, tools) }
+    put_json(mut out, mut at, e.reasoning.view_of())
+    put_json(mut out, mut at, defaults)
+    put_json(mut out, mut at, extra)
+    out[at] = '}'
+}
+
+pub struct RequestOptions {
+    pub model: str
+    pub most: u64
+    pub effort: str
+    pub tools: str = "[]"
+    pub defaults: str = ""
+    pub extra: str = ""
+    pub question: Option<str> = .None
+}
+
+// Native client path. Rows include the system message. A present empty
+// question is distinct from no question, as on a quick follow-up.
+pub fn request_json(rows: [str], options: RequestOptions) -> std.bytes.Bytes {
+    let n = 0u64
+    for row in rows { n += row.len() }
+    let r = Request { most: options.most, rows: rows.len(), bytes: n, ask: options.question is .Some(_) }
+    let question = options.question.clone() ?? ""
+    let e = envelope(r, options.model, question, options.effort, options.tools, options.defaults, options.extra)
+    let buf = std.bytes.Bytes.with_capacity(e.total)
+    buf.resize(e.total, 0)
+    let out = buf.slice_mut(0, e.total)
+    let at = 0u64
+    put_json(mut out, mut at, e.before.view_of())
+    for i in 0..rows.len() {
+        if i != 0 { out[at] = ','; at += 1 }
+        put_json(mut out, mut at, rows[i])
+    }
+    finish_request(e, options.tools, options.defaults, options.extra, mut out)
+    buf
+}
+
+priv extern service HistoryHost {
+    @indirect fn copy(f: u64, context: u64, index: u64, mut dst: [u8]) -> u64
+}
+
+// The current host owns disjoint rows. Never flatten them into a scratch
+// string. On a short destination, report the required size before copying.
+@export("zarya_request")
+pub fn request_body(r: Request, model: [u8], question: [u8], effort: [u8], tools: [u8],
+                    defaults: [u8], extra: [u8], context: u64,
+                    copy: std.ffi.CFn<fn(u64, u64, mut [u8]) -> u64>, mut out: [u8]) -> u64 {
+    let e = envelope(r, model, question, effort, tools, defaults, extra)
+    if out.len() < e.total { return e.total }
+    let at = 0u64
+    put_json(mut out, mut at, e.before.view_of())
+    provide { std.Unsafe } {
+        provide { HistoryHost } {
+            for i in 0..r.rows {
+                if i != 0 {
+                    if at == e.history_end { return 0 }
+                    out[at] = ','
+                    at += 1
+                }
+                let size = HistoryHost.copy(std.ffi.CFn.raw(copy), context, i, mut out[at..e.history_end])
+                if size > e.history_end - at { return 0 }
+                at += size
+            }
+        }
+    }
+    if at != e.history_end { return 0 }
+    finish_request(e, tools, defaults, extra, mut out)
+    e.total
+}
+
+test "request JSON preserves declared order and raw endpoint options" {
+    let rows = ["{\"role\":\"system\"}", "{\"content\":[1,2]}"]
+    let body = request_json(rows, RequestOptions {
+        model: "a\"b", most: 17, question: .Some(""), effort: "low", tools: "[{\"z\":2,\"a\":1}]",
+        defaults: ",\"x\":true", extra: ",\"x\":false",
+    })
+    assert std.bytes.eq(body.view_of(),
+        "{\"model\":\"a\\\"b\",\"messages\":[{\"role\":\"system\"},{\"content\":[1,2]},{\"content\":\"\",\"role\":\"user\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":17,\"tools\":[{\"z\":2,\"a\":1}],\"reasoning_effort\":\"low\",\"x\":true,\"x\":false}")
+}

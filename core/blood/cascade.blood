@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0
+// One color pass per frame, before the last Lua overlay and selection.
+priv const TERMINAL_DEFAULT: u32 = 0xff000000
+priv const CASCADE_MS: f64 = 520.0
+
+@repr(C) @derive(Copy)
+pub struct PaletteState {
+    pub start: f64 = 0.0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub fg: u32 = 0
+    pub bg: u32 = 0
+    pub accent: u32 = 0
+    pub painted_fg: u32 = 0
+    pub painted_bg: u32 = 0
+    pub keep: u32 = 0
+    pub painted: bool = false
+    pub wave: bool = false
+}
+
+@repr(C) @derive(Copy)
+pub struct PaletteChange {
+    pub now: f64
+    pub width: u64
+    pub height: u64
+    pub fg: u32
+    pub bg: u32
+    pub accent: u32
+    pub keep: u32
+    pub same: bool
+}
+
+priv fn palette_channel(a: u32, b: u32, part: u32, shift: u32) -> u32 {
+    ((((a >> shift) & 255) * (255 - part) + ((b >> shift) & 255) * part) / 255) << shift
+}
+
+@export("zarya_shades")
+pub fn palette_shades(stops: [u32], mut out: [u32]) -> bool {
+    if stops.len < 2 || out.len < 256 { return false }
+    let last = stops.len - 1
+    for v in 0u64..256 {
+        let at = v * last
+        let i = std.num.min(at / 255, last - 1)
+        let part = (at - i * 255).to_u32()
+        let a = stops[i]
+        let b = stops[i + 1]
+        out[v] = palette_channel(a, b, part, 16) | palette_channel(a, b, part, 8) | palette_channel(a, b, part, 0)
+    }
+    true
+}
+
+@inline
+priv fn palette_shade(rgb: u32, keep: u32, shades: [u32]) -> u32 {
+    if shades.len == 0 || rgb >= TERMINAL_DEFAULT || rgb == keep { return rgb }
+    let r = (rgb >> 16) & 255
+    let g = (rgb >> 8) & 255
+    let b = rgb & 255
+    let brightness = (54 * r + 105 * g + 20 * b + 77 * std.num.max(std.num.max(r, g), b)) >> 8
+    shades[brightness.to_u64()]
+}
+
+@inline
+priv fn palette_resolve(rgb: u32, base: u32) -> u32 {
+    if rgb >= TERMINAL_DEFAULT { base } else { rgb }
+}
+
+// Preserve the visible intermediate palette on a quick second preview.
+// The snapshot contains resolved colors only, never the chat text.
+@export("zarya_palette_change")
+pub fn palette_change(mut s: PaletteState, c: PaletteChange, shades: [u32],
+                      shown: [TerminalCell], mut from: [u32]) -> bool {
+    let fg = palette_shade(c.fg, c.keep, shades)
+    let bg = palette_shade(c.bg, c.keep, shades)
+    let accent = palette_shade(c.accent, c.keep, shades)
+    if c.same && s.fg == fg && s.bg == bg && s.accent == accent { return false }
+    s.wave = s.painted && s.painted_fg < TERMINAL_DEFAULT && s.painted_bg < TERMINAL_DEFAULT &&
+             fg < TERMINAL_DEFAULT && bg < TERMINAL_DEFAULT
+    if s.wave {
+        s.start = c.now
+        s.width = c.width
+        s.height = c.height
+        for i in 0u64..shown.len {
+            from[2 * i] = palette_resolve(shown[i].fg, s.painted_fg)
+            from[2 * i + 1] = palette_resolve(shown[i].bg, s.painted_bg)
+        }
+    }
+    s.fg = fg
+    s.bg = bg
+    s.accent = accent
+    s.keep = c.keep
+    true
+}
+
+@inline
+priv fn palette_mix(a: u32, b: u32, t: u32) -> u32 {
+    let rb = (((a & 0xff00ff) * (16 - t) + (b & 0xff00ff) * t) >> 4) & 0xff00ff
+    let g = (((a & 0x00ff00) * (16 - t) + (b & 0x00ff00) * t) >> 4) & 0x00ff00
+    rb | g
+}
+
+@inline
+priv fn palette_light(rgb: u32) -> u32 {
+    (3 * ((rgb >> 16) & 255) + 6 * ((rgb >> 8) & 255) + (rgb & 255)) / 10
+}
+
+priv fn palette_wave(s: PaletteState, time: f64, mut cells: [TerminalCell], from: [u32],
+                     previous: [u32], backgrounds: [u32]) {
+    let ribbon = (s.width + 31) / 32
+    let drops: [u64; 11] = [0, 3, 2, 5, 1, 4, 6, 2, 0, 4, 1]
+    let fg = TERMINAL_DEFAULT
+    let bg = TERMINAL_DEFAULT
+    for i in 0u64..cells.len {
+        let c = cells[i]
+        if c.ch != 0 {
+            fg = palette_resolve(c.fg, s.fg)
+            bg = palette_resolve(c.bg, s.bg)
+            // A changed background role (e.g. selection) takes effect immediately.
+            if i < previous.len && previous[i] == backgrounds[i] {
+                let x = i % s.width
+                let drop = drops[(x / ribbon) % 11]
+                let delay = 0.42 * x.to_f64() / s.width.to_f64() +
+                            0.28 * (i / s.width).to_f64() / s.height.to_f64() + 0.014 * drop.to_f64()
+                let t = (std.num.clamp((time - delay) / 0.21, 0.0, 1.0) * 16.0).round().to_u32()
+                let old_fg = from[i * 2]
+                let old_bg = from[i * 2 + 1]
+                // A polarity change must switch both colors at the same instant.
+                let invert = (palette_light(old_fg) > palette_light(old_bg)) != (palette_light(fg) > palette_light(bg))
+                let step = if invert { if t < 8 { 0u32 } else { 16u32 } } else { t }
+                bg = palette_mix(old_bg, bg, step)
+                if t >= 5 && t <= 11 && s.accent < TERMINAL_DEFAULT && c.bg >= TERMINAL_DEFAULT {
+                    bg = palette_mix(bg, s.accent, if t < 8 { t - 4 } else { 12 - t })
+                }
+                fg = if c.ch == 32 && c.attr == 0 { TERMINAL_DEFAULT } else { palette_mix(old_fg, fg, step) }
+            }
+        }
+        cells[i].fg = fg
+        cells[i].bg = bg
+    }
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum PaletteAction { Hold, Paint, Animate }
+
+@export("zarya_palette_draw")
+pub fn palette_draw(mut s: PaletteState, width: u64, height: u64, now: f64, lively: bool,
+                    mut cells: [TerminalCell], shades: [u32], from: [u32],
+                    previous: [u32], mut backgrounds: [u32]) -> PaletteAction {
+    let active = lively && s.wave && width == s.width && height == s.height &&
+                 now - s.start < CASCADE_MS && width > 0 && height > 0
+    let light = !active && s.bg < TERMINAL_DEFAULT && palette_light(s.bg) > palette_light(s.fg)
+    for i in 0u64..cells.len {
+        backgrounds[i] = cells[i].bg
+        if shades.len != 0 {
+            cells[i].fg = palette_shade(cells[i].fg, s.keep, shades)
+            cells[i].bg = palette_shade(cells[i].bg, s.keep, shades)
+        }
+        if light {
+            cells[i].bg = palette_resolve(cells[i].bg, s.bg)
+            if cells[i].ch != 32 || cells[i].attr != 0 { cells[i].fg = palette_resolve(cells[i].fg, s.fg) }
+        }
+    }
+    if active {
+        palette_wave(s, (now - s.start) / CASCADE_MS, mut cells, from, previous, backgrounds)
+        return .Animate
+    }
+    s.wave = false
+    if s.painted && s.painted_fg == s.fg && s.painted_bg == s.bg { return .Hold }
+    s.painted = true
+    s.painted_fg = s.fg
+    s.painted_bg = s.bg
+    .Paint
+}
+
+test "shade endpoints, protected color and terminal defaults" {
+    let stops: [u32; 2] = [0xffffff, 0x000000]
+    let shades: [u32; 256] = [0; 256]
+    assert palette_shades(stops, mut shades)
+    assert shades[0] == 0xffffff && shades[255] == 0
+    assert palette_shade(0xff3b4f, 0xff3b4f, shades) == 0xff3b4f
+    assert palette_shade(TERMINAL_DEFAULT, 0, shades) == TERMINAL_DEFAULT
+}

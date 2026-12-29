@@ -28,6 +28,7 @@ core/blood/README.md
 core/blood/activity.blood
 core/blood/agent.blood
 core/blood/args.blood
+core/blood/cascade.blood
 core/blood/checks.blood
 core/blood/compact.blood
 core/blood/decode.blood
@@ -38,8 +39,12 @@ core/blood/entries.blood
 core/blood/find.blood
 core/blood/flow.blood
 core/blood/head.blood
+core/blood/http.blood
 core/blood/package.blood
+core/blood/protection.blood
 core/blood/read.blood
+core/blood/request.blood
+core/blood/screen.blood
 core/blood/search.blood
 core/blood/spec.blood
 core/blood/sse.blood
@@ -97,12 +102,16 @@ core/src/blood.rs
 core/src/blood_activity.rs
 core/src/blood_agent.rs
 core/src/blood_args.rs
+core/src/blood_cascade.rs
 core/src/blood_checks.rs
 core/src/blood_edit.rs
 core/src/blood_editor.rs
 core/src/blood_find.rs
 core/src/blood_head.rs
+core/src/blood_http.rs
 core/src/blood_read.rs
+core/src/blood_request.rs
+core/src/blood_screen.rs
 core/src/blood_spec.rs
 core/src/blood_sse.rs
 core/src/blood_stream.rs
@@ -128,6 +137,7 @@ core/src/menu.rs
 core/src/model.rs
 core/src/msvc.rs
 core/src/network.rs
+core/src/policy.rs
 core/src/proc.rs
 core/src/protection.rs
 core/src/qengine.rs

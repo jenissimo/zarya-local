@@ -80,13 +80,22 @@ pub fn open() -> bool {
 pub fn paint(back: u32, text: u32) {
     if back <= 0xffffff {
         PAINTED.store(true, Ordering::Relaxed);
+        #[cfg(not(feature = "blood"))]
         write(format!("\x1b]11;#{back:06x}\x07\x1b]10;#{text:06x}\x07").as_bytes());
     } else if PAINTED.swap(false, Ordering::Relaxed) {
+        #[cfg(not(feature = "blood"))]
         write(b"\x1b]111\x07\x1b]110\x07");
+    } else {
+        return;
     }
+    #[cfg(feature = "blood")]
+    write(crate::screen::osc(None, back, text, &mut [0; 32]));
 }
 /// What the window is called.
 pub fn title(text: &str) {
+    #[cfg(feature = "blood")]
+    write(crate::screen::osc(Some(text), 0, 0, &mut vec![0; text.len() + 5]));
+    #[cfg(not(feature = "blood"))]
     write(format!("\x1b]0;{text}\x07").as_bytes());
 }
 static PAINTED: AtomicBool = AtomicBool::new(false);

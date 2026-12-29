@@ -81,9 +81,9 @@ pub fn plan_fold(mut p: FoldPlan, kind: FoldKind, entries: [Cost], text: [u8]) -
         return true
     }
     let base = ceil_tokens(p.fixed_bytes)
+    let user_bytes = wire_size(text) + "{\"content\":\"\",\"role\":\"user\"}".len()
     if kind == .Fits {
-        let envelope = "{\"content\":\"\",\"role\":\"user\"}"
-        let size = base.saturating_add((wire_size(text) + envelope.len()) / DENSITY)
+        let size = base.saturating_add(user_bytes / DENSITY)
         for entry in entries { size = size.saturating_add(entry.tokens) }
         return size < p.limit
     }
@@ -93,7 +93,7 @@ pub fn plan_fold(mut p: FoldPlan, kind: FoldKind, entries: [Cost], text: [u8]) -
         base = p.known
     }
     let room = p.limit.saturating_sub(base).saturating_sub(std.num.min(p.limit / 16, 512))
-        .saturating_sub(ceil_tokens(text.len()))
+        .saturating_sub(ceil_tokens(user_bytes))
     let size = 0u64
     let fixed = 0u64
     let count = 0u64

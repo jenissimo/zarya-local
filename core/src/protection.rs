@@ -1,6 +1,9 @@
 //! Task-local recovery, shared by direct calls, Lua tools and subagents.
 //! The access policy remains authoritative. A recovery point grants no rights.
 use crate::checks::{self, Completion};
+#[path = "policy.rs"]
+mod policy;
+use policy::{Before, Change, Evidence, Gap, Handoff};
 use crate::iterations::{Journal, Snapshot};
 use crate::risk::{self, Risk};
 use crate::{
@@ -328,7 +331,6 @@ impl Protection {
             .flatten();
         let trustworthy = suite.is_some() && checks::trustworthy(command);
         let reporter = if name == "bash" && suite.is_none() { checks::reporter(command) } else { None };
-        let risky = matches!(risk, Risk::Ambiguous | Risk::Destructive);
         if matches!(name, "write" | "edit" | "fetch") {
             let p = tools::place(&self.root, &self.access.temp(), tools::text(args, name, "path")?);
             if !self.access.may_change(&p) || !self.access.may_read(&p) {
@@ -351,25 +353,13 @@ impl Protection {
         self.foreign.retain(|path| before.files.contains_key(path));
         self.seq += 1;
         let overlap = !self.pending.is_empty();
-        let refusal = if self.pending.values().any(|t| t.carried) {
-            Some("Not run: a job from the previous task is still active. Use job to wait or stop it before making changes.")
-        } else if risk == Risk::Destructive {
-            Some(risk::DISCARD)
-        } else if risk == Risk::External {
-            Some(
-                "Not run: publication or a change of permissions cannot be undone by the local project journal. Leave this step to the operator.",
-            )
-        } else if risky && (overlap || self.incident.is_some()) {
-            Some(
-                "Not run: finish the outstanding job or restore the affected files and verify them before another cleanup. Use a precise edit instead.",
-            )
-        } else if risky && !before.skipped.is_empty() {
-            Some("Not run: the recovery point is incomplete. Narrow the operation to a verified file.")
-        } else if version != self.access.version() {
-            Some("Not run: folder permissions changed. Recheck the target.")
-        } else {
-            None
-        };
+        let refusal = Before {
+            carried: self.pending.values().any(|t| t.carried),
+            pending: overlap,
+            incident: self.incident.is_some(),
+            incomplete: !before.skipped.is_empty(),
+            new_access: version != self.access.version(),
+        }.refusal(risk);
         self.record(
             json!({"event":"before","serial":self.seq,"tool":name,"risk":format!("{risk:?}"),"id":before.id,
             "skipped":before.skipped.len(),"version":version,"refused":refusal.is_some(),"capture_us":started.elapsed().as_micros()}),
@@ -492,10 +482,23 @@ impl Protection {
                 t.trustworthy = true;
             }
         }
+        let shrunk = t.before.sizes.iter().any(|(file, &n)| {
+            after
+                .sizes
+                .get(file)
+                .is_some_and(|&new| (n > 0 && new == 0) || (n >= 128 && new * 10 < n))
+        });
+        let mut change = Change {
+            removed: dropped.len() as u64, replaced: replaced as u64, carried: t.carried,
+            shrunk, lost_input, lost_checked, trustworthy: t.trustworthy, stable,
+            evidence: job.is_some_and(|j| j.evidence), ok, suspect: false,
+        };
+        let evidence = change.assess(t.risk);
+        let suspect = change.suspect;
         if let Some(suite) = &t.suite {
             // Neither a successful pipeline nor the mere presence of PASS
             // establishes a completed, unmodified invocation.
-            if t.trustworthy && stable && job.is_some_and(|j| j.evidence) && ok {
+            if evidence == Evidence::Recheck {
                 let verified = self.capture("checked")?;
                 if verified.files == after.files
                     && verified.modes == after.modes
@@ -510,7 +513,7 @@ impl Protection {
                 } else {
                     status = "changed"
                 }
-            } else if t.trustworthy && !ok {
+            } else if evidence == Evidence::Failed {
                 self.failures.insert(suite.clone());
                 status = "failed";
             } else {
@@ -520,19 +523,6 @@ impl Protection {
                 self.unconfirmed.insert(suite.clone());
             }
         }
-        let shrunk = t.before.sizes.iter().any(|(file, &n)| {
-            after
-                .sizes
-                .get(file)
-                .is_some_and(|&new| (n > 0 && new == 0) || (n >= 128 && new * 10 < n))
-        });
-        let suspect = (t.carried && (!dropped.is_empty() || replaced != 0))
-            || shrunk
-            || lost_input
-            || lost_checked
-            || dropped.len() >= 2
-            || (matches!(t.risk, Risk::Ambiguous) && !dropped.is_empty())
-            || replaced >= 3;
         if status == "checked" {
             note = self.follow_up(&after, endpoint)?;
         }
@@ -682,15 +672,13 @@ impl Protection {
                 missing.push(path.clone())
             }
         }
-        let uncertain = self.checked.is_none()
-            || self.warned
-            || !now.skipped.is_empty()
-            || !self.pending.is_empty()
-            || !self.unconfirmed.is_empty()
-            || !self.failures.is_empty()
-            || self.incident.is_some()
-            || changed
-            || !missing.is_empty();
+        let mut handoff = Handoff {
+            checked: self.checked.is_some(), warned: self.warned, skipped: !now.skipped.is_empty(),
+            pending: !self.pending.is_empty(), unconfirmed: !self.unconfirmed.is_empty(), failed: !self.failures.is_empty(),
+            incident: self.incident.is_some(), changed, missing: !missing.is_empty(), reminded: self.reminded, verified: false,
+        };
+        let gap = handoff.conclude();
+        let uncertain = !handoff.verified;
         // "checked" identifies a historical point. Only "verified" refers to
         // the current tree and never follows from the absence of a failure.
         self.record(json!({"event":"final","id":now.id,"checked":self.checked.as_ref().map(|s|&s.id),
@@ -699,30 +687,21 @@ impl Protection {
             "unconfirmed":self.unconfirmed.len(),"unresolved":self.incident.is_some(),
             "uncertain":uncertain}))?;
         self.last = Some(now);
-        if self.reminded {
-            return Ok(None);
-        }
-        let gap = if !missing.is_empty() {
-            format!(
+        let gap = match gap {
+            Gap::Quiet => return Ok(None),
+            Gap::Missing => format!(
                 "Files missing from the input or an earlier iteration: {}. State which changes were intentional and identify any loss.",
                 sample(&missing)
-            )
-        } else if changed {
-            "The project differs from the last verified iteration. Rerun the affected check on this version if allowed.".into()
-        } else if !self.failures.is_empty() {
-            "A specific check still has a recorded failure. Recheck only the affected behavior if appropriate.".into()
-        } else if let Some(incident) = &self.incident {
-            format!(
+            ),
+            Gap::Changed => "The project differs from the last verified iteration. Rerun the affected check on this version if allowed.".into(),
+            Gap::Failed => "A specific check still has a recorded failure. Recheck only the affected behavior if appropriate.".into(),
+            Gap::Incident => format!(
                 "Review the unexpected changes to {} and mention any uncertainty in the handoff.",
-                sample(&incident.old.keys().take(5).cloned().collect::<Vec<_>>())
-            )
-        } else if !self.unconfirmed.is_empty() || self.warned {
-            "A check or its outcome could not be confirmed. Use an unfiltered, direct rerun if appropriate.".into()
-        } else if !self.pending.is_empty() {
-            "A background job is still active. Check its status before reporting completion, or identify any intentional long-running job."
-                .into()
-        } else {
-            return Ok(None);
+                sample(&self.incident.as_ref().unwrap().old.keys().take(5).cloned().collect::<Vec<_>>())
+            ),
+            Gap::Unconfirmed => "A check or its outcome could not be confirmed. Use an unfiltered, direct rerun if appropriate.".into(),
+            Gap::Pending => "A background job is still active. Check its status before reporting completion, or identify any intentional long-running job."
+                .into(),
         };
         self.reminded = true;
         Ok(Some(format!(

@@ -107,26 +107,23 @@ impl Talk {
         !text.trim().is_empty() && p.run(FoldKind::Fits, &self.entries[cut..], text)
     }
 
-    pub fn summary_wire(&self, end: usize, ask: &str, tools: Option<&str>, limit: u64, notes: u64) -> Option<(String, u64)> {
+    pub fn summary_wire<'a>(&'a self, end: usize, ask: &'a str, tools: Option<&str>, limit: u64, notes: u64) -> Option<(Messages<'a>, u64)> {
         let mut p = FoldPlan {
             fixed_bytes: (self.system.len() + tools.unwrap_or_default().len()) as u64,
             prefix: if tools.is_some() { self.known.1 as u64 } else { 0 },
             known: self.known.0, limit, notes, ..FoldPlan::default()
         };
-        let question = json!({"role":"user","content":ask}).to_string();
-        if !p.run(FoldKind::Summary, &self.entries[..end], &question) { return None; }
-        let mut wire = self.wire(p.start as usize, None);
-        for entry in &self.entries[p.start as usize..end] {
-            wire.push(',');
-            if !entry.result || entry.tokens <= p.per_result {
-                wire.push_str(&entry.wire);
-            } else {
-                wire.push_str(&excerpt(&entry.wire, p.per_result, false)?);
+        if !p.run(FoldKind::Summary, &self.entries[..end], ask) { return None; }
+        let mut messages = Messages::new(self, end, Some(ask));
+        if p.per_result != u64::MAX {
+            for i in p.start as usize..end {
+                let entry = &self.entries[i];
+                if entry.result && entry.tokens > p.per_result {
+                    messages.rows[i + 1] = excerpt(&entry.wire, p.per_result, false)?.into();
+                }
             }
         }
-        wire.push(',');
-        wire.push_str(&question);
-        Some((wire, p.output))
+        Some((messages, p.output))
     }
 }
 
@@ -195,8 +192,11 @@ mod tests {
                 for end in 0..=t.len() {
                     for limit in [0, 128, 768, 1024, 2048, 4096, 16384] {
                         for notes in [0, 16, 256, 1024] {
-                            let actual = t.summary_wire(end, ask, tools, limit, notes);
-                            let expected = r.summary_wire(end, ask, tools, limit, notes);
+                            let schema = tools.unwrap_or("[]");
+                            let actual = t.summary_wire(end, ask, tools, limit, notes)
+                                .map(|(rows, n)| (body(rows, "model", n, "", "", "low", schema), n));
+                            let expected = r.summary_wire(end, ask, tools, limit, notes)
+                                .map(|(rows, n)| (rust_body(rows, "model", n, "", "", "low", schema), n));
                             assert!(actual == expected, "prefix={} {tools:?} {end} {limit} {notes}", t.known.1);
                         }
                     }
@@ -222,7 +222,13 @@ mod tests {
         };
         measure("rust budget", 20_000, &|| { black_box(r.result_budget("[]", 8192, 256, ids.into_iter())); });
         measure("blood budget", 20_000, &|| { black_box(t.result_budget("[]", 8192, 256, ids.into_iter())); });
-        measure("rust summary", 500, &|| { black_box(r.summary_wire(t.len(), "ask", Some("[]"), 2048, 256).unwrap()); });
-        measure("blood summary", 500, &|| { black_box(t.summary_wire(t.len(), "ask", Some("[]"), 2048, 256).unwrap()); });
+        measure("rust summary request", 500, &|| {
+            let (rows, n) = r.summary_wire(t.len(), "ask", Some("[]"), 2048, 256).unwrap();
+            black_box(rust_body(rows, "m", n, "", "", "low", "[]"));
+        });
+        measure("blood summary request", 500, &|| {
+            let (rows, n) = t.summary_wire(t.len(), "ask", Some("[]"), 2048, 256).unwrap();
+            black_box(body(rows, "m", n, "", "", "low", "[]"));
+        });
     }
 }

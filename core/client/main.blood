@@ -9,7 +9,7 @@ priv struct Session {
 priv extern service Native {
     fn open() -> Session = "zarya_open"
     fn close(s: Session) = "zarya_close"
-    fn error(s: Session, text: [u8]) = "zarya_error"
+    fn message(s: Session, text: [u8], error: bool) = "zarya_message"
     fn option(s: Session, name: [u8], remaining: u64, first: [u8], second: [u8]) -> i32 = "zarya_option"
     fn run(s: Session, flags: Flags, present: u8, task: [u8], model: [u8], effort: [u8]) -> u8 = "zarya_session"
 }
@@ -56,8 +56,8 @@ pub fn main() -> u8 {
                     if used < 0 || used > 2 || used.to_u64() > args.len() - i { return 1 }
                     i += used.to_u64()
                 },
-                .Help => return show(HELP, 0),
-                .Unknown => return show(HELP, 1),
+                .Help => { Native.message(acquire(mut session), HELP, false); return 0 },
+                .Unknown => { Native.message(acquire(mut session), HELP, false); return 1 },
                 .Version => return show("zarya $VERSION", 0),
                 .Anywhere | .Conflict | .Start => return 1,
             }
@@ -66,7 +66,7 @@ pub fn main() -> u8 {
         match argument_step(mut flags, "", true) {
             .Start => {},
             .Conflict => {
-                Native.error(acquire(mut session), "A private chat cannot resume a saved conversation")
+                Native.message(acquire(mut session), "A private chat cannot resume a saved conversation", true)
                 return 1
             },
             _ => return 1,

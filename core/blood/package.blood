@@ -12,6 +12,10 @@ Package {
         "zarya_advance",
         "zarya_spec", "@indirect", "zarya_sse",
         "zarya_activity", "zarya_activity_frame", "zarya_check", "zarya_evidence", "zarya_entry",
-        "zarya_task"
+        "zarya_task",
+        "zarya_frame", "zarya_osc", "zarya_shades", "zarya_palette_change", "zarya_palette_draw",
+        "zarya_request",
+        "zarya_http_request", "zarya_http_response",
+        "zarya_authorize", "zarya_assess", "zarya_conclude"
     ] }
 }

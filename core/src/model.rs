@@ -8,6 +8,13 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "blood")]
+#[path = "blood_http.rs"]
+mod blood_http;
+#[cfg(feature = "blood")]
+use blood_http::{Body, response, write_head};
+#[cfg(not(feature = "blood"))]
+use self::{RustBody as Body, rust_response as response, rust_write_head as write_head};
+#[cfg(feature = "blood")]
 #[path = "blood_sse.rs"]
 mod blood_sse;
 #[cfg(all(test, feature = "blood"))]
@@ -439,12 +446,22 @@ fn read_events<P: Processor>(mut reader: impl BufRead, thoughts: u64, piece: &mu
 
 /// Returns the status and what follows the head.
 fn send(mut stream: TcpStream, host: &str, route: &str, body: Option<&str>) -> io::Result<(u32, Answer)> {
+    write_head(&mut stream, host, route, body)?;
+    stream.write_all(body.unwrap_or_default().as_bytes())?;
+    let (status, body) = response(BufReader::new(stream))?;
+    Ok((status, BufReader::new(body)))
+}
+
+#[cfg(any(test, not(feature = "blood")))]
+fn rust_write_head(stream: &mut impl Write, host: &str, route: &str, body: Option<&str>) -> io::Result<()> {
     let method = if body.is_some() { "POST" } else { "GET" };
     let body = body.unwrap_or_default();
     let progress = if method == "POST" && route.ends_with("/chat/completions") { "X-Zarya-Progress: 1\r\n" } else { "" };
-    write!(stream, "{method} /{route} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: text/event-stream, application/json\r\n{progress}Connection: close\r\nContent-Length: {}\r\n\r\n", body.len())?;
-    stream.write_all(body.as_bytes())?;
-    let mut reader = BufReader::new(stream);
+    write!(stream, "{method} /{route} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: text/event-stream, application/json\r\n{progress}Connection: close\r\nContent-Length: {}\r\n\r\n", body.len())
+}
+
+#[cfg(any(test, not(feature = "blood")))]
+fn rust_response<R: BufRead>(mut reader: R) -> io::Result<(u32, RustBody<R>)> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let status: u32 = line.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -460,7 +477,7 @@ fn send(mut stream: TcpStream, host: &str, route: &str, body: Option<&str>) -> i
             left = size;
         }
     }
-    Ok((status, BufReader::new(Body { inner: reader, chunked, left: if chunked { 0 } else { left }, first: true })))
+    Ok((status, RustBody { inner: reader, chunked, left: if chunked { 0 } else { left }, first: true }))
 }
 
 /// Validate every member before the first side effect. These are the shape
@@ -685,13 +702,15 @@ fn take(event: &Value, reply: &mut Reply, piece: &mut dyn FnMut(Piece)) -> Resul
 }
 
 /// The body of an HTTP/1.1 answer without the sizes of its chunks.
-struct Body<R> {
+#[cfg(any(test, not(feature = "blood")))]
+struct RustBody<R> {
     inner: R,
     chunked: bool,
     left: usize,
     first: bool,
 }
-impl<R: BufRead> Read for Body<R> {
+#[cfg(any(test, not(feature = "blood")))]
+impl<R: BufRead> Read for RustBody<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.chunked && self.left == 0 {
             let mut line = String::new();

@@ -127,8 +127,8 @@ impl Wave {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::screen::{BOLD, Style};
+    use super::{SWEEP, light};
+    use crate::screen::{BOLD, NONE, Palette, Screen, Style, Tube};
 
     fn start(w: usize, h: usize) -> (Palette, Screen) {
         let mut screen = Screen::new(w, h);

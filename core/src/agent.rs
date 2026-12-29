@@ -663,7 +663,7 @@ impl Work {
     fn next_steps(&mut self, ask: &str) {
         let wanted = |control: &Control| control.aside.load(Ordering::SeqCst);
         let Some(quick) = self.setup.model.quick.clone().filter(|_| wanted(&self.control)) else { return };
-        let body = self.body(&self.talk.wire(self.talk.len(), Some(ask)), 200, &quick, &self.setup.model.effort, &self.how.tools);
+        let body = self.body(self.talk.messages(Some(ask)), 200, &quick, &self.setup.model.effort, &self.how.tools);
         let reply = self.infer("next", &body, 0, &mut |_| {});
         if self.control.aside.swap(false, Ordering::SeqCst) && reply.trouble.is_none() && reply.finish != "length" {
             (self.send)(Step::Next(reply.text));
@@ -725,14 +725,9 @@ impl Work {
     }
 
     /// By hand, because the order of the fields of a tool is part of what the model reads.
-    fn body(&self, messages: &str, most: u64, more: &str, effort: &str, tools: &str) -> String {
-        let tools = if tools == "[]" { String::new() } else { format!("\"tools\":{tools},") };
-        format!(
-            "{{\"model\":{},\"messages\":[{messages}],\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"max_tokens\":{most},{tools}\"reasoning_effort\":{}{}{more}}}",
-            json!(self.setup.model.id),
-            json!(effort),
-            self.setup.model.more
-        )
+    fn body(&self, messages: crate::talk::Messages<'_>, most: u64, more: &str, effort: &str, tools: &str) -> String {
+        let model = &self.setup.model;
+        crate::talk::body(messages, &model.id, most, &model.more, more, effort, tools)
     }
 
     /// Puts the notes of the model in the place of everything but the end.
@@ -764,7 +759,7 @@ impl Work {
             let Some((messages, budget, schema)) = fresh.or(cached) else { continue };
             let model = &self.setup.model;
             let effort = if model.efforts.is_empty() || model.efforts.iter().any(|s| s == "low") { "low" } else { &model.effort };
-            let body = self.body(&messages, budget, "", effort, schema);
+            let body = self.body(messages, budget, "", effort, schema);
             let (send, mut shown, mut thoughts, mut text) = (&self.send, Instant::now(), 0, String::new());
             let mut piece = |piece: Piece| {
                 match piece {
@@ -1006,7 +1001,7 @@ impl Work {
         }
         (self.send)(Step::Turn);
         let effort = adaptive.map_or(self.setup.model.effort.as_str(), AdaptiveEffort::effort);
-        let body = self.body(&self.talk.wire(self.talk.len(), None), answer, "", effort, &self.how.tools);
+        let body = self.body(self.talk.messages(None), answer, "", effort, &self.how.tools);
         let send = &self.send;
         let attended = self.setup.attended;
         let mut piece = |piece: Piece| {

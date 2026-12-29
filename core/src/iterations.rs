@@ -150,18 +150,11 @@ fn mode(m: &Metadata) -> u32 {
     m.permissions().readonly() as u32
 }
 
-fn open_reader(path: &Path) -> Result<File> {
+pub(crate) fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, u32)> {
     let mut opts = private_options();
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 1);
-    opts.read(true).open(path).map_err(error(path))
-}
-
-pub(crate) fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, u32)> {
-    read_open(open_reader(path)?, path, limit)
-}
-
-fn read_open(mut file: File, path: &Path, limit: u64) -> Result<(Vec<u8>, u32)> {
+    let mut file = opts.read(true).open(path).map_err(error(path))?;
     let m = regular(&file).map_err(error(path))?;
     if m.len() > limit {
         return Err(format!("File exceeds iteration budget: {}", path.display()));
@@ -453,7 +446,6 @@ impl Journal {
             return Err("Folder unavailable".into());
         }
         let entries = fs::read_dir(&folder).map_err(error(&folder))?;
-        let mut batch = Vec::new();
         for entry in entries {
             if tree.seen >= MAX_ENTRIES {
                 if tree.snapshot.skipped.last().is_none_or(|p| p != ".") {
@@ -462,10 +454,7 @@ impl Journal {
                 break;
             }
             tree.seen += 1;
-            let entry = entry.map_err(|e| {
-                self.include_batch(&mut batch, tree);
-                error(&folder)(e)
-            })?;
+            let entry = entry.map_err(error(&folder))?;
             let Ok(part) = entry.file_name().into_string() else {
                 tree.snapshot.skipped.push(if relative.is_empty() { ".".into() } else { relative.into() });
                 continue;
@@ -482,7 +471,6 @@ impl Journal {
             // DirEntry::metadata does not traverse symlinks.
             let ok = match m {
                 Ok(m) if !linked(&m) && m.is_dir() => {
-                    self.include_batch(&mut batch, tree);
                     if part.eq_ignore_ascii_case("target") && self.cargo_cache(&path, &name) {
                         tree.snapshot.generated.insert(name.clone());
                         true
@@ -491,11 +479,7 @@ impl Journal {
                     }
                 }
                 Ok(m) if !linked(&m) && m.is_file() => {
-                    if !ignored_file(&part) {
-                        batch.push((path, name));
-                        if !cfg!(windows) || batch.len() >= 128 { self.include_batch(&mut batch, tree); }
-                    }
-                    continue;
+                    ignored_file(&part) || self.include(&path, name.clone(), tree).is_ok()
                 }
                 _ => false,
             };
@@ -503,30 +487,20 @@ impl Journal {
                 tree.snapshot.skipped.push(name);
             }
         }
-        self.include_batch(&mut batch, tree);
         Ok(())
     }
 
-    fn include_batch(&self, batch: &mut Vec<(PathBuf, String)>, tree: &mut Tree) {
-        // Only open independent handles concurrently. The ordinary-file,
-        // reparse and single-link checks, byte budget and traversal order
-        // still apply when consuming each handle. Never trust the dir entry.
-        let opened = ordered(batch, |(path, _)| {
-            if self.allowed(path) { open_reader(path) } else { Err(self.access.refusal(path)) }
-        });
-        for ((path, name), file) in batch.drain(..).zip(opened) {
-            let bytes = file.and_then(|f| read_open(f, &path, MAX_FILE.min(MAX_TREE - tree.bytes)));
-            match bytes {
-                Ok((data, mode)) => self.include(name, data, mode, tree),
-                Err(_) => tree.snapshot.skipped.push(name),
-            }
+    // Read and close one source at a time. Prefetching even a small group
+    // of handles with FILE_SHARE_READ can block an editor saving a different
+    // file while we hash an earlier one. Only private objects run in parallel.
+    fn include(&self, path: &Path, name: String, tree: &mut Tree) -> Result<()> {
+        if !self.allowed(path) {
+            return Err(self.access.refusal(path));
         }
-    }
-
-    fn include(&self, name: String, data: Vec<u8>, mode: u32, tree: &mut Tree) {
+        let (data, mode) = read(path, MAX_FILE.min(MAX_TREE - tree.bytes))?;
         if data.starts_with(b"\x7fELF") {
             tree.snapshot.generated.insert(name);
-            return;
+            return Ok(());
         }
         let digest = self.cache.get(&name).filter(|(prior, _)| prior == &data).map_or_else(|| sha256(&data), |(_, hash)| hash.clone());
         tree.bytes += data.len() as u64;
@@ -534,6 +508,7 @@ impl Journal {
         tree.snapshot.modes.insert(name.clone(), mode);
         tree.snapshot.files.insert(name.clone(), digest.clone());
         tree.data.insert(name, (data, digest));
+        Ok(())
     }
 
     /// A bounded capture of cwd, never of all Access::open roots.

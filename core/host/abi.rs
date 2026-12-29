@@ -36,9 +36,15 @@ unsafe fn text(data: *const u8, n: usize) -> String {
 
 // Opening the host loaded the selected language. No Lua or session is needed.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn zarya_error(_host: &Host, message: *const u8, len: usize) {
+unsafe extern "C" fn zarya_message(_host: &Host, message: *const u8, len: usize, error: bool) {
+    use std::io::Write;
     // SAFETY: the UTF-8 message is borrowed through return.
-    eprintln!("{}", crate::tr::word(&unsafe { text(message, len) }));
+    let localized = crate::tr::word(&unsafe { text(message, len) });
+    if error {
+        let _ = writeln!(std::io::stderr().lock(), "{localized}");
+    } else {
+        let _ = writeln!(std::io::stdout().lock(), "{localized}");
+    }
 }
 
 // Return exactly how many operands the existing access/recovery parser used.

@@ -1,10 +1,23 @@
 //! A grid of cells. Only what differs from the last frame goes to the terminal.
+#[cfg(any(test, not(feature = "blood")))]
 use std::io::Write;
 use unicode_width::UnicodeWidthChar;
 
+#[cfg(any(test, not(feature = "blood")))]
 #[path = "cascade.rs"]
 mod cascade;
+#[cfg(not(feature = "blood"))]
 pub use cascade::Palette;
+#[cfg(feature = "blood")]
+#[path = "blood_cascade.rs"]
+mod blood_cascade;
+#[cfg(feature = "blood")]
+pub use blood_cascade::Palette;
+#[cfg(feature = "blood")]
+#[path = "blood_screen.rs"]
+mod blood_screen;
+#[cfg(all(feature = "blood", windows))]
+pub(crate) use blood_screen::osc;
 
 /// The terminal's own color.
 pub const NONE: u32 = 0xff00_0000;
@@ -59,6 +72,14 @@ pub struct Tube {
 impl Tube {
     /// `stops` go from the darkest to the brightest.
     pub fn new(stops: &[u32], keep: u32) -> Option<Tube> {
+        #[cfg(feature = "blood")]
+        { blood_cascade::tube(stops, keep) }
+        #[cfg(not(feature = "blood"))]
+        { Self::rust_new(stops, keep) }
+    }
+
+    #[cfg(any(test, not(feature = "blood")))]
+    fn rust_new(stops: &[u32], keep: u32) -> Option<Tube> {
         let last = stops.len().checked_sub(1).filter(|&n| n > 0)?;
         let shades = (0..256).map(|v| {
             let at = v * last;
@@ -70,7 +91,8 @@ impl Tube {
         Some(Tube { shades: shades.collect(), keep })
     }
 
-    pub fn shade(&self, color: u32) -> u32 {
+    #[cfg(any(test, not(feature = "blood")))]
+    fn shade(&self, color: u32) -> u32 {
         if color >= NONE || color == self.keep {
             return color;
         }
@@ -225,7 +247,8 @@ impl Screen {
         x
     }
 
-    pub fn through(&mut self, tube: &Tube) {
+    #[cfg(any(test, not(feature = "blood")))]
+    fn through(&mut self, tube: &Tube) {
         for cell in &mut self.cells {
             (cell.fg, cell.bg) = (tube.shade(cell.fg), tube.shade(cell.bg));
         }
@@ -233,6 +256,14 @@ impl Screen {
 
     /// What the terminal has to be told. Empty if nothing has changed.
     pub fn frame(&mut self) -> &[u8] {
+        #[cfg(feature = "blood")]
+        { blood_screen::frame(self) }
+        #[cfg(not(feature = "blood"))]
+        { self.rust_frame() }
+    }
+
+    #[cfg(any(test, not(feature = "blood")))]
+    fn rust_frame(&mut self) -> &[u8] {
         let out = &mut self.out;
         out.clear();
         let mut style = None;

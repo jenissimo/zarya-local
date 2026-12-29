@@ -9,6 +9,29 @@ use std::path::{Path, PathBuf};
 #[path = "blood_talk.rs"]
 mod blood;
 
+#[cfg(feature = "blood")]
+#[path = "blood_request.rs"]
+mod request;
+#[cfg(feature = "blood")]
+pub(crate) use request::{Messages, body};
+#[cfg(not(feature = "blood"))]
+pub(crate) type Messages<'a> = String;
+#[cfg(not(feature = "blood"))]
+pub(crate) use rust_body as body;
+
+// The wire order is significant. The server's defaults and the quick
+// request's extra fields are preformatted JSON, each with a leading comma.
+#[cfg(any(not(feature = "blood"), test))]
+pub(crate) fn rust_body(
+    messages: String, model: &str, most: u64, defaults: &str, extra: &str, effort: &str, tools: &str,
+) -> String {
+    let tools = if tools == "[]" { String::new() } else { format!("\"tools\":{tools},") };
+    format!(
+        "{{\"model\":{},\"messages\":[{messages}],\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"max_tokens\":{most},{tools}\"reasoning_effort\":{}{defaults}{extra}}}",
+        json!(model), json!(effort)
+    )
+}
+
 /// Bytes in a token, rather too few than too many.
 const DENSITY: u64 = 3;
 const PICTURE: u64 = 1500;
@@ -98,7 +121,15 @@ impl Talk {
         self.entries.len()
     }
 
+    pub(crate) fn messages<'a>(&'a self, ask: Option<&'a str>) -> Messages<'a> {
+        #[cfg(feature = "blood")]
+        { Messages::new(self, self.len(), ask) }
+        #[cfg(not(feature = "blood"))]
+        { self.wire(self.len(), ask) }
+    }
+
     /// The messages as JSON, without the ones from `end` on and with one more from the harness.
+    #[cfg(any(not(feature = "blood"), test))]
     pub fn wire(&self, end: usize, more: Option<&str>) -> String {
         let more = more.map(|text| json!({ "role": "user", "content": text }).to_string());
         let all = [&self.system].into_iter().chain(self.entries[..end].iter().map(|entry| &entry.wire)).chain(more.as_ref());
@@ -450,7 +481,9 @@ mod tests {
         let original = format!("first{}last", "мир 🎄\n".repeat(1200));
         talk.push(json!({"role":"tool","tool_call_id":"a","content":original}),None,None);
         let (wire, budget) = talk.summary_wire(2,"summarize",Some("[]"),8192,1024).unwrap();
-        let rows: Vec<Value> = serde_json::from_str(&format!("[{wire}]")).unwrap();
+        let sent = body(wire, "model", budget, "", "", "low", "[]");
+        let payload: Value = serde_json::from_str(&sent).unwrap();
+        let rows = payload["messages"].as_array().unwrap();
         assert_eq!(rows[2]["tool_call_id"],"a");
         let short = rows[2]["content"].as_str().unwrap();
         assert!(short.starts_with("first") && short.ends_with("last") && short.len() < original.len());
