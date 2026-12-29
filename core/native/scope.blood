@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+// Match the project-root restrictions of wall::never before offering file
+// tools. The standalone client cannot create the full host's chat workspace.
+priv fn scope_path(raw: str) -> Option<str> needs { ProjectFs } {
+    if raw == "" { return .None }
+    let full = project_full(raw) ?? return .None
+    let n = full.len()
+    while n > 3 && full.byte(n - 1) == '\\' { n -= 1 }
+    project_resolve(full[..n].clone())
+}
+
+priv fn under_scope(path: str, parent: str) -> bool needs { ProjectFs } {
+    let p = std.sys.utf8_to_utf16_nul(path)
+    let base = std.sys.utf8_to_utf16_nul(parent)
+    let n = base.len() - 1
+    if p.len() <= n || (base[n - 1] != '\\' && p[n] != 0 && p[n] != '\\') { return false }
+    let result = ProjectFs.compare(p, n.to_i32(), base, n.to_i32(), 1)
+    result == 2
+}
+
+priv fn scope_intersects(a: str, b: str) -> bool needs { ProjectFs } {
+    under_scope(a, b) || under_scope(b, a)
+}
+
+priv fn project_scope() -> bool needs { ProjectFs, std.sys.Env } {
+    let project = scope_path(".") ?? return false
+    if project.len() <= 3 { return false }
+    let home = scope_path(std.sys.Env.var("USERPROFILE") ?? return false) ?? return false
+    let state = scope_path(std.sys.Env.var("ZARYA_HOME") ?? secret_join(home, ".zarya")) ?? return false
+    if under_scope(home, project) || scope_intersects(project, state) { return false }
+    // Permit a distinct scratch project inside the user's local temp folder,
+    // never the temp root, profile, agent state or a system installation.
+    let scratch = false
+    let tmp = std.sys.Env.var("TMP") ?? std.sys.Env.var("TEMP") ?? ""
+    if tmp != "" {
+        let temp = scope_path(tmp) ?? return false
+        if under_scope(project, temp) {
+            if under_scope(temp, project) { return false }
+            scratch = true
+        }
+    }
+    for key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA"] {
+        if scratch && (key == "APPDATA" || key == "LOCALAPPDATA") { continue }
+        if std.sys.Env.var(key) is .Some(raw) && raw != "" {
+            let folder = scope_path(raw) ?? return false
+            if scope_intersects(project, folder) { return false }
+        }
+    }
+    if !scratch {
+        let appdata = scope_path(secret_join(home, "AppData")) ?? return false
+        if scope_intersects(project, appdata) { return false }
+    }
+    true
+}
+
+test "project scope compares complete names including non-ASCII case" {
+    provide { std.Unsafe } {
+        provide { ProjectFs } {
+            assert under_scope("X:\\Пользователь\\a", "x:\\пользователь")
+            assert !under_scope("X:\\home-project", "x:\\home")
+            assert scope_intersects("X:\\one", "X:\\one\\two")
+            assert !scope_intersects("X:\\one\\a", "X:\\one\\b")
+        }
+    }
+}

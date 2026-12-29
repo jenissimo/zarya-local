@@ -8,6 +8,7 @@ priv struct ChatStream {
     line: std.bytes.Bytes
     thoughts: u64
     allow_tools: bool = false
+    argument_limit: u64 = 65536
     status: SseStatus = .More
 }
 
@@ -30,7 +31,9 @@ priv fn chat_event(mut stream: ChatStream, line: [u8]) -> bool needs { SseHost }
     let missing = std.json.Doc.new()
     let doc = std.json.Doc.new()
     let thoughts = stream.thoughts
-    let status = sse_line(mut stream.answer, detached_sink(), mut doc, missing.root(), thoughts, line[..end])
+    let sink = detached_sink()
+    sink.argument_limit = stream.argument_limit
+    let status = sse_line(mut stream.answer, sink, mut doc, missing.root(), thoughts, line[..end])
     stream.status = status
     if status != .More && status != .Ok { return false }
     if stream.allow_tools {

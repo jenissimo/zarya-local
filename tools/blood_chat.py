@@ -14,7 +14,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / 'core'
 MODULES = 'agent args http request sse stream'.split()
-INSPECTION = 'entries find read search secrets'.split()
+PROJECT = 'edit entries find read search secrets'.split()
 
 
 def literal(value):
@@ -22,26 +22,32 @@ def literal(value):
     return json.dumps(value, ensure_ascii=False).replace('$', '$$')
 
 
-def agent_constants():
+def agent_constants(read_only):
     native = CORE / 'native'
     specs = json.loads((native / 'tools.json').read_text(encoding='utf-8'))
+    allowed = ['read', 'ls', 'find', 'grep']
+    if not read_only:
+        allowed += ['edit', 'write']
     schema, descriptions = [], []
-    for name, tool in specs.items():
+    for name in allowed:
+        tool = specs[name]
         params = dict(type='object', properties=tool['properties'],
                       required=tool.get('required', []), additionalProperties=False)
         fn = dict(name=name, description=tool['about'], parameters=params)
         schema.append(dict(type='function', function=fn))
         descriptions.append('{ name = %s, about = %s }' % (json.dumps(name), json.dumps(tool['about'], ensure_ascii=False)))
-    adapter = 'local tools = {' + ','.join(descriptions) + '}\n' + (native / 'setup.lua').read_text(encoding='utf-8')
+    adapter = ('local read_only = ' + json.dumps(read_only) + '\nlocal tools = {'
+               + ','.join(descriptions) + '}\n' + (native / 'setup.lua').read_text(encoding='utf-8'))
     wire = json.dumps(schema, ensure_ascii=False, separators=(',', ':'))
-    return (f'priv const AGENT_PROMPT: str = {literal(adapter)}\n'
-            f'priv const AGENT_SCHEMA: str = {literal(wire)}\n')
+    label = 'INSPECT' if read_only else 'AGENT'
+    return (f'priv const {label}_PROMPT: str = {literal(adapter)}\n'
+            f'priv const {label}_SCHEMA: str = {literal(wire)}\n')
 
 
 def stage_sources(stage, library, agent=False):
     (stage / 'lib').mkdir()
     shutil.copy2(library, stage / 'lib' / 'luajit.lib')
-    for name in MODULES + (INSPECTION if agent else []):
+    for name in MODULES + (PROJECT if agent else []):
         module = CORE / 'blood' / (name + '.blood')
         # An exported C entry point may not be called from a function that
         # requires services. The native agent calls these modules directly.
@@ -62,7 +68,7 @@ def stage_sources(stage, library, agent=False):
     (stage / 'info.blood').write_text(
         f'priv const VERSION: str = {literal(version)}\n'
         f'priv const PROMPT_SOURCE: str = {literal(prompt)}\n'
-        + (agent_constants() if agent else ''), encoding='utf-8')
+        + (agent_constants(True) + agent_constants(False) if agent else ''), encoding='utf-8')
 
 
 def check_imports(exe):
@@ -110,7 +116,7 @@ if __name__ == '__main__':
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--luajit', type=Path, required=True, help='Static LuaJIT library built for Windows x64')
     parser.add_argument('--prefix', type=Path)
-    parser.add_argument('--agent', action='store_true', help='Enable project inspection for non-private -p tasks')
+    parser.add_argument('--agent', action='store_true', help='Enable project file tools for non-private -p tasks')
     parser.add_argument('--dev', action='store_true')
     parser.add_argument('--test', action='store_true')
     try:

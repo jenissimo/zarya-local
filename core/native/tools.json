@@ -34,5 +34,32 @@
       "literal": {"type": "boolean", "enum": [true]},
       "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
     }
+  },
+  "edit": {
+    "about": "Change a UTF-8 file with exact unique non-overlapping edits against one original. Preserve unrelated lines. Combine changes to the same block.",
+    "required": ["path", "edits"],
+    "properties": {
+      "path": {"type": "string", "description": "Project-relative file path"},
+      "preserve": {"type": "string", "description": "What must survive an interruption or a conflict"},
+      "edits": {
+        "type": "array", "minItems": 1, "maxItems": 128,
+        "items": {
+          "type": "object", "required": ["oldText", "newText"], "additionalProperties": false,
+          "properties": {
+            "oldText": {"type": "string", "description": "Exact nonempty text matching once in the original"},
+            "newText": {"type": "string", "description": "Replacement text, empty to remove this block"}
+          }
+        }
+      }
+    }
+  },
+  "write": {
+    "about": "Create a new file including parent directories, or replace an unchanged file fully read in a previous model turn. Use edit for partial changes.",
+    "required": ["path", "content"],
+    "properties": {
+      "path": {"type": "string", "description": "Project-relative file path"},
+      "preserve": {"type": "string", "description": "What must survive an interruption or a conflict"},
+      "content": {"type": "string", "description": "Complete UTF-8 file contents"}
+    }
   }
 }

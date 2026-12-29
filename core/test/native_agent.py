@@ -72,7 +72,7 @@ class NativeAgent(unittest.TestCase):
 
     tearDown = wire.Chat.tearDown
 
-    def exchange(self, responses, *, args=("-p", "-"), stdin=QUESTION, code=0):
+    def exchange(self, responses, *, args=("--read-only", "-p", "-"), stdin=QUESTION, code=0):
         before = files(self.root)
         at = len(self.requests)
         self.responses.extend(responses)
@@ -264,7 +264,7 @@ class NativeAgent(unittest.TestCase):
         # The model can keep asking, so the client must end the conversation.
         self.responses.extend(responses)
         before = files(self.root)
-        out, err = wire.Chat.client(self, "-p", "-", stdin=QUESTION, code=1)
+        out, err = wire.Chat.client(self, "--read-only", "-p", "-", stdin=QUESTION, code=1)
         self.assertEqual(out, "")
         self.assertNotIn(SECRET, err)
         self.assertEqual(files(self.root), before)

@@ -2,7 +2,7 @@
 
 The full experimental agent enters through [main.blood](../client/main.blood). The executable contains a Blood runtime and a [Rust session host](../host/abi.rs). Building it still requires Cargo. The host owns access grants, project journals, parts of the LuaJIT and reader bindings, managed model processes, sockets, and parts of the interactive UI. Glimmer, DFlash2 and CUDA stay in the existing local inference engine.
 
-The [standalone private chat](../standalone/README.md) and [read-only project client](../native/README.md) build without the Rust host. Both use Blood, static LuaJIT and a running local server. The project client handles multi-turn tasks with read, ls, find and literal grep. Editing, protected commands, managed startup, the journal and the interactive terminal still depend on the full agent.
+The [standalone private chat](../standalone/README.md) and [project client](../native/README.md) build without the Rust host. Both use Blood, static LuaJIT and a running local server. The project client handles multi-turn tasks with read, ls, find, literal grep, edit and write. Use `--read-only` for inspection. Protected commands, managed startup, the journal and the interactive terminal still depend on the full agent.
 
 ### When to compare releases
 

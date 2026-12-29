@@ -1,4 +1,4 @@
-// Standalone agent with project inspection via Win32 and an embedded Lua prompt.
+// Standalone agent with project tools via Win32 and an embedded Lua prompt.
 Package {
     name: "zarya"
     toolchain: "0.0.26"
@@ -13,11 +13,13 @@ Package {
             "CreateFileW", "GetFinalPathNameByHandleW",
             "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFullPathNameW",
             "GetLastError", "CloseHandle", "ReadFile", "CompareStringOrdinal",
-            "DeviceIoControl", "QueryDosDeviceW"
+            "DeviceIoControl", "QueryDosDeviceW",
+            "CreateDirectoryW", "WriteFile", "FlushFileBuffers", "MoveFileExW",
+            "ReplaceFileW", "SetFileInformationByHandle", "BCryptGenRandom"
         ]
         windows: Link {
             lib_dirs: ["lib"]
-            libs: ["luajit", "ws2_32"]
+            libs: ["luajit", "ws2_32", "bcrypt"]
         }
     }
 }

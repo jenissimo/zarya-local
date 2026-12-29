@@ -1,32 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 // One user task. Store only valid OpenAI message rows. Never insert a bare
 // argument fragment, tool result, file name or model delta into a JSON string.
-priv struct Inspection {
+priv struct ProjectCall {
     id: str
     name: str
     args: str
     valid: bool
     input: ToolInput
+    change: FileChange
     error: str
 }
 
-priv fn instructions(a: Answer) -> Option<Vec<Inspection>> needs { SseHost } {
-    let batch: Vec<Inspection> = []
+priv fn instructions(a: Answer, read_only: bool) -> Option<Vec<ProjectCall>> needs { SseHost } {
+    let batch: Vec<ProjectCall> = []
     let doc = std.json.Doc.new()
     for i in 0..a.calls.len() {
         let c = a.calls[i]
         let name = c.name.to_str() ?? return .None
+        let changing = name == "edit" || name == "write"
+        if c.args.len() > (if changing { CHANGE_ARGS } else { 65536u64 }) { return .None }
         let args = c.args.to_str() ?? return .None
         let valid = decode(mut doc, args, detached_sink()) == .Ok && doc.root().is_object()
         let input = ToolInput {}
-        let error = if valid { tool_arguments(name, doc.root(), mut input) } else { "error: expected a JSON argument object" }
+        let change = FileChange {}
+        let error = if !valid { "error: expected a JSON argument object" }
+            else if changing && read_only { "error: read-only project access" }
+            else if changing { change_arguments(name, doc.root(), mut change) }
+            else { tool_arguments(name, doc.root(), mut input) }
+        if changing && error == "" && project_parts(change.path, false) is .None {
+            error = "error: expected an ordinary project-relative file path"
+        }
         if error != "" && a.calls.len() > 1 { return .None }
-        batch.push(Inspection { id: c.id.clone(), name, args, valid, input, error })
+        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, error })
     }
     .Some(move batch)
 }
 
-priv fn assistant_row(a: Answer, batch: [Inspection]) -> str {
+priv fn assistant_row(a: Answer, batch: [ProjectCall]) -> str {
     let data = std.bytes.Bytes.new()
     data.push_str("{\"role\":\"assistant\",\"content\":")
     if blank(a.text.view_of()) {
@@ -64,11 +74,13 @@ priv fn result_row(id: str, content: str) -> str {
     data.into_str() ?? ""
 }
 
-priv fn inspect_project(settings: Options, config: ChatConfig, task: str) -> u8
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs }
+priv fn run_project(settings: Options, config: ChatConfig, task: str) -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite }
 {
     let history: Vec<str> = [chat_row("system", config.system), chat_row("user", task)]
-    let bytes = history[0].len() + history[1].len() + AGENT_SCHEMA.len()
+    let schema = if settings.read_only { INSPECT_SCHEMA } else { AGENT_SCHEMA }
+    let bytes = history[0].len() + history[1].len() + schema.len()
+    let versions = Versions {}
     let trail: Vec<u64> = []
     let calls = 0u64
     loop {
@@ -77,10 +89,11 @@ priv fn inspect_project(settings: Options, config: ChatConfig, task: str) -> u8
         if bytes > CHAT_INPUT_LIMIT || turn.answer <= 1 { return fail_chat("Project task exceeds the configured context.") }
         let body = request_json(history.view_linear(), RequestOptions {
             model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
-            effort: config.effort.clone(), tools: AGENT_SCHEMA,
+            effort: config.effort.clone(), tools: schema.clone(),
         })
         let stream = chat_stream(turn.thoughts)
         stream.allow_tools = true
+        if !settings.read_only { stream.argument_limit = CHANGE_ARGS }
         if !post_chat(settings.address, body.view_of(), mut stream) || !finish_stream(mut stream) {
             return fail_chat("Local model request failed or returned an incomplete response.")
         }
@@ -88,25 +101,30 @@ priv fn inspect_project(settings: Options, config: ChatConfig, task: str) -> u8
             let text = chat_reply(mut stream) ?? return fail_chat("Expected a final response.")
             return if say(text, false) { 0 } else { 1 }
         }
-        let batch = instructions(stream.answer) ?? return fail_chat("Invalid tool call batch.")
+        let batch = instructions(stream.answer, settings.read_only) ?? return fail_chat("Invalid tool call batch.")
         calls += batch.len()
-        if calls > 128 { return fail_chat("Project inspection call limit reached.") }
+        if calls > 128 { return fail_chat("Project tool call limit reached.") }
         let row = assistant_row(stream.answer, batch.view_linear())
         bytes += row.len()
         history.push(move row)
+        versions.turn += 1
         for i in 0..batch.len() {
             let c = batch[i]
-            let result = if c.error == "" { project_tool(c.name, c.input) } else { c.error.clone() }
+            let result = if c.error == "" { project_tool(c, settings.read_only, mut versions) } else { c.error.clone() }
             let reply = result_row(c.id, result)
             bytes += reply.len()
             history.push(move reply)
-            // IDs change on each retry. A changed result is new evidence.
+            // IDs change on every retry. A committed change breaks a cycle.
+            if (c.name == "edit" || c.name == "write") && !result.starts_with("error: ") {
+                trail.clear()
+                continue
+            }
             let name = c.name
             let args = c.args
             let key = "$name\x00$args\x00$result"
             trail.push(key.hash())
             trail.push(1)
-            if stalled(trail.view_linear(), 0) { return fail_chat("Repeated tool results. Stopped project inspection.") }
+            if stalled(trail.view_linear(), 0) { return fail_chat("Repeated tool results. Stopped project task.") }
         }
     }
 }
@@ -122,7 +140,7 @@ test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs
             let args = std.bytes.Bytes.new()
             args.push_str("{\"path\":\"я\"}")
             a.calls.push(SseCall { id: "\"x", name, args })
-            let .Some(batch) = instructions(a) else { assert false; return }
+            let .Some(batch) = instructions(a, true) else { assert false; return }
             assert batch[0].valid
             let row = assistant_row(a, batch.view_linear())
             let doc = std.json.Doc.new()

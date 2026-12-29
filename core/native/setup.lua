@@ -14,10 +14,19 @@ local api = {
 }
 setfenv(configure, { zarya = api, ipairs = ipairs, table = { concat = table.concat } })
 configure()
-api.rule("Inspect only the current project using relative paths. You have no shell, write access, external network or permission prompts.")
-api.rule("Combine independent inspections in one answer. Once you have evidence, answer the user and cite relevant files and lines. Report any limits on coverage.")
+api.rule("Use relative paths inside the project. You have no shell, external network or permission prompts.")
+local identity = "You are Zarya, a coding assistant."
+if read_only then
+  identity = "You are Zarya, a read-only coding assistant."
+  api.rule("You cannot change files. Explain the proposed changes instead.")
+else
+  api.rule("Only modify files the user wants changed. Inspect the existing implementation. Prefer precise edits to overwrites. Use write for new files or complete rewrites after a full read in an earlier turn.")
+  api.rule("Batch disjoint edits to one file against a single original. Wait for the results before issuing dependent calls. If a file changed, read it again and preserve the user's changes.")
+  api.rule("When implementing changes to stored data, state in preserve what must survive an interruption or a conflict. Verify the resulting files by reading them. State which tests could not be run.")
+end
+api.rule("Combine independent inspections in one answer. Answer the user once you have evidence. Cite relevant paths and report any limits on coverage.")
 local prompt = assert(build)(tools, rules)
-local system = "You are Zarya, a read-only coding assistant. Help users understand their project.\n\n"
+local system = identity .. "\n\n"
   .. assert(prompt:match("(<tools>.*)"))
 assert(type(app.effort) == "string" and app.effort:match("^[%w_-]+$"))
 assert(type(app.max_tokens) == "number" and app.max_tokens >= 1 and app.max_tokens <= limit)

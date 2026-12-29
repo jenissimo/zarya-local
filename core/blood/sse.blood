@@ -25,7 +25,13 @@ priv extern service SseHost {
 // One synchronous call owns all the data accumulated during a request. The
 // host borrows slices only while reading a line or reporting a piece/result.
 @derive(Copy)
-priv struct Transport { context: u64, line: u64, send: u64, detached: bool = false }
+priv struct Transport {
+    context: u64
+    line: u64
+    send: u64
+    detached: bool = false
+    argument_limit: u64 = 65536
+}
 
 priv struct SseCall {
     id: str = ""
@@ -176,7 +182,7 @@ priv fn append_call(mut a: Answer, t: Transport, part: std.json.DocNode, missing
         if f.get("name") is .Some(label) && !label.is_str() { return .Broken }
         let old_name = if at < a.calls.len() { a.calls[at].name.len() } else { 0u64 }
         let old_args = if at < a.calls.len() { a.calls[at].args.len() } else { 0u64 }
-        if old_name + name.len() > 128 || old_args + args.len() > 65536 { return .Broken }
+        if old_name + name.len() > 128 || old_args + args.len() > t.argument_limit { return .Broken }
     }
     if at == a.calls.len() {
         a.calls.push(SseCall { name: std.bytes.Bytes.new(), args: std.bytes.Bytes.new() })

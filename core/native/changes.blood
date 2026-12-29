@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: Apache-2.0
+// Parse one operation into owned text before the caller reuses its JSON
+// document. File access, version checks and publication belong to the caller.
+priv const CHANGE_ARGS: u64 = 1024 * 1024
+priv const CHANGE_PAIRS: u64 = 128
+priv const CHANGE_SCAN: u64 = 256 * 1024 * 1024
+
+priv struct ChangePair {
+    wanted: str
+    fresh: str
+}
+
+priv struct FileChange {
+    path: str = ""
+    preserve: str = ""
+    write: bool = false
+    content: str = ""
+    edits: Vec<ChangePair> = []
+}
+
+// Reject duplicates before looking up any field, including escaped spellings
+// of the same key. The single-pair shorthand is valid only for edit.
+priv fn change_keys(node: std.json.DocNode, kind: str) -> str {
+    if !node.is_object() { return "error: expected an object" }
+    let fields = node.fields()
+    let seen = 0u64
+    while fields.next(node) is .Some(field) {
+        let key = std.bytes.to_str(field.key()) ?? return "error: invalid argument name"
+        let bit = match key {
+            "path" => if kind != "pair" { 1u64 } else { 0u64 },
+            "preserve" => if kind != "pair" { 2u64 } else { 0u64 },
+            "content" => if kind == "write" { 4u64 } else { 0u64 },
+            "edits" => if kind == "edit" { 8u64 } else { 0u64 },
+            "oldText" => if kind != "write" { 16u64 } else { 0u64 },
+            "newText" => if kind != "write" { 32u64 } else { 0u64 },
+            _ => 0u64,
+        }
+        if bit == 0 { return "error: unsupported $kind argument" }
+        if (seen & bit) != 0 { return "error: duplicate $kind argument" }
+        seen = seen | bit
+    }
+    ""
+}
+
+priv fn change_pair(node: std.json.DocNode, top: bool, mut change: FileChange) -> str {
+    if !top {
+        let error = change_keys(node, "pair")
+        if error != "" { return error }
+    }
+    if change.edits.len() >= CHANGE_PAIRS { return "error: maximum 128 edits per operation" }
+    let before = node.get("oldText") ?? return "error: edit needs oldText"
+    let after = node.get("newText") ?? return "error: edit needs newText"
+    let old = before.as_str() ?? return "error: oldText must be a string"
+    let new = after.as_str() ?? return "error: newText must be a string"
+    if old == "" { return "error: oldText must not be empty" }
+    if old.contains("\x00") || new.contains("\x00") { return "error: NUL in replacement" }
+    change.edits.push(ChangePair { wanted: old.replace("\r\n", "\n"), fresh: new.replace("\r\n", "\n") })
+    ""
+}
+
+priv fn change_list(node: std.json.DocNode, mut change: FileChange) -> str {
+    if node.is_object() { return change_pair(node, false, mut change) }
+    if !node.is_array() { return "error: edits must be an array or a replacement object" }
+    if node.len() > CHANGE_PAIRS { return "error: maximum 128 edits per operation" }
+    let items = node.elems()
+    while items.next(node) is .Some(item) {
+        let error = change_pair(item, false, mut change)
+        if error != "" { return error }
+    }
+    ""
+}
+
+priv fn change_arguments(name: str, args: std.json.DocNode, mut change: FileChange) -> str {
+    change = FileChange {}
+    if name != "write" && name != "edit" { return "error: unknown tool" }
+    if args.raw_bytes().len > CHANGE_ARGS { return "error: change arguments exceed 1 MiB" }
+    let bad = change_keys(args, name)
+    if bad != "" { return bad }
+    let p = args.get("path") ?? return "error: path is required"
+    let path = p.as_str() ?? return "error: path must be a string"
+    if path == "" || path.len() > 4096 || path.contains("\x00") { return "error: invalid path" }
+    let next = FileChange { path, write: name == "write" }
+    if args.get("preserve") is .Some(note) {
+        next.preserve = note.as_str() ?? return "error: preserve must be a string"
+        if next.preserve.contains("\x00") { return "error: NUL in preserve" }
+    }
+    if next.write {
+        let content = args.get("content") ?? return "error: write requires content"
+        next.content = content.as_str() ?? return "error: content must be a string"
+        if next.content.contains("\x00") { return "error: NUL in content" }
+    } else {
+        if args.get("edits") is .Some(list) {
+            let error = ""
+            if list.as_str_bytes() is .Some(raw) {
+                let options = std.json.ParseOptions { max_depth: 4, surrogates: .Reject }
+                let doc = std.json.Doc.parse_bytes_with(raw, options) catch { std.json.Bad { .. } => return "error: invalid JSON in edits" }
+                error = change_list(doc.root(), mut next)
+            } else {
+                error = change_list(list, mut next)
+            }
+            if error != "" { return error }
+        }
+        if args.get("oldText") is .Some(_) || args.get("newText") is .Some(_) {
+            let error = change_pair(args, true, mut next)
+            if error != "" { return error }
+        }
+        if next.edits.len() == 0 { return "error: edit needs at least one replacement" }
+    }
+    change = next
+    ""
+}
+
+priv fn change_problem(status: EditStatus, info: EditResult) -> str {
+    let i = info.index
+    let detail = info.detail
+    match status {
+        .Empty => "error: edits[$i].oldText must not be empty",
+        .Missing => "error: edits[$i].oldText was not found in the original file",
+        .Ambiguous => "error: edits[$i].oldText matches $detail times. Include more context.",
+        .Overlap => "error: edits[$i] and edits[$detail] overlap. Use disjoint regions.",
+        .Unchanged => "error: replacements made no changes",
+        _ => "error: invalid replacement plan",
+    }
+}
+
+priv fn apply_change(change: FileChange, old: str, mut result: str) -> str {
+    if change.path == "" { return "error: invalid change" }
+    if old.len() > PROJECT_BYTES { return "error: file exceeds 8 MiB" }
+    if old.contains("\x00") { return "error: cannot change a binary file" }
+    if change.write {
+        if old != "" && change.content == "" { return "error: refusing to empty a file with write. Use edit with exact oldText." }
+        result = change.content.clone()
+        return ""
+    }
+    // Bound both allocations and the number of searches over the original.
+    let count = change.edits.len()
+    if count == 0 || count > CHANGE_PAIRS { return "error: invalid edit count" }
+    if old.len() * count > CHANGE_SCAN { return "error: too many edits for this file size. Split the batch." }
+    let bom = if old.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    let src = old[bom..]
+    let mixed = src.contains("\r\n")
+    let data = std.bytes.Bytes.new()
+    let rows = Vec.with_capacity<u64>(3 * count)
+    let capacity = old.len()
+    for pair in change.edits {
+        rows.push(data.len())
+        data.push_str(pair.wanted)
+        rows.push(data.len())
+        data.push_str(pair.fresh)
+        rows.push(data.len())
+        capacity += pair.fresh.len()
+        if mixed { capacity += std.bytes.count_byte(pair.fresh, '\n') }
+    }
+    // The upper bound need not fit when an edit removes more than it adds.
+    // edit_text reports the actual required size even if the buffer is short.
+    capacity = std.num.min(capacity, PROJECT_BYTES)
+    let out = std.bytes.Bytes.new()
+    out.resize(capacity, 0)
+    if bom != 0 { out.copy_from_str(0, old, 0, bom) }
+    let text = if mixed { src.clone().replace("\r\n", "\n") } else { src.clone() }
+    let info = EditResult {}
+    let status = edit_text(mut info, src, text, data.view_of(), mut rows.slice_mut(0, 3 * count), mut out.slice_mut(bom, capacity))
+    if info.written > capacity - bom { return "error: edited file exceeds 8 MiB" }
+    if status != .Ok { return change_problem(status, info) }
+    out.resize(bom + info.written, 0)
+    result = out.into_str() ?? return "error: invalid UTF-8 in replacement"
+    ""
+}
+
+test "native write keeps exact bytes and refuses to wipe a populated file" {
+    let change = FileChange {}
+    let output = "untouched"
+    let doc = std.json.Doc.parse(r#"{"path":"a","content":"","preserve":"data"}"#)?
+    assert change_arguments("write", doc.root(), mut change) == ""
+    assert change.path == "a" && change.preserve == "data"
+    assert apply_change(change, "old", mut output).starts_with("error: ")
+    assert output == "untouched"
+    assert apply_change(change, "", mut output) == "" && output == ""
+    doc.parse_into(r#"{"path":"b","content":"x\r\ny\n"}"#)?
+    assert change_arguments("write", doc.root(), mut change) == ""
+    doc.reset()
+    assert apply_change(change, "other", mut output) == "" && output == "x\r\ny\n"
+    assert apply_change(change, "x\x00y", mut output).starts_with("error: ")
+}
+
+test "native edit mixes aliases in original coordinates and preserves BOM and line endings" {
+    let change = FileChange {}
+    let output = ""
+    let doc = std.json.Doc.parse(r#"{"path":"f","edits":[{"oldText":"b\nc","newText":"x\r\ny\nz"}],"oldText":"a","newText":"b"}"#)?
+    assert change_arguments("edit", doc.root(), mut change) == ""
+    doc.reset()
+    assert apply_change(change, "\u{feff}a\r\nb\r\nc\nd\r\n", mut output) == ""
+    assert output == "\u{feff}b\r\nx\r\ny\r\nz\nd\r\n"
+    doc.parse_into(r#"{"path":"f","edits":"[{\"oldText\":\"one\",\"newText\":\"two\"}]"}"#)?
+    assert change_arguments("edit", doc.root(), mut change) == ""
+    assert apply_change(change, "one", mut output) == "" && output == "two"
+    doc.parse_into(r#"{"path":"f","edits":{"oldText":"\"a\"\n","newText":"A\n"}}"#)?
+    assert change_arguments("edit", doc.root(), mut change) == ""
+    assert apply_change(change, "\u{feff}“a”   \r\nб — в  \r\n", mut output) == ""
+    assert output == "\u{feff}A\r\nб — в  \r\n"
+}
+
+test "native edit rejects malformed and duplicate keys without publishing a partial plan" {
+    let change = FileChange {}
+    let doc = std.json.Doc.new()
+    let bad: Vec<str> = [
+        r#"{"path":"a","path":"b","oldText":"x","newText":"y"}"#,
+        r#"{"path":"a","p\u0061th":"b","oldText":"x","newText":"y"}"#,
+        r#"{"path":"f","edits":{"oldText":"x","newText":"y","newText":"z"}}"#,
+        r#"{"path":"f","edits":[{"oldText":"x","newText":"y"},{"oldText":"z"}]}"#,
+        r#"{"path":"f","edits":{"oldText":"x","newText":"y","unknown":true}}"#,
+        r#"{"path":"a","edits":[]}"#,
+        r#"{"path":"a","edits":"[}" }"#,
+        r#"{"path":"a","oldText":"x","newText":"y","preserve":42}"#,
+        r#"{"path":"a","oldText":"x","newText":"\u0000"}"#,
+        r#"{"path":"f","oldText":"","newText":"z"}"#,
+    ]
+    for i in 0..bad.len() {
+        doc.parse_into(bad[i].clone())?
+        assert change_arguments("edit", doc.root(), mut change).starts_with("error: ")
+        assert change.path == ""
+    }
+    doc.parse_into(r#"{"path":"a","content":"a\u0000b"}"#)?
+    assert change_arguments("write", doc.root(), mut change).starts_with("error: ")
+}
+
+test "native edit rejects overlapping, ambiguous, missing and unchanged replacements" {
+    let change = FileChange {}
+    let output = "untouched"
+    let doc = std.json.Doc.parse(r#"{"path":"a","edits":[{"oldText":"ab","newText":"x"},{"oldText":"bc","newText":"y"}]}"#)?
+    assert change_arguments("edit", doc.root(), mut change) == ""
+    assert apply_change(change, "abc", mut output).contains("overlap")
+    assert apply_change(change, "ababc", mut output).contains("matches 2 times")
+    assert apply_change(change, "ab", mut output).contains("not found")
+    doc.parse_into(r#"{"path":"x","oldText":"a","newText":"a"}"#)?
+    assert change_arguments("edit", doc.root(), mut change) == ""
+    assert apply_change(change, "a", mut output).contains("no changes")
+    assert output == "untouched"
+}
+
+test "native change limits count the raw argument size and all replacement forms" {
+    let change = FileChange {}
+    let pair = r#"{"oldText":"x","newText":"y"}"#
+    let list = std.text.repeat("$pair,", CHANGE_PAIRS - 1)
+    let doc = std.json.Doc.parse("{\"path\":\"a\",\"edits\":[$list$pair]}")?
+    assert change_arguments("edit", doc.root(), mut change) == ""
+    assert change.edits.len() == CHANGE_PAIRS
+    doc.parse_into("{\"path\":\"a\",\"edits\":[$list$pair],\"oldText\":\"a\",\"newText\":\"b\"}")?
+    assert change_arguments("edit", doc.root(), mut change).starts_with("error: ")
+    assert change.path == ""
+    let large = std.text.repeat("x", CHANGE_ARGS)
+    doc.parse_into("{\"path\":\"a\",\"content\":\"$large\"}")?
+    assert change_arguments("write", doc.root(), mut change).starts_with("error: ")
+}

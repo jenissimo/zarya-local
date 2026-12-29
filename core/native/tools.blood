@@ -10,7 +10,18 @@ priv fn tool_binary(data: [u8]) -> bool {
     literal_page(data, true, true, mut breaks) == std.u64.MAX
 }
 
+@derive(Copy)
+priv struct Coverage {
+    valid: bool = false
+    whole: bool = false
+}
+
 priv fn tool_read(data: [u8], offset: u64, limit: u64) -> str {
+    let seen = Coverage {}
+    read_coverage(data, offset, limit, mut seen)
+}
+
+priv fn read_coverage(data: [u8], offset: u64, limit: u64, mut seen: Coverage) -> str {
     if tool_binary(data) { return "error: binary file, read expects UTF-8 text" }
     let start = offset - 1
     let window = ReadWindow { start, stop: start + limit, lines: limit }
@@ -21,6 +32,7 @@ priv fn tool_read(data: [u8], offset: u64, limit: u64) -> str {
     if offset > total { return "error: offset $offset is past the end of the file ($total lines)" }
     if window.first > TOOL_BYTES { return "error: line $offset exceeds the 50 KiB read limit" }
     let text = std.bytes.to_str(out[..window.used]) ?? return "error: invalid UTF-8 in read range"
+    seen = Coverage { valid: true, whole: offset == 1 && total <= limit && !window.clipped }
     let shown = if window.clipped { std.bytes.count_byte(out[..window.used], '\n') + 1 } else { limit }
     let next = offset + shown
     if next <= total {
@@ -219,10 +231,17 @@ priv fn tool_arguments(name: str, args: std.json.DocNode, mut input: ToolInput) 
     ""
 }
 
-priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput) -> str needs { ProjectFs } fails { ProjectLimit } {
+priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput, mut versions: Versions)
+    -> str needs { ProjectFs } fails { ProjectLimit }
+{
     if name == "read" {
         let file = project_read(project, input.path)? ?? return "error: file missing or not accessible"
-        return tool_read(file.view_of(), input.offset, input.limit)
+        let coverage = Coverage {}
+        let result = read_coverage(file.view_of(), input.offset, input.limit, mut coverage)
+        if coverage.valid && !remember_file(mut versions, input.path, file.view_of(), coverage.whole) {
+            return "error: cannot establish the file version"
+        }
+        return result
     }
     let out = ToolResults { text: std.bytes.Bytes.new(), limit: input.limit }
     if tool_walk(project, name, input.path, input.pattern, input.mask, input.plan, mut out)? is .Some(error) { return error.clone() }
@@ -235,9 +254,16 @@ priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput) -> str n
     out.text.to_str() ?? "error: invalid UTF-8 in results"
 }
 
-priv fn project_tool(name: str, input: ToolInput) -> str needs { ProjectFs, std.sys.Env } {
+priv fn project_tool(call: ProjectCall, read_only: bool, mut versions: Versions)
+    -> str needs { ProjectFs, ProjectWrite, std.sys.Env }
+{
+    let change = call.name == "write" || call.name == "edit"
+    if change && read_only { return "error: read-only project access" }
     let project = project_root() ?? return "error: project access is unavailable"
-    tool_execute(project, name, input) catch { ProjectLimit {} => "error: project file or directory exceeds the inspection limit" }
+    if change {
+        return change_file(project, call.change, mut versions) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
+    }
+    tool_execute(project, call.name, call.input, mut versions) catch { ProjectLimit {} => "error: project file or directory exceeds the inspection limit" }
 }
 
 test "read pages preserve UTF-8 and report the next one-based offset" {
