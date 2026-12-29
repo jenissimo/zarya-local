@@ -96,6 +96,7 @@ core/native/README.md
 core/native/changes.blood
 core/native/check.blood
 core/native/child.blood
+core/native/diagnostics.blood
 core/native/events.blood
 core/native/evidence.blood
 core/native/extract.blood

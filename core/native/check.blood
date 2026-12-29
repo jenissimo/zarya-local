@@ -52,7 +52,7 @@ priv fn check_intent(check: ShellCheck) -> Intent needs { LocalMode } {
     shell_intent(check.command, 0, host)
 }
 
-priv fn check_text(report: ChildReport, mut fields: Fields) -> str needs { LogText } {
+priv fn check_text(report: ChildReport, command: str, mut fields: Fields) -> str needs { LogText } {
     let raw = report.output.view_of()
     let first = 0u64
     if report.truncated {
@@ -72,11 +72,14 @@ priv fn check_text(report: ChildReport, mut fields: Fields) -> str needs { LogTe
     if report.stop == .Flood { return "error: command exceeded the output limit.\n$text" }
     if report.stop == .Descendants { return "error: command left background processes. The sandbox job was stopped.\n$text" }
     if report.stop == .Unconfirmed { return "error: unable to confirm sandbox job termination." }
+    if error == 5 && report.launch_error { return "error: PSEC launch failed (Windows error 5).\n$PSEC_START_HINT" }
     if error != 0 { return "error: PSEC command failed (Windows error $error).\n$text" }
     let code = report.code
     fields.has_exit = true
     fields.exit = if code <= 0x7fff_ffff { code.to_i32() } else { (code.to_i64() - 4294967296).to_i32() }
     fields.bad = code != 0
+    let hint = command_hint(command, code, text)
+    if hint != "" { text.push("\n[PSEC] $hint") }
     if code != 0 { return "$text\n[Command exited with code $code]" }
     if text == "" { "(no output)" } else { text }
 }
@@ -104,6 +107,26 @@ test "command status remains distinct from the output text" {
     let report = ChildReport { output: std.bytes.Bytes.new(), code: 0xffff_ffff }
     let fields = Fields { bad: true }
     report.output.push_str("message")
-    let text = provide { std.Unsafe } { provide { LogText } { check_text(report, mut fields) } }
+    let text = provide { std.Unsafe } { provide { LogText } { check_text(report, "", mut fields) } }
     assert text.starts_with("message") && fields.bad && fields.has_exit && fields.exit == -1
+}
+
+test "loader and start diagnostics never change process status or infer launch failure from exit five" {
+    provide { std.Unsafe } {
+        provide { LogText } {
+            let report = ChildReport { output: std.bytes.Bytes.new(), code: 0xc0000142 }
+            let fields = Fields { bad: true }
+            let result = check_text(report, "", mut fields)
+            assert result.contains("0xC0000142") && fields.exit == -1073741502 && fields.bad && fields.has_exit
+            report.code = 5
+            fields = Fields { bad: true }
+            assert !check_text(report, "", mut fields).contains(PSEC_START_HINT)
+            assert fields.has_exit && fields.exit == 5
+            report.launch_error = true
+            report.error = 5
+            fields = Fields { bad: true }
+            assert check_text(report, "", mut fields).contains(PSEC_START_HINT)
+            assert fields.bad && !fields.has_exit
+        }
+    }
 }

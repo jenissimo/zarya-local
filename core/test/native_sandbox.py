@@ -107,6 +107,23 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(failed["exit"], 23, failed)
         self.assertIn("diagnostic", failed["text"])
 
+    def test_process_hints_preserve_exit_and_do_not_retry(self):
+        denied, success, network, local, remote = self.commands(
+            {"command": "printf 'EPERM: open'; exit 3"},
+            {"command": "printf 'EPERM: open'"},
+            {"command": "printf 'Could not resolve host: example.invalid'; exit 6"},
+            {"command": "printf 'Failed to connect to localhost:8212'; exit 7"},
+            {"command": "printf 'HTTP 403\\nPermission denied'; exit 13"})
+        self.assertEqual(len(self.requests), 6)
+        self.assertEqual([r["exit"] for r in (denied, success, network, local, remote)], [3, 0, 6, 7, 13])
+        self.assertEqual([r["bad"] for r in (denied, success, network, local, remote)],
+                         [True, False, True, True, True])
+        self.assertIn("EPERM: open\n[PSEC]", denied["text"])
+        self.assertIn("[PSEC]", network["text"])
+        self.assertEqual(success["text"], "EPERM: open")
+        for other in (local, remote):
+            self.assertNotIn("[PSEC]", other["text"])
+
     def test_argv_preserves_words_and_does_not_invoke_a_shell(self):
         words = ["", "a b", 'one"two', "$HOME", "x && y"]
         literal, found = self.commands(

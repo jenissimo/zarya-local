@@ -20,6 +20,7 @@ priv struct ChildReport {
     // A process can return any DWORD. Only inspect code when error is zero.
     code: u32 = 0
     error: u32 = 0
+    launch_error: bool = false
     stop: ChildStop = .None
     truncated: bool = false
 }
@@ -126,7 +127,7 @@ priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
     let deadline = std.sys.Clock.now().saturating_add(timeout_ms * 1000000)
     let started = child_launch(exe, mut command, env, folder, writer, psec, mut child)
     let closed = WinLaunch.close(writer)
-    if started != 0 { return started }
+    if started != 0 { report.launch_error = true; return started }
     // Closing the last job handle always retains KILL_ON_JOB_CLOSE. A failed
     // cancellation must not be able to use the successful completion path.
     defer {

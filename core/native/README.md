@@ -97,6 +97,8 @@ The [launcher](guard.blood) rebuilds the file list before each command, pins the
 
 Use exactly one of `command` for Git Bash or `argv` for an executable. Arguments remain separate, including empty and quoted values. Shell startup files are disabled. Each command has closed stdin and runs inside a Windows Job Object with a 30 second default timeout, configurable up to 300 seconds. The client retains the last 50 KiB and up to 2,000 lines of merged output and stops the job above 50 MiB. It attempts UTF-8, then the system ANSI and OEM code pages line by line. Failure to confirm job termination stops the task. The sandbox does not persist build products between calls.
 
+When commands fail, the client can add a fixed PSEC hint about launch permissions, a possible loader failure, file access or external networking. A hint leaves the reported exit status intact. It does not grant permission or trigger a replay. In particular, a silent Windows exit with `0xC0000142` does not establish which side effects occurred. Check the files before repeating a command.
+
 ## Editing and limits
 
 The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for the independent risk judge, commands that write project files, background jobs, network requests, permissions, persistent sessions, managed startup, the reader and the terminal UI. Those features still use the Rust session host.
