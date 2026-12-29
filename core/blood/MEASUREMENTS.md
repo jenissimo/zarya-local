@@ -31,6 +31,22 @@ Read-only search benefits from stopping at the requested limit. Directory traver
 
 These are warm-cache local timings with a small number of paired samples. Machine load, filesystem, antivirus and content diversity affect the results. There is no inference in this test. Model speed cannot be inferred from it.
 
+## Directory filtering and protected Windows launch
+
+A second paired run used `f8244f4` (SHA-256 `21191049d0d122892bbd2a3a48f1f188b4872d618e272c543bfc554402ab8270`) and the same reference, fixtures, alternating order and pair counts. Absolute times shifted with host load. Compare the builds within each run. The directory walker now checks the leaf name against the mask before canonicalizing its path. Every directory and every matching entry still passes through the access check. This algorithm change applies to both builds made from the new source. In a separate paired traversal test the broad mask `*` was almost unchanged (35.30 to 35.03 ms). The selective mask `*.rs` matched 55 of 1,300 files.
+
+| Operation | Rust, repeated | Port, repeated | Rust, unique | Port, unique |
+| --- | ---: | ---: | ---: | ---: |
+| Literal grep, first 100 | 39.42 | 13.88 | 45.47 | 15.90 |
+| Literal grep, last line | 39.73 | 15.95 | 46.23 | 18.25 |
+| Regex grep | 41.87 | 13.59 | 53.63 | 15.26 |
+| Read near EOF | 32.13 | 26.44 | 46.90 | 39.92 |
+| Find mask | 67.58 | 5.59 | 114.85 | 8.59 |
+| Read before edit | 1.11 | 0.83 | 1.70 | 1.18 |
+| Protected edit, 24 replacements | 618.06 | 312.24 | 1083.12 | 654.80 |
+| Total for seven calls | 844.83 | 395.91 | 1383.98 | 753.06 |
+| Wall time | 1586.48 | 937.88 | 6244.39 | 4201.44 |
+
 ## Isolated components
 
 These release-mode comparisons use the in-process reference tests. They exclude transport, GPU work and physical terminal output. The active-frame comparison also changes how values are passed to Lua.

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Windows x64. A tool must inherit exactly two handles and enter both
-// the security environment and the owning job before its first instruction.
-// This entry point is never used to launch the model or a detached service.
+// Windows x64. An agent tool enters PSEC and its job before resuming.
+// Operator commands and trusted model launchers use distinct launch modes.
+@derive(Copy, Eq)
+priv enum WinMode { Protected, Unwalled, Guarded, Detached }
 @repr(C) @derive(Copy)
 pub struct WinChild {
     pub process: u64 = 0
@@ -59,6 +60,9 @@ priv extern service WinLaunch {
     fn start(@ptr exe: [u16], @ptr mut command: [u16], process_security: u64, thread_security: u64,
              inherit: i32, flags: u32, @ptr env: [u16], @ptr cwd: [u16], mut startup: WinStartup,
              mut made: WinCreated) -> i32 = "CreateProcessW"
+    fn search(null_exe: u64, @ptr mut command: [u16], process_security: u64, thread_security: u64,
+              inherit: i32, flags: u32, @ptr env: [u16], @ptr cwd: [u16], mut startup: WinStartup,
+              mut made: WinCreated) -> i32 = "CreateProcessW"
     fn resume(thread: u64) -> u32 = "ResumeThread"
     fn stop(process: u64, exit_code: u32) -> i32 = "TerminateProcess"
 }
@@ -77,12 +81,13 @@ priv fn win_string(s: [u16]) -> bool {
 // All pointers stored by UpdateProcThreadAttribute must remain valid and
 // stable until DeleteProcThreadAttributeList. Reserve four aligned slots
 // immediately before the list in the same native allocation.
-priv fn win_start(exe: [u16], mut command: [u16], env: [u16], cwd: [u16],
+priv fn win_start(mode: WinMode, explicit: bool, exe: [u16], mut command: [u16], env: [u16], cwd: [u16],
                   input: u64, output: u64, psec: u64, mut result: WinChild) -> u32
     needs { WinLaunch, std.Unsafe }
 {
     result = WinChild {}
-    if input == 0 || output == 0 || psec == 0 || !win_string(exe) || !win_string(command)
+    if (mode == .Protected) != (psec != 0) || (mode == .Protected && !explicit) { return 87 }
+    if input == 0 || output == 0 || !win_string(exe) || !win_string(command)
         || !win_string(cwd) || command.len > 32767 || env.len < 2 || env[env.len - 1] != 0
         || env[env.len - 2] != 0 { return 87 }
     if std.mem.size_of<WinStartup>() != 112 || std.mem.size_of<WinCreated>() != 24
@@ -94,14 +99,16 @@ priv fn win_start(exe: [u16], mut command: [u16], env: [u16], cwd: [u16],
     defer { let _ = WinLaunch.close(reader) }
     if WinLaunch.duplicate(parent, output, parent, mut writer, 0, 1, 2) == 0 { return win_failure() }
     defer { let _ = WinLaunch.close(writer) }
-    let job = WinLaunch.job(0, 0)
-    if job == 0 { return win_failure() }
+    let grouped = mode != .Detached
+    let job = if grouped { WinLaunch.job(0, 0) } else { 0u64 }
+    if grouped && job == 0 { return win_failure() }
     let keep = false
-    defer { if !keep { let _ = WinLaunch.close(job) } }
+    defer { if !keep && grouped { let _ = WinLaunch.close(job) } }
     let limits = WinJobLimits {}
-    if WinLaunch.limit(job, 9, mut limits, 144) == 0 { return win_failure() }
+    if grouped && WinLaunch.limit(job, 9, mut limits, 144) == 0 { return win_failure() }
+    let count = if mode == .Protected { 3u32 } else if grouped { 2u32 } else { 1u32 }
     let size = 0u64
-    let _ = WinLaunch.prepare(0, 3, 0, mut size)
+    let _ = WinLaunch.prepare(0, count, 0, mut size)
     if size == 0 || size > 1048576 { return 87 }
     let block = WinLaunch.memory(0x40, size + 32)
     if block == 0 { return 8 }
@@ -112,18 +119,22 @@ priv fn win_start(exe: [u16], mut command: [u16], env: [u16], cwd: [u16],
     slots.add(1).write(writer)
     slots.add(2).write(job)
     slots.add(3).write(psec)
-    if WinLaunch.prepare(list, 3, 0, mut size) == 0 { return win_failure() }
+    if WinLaunch.prepare(list, count, 0, mut size) == 0 { return win_failure() }
     defer WinLaunch.dispose(list)
     if WinLaunch.set(list, 0, 0x20002, block, 16, 0, 0) == 0
-        || WinLaunch.set(list, 0, 0x2000d, block + 16, 8, 0, 0) == 0
-        || WinLaunch.set(list, 0, 0x20023, block + 24, 8, 0, 0) == 0 { return win_failure() }
+        || grouped && WinLaunch.set(list, 0, 0x2000d, block + 16, 8, 0, 0) == 0
+        || mode == .Protected && WinLaunch.set(list, 0, 0x20023, block + 24, 8, 0, 0) == 0 { return win_failure() }
     let startup = WinStartup { input: reader, output: writer, error: writer, attributes: list }
     let made = WinCreated {}
     // CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT |
     // CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED.
-    if WinLaunch.start(exe, mut command, 0, 0, 1, 0x08080404, env, cwd, mut startup, mut made) == 0 {
-        return win_failure()
+    let flags = if grouped { 0x08080404u32 } else { 0x08080604u32 }
+    let ok = if explicit {
+        WinLaunch.start(exe, mut command, 0, 0, 1, flags, env, cwd, mut startup, mut made)
+    } else {
+        WinLaunch.search(0, mut command, 0, 0, 1, flags, env, cwd, mut startup, mut made)
     }
+    if ok == 0 { return win_failure() }
     defer {
         let _ = WinLaunch.close(made.thread)
         if !keep {
@@ -133,8 +144,8 @@ priv fn win_start(exe: [u16], mut command: [u16], env: [u16], cwd: [u16],
     }
     // PSEC can discard the job attribute. Verify membership while suspended.
     let inside = 0i32
-    if WinLaunch.membership(made.process, job, mut inside) == 0 { return win_failure() }
-    if inside == 0 {
+    if grouped && WinLaunch.membership(made.process, job, mut inside) == 0 { return win_failure() }
+    if grouped && inside == 0 {
         if WinLaunch.assign(job, made.process) == 0 { return win_failure() }
         if WinLaunch.membership(made.process, job, mut inside) == 0 || inside == 0 { return 5 }
     }
@@ -160,11 +171,18 @@ priv fn unpack_win(data: [u8]) -> Option<Vec<str>> {
     .Some(words)
 }
 
-@export("zarya_win_tool")
-pub fn launch_protected(program: [u8], arguments: [u8], bindings: [u8], directory: [u8], adjacent: [u8],
+@export("zarya_win_launch")
+pub fn launch_windows(tag: u8, explicit: bool, program: [u8], arguments: [u8], bindings: [u8], directory: [u8], adjacent: [u8],
                         input: u64, output: u64, psec: u64, mut result: WinChild) -> u32 {
     result = WinChild {}
-    if psec == 0 { return 5 }
+    let mode = match tag {
+        0 => WinMode.Protected,
+        1 => WinMode.Unwalled,
+        2 => WinMode.Guarded,
+        3 => WinMode.Detached,
+        _ => return 87,
+    }
+    if (mode == .Protected) != (psec != 0) { return 5 }
     let path = std.bytes.to_str(program) ?? return 87
     let folder = std.bytes.to_str(directory) ?? return 87
     let exe = win_wide(path) ?? return 87
@@ -182,10 +200,15 @@ pub fn launch_protected(program: [u8], arguments: [u8], bindings: [u8], director
         i += 2
     }
     provide { std.Unsafe } {
-        provide { WinLaunch, std.sys.SystemEnv } {
-            let env = win_environment(entries.view_linear(), true, bin) ?? return 87
+        provide { WinLaunch, std.sys.SystemEnv, TrustedEnv } {
+            let env = if mode == .Protected || mode == .Unwalled {
+                win_environment(entries.view_linear(), true, bin) ?? return 87
+            } else {
+                let inherited = trusted_env() ?? return 87
+                win_env_block(move inherited, entries.view_linear(), false, .None) ?? return 87
+            }
             let n = command.len()
-            win_start(exe.view_linear(), mut command.slice_mut(0, n), env.view_linear(),
+            win_start(mode, explicit, exe.view_linear(), mut command.slice_mut(0, n), env.view_linear(),
                       cwd.view_linear(), input, output, psec, mut result)
         }
     }
@@ -198,9 +221,9 @@ test "Windows launch cannot silently drop security or accept a truncated path" {
     let child = WinChild { process: 1, job: 1 }
     provide { std.Unsafe } {
         provide { WinLaunch } {
-            assert win_start(text, mut line, bad, text, 1, 1, 0, mut child) == 87
+            assert win_start(.Protected, true, text, mut line, bad, text, 1, 1, 0, mut child) == 87
             assert child.process == 0 && child.job == 0
-            assert win_start(bad, mut line, bad, text, 1, 1, 1, mut child) == 87
+            assert win_start(.Protected, true, bad, mut line, bad, text, 1, 1, 1, mut child) == 87
         }
     }
     assert unpack_win("no terminator") is .None

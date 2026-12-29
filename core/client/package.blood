@@ -32,8 +32,11 @@ Package {
             "SetInformationJobObject", "IsProcessInJob", "AssignProcessToJobObject",
             "LocalAlloc", "LocalFree", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute",
             "DeleteProcThreadAttributeList", "CreateProcessW", "ResumeThread", "TerminateProcess",
-            "zarya_win_tool",
-            "LoadLibraryExW", "GetProcAddress", "FreeLibrary", "zarya_win_sandbox_open", "zarya_win_sandbox_close"
+            "zarya_win_launch", "GetEnvironmentStringsW", "FreeEnvironmentStringsW",
+            "LoadLibraryExW", "GetProcAddress", "FreeLibrary", "zarya_win_sandbox_open", "zarya_win_sandbox_close",
+            "GetProcessId", "WaitForSingleObject", "GetExitCodeProcess", "QueryInformationJobObject",
+            "TerminateJobObject", "zarya_win_id", "zarya_win_wait", "zarya_win_active",
+            "zarya_win_left", "zarya_win_kill", "zarya_win_release"
         ]
         windows: Link {
             lib_dirs: ["lib"]

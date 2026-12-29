@@ -145,9 +145,8 @@ priv fn win_env_block(move inherited: Vec<std.sys.EnvEntryBytes>, vars: [(str, s
 
 // blood_bin, when present, must already have passed the launcher's checks
 // for an adjacent, complete, non-link directory of bundled tools.
-// Only Shell launches are wired here. Env.vars_bytes() omits the Windows
-// drive slots (=C:=...), which the shell filter also excludes. Keep trusted
-// process launches on proc.rs until they can preserve those slots as well.
+// Env.vars_bytes() omits hidden drive slots (=C:=...) which the shell
+// filter also excludes. Model launchers use trusted_env() instead.
 priv fn win_environment(vars: [(str, str)], shell: bool, blood_bin: Option<str>) -> Option<Vec<u16>>
     needs { std.sys.Env }
 {

@@ -62,12 +62,11 @@ pub use win::{Child, alive, end, is_program};
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::collections::BTreeMap;
-    use std::ffi::{OsStr, OsString, c_void};
-    use std::os::windows::ffi::OsStrExt;
+    #[cfg(not(zarya_host))]
+    use std::{collections::BTreeMap, ffi::{OsStr, OsString, c_void}, os::windows::ffi::OsStrExt, ptr::{null, null_mut}};
     use std::os::windows::io::{AsRawHandle, OwnedHandle};
-    use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::*;
+    #[cfg(not(zarya_host))]
     use windows_sys::Win32::System::JobObjects::*;
     use windows_sys::Win32::System::Threading::*;
 
@@ -81,7 +80,7 @@ mod win {
 
     enum Launch { Shell, Detached, Guarded }
 
-    // The native Blood executable owns protected CreateProcessW. The caller
+    // The native Blood executable owns CreateProcessW. The caller
     // lends the pipe and PSEC handles, retaining both originals.
     #[cfg(zarya_host)]
     #[repr(C)]
@@ -90,7 +89,14 @@ mod win {
 
     #[cfg(zarya_host)]
     unsafe extern "C" {
-        fn zarya_win_tool(
+        fn zarya_win_wait(process: u64, ms: u64, code: &mut u32) -> u32;
+        fn zarya_win_id(process: u64) -> u32;
+        fn zarya_win_active(job: u64) -> bool;
+        fn zarya_win_left(job: u64, pids: *mut u32, capacity: usize) -> u32;
+        fn zarya_win_kill(job: u64) -> u32;
+        fn zarya_win_release(job: u64) -> u32;
+        fn zarya_win_launch(
+            tag: u8, explicit: bool,
             exe: *const u8, exe_len: usize, args: *const u8, units: usize,
             vars: *const u8, size: usize, cwd: *const u8, cwd_len: usize,
             bin: *const u8, bin_len: usize,
@@ -101,6 +107,7 @@ mod win {
     // A Python runner decodes its own subprocess pipes before our terminal
     // decoder sees anything. UTF-8 mode covers both ends, including text=True.
     // Scope this default to tool processes. Respect inherited encoding choices.
+    #[cfg(not(zarya_host))]
     fn python_text_mode(env: &mut BTreeMap<OsString, OsString>) {
         for (key, value) in env.iter() {
             if key.eq_ignore_ascii_case(OsStr::new("PYTHONUTF8")) { return; }
@@ -115,11 +122,13 @@ mod win {
         env.insert("PYTHONUTF8".into(), "1".into());
     }
 
+    #[cfg(not(zarya_host))]
     fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
         text.as_ref().encode_wide().chain([0]).collect()
     }
 
     /// The way programs built with Microsoft's runtime take a command line apart.
+    #[cfg(not(zarya_host))]
     fn quoted(word: &str) -> String {
         if !word.is_empty() && !word.contains([' ', '\t', '\n', '"']) {
             return word.to_string();
@@ -201,48 +210,69 @@ mod win {
         }
 
         pub fn id(&self) -> u32 {
+            #[cfg(not(zarya_host))]
             unsafe { GetProcessId(self.process) }
+            #[cfg(zarya_host)]
+            {
+                let id = unsafe { zarya_win_id(self.process as u64) };
+                crate::blood::check_trap();
+                id
+            }
         }
 
+        #[cfg(zarya_host)]
+        fn launch(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], wall: Option<&Wall>, writer: OwnedHandle, mode: Launch) -> io::Result<Child> {
+            let nothing = File::open("NUL")?;
+            let tag = match (&mode, wall) {
+                (Launch::Shell, Some(_)) => 0,
+                (Launch::Shell, None) => 1,
+                (Launch::Guarded, None) => 2,
+                (Launch::Detached, None) => 3,
+                _ => return Err(io::Error::other("Unexpected process policy")),
+            };
+            let explicit = matches!(mode, Launch::Shell) && program.is_absolute()
+                && program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+            if wall.is_some() && !explicit {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Protected tools require an absolute .exe path"));
+            }
+            let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid process arguments");
+            let exe = program.to_str().ok_or_else(invalid)?;
+            let dir = cwd.to_str().ok_or_else(invalid)?;
+            let bin = if matches!(mode, Launch::Shell) {
+                crate::direct::blood_bin().unwrap_or(Path::new("")).to_str().ok_or_else(invalid)?
+            } else { "" };
+            let pack = |parts: &[&str]| -> io::Result<Vec<u8>> {
+                let mut data = Vec::new();
+                for word in parts {
+                    if word.contains('\0') { return Err(invalid()); }
+                    data.extend_from_slice(word.as_bytes());
+                    data.push(0);
+                }
+                Ok(data)
+            };
+            let arguments = pack(args)?;
+            let bindings = pack(&vars.iter().flat_map(|&(k,v)| [k,v]).collect::<Vec<_>>())?;
+            let mut result = Started::default();
+            // SAFETY: these buffers, handles and the caller-owned PSEC
+            // object (when present) remain live until the synchronous call returns.
+            let code = unsafe {
+                zarya_win_launch(tag, explicit, exe.as_ptr(), exe.len(), arguments.as_ptr(), arguments.len(),
+                    bindings.as_ptr(), bindings.len(), dir.as_ptr(), dir.len(), bin.as_ptr(), bin.len(),
+                    nothing.as_raw_handle() as u64, writer.as_raw_handle() as u64,
+                    wall.map_or(0, |p| p.handle() as u64), &mut result)
+            };
+            crate::blood::check_trap();
+            if code != 0 { return Err(io::Error::from_raw_os_error(code as i32)); }
+            if result.process == 0 || (result.job == 0) != matches!(mode, Launch::Detached) {
+                return Err(io::Error::other("Invalid process handles"));
+            }
+            Ok(Child { process: result.process as HANDLE, job: result.job as HANDLE })
+        }
+
+        #[cfg(not(zarya_host))]
         fn launch(program: &Path, args: &[&str], cwd: &Path, vars: &[(&str, &str)], wall: Option<&Wall>, writer: OwnedHandle, mode: Launch) -> io::Result<Child> {
             let ours = !matches!(mode, Launch::Detached);
             let nothing = File::open("NUL")?;
-            #[cfg(zarya_host)]
-            if let (Launch::Shell, Some(policy)) = (&mode, wall) {
-                if !program.is_absolute() || !program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "Protected tools require an absolute .exe path"));
-                }
-                let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid protected tool arguments");
-                let exe = program.to_str().ok_or_else(invalid)?;
-                let dir = cwd.to_str().ok_or_else(invalid)?;
-                let bin = crate::direct::blood_bin().unwrap_or(Path::new("")).to_str().ok_or_else(invalid)?;
-                let pack = |parts: &[&str]| -> io::Result<Vec<u8>> {
-                    let mut data = Vec::new();
-                    for word in parts {
-                        if word.contains('\0') { return Err(invalid()); }
-                        data.extend_from_slice(word.as_bytes());
-                        data.push(0);
-                    }
-                    Ok(data)
-                };
-                let arguments = pack(args)?;
-                let bindings = pack(&vars.iter().flat_map(|&(k,v)| [k,v]).collect::<Vec<_>>())?;
-                let mut result = Started::default();
-                // SAFETY: these buffers, handles and the caller-owned PSEC
-                // object remain live until the synchronous call returns.
-                let code = unsafe {
-                    zarya_win_tool(exe.as_ptr(), exe.len(), arguments.as_ptr(), arguments.len(),
-                        bindings.as_ptr(), bindings.len(), dir.as_ptr(), dir.len(), bin.as_ptr(), bin.len(),
-                        nothing.as_raw_handle() as u64, writer.as_raw_handle() as u64,
-                        policy.handle() as u64, &mut result)
-                };
-                crate::blood::check_trap();
-                if code != 0 { return Err(io::Error::from_raw_os_error(code as i32)); }
-                if result.process == 0 || result.job == 0 {
-                    return Err(io::Error::other("Missing protected process handles"));
-                }
-                return Ok(Child { process: result.process as HANDLE, job: result.job as HANDLE });
-            }
             let mut line = quoted(&program.display().to_string());
             for arg in args {
                 line.push(' ');
@@ -325,7 +355,47 @@ mod win {
                 Ok(child)
             }
         }
+    }
 
+    #[cfg(zarya_host)]
+    impl Child {
+        // Each synchronous call borrows this Child's handles. Closing
+        // remains the responsibility of Drop, once the last Arc is gone.
+        pub fn wait(&self, time: Duration) -> Option<i32> {
+            let mut code = 0;
+            let ms = time.as_millis().min(u64::MAX as u128) as u64;
+            let status = unsafe { zarya_win_wait(self.process as u64, ms, &mut code) };
+            crate::blood::check_trap();
+            (status == 0).then_some(code as i32)
+        }
+
+        pub fn kill(&self) {
+            unsafe { zarya_win_kill(self.job as u64) };
+            crate::blood::check_trap();
+        }
+
+        pub fn active_group(&self) -> bool {
+            let active = unsafe { zarya_win_active(self.job as u64) };
+            crate::blood::check_trap();
+            active
+        }
+
+        pub fn left(&self) -> Vec<String> {
+            let mut ids = [0u32; 256];
+            let count = unsafe { zarya_win_left(self.job as u64, ids.as_mut_ptr(), ids.len()) };
+            crate::blood::check_trap();
+            telling(ids.into_iter().take(count as usize).filter_map(path)
+                .map(|text| text.rsplit('\\').next().unwrap_or_default().to_string()).collect())
+        }
+
+        pub fn release(&self) {
+            unsafe { zarya_win_release(self.job as u64) };
+            crate::blood::check_trap();
+        }
+    }
+
+    #[cfg(not(zarya_host))]
+    impl Child {
         fn limit(&self, flags: u32) {
             unsafe {
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();

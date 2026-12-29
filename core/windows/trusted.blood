@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only model launchers inherit Windows' hidden =C: drive entries. Snapshot
+// the double-NUL-terminated UTF-16 block and release it in the same call.
+// Tool jobs always use the filtered environment in command.blood.
+priv extern service TrustedEnv {
+    fn get_environment_strings_w() -> u64 = "GetEnvironmentStringsW"
+    fn free_environment_strings_w(raw: u64) -> i32 = "FreeEnvironmentStringsW"
+}
+priv fn trusted_env() -> Option<Vec<std.sys.EnvEntryBytes>> needs { std.Unsafe, TrustedEnv } {
+    let base = TrustedEnv.get_environment_strings_w()
+    if base == 0 { return .None }
+    defer { let _ = TrustedEnv.free_environment_strings_w(base) }
+    let p = std.ffi.Ptr.from_raw<u16>(base)
+    let entries: Vec<std.sys.EnvEntryBytes> = []
+    let i = 0u64
+    let units: Vec<u16> = []
+    while p.read_at(i) != 0 {
+        units.clear()
+        let eq = 0u64
+        while p.read_at(i) != 0 {
+            let u = p.read_at(i)
+            if eq == 0 && u == 61 { eq = units.len() }
+            units.push(u)
+            i += 1
+        }
+        i += 1
+        if eq == 0 { continue }
+        let data = units.view_linear()
+        entries.push(std.sys.EnvEntryBytes {
+            key: std.bytes.Bytes.from_vec(std.utf16.utf16_to_wtf8(data[..eq])),
+            value: std.bytes.Bytes.from_vec(std.utf16.utf16_to_wtf8(data[eq+1..])),
+        })
+    }
+    .Some(move entries)
+}

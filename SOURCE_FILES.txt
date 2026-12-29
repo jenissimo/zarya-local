@@ -184,6 +184,7 @@ core/test/guard.lua
 core/test/juice.lua
 core/test/juice.py
 core/test/keeper.lua
+core/test/managed_probe.py
 core/test/network.py
 core/test/orbit.lua
 core/test/orbit.py
@@ -202,9 +203,11 @@ core/test/tools.json
 core/test/verification.py
 core/test/windows_host.py
 core/windows/command.blood
+core/windows/jobs.blood
 core/windows/policy.rs
 core/windows/sandbox.blood
 core/windows/spawn.blood
+core/windows/trusted.blood
 docs/CACHE.md
 docs/DIAGNOSTICS.md
 docs/EVALUATION.md

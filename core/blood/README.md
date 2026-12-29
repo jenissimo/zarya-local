@@ -10,7 +10,7 @@ The [standalone private chat](../standalone/README.md) builds without the Rust h
 | Model | Request formatting, HTTP framing, SSE events, token timing, repetition limits, history budgets and summary selection | Sockets, timeouts, cancellation, message ownership and journal |
 | Tools | Read windows, literal grep, glob compilation and common masks, edit planning, result limits, command classification, log cleanup and test evidence | Directory traversal, full regular expressions, filesystem identity, atomic replacement, legacy code pages, local executable checks and shell |
 | Recovery | Manifest path rules, permission and evidence decisions, completion and reminder policy | OS grants, durable snapshots, version checks, incident state and recovery |
-| Windows tools in the native client | PSEC policy encoding and lifetime, argv quoting, environment filtering, protected process and job creation | Approved roots and executable paths, pipes, process supervision, operator and managed launches |
+| Windows processes in the native client | PSEC policy and lifetime, argv quoting, tool and model environments, launch, grouping, wait, cancellation and release | Approved roots and executables, pipe and file ownership, process names, job scheduling and model lifecycle decisions |
 | Terminal | Editor and history transitions, chat layout and drawing, activity, timing, colours, cascade, ANSI frame encoding | Unicode widths, frame buffers, terminal handles, keyboard and mouse |
 
 [driver.blood](driver.blood) runs a synchronous task on the agent thread. Calls into the host borrow an opaque context for the duration of that task. A nested job receives its own context. [sse.blood](sse.blood) consumes the response incrementally via callbacks. Neither module keeps foreign pointers after return. Treat Blood and the native host as a single trusted executable. The library requests no ambient capabilities, but its allowlisted native callbacks have host privileges. The child-process sandbox and filesystem checks remain mandatory wherever the original client required them.
@@ -77,12 +77,15 @@ Use the compiler, standard library and LLVM environment prepared above. Build in
 python -B tools/blood_client.py --compiler "$compiler" --prefix out/client --test
 out/client/zarya.exe --version
 python -B tools/project.py demo --prefix out/client
+python -B core/test/managed_probe.py out/client/zarya.exe
 python -B tools/project.py check --prefix out/client --blood-static "$compiler" --wall
 ~~~
 
 The wall test needs a compatible Windows process isolation setup and Git Bash. Set `ZARYA_BASH` to the full path of the installed Bash executable when needed. Supply `--lua` with the LuaJIT executable to run additional Lua tests. Run from a clean developer shell with a populated Cargo cache to add `--offline`.
 
 The native Windows client refuses model commands when PSEC initialization or the probe fails. Its policy accepts local absolute paths, rejects UNC, and uses an explicit drive root only for listing. An explicit operator setting of `ZARYA_WALL=0` preserves the existing unprotected mode unless `ZARYA_REQUIRE_SANDBOX=1` is set. The Rust and Cargo library builds retain their previous defaults. This difference applies to the native executable built by `tools/blood_client.py` only.
+
+The managed probe creates a temporary launcher plus an HTTP worker and never needs a GPU. It covers public and private startup, rejected health, and a detached worker. Only trusted server launchers inherit the full environment, including Windows drive state. The filtered environment for tools applies both inside PSEC and to operator commands.
 
 ### Optional command-line tools
 
