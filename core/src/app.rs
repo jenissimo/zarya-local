@@ -38,7 +38,7 @@ const FIELD: usize = 10;
 const PAUSE: Duration = Duration::from_millis(500);
 
 /// What we can do ourselves. The rest comes from the extensions.
-const COMMANDS: [(&str, &str); 21] = [
+const COMMANDS: [(&str, &str); 22] = [
     ("model", "another model, off unloads it"),
     ("effort", "how long the model thinks"),
     ("thoughts", "fold the thoughts when they end, or leave them open"),
@@ -53,6 +53,7 @@ const COMMANDS: [(&str, &str); 21] = [
     ("redo", "take /undo back"),
     ("gloss", "read a document or a whole folder, the agent answers your notes in the margin"),
     ("start", "choose how to start a task"),
+    ("build", "build this task directly without the default Intent review"),
     ("interview", "discuss the important choices before drafting SPEC.md"),
     ("cancel-spec", "leave draft mode without approving or deleting SPEC.md"),
     ("access", "where the agent can change files, open one more folder"),
@@ -140,6 +141,7 @@ struct Question {
 
 /// How the program was started.
 pub struct Start {
+    pub chat: bool,
     /// Where the conversations of this project are. Nothing for a private chat.
     pub sessions: Option<PathBuf>,
     pub resume: Option<PathBuf>,
@@ -167,6 +169,7 @@ enum Event {
 }
 
 struct App {
+    chat: bool,
     send: Sender<Event>,
     sessions: Option<PathBuf>,
     /// The file of this conversation.
@@ -309,6 +312,7 @@ pub fn run(mut setup: Setup, ext: Ext, looks: Vec<PathBuf>, trouble: Vec<String>
     let (w, h) = term::size();
     ext.tell("cell_aspect", term::cell_aspect());
     let mut app = App {
+        chat: start.chat,
         theme: ext.theme(),
         looks: 0,
         look: reader::Look::default(),
@@ -812,7 +816,7 @@ impl App {
             Code::Tab if self.whom.is_some() => self.direct = !self.direct,
             Code::Char(ch @ '1'..='3') if key.alt && !self.running => {
                 if let Some(step) = self.steps.get(ch as usize - '1' as usize).cloned() {
-                    self.begin(step.clone(), step);
+                    self.ordinary(&step);
                 }
             }
             Code::Char(_) if (key.alt || key.ctrl) && key.vk == b'V' as u16 => self.paste(),
@@ -1153,9 +1157,10 @@ impl App {
                 let events = crate::spec::MODES.map(|mode| Event::Workflow(idea.into(), mode));
                 self.choose(&tr!("How should we start?"), crate::spec::choices(), events.into());
             }
-            "direct" => {
+            "direct" | "build" => {
                 self.agent.control().spec.lock().unwrap().direct();
-                self.begin(format!("The user selected immediate implementation. Build and verify this task directly.\n\n{idea}"), format!("/start {idea}"));
+                let command = if mode == "build" { "build" } else { "start" };
+                self.begin(format!("The user selected immediate implementation. Build and verify this task directly.\n\n{idea}"), format!("/{command} {idea}"));
             }
             _ => {
                 let name = if mode == "intent" { "intent" } else { "spec" };
@@ -1236,7 +1241,7 @@ impl App {
                     }
                     self.agent.order(Order::Network(args.trim().into()));
                 }
-                "start" | "spec" | "interview" | "intent" => self.workflow(args.trim(), name),
+                "start" | "build" | "spec" | "interview" | "intent" => self.workflow(args.trim(), name),
                 "cancel-spec" => {
                     if self.drafting() && !self.running {
                         self.cancel_draft();
@@ -1280,6 +1285,9 @@ impl App {
                     (true, Some(said)) => self.blocks.push(Block::new(Kind::Note, said)),
                     (true, None) => {
                         while let Some((text, shown)) = self.ext.sent() {
+                            if name == "goal" && !self.chat {
+                                self.agent.control().spec.lock().unwrap().ordinary();
+                            }
                             self.begin(text, shown);
                         }
                     }
@@ -1290,6 +1298,13 @@ impl App {
         }
         if self.running {
             return self.agent.say(text, self.whom.is_none() || self.direct);
+        }
+        self.ordinary(text);
+    }
+
+    fn ordinary(&mut self, text: &str) {
+        if !self.chat {
+            self.agent.control().spec.lock().unwrap().ordinary();
         }
         self.begin(text.into(), text.into());
     }
@@ -1671,7 +1686,7 @@ impl App {
                 self.agent.order(Order::Next(ask));
             }
         } else if end == Ok(false) {
-            self.begin(left.clone(), left);
+            self.ordinary(&left);
         } else {
             self.edit.put_first(&left);
         }

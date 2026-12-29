@@ -2,15 +2,42 @@
 if not zarya.app.attended then return end
 
 local rules = { "Use ask_user when the answer changes what you will do and neither the files nor common sense give it. Everything else you decide yourself." }
+local function intent()
+  for _, brief in ipairs(zarya.texts("prompts")) do
+    if brief.name == "intent" then
+      local text = brief.text:gsub("%$@", "Use the original request in this conversation, including all constraints.")
+      return { view = zarya.tr "Intent · review choices and an example", text = text }
+    end
+  end
+  return { text = "Intent review. Give the key decisions and an example in chat and stop for approval." }
+end
+
+if not zarya.app.chat then
+  zarya.tool {
+    name = "start_intent", about = "Review a short proposal before acting",
+    description = "Start the default Intent review before implementation.",
+    args = { { "preserve", "string", "What stored data must survive failure or conflict in the requested behavior? Use exactly none if no existing data is at risk." } },
+    rules = {
+      "Default for a new project task: call start_intent once before changing anything, running commands, downloading files or delegating. "
+      .. "You may first inspect with ls, find, grep or read. For information alone, answer directly. "
+      .. "Skip this call when a mode is already selected or work was approved. Never approve your own proposal."
+    },
+    main = true, title = "Intent", rows = 1,
+    run = function()
+      local picked = zarya.workflow { intent = true }
+      if picked.bad then return picked end
+      return intent()
+    end,
+  }
+end
+
 for _, prompt in ipairs(zarya.texts("prompts")) do
   if prompt.name == "spec" then
     zarya.tool {
       name = "choose_workflow", about = "Let the user choose how to start a substantial new project",
-      description = "Let the user choose immediate implementation, a specification, an interview before drafting, or a short Intent review. No arguments.",
+      description = "Only if explicitly asked for a menu of workflows, let the user select a mode. No arguments.",
       rules = {
-        "For a substantial new build with several open product decisions and no specification, call choose_workflow once, before any changes. "
-        .. "Skip it for small tasks, repairs, existing specs, follow-ups, explicit instructions about how to proceed, and work already approved. "
-        .. "Never imitate this menu with ask_user. Follow the selected mode until the task ends."
+        "Use choose_workflow only on explicit request for a choice of modes. Never imitate this menu with ask_user. Follow the selected mode until the task ends."
       },
       main = true, title = "workflow", rows = 1,
       run = function()
@@ -19,15 +46,7 @@ for _, prompt in ipairs(zarya.texts("prompts")) do
         if picked.text == "direct" then
           return { view = zarya.tr "Build now", text = "The user chose immediate implementation. Build and verify the requested change now. Skip the specification and the interview." }
         end
-        if picked.text == "intent" then
-          for _, brief in ipairs(zarya.texts("prompts")) do
-            if brief.name == "intent" then
-              local text = brief.text:gsub("%$@", "Use the original request in this conversation, including all constraints.")
-              return { view = zarya.tr "Intent · review choices and an example", text = text }
-            end
-          end
-          return { bad = true, text = "Intent review. Give the key decisions and an example in chat and stop for approval." }
-        end
+        if picked.text == "intent" then return intent() end
         local interview = picked.text == "interview"
         local mode = interview and "Interview" or "Autonomous"
         local task = prompt.text:gsub("%$@", "Use the original request in this conversation, including all constraints.")

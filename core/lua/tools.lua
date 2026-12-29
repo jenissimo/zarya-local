@@ -85,6 +85,8 @@ tool {
   description = "Run in the current directory. Supply exactly one of command or argv. Prefer argv for executable paths with spaces, literal arguments and Windows tools. Use command for pipes, redirection or shell syntax. Returns stdout and stderr, last 2000 lines or 50KB with full output saved if truncated.",
   args = {
     { "command", "string?", "Bash command to execute" },
+    { "preserve", "string?", "For changes to stored data, what must survive failure or conflict." },
+    { "preservation_check", "string?", "Only for a test run that forces a failure on disposable data. State the failure and the persisted state it asserts." },
     { "argv", "array?", "Executable followed by literal arguments, no shell quoting. On Windows use e.g. [\"cl.exe\",\"/nologo\",\"source file.c\",\"/Fe:demo.exe\"] with automatic MSVC x64 setup. No cmd /c or wrapper needed.", items = "string" },
     { "timeout", "number?", "Timeout in seconds (default 3600)" },
   },
@@ -122,6 +124,7 @@ tool {
   description = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
   args = {
     { "path", "string", "Path to the file to edit (relative or absolute)" },
+    { "preserve", "string?", "When implementing changes to stored data, what must survive failure or conflict." },
     { "edits", "array", "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.", items = {
       { "oldText", "string", "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call." },
       { "newText", "string", "Replacement text for this targeted edit." },
@@ -141,6 +144,7 @@ tool {
   description = "Create a file with parent directories or replace an unchanged file after reading it. Use edit for partial changes.",
   args = {
     { "path", "string", "Path to the file to write (relative or absolute)" },
+    { "preserve", "string?", "When implementing changes to stored data, what must survive failure or conflict." },
     { "content", "string", "Content to write to the file" },
   },
   rules = {

@@ -13,6 +13,8 @@ Only if the host selects interview mode, inspect the project first (prior inspec
 
 Draft promptly. For a small bounded change aim for one screen (roughly 150–250 words). Expand to cover interacting features, high risks or requests for detail. Never drop requirements to fit. Keep the file readable in one read call. Write in English, preserving original names and examples. State the product language as requested, otherwise English for developer tools and the user's language for other products.
 
+For changes to stored data, include the point where changes become visible, the state that must survive failure or conflict, and a safe way to test it.
+
 Cover three things in the file.
 
 1. **Contract.** Deliverables, explicit constraints, observable behavior, decisions, edges and errors. Quantify relevant limits when supported. For complex work include milestones, compatibility and recovery where applicable. Avoid invented targets, extra features and internal design unless required.

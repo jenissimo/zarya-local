@@ -161,7 +161,7 @@ class Thoughts(Client):
 
         self.serve(reply)
         app = self.start(rows=30)
-        app.key("Look around.\r")
+        app.key("/build Look around.\r")
         self.wait(app, lambda s: "DONE" in s and "Line 15" in s, 20)
         app.key("\x1b[5~")
         self.wait(app, lambda s: "late end" in s and "Line 15" not in s)

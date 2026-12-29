@@ -278,6 +278,171 @@ test("a helper cannot consume a parent check", function()
   write(); events.crew("reader");shell("pytest","12 passed");assert(not stop())
   events.crew(false);assert(has(stop(),"changed after"))
 end)
+
+local invariant = "The committed state remains readable until the replacement succeeds."
+local probe = "Interrupt a staged update, reopen the previous state, then retry."
+local function check_state(job)
+  tool("bash", {command="./probe", preservation_check=probe}, "original restored", false, job, not job and 0 or nil)
+end
+local function needs_probe()
+  local note = stop()
+  assert(has(note, "preservation_check"), note or "missing preservation reminder")
+end
+test("an ordinary passing suite cannot stand in for a declared preservation check", function()
+  for _, action in ipairs({
+    {"start_intent", {preserve=invariant}},
+    {"write", {path="records.csv", preserve=invariant}},
+    {"edit", {path="store", preserve=invariant}},
+    {"bash", {command="./generate", preserve=invariant}},
+    {"bash", {command="generate --local", argv={"generate","--local"}, preserve=invariant}},
+  }) do
+    start()
+    tool(action[1], action[2], "", false, nil, 0)
+    shell("make check", green, false, nil, 0)
+    needs_probe()
+    check_state()
+    assert(not stop())
+  end
+end)
+test("blank metadata and normal work do not create a preservation obligation", function()
+  tool("start_intent", {preserve="none"})
+  write()
+  shell("make check", green, false, nil, 0)
+  assert(not stop() and not zarya.share.preservation_pending())
+  start()
+  tool("write", {path="store", preserve="  \t"})
+  tool("bash", {command="./probe", preservation_check="\n "}, "", false, nil, 0)
+  assert(not stop())
+  start()
+  tool("edit", {path="store", preserve=invariant})
+  tool("bash", {command="./probe", preservation_check="  "}, green, false, nil, 0)
+  needs_probe()
+  start()
+  write(); shell("make check",green,false,nil,0); assert(not stop())
+end)
+test("a check declares its own obligation and needs a direct successful result", function()
+  for _, run in ipairs({
+    {"./probe", "1 passed", false, 1},
+    {"./probe", "1 passed", true, 0},
+    {"./probe", "1 passed", false, nil},
+    {"./probe | tail", "1 passed", false, 0},
+    {"./probe; echo done", "done", false, 0},
+    {"./probe\necho done", "done", false, 0},
+    {"./probe", "# tests 1\n# pass 0\n# skipped 1", false, 0},
+    {"./probe", "1 failed", false, 0},
+    {"pytest", "1 skipped in 0.01s", false, 0},
+    {"./probe", "Ran 1 test in 0s\n\nOK (skipped=1)", false, 0},
+    {"./probe", "no tests ran", false, 0},
+    {"./probe --dry-run", "preview", false, 0},
+    {"echo done", "done", false, 0},
+  }) do
+    start()
+    tool("bash", {command=run[1], preservation_check=probe}, run[2], run[3], nil, run[4])
+    shell("make check", green, false, nil, 0)
+    assert(has(stop(), "preservation_check"), run[1] .. " / " .. run[2])
+  end
+end)
+test("a literal argv pipe is not an output filter", function()
+  tool("write", {path="store", preserve=invariant})
+  tool("bash", {command="probe 'a|b'",argv={"probe","a|b"},preservation_check=probe}, "", false, nil, 0)
+  assert(not stop())
+end)
+test("a later failure supersedes a previous preservation pass", function()
+  check_state()
+  tool("bash", {command="./probe", preservation_check=probe}, "state lost", true, nil, 1)
+  needs_probe()
+end)
+test("later changes invalidate successful evidence even for data files", function()
+  for _, action in ipairs({"write","edit","fetch"}) do
+    start()
+    check_state()
+    tool(action, {path="catalog.csv"})
+    shell("make check", green, false, nil, 0)
+    needs_probe()
+    check_state()
+    tool("edit", {path="catalog.csv"}, "no match", true)
+    tool("read", {path="catalog.csv"})
+    assert(not stop())
+  end
+end)
+test("background evidence belongs to its job and starting revision", function()
+  check_state(21)
+  tool("job", {id=21, action="wait"}, "", false, 21)
+  tool("job", {action="wait"}, "original restored", false, nil, 0)
+  assert(not stop())
+  for _, action in ipairs({"stop", "wait"}) do
+    start()
+    check_state(22)
+    if action == "wait" then write("another.csv") end
+    tool("job", {id=22, action=action}, "1 passed", false, nil, 0)
+    needs_probe()
+  end
+end)
+test("a modifying job cannot leave a concurrent preservation result green", function()
+  for _, action in ipairs({"wait", "stop"}) do
+    start()
+    tool("bash", {command="./generate", preserve=invariant}, "", false, 42)
+    check_state()
+    assert(zarya.share.preservation_pending())
+    tool("job", {id=42, action=action}, "", false, nil, 0)
+    needs_probe()
+    tool("bash", {command=[[runner 'a;b|c']], preservation_check=probe}, "", false, nil, 0)
+    assert(not stop() and not zarya.share.preservation_pending())
+  end
+end)
+test("a goal waits for evidence and does not loop if verification is blocked", function()
+  zarya.share.goal_text = function() return "goal" end
+  local judged = 0
+  zarya.share.goal = function() judged = judged + 1 end
+  tool("start_intent", {preserve=invariant})
+  needs_probe()
+  assert(not stop() and judged == 0)
+  check_state()
+  assert(not stop() and judged == 1)
+  zarya.share.goal_text, zarya.share.goal = nil, nil
+end)
+test("an older job finishing last cannot erase a newer failure", function()
+  check_state(23)
+  tool("bash", {command="./probe", preservation_check=probe}, "lost previous state", true, nil, 1)
+  tool("job", {id=23, action="wait"}, "1 passed", false, nil, 0)
+  needs_probe()
+end)
+test("a helper cannot certify its parent and drafts consume no reminder", function()
+  tool("write", {path="store", preserve=invariant})
+  events.crew("reader"); check_state(); events.crew(false)
+  shell("make check", green, false, nil, 0)
+  zarya.app.drafting = true
+  assert(not stop())
+  zarya.app.drafting = false
+  needs_probe()
+end)
+test("a helper's data change requires fresh evidence in the parent", function()
+  check_state()
+  events.crew("worker")
+  tool("write", {path="catalog.csv", preserve=invariant})
+  assert(not stop())
+  events.crew(false)
+  needs_probe()
+end)
+test("a blocked preservation check ends with a visible warning without looping", function()
+  tool("bash", {command="./probe", preservation_check=probe}, "Not run: permission denied", true)
+  needs_probe()
+  local before = #messages
+  assert(not stop(nil, "The check was blocked. The failure path remains unverified."))
+  assert(#messages > before and has(messages[#messages], "Data preservation is unverified"))
+  before = #messages
+  assert(not stop() and #messages == before)
+end)
+test("changing revisions cannot buy unlimited preservation reminders", function()
+  local count = 0
+  for n=1,5 do
+    tool("write", {path="catalog.csv", content=tostring(n), preserve=invariant})
+    shell("make check", green, false, nil, 0)
+    if has(stop(), "preservation_check") then count = count + 1 end
+    assert(not stop())
+  end
+  assert(count > 0 and count <= 2)
+end)
 test("an explicit goal takes precedence over discretionary audit", function()
   zarya.share.goal_text = function() return "goal" end
   zarya.share.goal = function() return "judge", "look" end

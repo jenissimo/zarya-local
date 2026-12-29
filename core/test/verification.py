@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -272,6 +273,90 @@ class Verification(unittest.TestCase):
             self.assertEqual(len(messages), len(turns),
                              [(m["role"], m["content"][:160]) for m in messages])
             return messages, [event for event in events if event["type"] == "result"]
+
+    def test_preservation_against_a_real_interrupted_update(self):
+        # Exercise the actual argv path. Only the disposable workspace contains this data.
+        product = """from pathlib import Path
+def update(chunks):
+    dst = Path("committed")
+    stage = dst.with_suffix(".stage")
+    with stage.open("wb") as out:
+        for chunk in chunks:
+            out.write(chunk)
+    stage.replace(dst)
+"""
+        probe = """from pathlib import Path
+from runpy import run_path
+update = run_path("product.py")["update"]
+dst = Path("committed")
+dst.write_bytes(b"previous")
+class Interrupted(Exception):
+    pass
+def chunks():
+    yield b"partial"
+    raise Interrupted()
+try:
+    update(chunks())
+except Interrupted:
+    assert dst.read_bytes() == b"previous", "lost previous state"
+else:
+    raise AssertionError("fault never reached the caller")
+update([b"new", b" state"])
+assert dst.read_bytes() == b"new state"
+print("reopened previous state and retried")
+"""
+        marker = "The last committed contents remain readable after an interrupted update."
+        happy = """from runpy import run_path
+from pathlib import Path
+run_path("product.py")["update"]([b"first"])
+assert Path("committed").read_bytes() == b"first"
+print("1 check passed")
+"""
+        script = ("tool", "bash", {"argv": [sys.executable, "-I", "probe.py"],
+                                   "preservation_check": "Interrupt after one chunk, reopen and compare, then retry."})
+        messages, results = self.run_case(
+            "Implement the update operation.", {"probe.py": probe},
+            [[("tool", "write", {"path": "product.py", "content": product, "preserve": marker})],
+             [("tool", "bash", {"argv": [sys.executable, "-I", "-c", happy]})],
+             [("content", "The normal update passed.")],
+             [script],
+             [("content", "An interrupted update kept the previous state. The retry passed.")]],
+        )
+        self.assertEqual([r["bad"] for r in results], [False, False, False])
+        self.assertIn("preservation_check", messages[3]["content"])
+        self.assertEqual(results[-1]["exit"], 0)
+        self.assertIn("reopened previous state and retried", results[-1]["text"])
+
+    def test_failed_preservation_check_can_be_repaired_and_retried(self):
+        probe = """set -eu
+printf previous > committed
+status=0
+bash product.sh interrupt || status=$?
+test "$status" = 17
+if ! grep -qx previous committed; then echo 'lost previous state'; exit 1; fi
+bash product.sh retry
+grep -qx complete committed
+echo '1 check passed'
+"""
+        product = """set -eu
+printf partial > committed
+if [ "$1" = interrupt ]; then exit 17; fi
+printf complete > staged
+mv staged committed
+"""
+        script = ("tool", "bash", {"command": "bash probe.sh",
+                                   "preservation_check": "Interrupt the first write and verify the previous state."})
+        messages, results = self.run_case(
+            "Verify the update and repair any data loss.", {"probe.sh": probe, "product.sh": product},
+            [[script], [("content", "The first attempt failed.")],
+             [("tool", "edit", {"path": "product.sh", "preserve": "Keep the previous version on interruption.",
+                                "edits": [{"oldText": "printf partial > committed", "newText": "printf partial > staged"}]})],
+             [script], [("content", "Verified preservation after repair.")]],
+        )
+        self.assertEqual([r["bad"] for r in results], [True, False, False])
+        self.assertIn("lost previous state", results[0]["text"])
+        self.assertIn("preservation_check", messages[2]["content"])
+        self.assertIn("1 check passed", results[-1]["text"])
 
     def test_unexpected_error_in_truncated_baseline_then_red_and_green(self):
         # Head hides the exit status and the unittest summary, as in a real run.

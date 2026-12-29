@@ -77,7 +77,7 @@ class SpecFlow(unittest.TestCase):
         self.assertEqual(self.spec.read_text(encoding="utf-8"), DRAFT)
         self.assertFalse(self.product.exists())
 
-    def test_start_has_no_default_and_escape_leaves_small_tasks_alone(self):
+    def test_explicit_menu_has_no_default_and_escape_leaves_build_available(self):
         self.launch(BUILD, DONE)
         self.app.key("/start Create a reading list.\r")
         self.see(*MENU)
@@ -86,11 +86,49 @@ class SpecFlow(unittest.TestCase):
         self.app.key("\x1b")
         self.assertTrue(self.app.until(lambda s: MENU[0] not in s), self.app.screen())
         self.assertEqual(self.requests, [])
-        self.app.key("Write the word built in product.txt.\r")
+        self.app.key("/build Write the word built in product.txt.\r")
         self.see("DONE", DONE[1])
         self.assertEqual(self.product.read_text(), "built")
         self.assertFalse(self.spec.exists())
         self.assertEqual(len(self.requests), 2)
+
+    def test_ordinary_request_enters_intent_without_mode_menu(self):
+        self.launch(("tool", "start_intent", {"preserve": "none"}), PROPOSAL, BUILD, DONE, BUILD, PROPOSAL)
+        self.app.key("Make a reading list application.\r")
+        self.see(*INTENT, PROPOSAL[1])
+        self.assertIn("start_intent", self.requests[0]["messages"][0]["content"])
+        self.assertIn("Intent review", self.requests[1]["messages"][-1]["content"])
+        self.assertFalse(self.product.exists())
+        self.quiet_key("1")
+        self.see("DONE", DONE[1])
+        self.assertEqual(self.product.read_text(), "built")
+        self.product.unlink()
+        self.app.key("Now make another file.\r")
+        self.see(*INTENT)
+        self.assertFalse(self.product.exists())
+        self.assertEqual(len(self.requests), 6)
+        self.app.key("\x1b")
+
+    def test_build_once_then_block_a_command_before_any_side_effect(self):
+        shell = ("tool", "bash", {"command": "echo wrong > early.txt"})
+        self.launch(BUILD, DONE, shell, BUILD, PROPOSAL)
+        self.app.key("/build Create the product.\r")
+        self.see("DONE", DONE[1])
+        self.assertEqual(self.product.read_text(), "built")
+        self.product.unlink()
+        self.app.key("Try a different approach.\r")
+        self.see(*INTENT)
+        self.assertFalse(self.product.with_name("early.txt").exists())
+        self.assertFalse(self.product.exists())
+        self.assertIn("Intent review", self.requests[3]["messages"][-1]["content"])
+        self.app.key("\x1b")
+
+    def test_inspection_can_answer_without_review(self):
+        self.launch(("tool", "ls", {"path": "."}), DONE)
+        self.app.key("What is in the current directory?\r")
+        self.see("DONE", DONE[1])
+        self.assertEqual(len(self.requests), 2)
+        self.assertNotIn(INTENT[0], self.app.screen())
 
     def test_intent_revises_then_approves_in_the_same_task(self):
         self.launch(BUILD, WRITE, PROPOSAL, BUILD, ("content", "Alphabetical. Example: A before Z."), BUILD, DONE)
@@ -126,7 +164,7 @@ class SpecFlow(unittest.TestCase):
         self.assertTrue(self.app.until(lambda s: INTENT[0] not in s))
         self.assertEqual(len(self.requests), 3)
         self.assertFalse(self.product.exists() or self.spec.exists())
-        self.quiet_key("New task: write product.txt.\r")
+        self.quiet_key("/build New task: write product.txt.\r")
         self.see("DONE", DONE[1])
         self.assertEqual(self.product.read_text(), "built")
 
@@ -187,7 +225,7 @@ class SpecFlow(unittest.TestCase):
         self.see("Draft mode ended")
         self.assertEqual(len(self.requests), 4)
         self.assertFalse(self.product.exists())
-        self.app.key("Write the word built in product.txt.\r")
+        self.app.key("/build Write the word built in product.txt.\r")
         self.see("DONE", DONE[1])
         self.assertEqual(self.product.read_text(), "built")
         self.assertEqual(self.spec.read_text(encoding="utf-8"), DRAFT)
@@ -215,6 +253,15 @@ class SpecFlow(unittest.TestCase):
         self.see("STOPPED")
         self.assertEqual(len(self.requests), 3)
         self.assertFalse(self.spec.exists())
+
+    def test_goal_cannot_skip_intent_by_writing_immediately(self):
+        self.launch(BUILD, PROPOSAL)
+        self.app.key("/goal Make a reading list application.\r")
+        self.see(*INTENT)
+        self.assertFalse(self.product.exists())
+        self.app.key("\x1b")
+        self.see("STOPPED")
+        self.assertEqual(len(self.requests), 2)
 
     def test_goal_waits_for_approval_and_resumes_with_the_judge(self):
         self.launch(("tool", "choose_workflow", {}), WRITE, READ, REVIEWED, BUILD, DONE)

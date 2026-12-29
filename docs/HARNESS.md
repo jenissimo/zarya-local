@@ -10,6 +10,18 @@ The normal request keeps its selected effort. The summary uses low effort when s
 
 The client tracks repeated call and result pairs across compaction. Changing the read range or receiving new data counts as new evidence. The detector is a heuristic. A deliberate repeated inspection can still trigger it. Inspect the last result and narrow the next request. In JSON mode, a `fold` event with `fallback: true` means the replacement did not commit.
 
+## Data preservation
+
+When an operation could lose existing data, the agent should identify the point where a change becomes visible and describe what must remain recoverable if it fails. The Intent proposal or spec should expose that decision for review. Build and headless tasks use the same testing rule.
+
+1. In the default workflow, `start_intent` asks the agent to state the invariant in `preserve`. Use `none` if no stored data is at risk. Other workflows can declare it on `write`, `edit`, or a modifying `bash` call. Repeat it on shell commands that change the implementation.
+2. Create disposable state with known contents. Interrupt the real operation after work begins and before commit. Assert that the failure occurred, reopen the stored data, compare it with the expected state and retry. Do this only within the user's permissions.
+3. Set `preservation_check` on the test command to describe the fault and expected result. One command may cover the full suite. Run it directly so the exit status is visible.
+
+Keeper checks that the tagged command actually completed successfully, including when a background job needs polling. A later successful file change, a modifying shell command marked with `preserve`, or a failed retry invalidates the evidence. An ordinary passing suite cannot clear this reminder. If testing is blocked, report the limitation. Reminders are bounded and an unresolved check produces a warning.
+
+This check depends on the agent identifying the risk and writing a meaningful test. The harness cannot infer all changes made by shell commands or prove that a test asserted the right property. Keep independent backups. Project recovery points protect the agent's workspace separately.
+
 ## Fast test feedback
 
 When planning and writing tests, Zarya asks the agent to exercise many logic cases through the production code in one process with fresh state. End-to-end cases still exercise real interfaces and error handling. Required isolation, black-box runs and project instructions take priority. A spec should identify the full command and a focused retry where available.

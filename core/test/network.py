@@ -77,7 +77,8 @@ class NetworkPermissions(unittest.TestCase):
             args["path"] = path
         self.turns[number] = ("tool", "fetch", args)
         self.turns[number + 1] = ("content", done)
-        self.app.key(f"Check fixture {number}.\r")
+        mode = "/build " if path else ""
+        self.app.key(f"{mode}Check fixture {number}.\r")
         if choice is not None:
             self.see(f"Allow HTTPS downloads from {host}?", f"GET {url}", reason, "Deny", "Allow once",
                      "Allow for this session", "Always allow for this project")
@@ -184,7 +185,7 @@ class NetworkPermissions(unittest.TestCase):
         self.launch()
         self.turns[1] = ("tool", "bash", {"command": "echo 'stage fixture_tag (errno 13)'; exit 2"})
         self.turns[2] = ("content", "Reported the failure.")
-        self.app.key("Check the fixture.\r")
+        self.app.key("/build Check the fixture.\r")
         self.see("DONE", "Reported the failure.")
         messages = self.requests[-1]["messages"]
         i = max(i for i, m in enumerate(messages) if m["role"] == "tool")
@@ -202,7 +203,7 @@ class NetworkPermissions(unittest.TestCase):
         self.see("Sandbox · access error")
         self.turns[3] = ("tool", "bash", {"command": "echo 'syntax error on line 3'; exit 2"})
         self.turns[4] = ("content", "Reported a syntax error.")
-        self.app.key("Check syntax.\r")
+        self.app.key("/build Check syntax.\r")
         self.see("DONE", "Reported a syntax error.")
         messages = self.requests[-1]["messages"]
         i = max(i for i, m in enumerate(messages) if m["role"] == "tool")
@@ -214,7 +215,7 @@ class NetworkPermissions(unittest.TestCase):
             ("tool", "bash", {"command": "echo 'cannot stage file (errno 13)'; exit 2"}),
         ]
         self.turns[6] = ("content", "Reported both results.")
-        self.app.key("Check both commands.\r")
+        self.app.key("/build Check both commands.\r")
         self.see("DONE", "Reported both results.")
         messages = self.requests[-1]["messages"]
         i = max(i for i, m in enumerate(messages) if m["role"] == "tool")

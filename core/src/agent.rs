@@ -1379,8 +1379,12 @@ impl Work {
             return Err("Only the lead agent can request changes to shared folder access.".into());
         }
         if name == "workflow" {
-            if !self.setup.attended || self.hired || !args.as_object().is_some_and(|m| m.is_empty()) {
-                return Err("Only the interactive lead agent may request a workflow, without arguments.".into());
+            if !self.setup.attended || self.hired {
+                return Err("Only the interactive lead agent may request a workflow.".into());
+            }
+            if args["intent"] == true {
+                self.control.spec.lock().unwrap().start_intent();
+                return Ok(Done::text("intent"));
             }
             let options = crate::spec::choices();
             let choice = self.ask(|answer| Step::Ask {

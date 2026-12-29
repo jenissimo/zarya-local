@@ -40,7 +40,7 @@ class Chart(thoughts.Client):
 
         self.serve(reply)
         app = self.start(cols=100, rows=40)
-        app.key("Draw the speed.\r")
+        app.key("/build Draw the speed.\r")
         self.wait(app, lambda s: "DONE" in s and "There it is." in s, 20)
         screen = app.screen()
         self.assertIn("Which columns are y? Found: a (names), b (numbers), c (numbers).", screen)

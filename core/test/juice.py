@@ -64,9 +64,10 @@ class Juice(thoughts.Client):
                     self.wait(app, f"The screen answers: {juice}")
                     app.key("/new\r")
                     self.wait(app, lambda s: "The screen answers" not in s)
-                for letter in "Run it, please":
+                prompt = "/build Run it, please"
+                for letter in prompt:
                     app.key(letter)
-                self.wait(app, lambda s: self.field(app).strip() == "Run it, please", 5)
+                self.wait(app, lambda s: self.field(app).strip() == prompt, 5)
                 app.key("\r")
                 self.wait(app, lambda s: "DONE" in s and "that is all." in s, 20)
                 rows = [row for row in self.still(app).split("\n")[8:-5] if row.strip()]

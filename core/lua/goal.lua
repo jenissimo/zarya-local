@@ -86,11 +86,15 @@ local function judge(r)
 end
 
 local unconfirmed = "[zarya: The goal is unconfirmed. Stop asking the judge and report the remaining blocker to the user.]"
+local function pending()
+  return share.preservation_pending and share.preservation_pending()
+end
 zarya.on("task", begin)
 zarya.on("new", function() set(nil) end)
 -- A model can call the judge directly, without ever trying to finish.
 zarya.on("call", function(c)
   if not s.text or not judge(c) then return end
+  if pending() then return "Data preservation is unverified. Run the preservation_check if allowed or report the blocker and finish without a verdict." end
   if s.reached then return "The current work is already confirmed. Give your final answer." end
   if exhausted() then return unconfirmed end
 end)
@@ -105,7 +109,7 @@ zarya.on("result", function(r)
     end
     return
   end
-  if s.reached or exhausted() then return end -- a refused call
+  if pending() or s.reached or exhausted() then return end -- a refused call
   s.looks, s.calls, s.asks = s.looks + 1, 0, 0
   local said
   if not r.bad then said = verdict(r.text) end

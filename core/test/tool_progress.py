@@ -64,7 +64,7 @@ class ToolProgress(unittest.TestCase):
                     app = console.Zarya(cwd=work)
                 try:
                     app.ready()
-                    app.key("Ask me for a name.\r")
+                    app.key("/build Ask me for a name.\r")
                     self.assertTrue(app.until("WAITING FOR YOU", 12), app.screen())
                     self.assertIn("Choose the fixture name", app.screen())
                     if cancel_first:
@@ -111,7 +111,7 @@ class ToolProgress(unittest.TestCase):
                 app = console.Zarya(cols=45, rows=10, cwd=work, args=["--protect"])
             try:
                 app.ready()
-                app.key("Inspect the fixture.\r")
+                app.key("/build Inspect the fixture.\r")
                 self.assertTrue(app.until("Resize window", 12), app.screen())
                 # Wait out the normal protection against keys typed mid-question.
                 self.assertFalse(replied.wait(.65))
@@ -245,7 +245,7 @@ class ToolProgress(unittest.TestCase):
 
             try:
                 app.ready()
-                app.key("Check the fixture.\r")
+                app.key("/build Check the fixture.\r")
                 status(r"^ *BASH +00:00 +waiting for result *$", 12)
                 status(r"^ *BASH +00:01 +waiting for result *$")
                 status(r"^ *BASH +00:02 +running +5 B *$")
@@ -314,7 +314,7 @@ class ToolProgress(unittest.TestCase):
                 app = console.Zarya(cols=120, rows=22, cwd=work)
             try:
                 app.ready()
-                app.key("Write the release notes and verify them.\r")
+                app.key("/build Write the release notes and verify them.\r")
                 self.assertTrue(app.until(lambda s: any("WRITE" in row and label in row
                                                           for row in s.splitlines()),10), app.screen())
                 if "tokens" in counters and "bytes" in counters:

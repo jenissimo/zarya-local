@@ -104,11 +104,13 @@ Only anonymous GET requests are supported. Keep secrets out of URLs. With no pat
 
 ## Starting a project in the Windows terminal
 
-For a substantial new build with open decisions, the model is prompted to offer four choices. It can skip the menu for small fixes. Use `/start <task>` to guarantee a choice before the first model request. Number keys select a mode. Nothing is selected by default.
+Type a task in a project to start with **Intent**. The agent can inspect files and answer questions directly. Before it edits files, saves downloads, runs a command or delegates work, you review a short proposal. Even a command that only runs tests needs approval because a shell command can change files.
+
+Use a shortcut for one task or `/start <task>` to open the full menu before the first model request. Number keys select a mode. Opening the menu leaves all four options unselected.
 
 | Choice | What happens |
 | --- | --- |
-| Build now | Go straight to implementation and verification. |
+| Build now | Go straight to implementation and verification. Shortcut `/build <task>`. |
 | Write a spec | The agent resolves open questions and drafts `SPEC.md`. Shortcut `/spec <task>`. |
 | Interview, then write a spec | The agent inspects the project and asks one to four questions before drafting. Pick an option or type your own answer. Shortcut `/interview <task>`. |
 | Intent | Review a short proposal, key choices and an example in chat. Shortcut `/intent <task>`. |
@@ -119,7 +121,7 @@ For small changes, both draft modes aim for about one screen. This is a guidelin
 
 The agent can inspect files and change only the project's `SPEC.md`. Shell commands and delegation stay blocked. The agent reads back the draft and checks the requirements, examples and verification plan together. Every correction requires a fresh read of the complete file before you can approve it. The agent uses the margins only for unresolved questions in your language.
 
-The [test strategy](docs/HARNESS.md#fast-test-feedback) groups logic cases in one process when safe and keeps real end-to-end tests for public interfaces. During repairs, the agent can focus on a failing case and then rerun the original suite on the final revision.
+The [test strategy](docs/HARNESS.md#fast-test-feedback) groups logic cases in one process when safe and keeps real end-to-end tests for public interfaces. During repairs, the agent can focus on a failing case and then rerun the original suite on the final revision. For changes to stored data, the agent is asked to [test what survives a failure](docs/HARNESS.md#data-preservation) on disposable inputs.
 
 Press **D** to request changes to the whole document. Type your feedback and press **Enter** to return to chat and follow the revision. The updated spec opens again after review. **Esc** in this field discards the unsent request. Press **A** to approve that version and start implementation with your notes. A changed file needs a new review.
 

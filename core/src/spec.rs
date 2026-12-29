@@ -14,6 +14,9 @@ pub fn choices() -> Vec<String> {
 enum Mode {
     #[default]
     Open,
+    /// An ordinary interactive project request can be answered by inspection.
+    /// Actions with side effects require Intent or an explicit user choice.
+    Auto,
     /// A direct choice in the UI, or an acceptance, precedes Order::Task.
     NextDirect,
     Direct,
@@ -38,6 +41,12 @@ const REVIEW: &str = "Read all of SPEC.md again after the last change. Keep it c
 const BLOCKED: &str = "The user is reviewing a specification. Only inspect files and write or edit SPEC.md at the project root. Implementation must wait for acceptance in the reader.";
 
 impl Draft {
+    pub fn ordinary(&mut self) {
+        if !self.active() && !self.intent() {
+            *self = Self { mode: Mode::Auto, ..Self::default() };
+        }
+    }
+
     pub fn start_intent(&mut self) {
         *self = Self { mode: Mode::Intent, ..Self::default() };
     }
@@ -55,7 +64,7 @@ impl Draft {
     }
 
     pub fn end_intent(&mut self) {
-        if self.intent() { self.cancel(); }
+        if self.intent() || self.mode == Mode::Auto { self.cancel(); }
     }
 
     // Check both the exposed Lua tool and any native actions it requests.
@@ -133,6 +142,7 @@ impl Draft {
     /// access policy and the file tool's stale-read checks still apply.
     pub fn target(&self, root: &Path, path: &Path) -> Result<(), String> {
         self.inspect_only("write")?;
+        if self.mode == Mode::Auto { return Err("Start Intent before writing.".into()); }
         if !self.active() { return Ok(()); }
         if path != root.join("SPEC.md") {
             return Err(BLOCKED.into());
@@ -148,10 +158,23 @@ impl Draft {
     pub fn permit(&mut self, name: &str, args: &Value, root: &Path, temp: &Path) -> Result<(), String> {
         if self.intent() { return self.inspect_only(name); }
         if !self.active() {
-            if name == "workflow" && self.mode != Mode::Open {
-                return Err("The workflow is already decided or work has begun. Continue implementing without asking for a mode again.".into());
+            if name == "workflow" {
+                if !matches!(self.mode, Mode::Open | Mode::Auto) {
+                    return Err("The workflow is already decided or work has begun. Continue implementing without asking for a mode again.".into());
+                }
+                if !args.as_object().is_some_and(|m| m.is_empty() || m.len() == 1 && args["intent"] == true) {
+                    return Err("Only the operator can select an implementation mode.".into());
+                }
+                return Ok(());
             }
-            if matches!(name, "workflow" | "write" | "edit" | "agent" | "bash" | "job" | "fetch") {
+            if self.mode == Mode::Auto {
+                if matches!(name, "write" | "edit" | "agent" | "bash" | "job") || name == "fetch" && !args["path"].is_null() {
+                    self.start_intent();
+                    return Err("Nothing ran. Intent review is now pending. Inspect with ls, find, grep or read only. End this turn with a brief proposal in the user's language, key choices, a concrete example and how you will check it. If changing stored data, include what survives a failure. Wait for approval.".into());
+                }
+                return Ok(());
+            }
+            if matches!(name, "write" | "edit" | "agent" | "bash" | "job" | "fetch") {
                 self.mode = Mode::Direct;
             }
             return Ok(());
@@ -189,7 +212,8 @@ impl Draft {
     pub fn completed(&mut self, name: &str, args: &Value, root: &Path, temp: &Path) {
         match name {
             "ask" if self.active() => self.answers += 1,
-            "read" | "ls" | "grep" | "find" if !self.explored && matches!(self.mode, Mode::Open | Mode::Interview) => {
+            "workflow" if matches!(self.mode, Mode::Open | Mode::Auto) => self.mode = Mode::Direct,
+            "read" | "ls" | "grep" | "find" if !self.explored && matches!(self.mode, Mode::Open | Mode::Auto | Mode::Interview) => {
                 let path = tools::place(root, temp, args["path"].as_str().unwrap_or("."));
                 self.explored = wall::within(&wall::real(&path), &wall::real(root));
             }
@@ -254,6 +278,29 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_tasks_require_a_fresh_decision_even_through_native_wrappers() {
+        let root = Path::new(".");
+        let mut d = Draft::default();
+        for name in ["write", "edit", "agent", "bash", "job", "fetch"] {
+            d.ordinary();
+            d.task();
+            d.permit("read", &json!({}), root, root).unwrap();
+            d.permit("fetch", &json!({"url":"https://example.org"}), root, root).unwrap();
+            assert!(d.permit("workflow", &json!({"mode":"direct"}), root, root).is_err());
+            assert!(d.target(root, &root.join("example")).is_err());
+            assert!(!d.approve_intent());
+            assert!(d.permit(name, &json!({"path":"example"}), root, root).is_err());
+            assert!(d.intent());
+            assert!(d.permit("workflow", &json!({}), root, root).is_err());
+            assert!(d.approve_intent());
+            d.permit(name, &json!({"path":"example"}), root, root).unwrap();
+        }
+        d.start(true);
+        d.ordinary();
+        assert!(d.interview());
+    }
+
+    #[test]
     fn one_decision_per_task_and_no_reentry_after_a_mutation() {
         let root = Path::new(".");
         let mut d = Draft::default();
@@ -262,6 +309,7 @@ mod tests {
         assert!(d.permit("workflow", &json!({}), root, root).is_err());
         d.task();
         assert!(d.permit("workflow", &json!({}), root, root).is_ok());
+        d.completed("workflow", &json!({}), root, root);
         assert!(d.permit("workflow", &json!({}), root, root).is_err());
         for action in ["write", "edit", "agent", "bash", "job"] {
             d.task();

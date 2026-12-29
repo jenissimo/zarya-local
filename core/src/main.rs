@@ -312,7 +312,7 @@ fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
         return code;
     }
     #[cfg(windows)]
-    return app::run(setup, ext, looks, trouble, born, app::Start { sessions: Some(sessions).filter(|_| !private), resume, pick });
+    return app::run(setup, ext, looks, trouble, born, app::Start { sessions: Some(sessions).filter(|_| !private), resume, pick, chat });
     #[cfg(unix)]
     {
         let _ = (born, trouble, resume, pick, private);

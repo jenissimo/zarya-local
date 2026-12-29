@@ -4,8 +4,10 @@
 -- Many changes to the code without a run of the project's checks get a word too.
 -- Also tells the model how long a slow command took. Not how long it works itself: models take that for a reason to stop early.
 
-zarya.rule("When the task asks for a file or another concrete result, put a first complete version exactly where it is asked for as soon as you have one that works at all, then improve it there. "
-  .. "You can be stopped at any moment, and then only what lies in its place counts.")
+zarya.rule("Deliver working results early. Protect existing data first. If your work or the behavior you implement can overwrite, remove or partially update stored data, "
+  .. "state what must survive in preserve on the first change or Intent review and on each shell command that changes the implementation. Identify the commit point. Keep the old state recoverable until success and respect concurrent changes. "
+  .. "On disposable data only, force a realistic failure after work starts but before commit. Assert the fault occurred, reopen and compare with the known prior state, then retry. "
+  .. "Set preservation_check on the bash call running this test, describing the fault and assertion. Respect limits on testing and report any unverified risk.")
 
 zarya.rule("Test efficiently without reducing coverage. Run logic cases in one process against the real implementation with fresh case state. "
   .. "Reserve separate launches for end-to-end behavior, isolation and required black-box cases. "
@@ -58,16 +60,22 @@ local function begin(request)
   s.test_first, s.red, s.hinted, s.reported = false, false, false, false
   s.failed_checks, s.build_failed, s.focus_hint, s.full_hint = {}, false, false, false
   s.baseline_note, s.argv_hint = false, false
+  s.preservation = { revision = 0, reminders = 0 }
   local words = tostring(request or ""):lower()
   s.literal = words:find("function_calls", 1, true) or words:find("tool_call", 1, true) or words:find("xml", 1, true)
   s.markup_retry = false
   s.repaired, s.passed, s.before_edit, s.lean_hint = false, false, 0, false
 end
-if not s.failed_checks then begin() end
+if not s.preservation then begin() end
 
 zarya.thoughts(MOST)
 zarya.on("task", begin)
 local parent = s
+function zarya.share.preservation_pending()
+  local p = parent.preservation
+  return p.required and not p.checked
+end
+
 zarya.on("crew", function(role)
   -- A helper's commands cannot verify the parent's last change or spend its review.
   if role then
@@ -76,6 +84,11 @@ zarya.on("crew", function(role)
   else
     local helper = s
     s = parent
+    if helper ~= parent and helper.preservation.revision > 0 then
+      local p = s.preservation
+      p.revision, p.checked = p.revision + 1, false
+      p.required = p.required or helper.preservation.required
+    end
     if helper ~= parent and helper.did then
       s.did, s.passed, s.red, s.revision = true, false, false, s.revision + 1
       s.repaired = s.repaired or helper.repaired
@@ -172,7 +185,7 @@ local function cases(out)
     local counts = line:match("^#%s+(.+)$") or line:match("^ℹ%s+(.+)$")
     if counts then
       if counts:match("^fail [1-9]") or counts:match("^cancelled [1-9]") then return "failed" end
-      if counts:match("^tests 0$") then return "empty" end
+      if counts:match("^tests 0$") or counts:match("^pass 0$") then return "empty" end
       if counts:match("^pass [1-9]") then pass = true end
     end
   end
@@ -242,6 +255,37 @@ local function covers(previous, current)
   return previous:match("^cargo test [^%-]") and cmd:match("^ cargo test %s*$")
 end
 
+-- Track the declared failure test independently of suite names, file types and
+-- normal green runs. Only the latest tagged invocation may settle this check.
+local function nonempty(value)
+  return type(value) == "string" and value:find("%S") ~= nil
+end
+
+local function preservation(r)
+  local p, a = s.preservation, r.args or {}
+  local change = r.name == "write" or r.name == "edit" or r.name == "fetch" and a.path
+  local assessed = (change or r.name == "bash" or r.name == "start_intent") and nonempty(a.preserve)
+  local declared = assessed and a.preserve:lower():match("^%s*(.-)%s*$") ~= "none"
+  local test = r.name == "bash" and nonempty(a.preservation_check)
+  if declared or test then p.required = true end
+  if (change and not r.bad) or (declared and r.name == "bash") then
+    p.revision, p.checked = p.revision + 1, false
+  end
+  local probe
+  if test then
+    p.latest, p.checked = s.steps, false
+    probe = s.steps
+  end
+  return probe, declared and r.name == "bash" and not test
+end
+
+-- A trailing command can hide the status of a failed test. Quoted snippets
+-- and literal argv members are data. Prefer a single invocation or a script.
+local function masked(command)
+  local bare = command:gsub("'[^']*'", ""):gsub('"[^"]*"', ""):gsub("2>&1", ""):gsub("&&", "")
+  return bare:find("[|;&\n]") ~= nil
+end
+
 local function observe(r, run, notes)
   if not run then return end
   -- Count only time spent waiting for this invocation, including job polls.
@@ -252,6 +296,15 @@ local function observe(r, run, notes)
     return
   end
   if run.ignored or run.revision ~= s.revision then return end
+  local p = s.preservation
+  if run.probe and p.latest == run.probe and p.revision == run.data_revision then
+    local status = verdict(r.text, r.bad, false)
+    local skipped = status == "unknown" and r.text:lower():find("%f[%d][1-9]%d* skipped%f[%A]")
+    p.checked = not r.bad and r.exit == 0 and not run.masked and not skipped and (status == "passed" or status == "unknown")
+    for _, job in pairs(s.pending) do
+      if job.modifying then p.checked = false end
+    end
+  end
   local result = verdict(r.text, r.bad, r.exit == 0 and not run.filtered)
   local suite = run.checked or result == "passed" or r.text:find("FAILED (", 1, true) ~= nil
     or (r.bad and (r.text:find("%f[%d][1-9]%d* tests? failed%f[%A]") or r.text:find("%f[%d][1-9]%d* checks? failed%f[%A]")))
@@ -384,6 +437,7 @@ end)
 
 zarya.on("result", function(r)
   s.pushes, s.retries, s.steps, s.circling = 0, 0, (s.steps or 0) + 1, false
+  local probe, modifying = preservation(r)
   local notes = {}
   if lean and not s.helper and not s.repaired and not s.lean_hint
       and r.name == "read" and not r.bad and #r.text >= 12000 then
@@ -421,6 +475,8 @@ zarya.on("result", function(r)
     local runs, checked, built = tries(command, argv)
     if runs or r.running then
       observe(r, { checked = checked, built = built, revision = s.revision, command = command, ignored = not runs,
+        probe = probe, data_revision = s.preservation.revision, modifying = modifying,
+        masked = probe and not argv and masked(command),
         filtered = not argv and command:find("|", 1, true) ~= nil }, notes)
     end
     if quick_repair and runs then
@@ -447,10 +503,19 @@ zarya.on("result", function(r)
     if id and s.pending[id] then
       local run = s.pending[id]
       s.pending[id] = nil
+      if run.modifying and not r.running then
+        local p = s.preservation
+        p.revision, p.checked = p.revision + 1, false
+      end
       if (r.args or {}).action ~= "stop" then observe(r, run, notes) end
     end
   end
 
+  local p = s.preservation
+  if p.required and not p.hinted and not r.bad and not zarya.app.drafting and (r.name == "edit" or r.name == "write") then
+    p.hinted = true
+    notes[#notes+1] = "[zarya: If the requested behavior could lose stored data, include a repeatable failure test in your checks. On disposable state, interrupt after partial progress, confirm the fault, reopen and compare with the original, then retry. Set preservation_check on the bash test invocation. Skip if inapplicable or prohibited.]"
+  end
   -- A command that goes on in the background has its time in its own note.
   if not stable_output and r.name == "bash" and r.seconds >= SLOW and not r.running then
     notes[#notes + 1] = (r.seconds < 10 and "[zarya: this command took %.1f s]" or "[zarya: this command took %.0f s]"):format(r.seconds)
@@ -559,9 +624,18 @@ zarya.on("finish", function(f)
       notes[#notes+1] = zarya.tr("the last change has not been tried: {}", names)
     end
   end
+  local p = s.preservation
+  local unverified = p.required and not p.checked
+  if unverified and not s.helper and #f.running == 0 and p.reminded ~= p.revision and p.reminders < MAX_GAPS then
+    p.reminded, p.reminders = p.revision, p.reminders + 1
+    asks[#asks+1] = "Check data preservation on this revision if allowed. Use disposable data. Force a failure partway through the real operation before commit, confirm it fired, reopen and compare the old state, then retry. "
+      .. "Collect any modifying jobs first. Run the check directly with bash, setting preservation_check to the fault and expected state. If blocked or prohibited, report the unverified risk and finish. Never risk real data."
+    notes[#notes+1] = zarya.tr "data preservation needs a failure test"
+  end
+  gap = gap or unverified
   local share = zarya.share
   if share.goal_text and share.goal_text() then
-    if #asks == 0 and not s.helper then asks[1], notes[1] = share.goal() end
+    if #asks == 0 and not unverified and not s.helper then asks[1], notes[1] = share.goal() end
   elseif not s.helper and s.steps >= WORK and s.did and not s.audited and #f.running == 0
       and not (s.passed and (quick_repair or s.red) and f.finish == "stop" and not gap)
       and (not gap or #asks > 0)
@@ -574,7 +648,10 @@ zarya.on("finish", function(f)
     notes[#notes + 1] = zarya.tr "go through the request point by point"
   end
   if #asks == 0 then
-    if gap and not s.reported and not s.helper then
+    if unverified and not p.reported and not s.helper then
+      p.reported, s.reported = true, true
+      zarya.say(zarya.tr "Data preservation is unverified.")
+    elseif gap and not s.reported and not s.helper then
       s.reported = true
       zarya.say(zarya.tr "Verification is incomplete. Check the last changes and test output.")
     end
