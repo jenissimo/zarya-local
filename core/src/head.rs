@@ -147,7 +147,7 @@ pub struct Session {
     task: Option<String>,
     expanded: Option<(String, String)>,
     output: Output,
-    pending: Option<Step>,
+    pending: Option<(Signal, Step)>,
     inner: bool,
     replied: bool,
 }
@@ -219,30 +219,30 @@ impl Session {
             Step::End(_) => Signal::End,
             _ => return Signal::Quiet,
         };
-        self.pending = Some(step);
+        self.pending = Some((kind, step));
         kind
     }
 
-    pub fn reply(&mut self, kind: Signal) -> bool {
-        if self.replied { return false; }
-        let Some(step) = self.pending.as_mut() else { return false };
+    pub fn reply(&mut self, requested: u8) -> bool {
+        let Some((kind, step)) = self.pending.as_mut() else { return false };
+        if self.replied || requested != *kind as u8 { return false; }
         let ext = &self.ext;
-        match (kind, step) {
-            (Signal::Hire, Step::Hire { role, system, tools, answer }) =>
+        match step {
+            Step::Hire { role, system, tools, answer } =>
                 drop(answer.send(ext.hire(role, system, tools.take()))),
-            (Signal::Fired, Step::Fired) => ext.fired(),
-            (Signal::Call, Step::Call { call, args, answer }) => drop(answer.send(hooks::call(ext, call, args))),
-            (Signal::Folding, Step::Folding { asked, changed, notes, answer }) =>
+            Step::Fired => ext.fired(),
+            Step::Call { call, args, answer } => drop(answer.send(hooks::call(ext, call, args))),
+            Step::Folding { asked, changed, notes, answer } =>
                 drop(answer.send(ext.folded(asked, changed, notes))),
             // This channel can never submit an operator approval.
-            (Signal::Ask, Step::Ask { answer, .. }) => drop(answer.send(None)),
-            (Signal::Guard, Step::Guard(trouble)) => ext.tell("walled", trouble.is_none() && cfg!(windows)),
-            (Signal::Act, Step::Act { name, args, answer }) => drop(answer.send(ext.act(name, args))),
-            (Signal::Did, Step::Did { done, answer }) => drop(answer.send(ext.did(std::mem::take(done)))),
-            (Signal::Result, Step::Result { done, seconds, answer }) => drop(answer.send(hooks::result(ext, done, *seconds))),
-            (Signal::Circle, Step::Circle { steps, times, again, same, answer }) =>
+            Step::Ask { answer, .. } => drop(answer.send(None)),
+            Step::Guard(trouble) => ext.tell("walled", trouble.is_none() && cfg!(windows)),
+            Step::Act { name, args, answer } => drop(answer.send(ext.act(name, args))),
+            Step::Did { done, answer } => drop(answer.send(ext.did(std::mem::take(done)))),
+            Step::Result { done, seconds, answer } => drop(answer.send(hooks::result(ext, done, *seconds))),
+            Step::Circle { steps, times, again, same, answer } =>
                 drop(answer.send(hooks::circle(ext, steps, *times, *again, *same))),
-            (Signal::Finish, Step::Finish { reply, running, answer }) => drop(answer.send(hooks::finish(ext, reply, running))),
+            Step::Finish { reply, running, answer } => drop(answer.send(hooks::finish(ext, reply, running))),
             _ => return false,
         }
         self.replied = true;
@@ -251,31 +251,36 @@ impl Session {
     }
 
     // -1 continues, 0 or 1 ends the stream. A mismatched dispatch fails closed.
-    pub fn publish(&mut self, kind: Signal) -> i8 {
+    pub fn publish(&mut self, requested: u8) -> i8 {
+        let Some((kind, _)) = self.pending.as_ref() else { return 1 };
+        if requested != *kind as u8 { return 1; }
         if !self.replied && matches!(kind, Signal::Hire | Signal::Call | Signal::Guard | Signal::Result) {
             return 1;
         }
-        let Some(step) = self.pending.take() else { return 1 };
-        let event = match (kind, step) {
-            (Signal::Hire, Step::Hire { role, .. }) => Event::Hire(role),
-            (Signal::Inference, Step::Inference(event)) => Event::Inference(event),
-            (Signal::Answer, Step::Reply { text, finish, context, written }) => Event::Answer(text, finish, context, written),
-            (Signal::Call, Step::Call { call, mut args, .. }) => {
+        let Some((kind, step)) = self.pending.take() else { return 1 };
+        let event = match step {
+            Step::Hire { role, .. } => Event::Hire(role),
+            Step::Inference(event) => Event::Inference(event),
+            Step::Reply { text, finish, context, written } => Event::Answer(text, finish, context, written),
+            Step::Call { call, mut args, .. } => {
                 // The readable card label is not part of the replayable call.
                 if call.name == "bash" && args.get("argv").is_some() {
                     args = serde_json::from_str(&call.args).unwrap_or(args);
                 }
                 Event::Call(call.id, call.name, args)
             }
-            (Signal::Fold, Step::Folded { before, after, notes }) => Event::Fold(before, after, notes),
-            (Signal::Loading, Step::Loading(load)) => Event::Loading(load.name, load.usual),
-            (Signal::Loaded, Step::Loaded(Ok(seconds))) => Event::Loaded(seconds),
-            (Signal::Note, Step::Notice(text, _)) => Event::Note(text),
-            (Signal::Guard, Step::Guard(trouble)) => Event::Guard(trouble),
-            (Signal::Result, Step::Result { done, seconds, .. }) => Event::Result(done, seconds),
-            (Signal::Restored, Step::Restored { context, .. }) => Event::Restored(context),
-            (Signal::End, Step::End(end)) => Event::End(end.err()),
-            _ => return 1,
+            Step::Folded { before, after, notes } => Event::Fold(before, after, notes),
+            Step::Loading(load) => Event::Loading(load.name, load.usual),
+            Step::Loaded(Ok(seconds)) => Event::Loaded(seconds),
+            Step::Notice(text, _) => Event::Note(text),
+            Step::Guard(trouble) => Event::Guard(trouble),
+            Step::Result { done, seconds, .. } => Event::Result(done, seconds),
+            Step::Restored { context, .. } => Event::Restored(context),
+            Step::End(end) => Event::End(end.err()),
+            other => {
+                self.pending = Some((kind, other));
+                return 1;
+            }
         };
         self.output.say(event, self.inner);
         self.output.head.code
@@ -304,11 +309,11 @@ pub fn run(job: Task) -> i32 {
             Signal::Closed => return 1,
             Signal::Quiet => {}
             Signal::Fired | Signal::Folding | Signal::Ask | Signal::Act | Signal::Did | Signal::Circle | Signal::Finish => {
-                if !s.reply(kind) { return 1; }
+                if !s.reply(kind as u8) { return 1; }
             }
             _ => {
-                if matches!(kind, Signal::Hire | Signal::Call | Signal::Guard | Signal::Result) && !s.reply(kind) { return 1; }
-                let code = s.publish(kind);
+                if matches!(kind, Signal::Hire | Signal::Call | Signal::Guard | Signal::Result) && !s.reply(kind as u8) { return 1; }
+                let code = s.publish(kind as u8);
                 if code >= 0 { return code.into(); }
             }
         }

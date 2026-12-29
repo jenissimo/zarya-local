@@ -294,7 +294,7 @@ struct Cleanup {
 impl Cleanup {
     fn finish(&mut self, mut code: i32) -> i32 {
         if let Some((models, secret)) = self.private.take() {
-            let forgotten = server::forget(&models);
+            let forgotten = models.is_empty() || server::forget(&models);
             let _ = std::fs::remove_dir_all(&secret);
             if !forgotten {
                 eprintln!("{}", tr!("The private server did not confirm shutdown"));
@@ -326,6 +326,15 @@ fn prepare(loaded: Resources, launch: Launch, safety: protection::Options, clean
     let Flags { events, mut chat, last, pick, private_chat: private, unload, trust_project, .. } = flags;
     let secret = std::env::temp_dir().join(format!("zarya-private-{}", std::process::id()));
     if private {
+        // Protection may create a journal before model or terminal setup
+        // fails. Own the directory first; never adopt a stale PID's data.
+        if let Err(error) = std::fs::create_dir(&secret) {
+            eprintln!("{}", tr!("Cannot create a private folder: {}", error));
+            return Err(1);
+        }
+        // Only a headless task hands its models to Cleanup. The terminal
+        // handles server shutdown itself, including on window close.
+        cleanup.private = Some((Vec::new(), secret.clone()));
         state::hide(&secret);
     }
     if !looks.iter().any(|dir| dir.is_dir()) {
@@ -452,8 +461,8 @@ fn prepare(loaded: Resources, launch: Launch, safety: protection::Options, clean
             task.clear();
             let _ = std::io::stdin().read_to_string(&mut task);
         }
-        if private {
-            cleanup.private = Some((setup.models.clone(), secret));
+        if let Some((models, _)) = &mut cleanup.private {
+            models.clone_from(&setup.models);
         }
         return Ok(head::Task { setup, ext, task, events, resume });
     }

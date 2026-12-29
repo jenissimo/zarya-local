@@ -45,9 +45,13 @@ fn make_widths() -> Box<[u8]> {
     widths.into_boxed_slice()
 }
 
-pub(super) fn frame(screen: &mut Screen) -> &[u8] {
+pub(crate) fn glyph_widths() -> &'static [u8] {
     static WIDTHS: OnceLock<Box<[u8]>> = OnceLock::new();
-    let widths = WIDTHS.get_or_init(make_widths);
+    WIDTHS.get_or_init(make_widths)
+}
+
+pub(super) fn frame(screen: &mut Screen) -> &[u8] {
+    let widths = glyph_widths();
     let mut f = Frame {
         width: screen.w as u64, x: screen.cursor.0 as u64, y: screen.cursor.1 as u64,
         last_x: screen.shown_cursor.0 as u64, last_y: screen.shown_cursor.1 as u64,

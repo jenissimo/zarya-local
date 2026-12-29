@@ -79,6 +79,19 @@ class Sessions(unittest.TestCase):
         self.assertIn("--version", history)
         self.assertNotIn(private, history)
 
+    def test_private_journal_removed_when_model_setup_fails(self):
+        # Protection prepares storage before model selection. Neither an
+        # absent model nor a rejected endpoint should leave that tree behind.
+        for url in (None, "https://invalid.invalid/v1"):
+            if url is not None:
+                self.env["ZARYA_URL"] = url
+            for args in ((), ("-p", "offline")):
+                with self.subTest(url=url, args=args):
+                    out, err = self.client("--private", "--protect", *args, code=1)
+                    self.assertEqual(out, "")
+                    self.assertIn("ZARYA_URL", err)
+                    self.assertFalse(list(self.root.glob("zarya-private-*")))
+
     def test_intent_cannot_be_approved_headlessly(self):
         self.serve(lambda n, body: [("content", "unexpected")])
         _, err = self.client("--private", "-p", "  /intent modify the project", code=2)

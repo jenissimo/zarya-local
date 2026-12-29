@@ -16,6 +16,8 @@ pub use blood_cascade::Palette;
 #[cfg(feature = "blood")]
 #[path = "blood_screen.rs"]
 mod blood_screen;
+#[cfg(feature = "blood")]
+pub(crate) use blood_screen::glyph_widths;
 #[cfg(all(feature = "blood", windows))]
 pub(crate) use blood_screen::osc;
 

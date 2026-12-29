@@ -16,6 +16,9 @@ Package {
         "zarya_frame", "zarya_osc", "zarya_shades", "zarya_palette_change", "zarya_palette_draw",
         "zarya_request",
         "zarya_http_request", "zarya_http_response",
-        "zarya_authorize", "zarya_assess", "zarya_conclude"
+        "zarya_authorize", "zarya_assess", "zarya_conclude",
+        "zarya_chat_layout", "zarya_chat_view", "zarya_chat_draw", "zarya_chat_fresh",
+        "zarya_risk",
+        "zarya_output", "zarya_printed"
     ] }
 }

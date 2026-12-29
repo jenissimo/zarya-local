@@ -6,6 +6,15 @@ use crate::flow::Flow;
 use crate::flow::Letter;
 use crate::screen::{ITALIC, Screen, Style, width};
 
+#[cfg(feature = "blood")]
+#[path = "blood_chat.rs"]
+mod blood_chat;
+#[cfg(feature = "blood")]
+use blood_chat::Rows;
+#[cfg(not(feature = "blood"))]
+type Rows = Vec<Line>;
+
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     User,
@@ -16,6 +25,7 @@ pub enum Kind {
     Call,
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq)]
 pub enum State {
     Runs,
@@ -63,10 +73,13 @@ pub type Paint = Box<dyn Fn(&str, usize, bool) -> Option<Vec<Line>>>;
 /// Rows of a thought that is still going on. All of it is one key away.
 pub const PEEK: usize = 4;
 /// An open thought with more rows than this can be folded at its end too.
+#[cfg(any(test, not(feature = "blood")))]
 const LONG: usize = 10;
 /// The last rows may still wait for their turn, so more of them are laid out than are shown.
+#[cfg(any(test, not(feature = "blood")))]
 const SPARE: usize = 12;
 /// How long a block takes to fold, in milliseconds, and how many of its rows take part in it.
+#[cfg(not(feature = "blood"))]
 const TURN: f64 = 260.0;
 const SPAN: usize = 48;
 
@@ -86,10 +99,11 @@ struct Turn {
     from: usize,
     since: f64,
     /// What it looked like before it began to fold.
-    old: Vec<Line>,
+    old: Rows,
 }
 
 /// Which of its lines a block shows: the ones above `head`, then `from` to `to`, and `cut` letters of the last one.
+#[cfg(not(feature = "blood"))]
 struct View {
     head: usize,
     from: usize,
@@ -121,7 +135,7 @@ pub struct Block {
     pub ended: Option<f64>,
     /// Width and theme it was measured for, and the rows it takes.
     height: Option<(usize, usize)>,
-    lines: Option<Vec<Line>>,
+    lines: Option<Rows>,
     /// The rows of the last frame.
     shown: usize,
     /// The row that tells how much of a card is hidden.
@@ -237,8 +251,13 @@ impl Block {
 
     fn turn(&mut self, now: f64, lively: bool) {
         self.turn = (lively && self.shown > 0).then(|| {
-            let view = self.view();
-            let old = (0..self.shown.min(SPAN)).map(|row| self.row(row, &view).to_vec()).collect();
+            #[cfg(feature = "blood")]
+            let old = self.snapshot();
+            #[cfg(not(feature = "blood"))]
+            let old = {
+                let view = self.view();
+                (0..self.shown.min(SPAN)).map(|row| self.row(row, &view).to_vec()).collect()
+            };
             Turn { from: self.shown, since: now, old }
         });
         self.forget();
@@ -282,7 +301,12 @@ impl Block {
             let fed = std::mem::take(&mut self.fed);
             if let Some(flow) = &mut self.flow {
                 // Signs of Markdown go away, and a table can get wider at once: only what is new in both counts.
-                let cells = if self.kind == Kind::Answer { lines.iter().map(Vec::len).sum() } else { self.cells + fed };
+                let cells = if self.kind == Kind::Answer {
+                    #[cfg(feature = "blood")]
+                    { lines.glyphs.len() }
+                    #[cfg(not(feature = "blood"))]
+                    { lines.iter().map(Vec::len).sum() }
+                } else { self.cells + fed };
                 flow.feed(fed.min(cells.saturating_sub(self.cells)), now);
                 self.cells = cells;
             }
@@ -294,6 +318,11 @@ impl Block {
                 self.flow = None;
             }
         }
+        self.visible_height(now)
+    }
+
+    #[cfg(not(feature = "blood"))]
+    fn visible_height(&mut self, now: f64) -> usize {
         let goal = if self.flow.is_some() || self.peek {
             let view = self.view();
             view.head + view.to - view.from + 1
@@ -327,6 +356,7 @@ impl Block {
         }
     }
 
+    #[cfg(not(feature = "blood"))]
     fn view(&self) -> View {
         let lines = self.lines.as_deref().unwrap_or_default();
         let head = (self.kind == Kind::Think && !lines.is_empty()) as usize;
@@ -341,6 +371,7 @@ impl Block {
         View { head, from: if self.peek { to.saturating_sub(PEEK).max(head) } else { head }, to, cut }
     }
 
+    #[cfg(not(feature = "blood"))]
     fn row(&self, row: usize, view: &View) -> &[(char, Style)] {
         let lines = self.lines.as_deref().unwrap_or_default();
         if row < view.head {
@@ -355,6 +386,7 @@ impl Block {
 
     /// Draws the rows from `skip` on, starting at `y`, until `end`. The height is known already.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(feature = "blood"))]
     pub fn draw(&mut self, screen: &mut Screen, theme: &Theme, look: &reader::Look, skip: usize, y: usize, end: usize, now: f64) {
         if self.lines.is_none() {
             self.lines = Some(self.layout(screen.w, theme, look));
@@ -377,6 +409,7 @@ impl Block {
 
     /// The letters that have just come, from the newest one back, in a view of `w` columns and `h` rows. `y` is the first row of
     /// the block there. Returns the place for the next letter.
+    #[cfg(not(feature = "blood"))]
     pub fn fresh(&self, y: isize, (w, h): (usize, usize), now: f64, out: &mut Vec<Letter>) -> Option<(usize, usize)> {
         let flow = self.flow.as_ref().filter(|_| self.turn.is_none())?;
         let (view, lines) = (self.view(), self.lines.as_deref()?);
@@ -467,7 +500,13 @@ impl Block {
         line
     }
 
-    fn layout(&mut self, w: usize, theme: &Theme, look: &reader::Look) -> Vec<Line> {
+    #[cfg(not(feature = "blood"))]
+    fn layout(&mut self, w: usize, theme: &Theme, look: &reader::Look) -> Rows {
+        self.rust_layout(w, theme, look)
+    }
+
+    #[cfg(any(test, not(feature = "blood")))]
+    fn rust_layout(&mut self, w: usize, theme: &Theme, look: &reader::Look) -> Vec<Line> {
         let open = self.opened(theme);
         self.peek = self.kind == Kind::Think && self.grows && !open;
         if let Some(card) = &self.card {
@@ -520,6 +559,7 @@ impl Block {
     }
 
     /// A thought: its head, which every frame makes anew, then all of it, or its last rows while it goes on.
+    #[cfg(any(test, not(feature = "blood")))]
     fn thinking(&self, w: usize, theme: &Theme, open: bool) -> Vec<Line> {
         let (style, room) = (Style::new(theme.think), w.saturating_sub(4).max(1));
         let text = self.text.trim_matches('\n');
@@ -554,6 +594,7 @@ impl Block {
     }
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 fn letters(raw: &str, style: Style) -> Line {
     raw.trim_end_matches('\r').chars().map(|c| (if c == '\t' { ' ' } else { c }, style)).collect()
 }
@@ -575,6 +616,7 @@ pub fn spent(seconds: f64) -> String {
     }
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 impl Card {
     /// Its lines, and which of them tells how much is hidden.
     fn layout(&self, w: usize, theme: &Theme, open: bool, picture: Option<Vec<Line>>) -> (Vec<Line>, Option<usize>) {

@@ -6,6 +6,14 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "blood")]
+#[path = "blood_risk.rs"]
+mod blood_risk;
+#[cfg(feature = "blood")]
+use blood_risk::command_risk;
+#[cfg(not(feature = "blood"))]
+use reference_command_risk as command_risk;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Risk {
     Normal,
@@ -23,7 +31,8 @@ pub fn destructive(command: &str, argv: Option<&[&str]>) -> bool {
     command_risk(command, argv, None) == Risk::Destructive
 }
 
-fn command_risk(command: &str, argv: Option<&[&str]>, root: Option<&Path>) -> Risk {
+#[cfg(any(test, not(feature = "blood")))]
+fn reference_command_risk(command: &str, argv: Option<&[&str]>, root: Option<&Path>) -> Risk {
     match argv {
         Some(words) if local_executable(words, root) => Risk::Ambiguous,
         Some(words) => invocation(words, 0, false),
@@ -47,6 +56,7 @@ pub fn classify_at(name: &str, args: &Value, root: Option<&Path>) -> Risk {
 
 // Keep arguments separate from command positions. In particular, quoted
 // examples, comments and heredoc bodies in newly written files are data.
+#[cfg(any(test, not(feature = "blood")))]
 fn shell(command: &str, depth: u8, root: Option<&Path>) -> Risk {
     if depth > 3 {
         return Risk::Ambiguous;
@@ -163,12 +173,14 @@ fn local_executable(args: &[&str], root: Option<&Path>) -> bool {
     })
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 fn flag(args: &[&str], short: char, long: &str) -> bool {
     args.iter()
         .take_while(|x| **x != "--")
         .any(|x| *x == long || x.strip_prefix('-').is_some_and(|s| !s.starts_with('-') && s.contains(short)))
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 fn whole(path: &str) -> bool {
     matches!(path.trim_end_matches('/'), "" | "." | ".." | "*" | "*.*" | "./*" | "./*.*" | ".git" | "./.git")
 }
@@ -176,6 +188,7 @@ fn whole(path: &str) -> bool {
 // Root-wide masks can match project inputs from any stack. A few ordinary
 // compiler outputs are eligible for cleanup. Keep this in sync with guard.lua.
 // Never make an authorization decision from the judge's guess of a file type.
+#[cfg(any(test, not(feature = "blood")))]
 fn project_mask(path: &str) -> bool {
     let file = path.trim_start_matches("./");
     if !file.starts_with('*') || file.contains(['/', '\\']) {
@@ -193,6 +206,7 @@ fn project_mask(path: &str) -> bool {
     }
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 fn git(mut words: &[&str]) -> Risk {
     use Risk::*;
     while let Some((&word, rest)) = words.split_first().filter(|(w, _)| w.starts_with('-')) {
@@ -244,6 +258,7 @@ fn git(mut words: &[&str]) -> Risk {
     }
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 fn invocation(mut words: &[&str], depth: u8, in_subdir: bool) -> Risk {
     use Risk::*;
     while let Some((&head, rest)) = words.split_first() {

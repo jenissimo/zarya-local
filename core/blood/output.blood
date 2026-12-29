@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+// The launcher removes its startup acknowledgement first. Count the actual
+// payload, including CRs and arbitrary byte sequences in foreign encodings.
+@repr(C) @derive(Copy)
+pub struct Printed {
+    pub breaks: u64 = 0
+    pub last: u64 = 0
+}
+
+@export("zarya_printed")
+pub fn printed(mut p: Printed, data: [u8]) {
+    p.breaks += std.bytes.count_byte(data, 10)
+    if std.bytes.rfind_byte(data, 10) is .Some(at) { p.last = data.len - at - 1 }
+    else { p.last += data.len }
+}
+
+// The final non-blank update of a progress bar replaces previous frames.
+// A few CRs in ordinary command output are preserved by the original policy.
+priv fn final_update(line: [u8]) -> [u8] from { line } {
+    let end = line.len
+    while end > 0 && line[end - 1] == 13 { end -= 1 }
+    if std.bytes.count_byte(line[..end], 13) <= 3 { return line[..end] }
+    while end > 0 {
+        let pos = std.bytes.rfind_byte(line[..end], 13)
+        if pos is .Some(at) {
+            if !blank(line[at + 1..end]) { return line[at + 1..end] }
+            end = at
+        } else {
+            if !blank(line[..end]) { return line[..end] }
+            break
+        }
+    }
+    line[..0]
+}
+
+priv fn skip_char(s: [u8], at: u64) -> u64 {
+    if at == s.len { return at }
+    let next = at + 1
+    while next < s.len && s[next] & 192 == 128 { next += 1 }
+    next
+}
+
+// The escape belongs only to this line. Invalid/incomplete sequences never
+// swallow the following line or truncate a multibyte scalar in the output.
+priv fn skip_escape(line: [u8], at: u64) -> u64 {
+    if at == line.len { return at }
+    let i = at + 1
+    match line[at] {
+        '[' => {
+            while i < line.len {
+                let c = line[i]
+                i += 1
+                if c >= '@' && c <= '~' { break }
+            }
+        },
+        ']' => {
+            while i < line.len {
+                let c = line[i]
+                i += 1
+                if c == 7 { break }
+                if c == 27 && i < line.len && line[i] == '\\' { return i + 1 }
+            }
+        },
+        '(' | ')' => return skip_char(line, i),
+        _ => return skip_char(line, at),
+    }
+    i
+}
+
+priv fn normalize_log(text: [u8], mut dst: [u8]) -> u64 {
+    if std.bytes.find_byte(text, 0, text.len, 13) == text.len
+        && std.bytes.find_byte(text, 0, text.len, 27) == text.len {
+        let _ = std.slice.copy_bytes(mut dst, text)
+        return text.len
+    }
+    let start = 0u64
+    let n = 0u64
+    while start < text.len {
+        let end = std.bytes.find_byte(text, start, text.len, 10)
+        let line = final_update(text[start..end])
+        let pos = 0u64
+        while pos < line.len {
+            let esc = std.bytes.find_byte(line, pos, line.len, 27)
+            let _ = std.slice.copy_bytes(mut dst[n..], line[pos..esc])
+            n += esc - pos
+            if esc == line.len { break }
+            pos = skip_escape(line, esc + 1)
+        }
+        if end == text.len { break }
+        dst[n] = 10
+        n += 1
+        start = end + 1
+    }
+    n
+}
+
+@repr(C) @derive(Copy)
+pub struct OutputSpan {
+    pub first: u64 = 0
+    pub end: u64 = 0
+    pub lines: u64 = 0
+}
+
+// A nonzero line limit selects the suffix which fits both budgets. A single
+// oversized last line is cut at a UTF-8 boundary and marked by lines == 0.
+@export("zarya_output")
+pub fn output_span(mut span: OutputSpan, text: [u8], mut dst: [u8], bytes: u64, lines: u64) -> bool {
+    if dst.len < text.len { return false }
+    span = OutputSpan { end: normalize_log(text, mut dst) }
+    if lines == 0 { return true }
+    if span.end > 0 && dst[span.end - 1] == 10 { span.end -= 1 }
+    let floor = span.end.saturating_sub(bytes)
+    let pos = span.end
+    while span.lines < lines {
+        let start = pos
+        while start > floor && dst[start - 1] != 10 { start -= 1 }
+        if start == floor && floor > 0 && dst[floor - 1] != 10 { break }
+        span.lines += 1
+        span.first = start
+        if start == 0 || start <= floor { break }
+        pos = start - 1
+    }
+    if span.lines == 0 {
+        span.first = floor
+        while span.first < span.end && dst[span.first] & 192 == 128 { span.first += 1 }
+    }
+    true
+}
+
+test "command output respects progress redraws, escapes and the UTF-8 tail" {
+    let span = OutputSpan {}
+    let data: [u8; 80] = [0; 80]
+    assert output_span(mut span, "a\rb\rc\rd\rdone\r\nnext", mut data, 12, 2)
+    assert std.bytes.eq(data[span.first..span.end], b"done\nnext")
+    assert output_span(mut span, "x\nЖЖЖ\n", mut data, 5, 3)
+    assert span.first == 4 && span.end == 8 && span.lines == 0
+}

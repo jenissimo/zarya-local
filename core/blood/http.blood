@@ -3,6 +3,10 @@
 // only the header is formatted here. Return the required space on retry.
 @export("zarya_http_request")
 pub fn http_request(host: [u8], route: [u8], post: bool, length: u64, mut out: [u8]) -> u64 {
+    http_request_head(host, route, post, length, mut out)
+}
+
+priv fn http_request_head(host: [u8], route: [u8], post: bool, length: u64, mut out: [u8]) -> u64 {
     let head = std.bytes.Bytes.with_capacity(host.len() + route.len() + 192)
     if post { head.push_str("POST /") } else { head.push_str("GET /") }
     head.push_bytes(route)
@@ -80,6 +84,10 @@ priv fn header_prefix(line: [u8], key: str) -> bool {
 // Glimmer client. An unknown length reads through the close of the stream.
 @export("zarya_http_response")
 pub fn http_response(mut h: HttpResponse, line: [u8], count: u64) {
+    http_response_step(mut h, line, count)
+}
+
+priv fn http_response_step(mut h: HttpResponse, line: [u8], count: u64) {
     match h.phase {
         .Status => {
             h.status = status_code(line)

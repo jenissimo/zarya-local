@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: Apache-2.0
+// Cached rows use one TerminalCell per Unicode scalar and an exclusive end
+// for each row. Only the final draw expands a wide glyph into two cells.
+priv const CHAT_DEFAULT: u32 = 0xff000000
+priv const CHAT_PEEK: u64 = 4
+priv const CHAT_SPAN: u64 = 48
+
+@repr(u8) @derive(Copy, Eq)
+pub enum ChatKind { User, Think, Answer, Note, Fail, Call }
+@repr(u8) @derive(Copy, Eq)
+pub enum ChatState { Runs, Good, Bad }
+
+@repr(C)
+pub struct ChatLayout {
+    pub width: u64 = 0
+    pub limit: u64 = 0
+    pub used: u64 = 0
+    pub count: u64 = 0
+    pub left: u64 = 0
+    pub note: u64 = 0
+    pub text: u32 = 0
+    pub dim: u32 = 0
+    pub head: u32 = 0
+    pub code: u32 = 0
+    pub user: u32 = 0
+    pub think: u32 = 0
+    pub fail: u32 = 0
+    pub rule: u32 = 0
+    pub kind: ChatKind = .Note
+    pub state: ChatState = .Runs
+    pub open: bool = false
+    pub grows: bool = false
+    pub peek: bool = false
+    pub tail: bool = false
+    pub diff: bool = false
+    pub fold: bool = false
+}
+
+@derive(Copy)
+priv struct ChatRow { start: u64, stop: u64, lead: u64 }
+
+@derive(Copy)
+priv struct ChatGroup { first: u64, end: u64 }
+
+@inline
+priv fn chat_width(ch: u32, widths: [u8]) -> u64 {
+    if ch >= 32 && ch < 127 { return 1 }
+    ((widths[(ch >> 2).to_u64()] >> ((ch & 3) * 2).to_u8()) & 3).to_u64()
+}
+
+@inline
+priv fn chat_cell(ch: u32, fg: u32) -> TerminalCell {
+    TerminalCell { ch, fg, bg: CHAT_DEFAULT, attr: 0 }
+}
+
+// Decode only the part of a long tool output that the folded card can use.
+priv fn chat_plain(mut glyphs: Vec<TerminalCell>, text: [u8], fg: u32, bold: bool, card: bool, limit: u64) -> u64 {
+    let stop = text.len
+    if !card { while stop > 0 && text[stop - 1] == 13 { stop -= 1 } }
+    let i = 0u64
+    let n = 0u64
+    while i < stop && n < limit {
+        let d = std.bytes.decode_utf8_at(text, i) catch { std.Malformed { .. } => break }
+        i += d.len
+        n += 1
+        if card && d.c == 13 { continue }
+        let c = chat_cell(if d.c == 9 { 32u32 } else { d.c }, fg)
+        if bold { c.attr = 1 }
+        glyphs.push(c)
+        if card && d.c == 9 { glyphs.push(c); glyphs.push(c); glyphs.push(c) }
+    }
+    n
+}
+
+priv fn chat_blank(text: [u8]) -> bool {
+    let i = 0u64
+    while i < text.len {
+        let d = std.bytes.decode_utf8_at(text, i) catch { std.Malformed { .. } => return false }
+        if !std.text.is_whitespace(d.c) { return false }
+        i += d.len
+    }
+    true
+}
+
+// Break on the last fitting space, unless a word would fill a row by itself.
+// Even at width zero a row must consume at least one scalar.
+priv fn chat_wrap(mut rows: Vec<ChatRow>, glyphs: Vec<TerminalCell>, begin: u64, room: u64,
+                  indent: u64, words: bool, widths: [u8]) {
+    let start = begin
+    let lead = 0u64
+    loop {
+        let used = lead
+        let end = start
+        let space = start
+        while end < glyphs.len() {
+            let ch = glyphs[end].ch
+            let w = chat_width(ch, widths)
+            if used + w > room { break }
+            used += w
+            if ch == 32 { space = end }
+            end += 1
+        }
+        if end < glyphs.len() {
+            if words && glyphs[end].ch != 32 && space > start + lead { end = space + 1 }
+            else if end == start { end += 1 }
+        }
+        rows.push(ChatRow { start, stop: end, lead })
+        while words && end < glyphs.len() && glyphs[end].ch == 32 { end += 1 }
+        if end == glyphs.len() { return }
+        start = end
+        lead = if 2 * indent > room { 0u64 } else { indent }
+    }
+}
+
+@inline
+priv fn chat_put(mut l: ChatLayout, mut out: [TerminalCell], c: TerminalCell) {
+    if l.used < out.len { out[l.used] = c }
+    l.used += 1
+}
+
+@inline
+priv fn chat_end(mut l: ChatLayout, mut ends: [u64]) {
+    if l.count < ends.len { ends[l.count] = l.used }
+    l.count += 1
+}
+
+priv fn chat_pad(mut l: ChatLayout, mut out: [TerminalCell], n: u64, c: TerminalCell) {
+    for i in 0u64..n { chat_put(mut l, mut out, c) }
+}
+
+priv fn chat_bar(l: ChatLayout) -> u32 {
+    match l.state { .Runs => l.head, .Good => l.rule, .Bad => l.fail }
+}
+
+priv fn chat_emit(mut l: ChatLayout, mut out: [TerminalCell], mut ends: [u64], row: ChatRow,
+                  glyphs: Vec<TerminalCell>, widths: [u8], side: u64, side_chars: u64) {
+    let bare = chat_cell(32, l.text)
+    bare.bg = l.user
+    match l.kind {
+        .Call => {
+            let fg = chat_bar(l)
+            chat_put(mut l, mut out, chat_cell(0x258c, fg))
+            chat_put(mut l, mut out, chat_cell(32, fg))
+        },
+        .User => chat_put(mut l, mut out, bare),
+        .Think => chat_pad(mut l, mut out, 3, chat_cell(32, l.think)),
+        _ => chat_put(mut l, mut out, chat_cell(32, if l.kind == .Fail { l.fail } else { l.dim })),
+    }
+    chat_pad(mut l, mut out, row.lead, chat_cell(32, CHAT_DEFAULT))
+    let used = row.lead
+    let measure = l.kind == .User || side_chars > 0
+    for i in row.start..row.stop {
+        let c = glyphs[i]
+        if measure { used += chat_width(c.ch, widths) }
+        if l.kind == .User { c.bg = l.user }
+        chat_put(mut l, mut out, c)
+    }
+    if l.kind == .User { chat_pad(mut l, mut out, l.width.saturating_sub(used + 1), bare) }
+    if side_chars > 0 {
+        let room = std.num.max(l.width.saturating_sub(3), 1u64)
+        chat_pad(mut l, mut out, room.saturating_sub(used + side_chars), chat_cell(32, l.dim))
+        for i in side..glyphs.len() { chat_put(mut l, mut out, glyphs[i]) }
+    }
+    chat_end(mut l, mut ends)
+}
+
+priv fn chat_header(mut l: ChatLayout, title: [u8], what: [u8], side: [u8], widths: [u8],
+                    mut out: [TerminalCell], mut ends: [u64]) {
+    let glyphs: Vec<TerminalCell> = []
+    let rows: Vec<ChatRow> = []
+    let side_text: Vec<TerminalCell> = []
+    let side_chars = chat_plain(mut side_text, side, l.dim, false, true, side.len)
+    let room = std.num.max(l.width.saturating_sub(3), 1u64).saturating_sub(side_chars + 2)
+    let _ = chat_plain(mut glyphs, title, l.head, true, true, title.len)
+    if what.len == 0 { rows.push(ChatRow { start: 0, stop: glyphs.len(), lead: 0 }) }
+    else {
+        let space = chat_cell(32, l.head)
+        space.attr = 1
+        glyphs.push(space)
+        let i = 0u64
+        while i < what.len {
+            let start = if i == 0 { 0u64 } else { glyphs.len() }
+            let end = std.bytes.find_byte(what, i, what.len, 10)
+            let _ = chat_plain(mut glyphs, what[i..end], l.text, false, true, end - i)
+            chat_wrap(mut rows, glyphs, start, room, 2, false, widths)
+            if !l.open && rows.len() > 4 {
+                rows.truncate(4)
+                let at = glyphs.len()
+                glyphs.push(chat_cell(0x2026, l.dim))
+                rows.push(ChatRow { start: at, stop: at + 1, lead: 0 })
+                break
+            }
+            i = end + 1
+        }
+    }
+    let side_at = glyphs.len()
+    for c in side_text { glyphs.push(c) }
+    for i in 0u64..rows.len() {
+        chat_emit(mut l, mut out, mut ends, rows[i], glyphs, widths, side_at, if i == 0 { side_chars } else { 0u64 })
+    }
+}
+
+// Tail previews consume complete source lines backwards, then replay their
+// wrapped row ranges forwards. No placeholder allocation for earlier rows.
+priv fn chat_body(mut l: ChatLayout, text: [u8], widths: [u8], mut out: [TerminalCell], mut ends: [u64]) {
+    let card = l.kind == .Call
+    if card && (text.len == 0 || (!l.open && l.limit == 0)) { return }
+    if l.kind == .Think && !l.open && !l.peek { return }
+    let reverse = l.peek || (card && l.tail && !l.open)
+    let margin = if card { 3u64 } else if l.kind == .Think { 4u64 } else { 2u64 }
+    let room = std.num.max(l.width.saturating_sub(margin), 1u64)
+    // Forward messages can release each source line immediately. For a
+    // reversed preview reserve only enough for the requested visible rows.
+    let stream = !card && !reverse
+    let reserve = if stream { 2u64 } else if l.peek { 16u64 } else if l.open { text.len } else { l.limit }
+    let glyphs = Vec.with_capacity<TerminalCell>(std.num.min(text.len, room.saturating_mul(reserve)))
+    let rows: Vec<ChatRow> = []
+    let groups: Vec<ChatGroup> = []
+    let at = if reverse { text.len } else { 0u64 }
+    loop {
+        let start = if reverse {
+            if std.bytes.rfind_byte(text[..at], 10) is .Some(hit) { hit + 1 } else { 0u64 }
+        } else { at }
+        let stop = if reverse { at } else { std.bytes.find_byte(text, at, text.len, 10) }
+        let raw = text[start..stop]
+        if !l.peek || !chat_blank(raw) {
+            let fg = match l.kind {
+                .Think => l.think, .User => l.text, .Fail => l.fail,
+                .Call => {
+                    if l.state == .Bad || (l.diff && raw.len > 0 && raw[0] == '-') { l.fail }
+                    else if l.diff && raw.len > 0 && raw[0] == '+' { l.code } else { l.dim }
+                },
+                _ => l.dim,
+            }
+            let begin = glyphs.len()
+            let first = rows.len()
+            let limit = if card && !l.open { room * 3 } else { raw.len }
+            let _ = chat_plain(mut glyphs, raw, fg, false, card, limit)
+            chat_wrap(mut rows, glyphs, begin, room, 0, !card, widths)
+            if card && !l.open && first != 0 && rows.len() > l.limit { break }
+            if stream {
+                for j in first..rows.len() {
+                    chat_emit(mut l, mut out, mut ends, rows[j], glyphs, widths, 0, 0)
+                }
+                rows.clear()
+                glyphs.clear()
+            } else { groups.push(ChatGroup { first, end: rows.len() }) }
+            if l.peek && rows.len() >= CHAT_PEEK + 12 { break }
+        }
+        if reverse {
+            if start == 0 { break }
+            at = start - 1
+        } else {
+            if stop == text.len { break }
+            at = stop + 1
+        }
+    }
+    let before = l.count
+    for i in 0u64..groups.len() {
+        let group = groups[if reverse { groups.len() - 1 - i } else { i }]
+        for j in group.first..group.end {
+            chat_emit(mut l, mut out, mut ends, rows[j], glyphs, widths, 0, 0)
+        }
+    }
+    if card && !l.open {
+        l.left = std.bytes.count_byte(text, 10) + 1 - groups.len()
+        l.note = if l.tail { before } else { l.count }
+    }
+}
+
+@export("zarya_chat_layout")
+pub fn chat_layout(mut l: ChatLayout, text: [u8], title: [u8], what: [u8], side: [u8], widths: [u8],
+                   mut out: [TerminalCell], mut ends: [u64]) {
+    l.used = 0
+    l.count = 0
+    l.left = 0
+    let space = chat_cell(32, l.text)
+    space.bg = l.user
+    if l.kind == .Call { chat_header(mut l, title, what, side, widths, mut out, mut ends) }
+    if l.kind == .Think { chat_end(mut l, mut ends) }
+    if l.kind == .User { chat_pad(mut l, mut out, l.width, space); chat_end(mut l, mut ends) }
+    chat_body(mut l, text, widths, mut out, mut ends)
+    if l.kind == .User { chat_pad(mut l, mut out, l.width, space); chat_end(mut l, mut ends) }
+    l.fold = l.kind == .Think && l.open && !l.grows && l.count > 10
+}
+
+@repr(C)
+pub struct ChatWindow {
+    pub hidden: u64 = 0
+    pub goal: u64 = 0
+    pub previous: u64 = 0
+    pub elapsed: f64 = 0.0
+    pub head: u64 = 0
+    pub first: u64 = 0
+    pub end: u64 = 0
+    pub cut: u64 = 0
+    pub shown: u64 = 0
+    pub skip: u64 = 0
+    pub y: i64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub pen: u64 = 0
+    pub count: u64 = 0
+    pub thought: bool = false
+    pub peek: bool = false
+    pub dynamic: bool = false
+    pub turning: bool = false
+    pub old: bool = false
+    pub expire: bool = false
+    pub clear: bool = false
+}
+
+@inline
+priv fn chat_start(ends: [u64], row: u64) -> u64 {
+    if row == 0 { 0u64 } else { ends[row - 1] }
+}
+
+// Ignore the spacer at the end. A streaming block keeps its first actual
+// row even when the flow controller is still holding back every letter.
+priv fn chat_project(mut v: ChatWindow, ends: [u64]) {
+    v.head = if v.thought && ends.len > 0 { 1u64 } else { 0u64 }
+    v.end = std.num.max(v.head, ends.len.saturating_sub(1))
+    let hidden = v.hidden
+    while v.end > v.head + 1 {
+        let n = ends[v.end - 1] - ends[v.end - 2]
+        if hidden < n { break }
+        hidden -= n
+        v.end -= 1
+    }
+    v.first = if v.peek { std.num.max(v.head, v.end.saturating_sub(CHAT_PEEK)) } else { v.head }
+    if v.end > v.head { v.cut = (ends[v.end - 1] - chat_start(ends, v.end - 1)).saturating_sub(hidden) }
+}
+
+@export("zarya_chat_view")
+pub fn chat_view(mut v: ChatWindow, ends: [u64]) {
+    chat_project(mut v, ends)
+    let goal = if v.dynamic { v.head + v.end - v.first + 1 } else { v.goal }
+    v.shown = goal
+    if !v.turning { return }
+    if v.elapsed >= 260.0 { v.expire = true; return }
+    let t = std.num.clamp(1.0 - v.elapsed / 260.0, 0.0, 1.0)
+    let left = t * t * t
+    if goal >= v.previous {
+        v.clear = true
+        let far = std.num.min(goal, v.previous + CHAT_SPAN)
+        v.shown = far - ((far - v.previous).to_f64() * left).round().to_u64()
+    } else {
+        let far = std.num.min(v.previous, goal + CHAT_SPAN)
+        v.shown = goal + ((far - goal).to_f64() * left).round().to_u64()
+    }
+}
+
+priv fn chat_paint(line: [TerminalCell], widths: [u8], mut target: [TerminalCell]) {
+    let x = 0u64
+    for c in line {
+        let w = chat_width(c.ch, widths)
+        if w == 0 || x + w > target.len { continue }
+        target[x] = c
+        if w == 2 {
+            let next = c
+            next.ch = 0
+            target[x + 1] = next
+        }
+        x += w
+        if x == target.len { break }
+    }
+}
+
+@export("zarya_chat_draw")
+pub fn chat_draw(mut v: ChatWindow, glyphs: [TerminalCell], ends: [u64], headline: [TerminalCell],
+                 widths: [u8], mut screen: [TerminalCell]) {
+    if !v.old { chat_project(mut v, ends) }
+    let row = v.skip
+    let y = v.y.to_u64()
+    while row + 1 < v.shown && y < v.height {
+        let at = y * v.width
+        if row == 0 && v.thought {
+            chat_paint(headline, widths, mut screen[at..at + v.width])
+        } else {
+            let i = if v.old { row } else { v.first + row - v.head }
+            if (v.old && i < ends.len) || (!v.old && i < v.end) {
+                let start = chat_start(ends, i)
+                let end = if !v.old && i + 1 == v.end { start + v.cut } else { ends[i] }
+                chat_paint(glyphs[start..end], widths, mut screen[at..at + v.width])
+            }
+        }
+        y += 1
+        row += 1
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct ChatLetter {
+    pub at: u32
+    pub n: u32
+    pub age: f32
+}
+
+// One letter is consumed per scalar, including zero-width marks and margins.
+// Compact visible letters in place in newest-first order for the Lua overlay.
+@export("zarya_chat_fresh")
+pub fn chat_fresh(mut v: ChatWindow, glyphs: [TerminalCell], ends: [u64], widths: [u8], mut letters: [ChatLetter]) {
+    chat_project(mut v, ends)
+    let n = v.end
+    let seen = 0u64
+    v.pen = 0xffffffffffffffffu64
+    while n > v.first {
+        n -= 1
+        let row = v.y + (v.head + n - v.first).to_i64()
+        let visible = row >= 0 && row < v.height.to_i64()
+        let start = chat_start(ends, n)
+        let stop = if n + 1 == v.end { start + v.cut } else { ends[n] }
+        let x = 0u64
+        let margin = start
+        for i in start..stop {
+            x += chat_width(glyphs[i].ch, widths)
+            if i == margin && glyphs[i].ch == 32 { margin += 1 }
+        }
+        if n + 1 == v.end && visible && x < v.width { v.pen = row.to_u64() * v.width + x }
+        let i = stop
+        while i > start {
+            if seen == letters.len { return }
+            i -= 1
+            let w = chat_width(glyphs[i].ch, widths)
+            x -= w
+            if visible && i >= margin && w > 0 && x < v.width {
+                let letter = letters[seen]
+                letter.at = (row.to_u64() * v.width + x).to_u32()
+                letters[v.count] = letter
+                v.count += 1
+            }
+            seen += 1
+        }
+    }
+}
+
+test "chat preview keeps four visible rows and a partial tail" {
+    let ends: [u64; 8] = [0, 5, 10, 15, 20, 25, 30, 30]
+    let v = ChatWindow { thought: true, peek: true, dynamic: true, hidden: 7 }
+    chat_view(mut v, ends)
+    assert v.head == 1 && v.first == 2 && v.end == 6 && v.cut == 3 && v.shown == 6
+}

@@ -155,13 +155,14 @@ extern "C" fn zarya_next(host: &mut Host) -> head::Signal {
     host.active.as_mut().map_or(head::Signal::Closed, head::Session::next)
 }
 
+// Inbound tags remain raw bytes until matched against the pending step.
 #[unsafe(no_mangle)]
-extern "C" fn zarya_reply(host: &mut Host, kind: head::Signal) -> bool {
+extern "C" fn zarya_reply(host: &mut Host, kind: u8) -> bool {
     host.active.as_mut().is_some_and(|s| s.reply(kind))
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn zarya_publish(host: &mut Host, kind: head::Signal) -> i8 {
+extern "C" fn zarya_publish(host: &mut Host, kind: u8) -> i8 {
     host.active.as_mut().map_or(1, |s| s.publish(kind))
 }
 

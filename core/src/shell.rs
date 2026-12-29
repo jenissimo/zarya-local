@@ -126,11 +126,16 @@ struct Output {
 impl Output {
     fn push(&mut self, data: &[u8]) {
         self.bytes += data.len() as u64;
-        self.breaks += data.iter().filter(|&&b| b == b'\n').count();
-        self.line = match data.iter().rposition(|&b| b == b'\n') {
-            Some(at) => data.len() - at - 1,
-            None => self.line + data.len(),
-        };
+        #[cfg(feature = "blood")]
+        { (self.breaks, self.line) = blood_output::printed(self.breaks, self.line, data); }
+        #[cfg(not(feature = "blood"))]
+        {
+            self.breaks += data.iter().filter(|&&b| b == b'\n').count();
+            self.line = match data.iter().rposition(|&b| b == b'\n') {
+                Some(at) => data.len() - at - 1,
+                None => self.line + data.len(),
+            };
+        }
         if self.file.is_none() && (self.bytes > BYTES as u64 || self.lines() > LINES) {
             let path = crate::state::scratch().join(format!("{:x}.log", std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos()));
             self.file = File::create(&path).ok().map(|mut file| {
@@ -158,31 +163,17 @@ impl Output {
         if self.clipped && let Some(at) = raw.iter().position(|&b| b == b'\n').filter(|&at| at + 1 < raw.len()) {
             raw = &raw[at + 1..];
         }
-        let text = clean(&decode(raw));
-        if self.bytes <= BYTES as u64 && self.lines() <= LINES {
-            return (text, String::new());
-        }
+        let limited = self.bytes > BYTES as u64 || self.lines() > LINES;
+        let (text, from, taken) = visible(raw, BYTES, if limited { LINES } else { 0 });
+        if !limited { return (text, String::new()); }
         let full = match &self.file {
             Some((_, path)) => format!("Full output: {}", path.display()),
             None => "Could not save the full output".into(),
         };
-        let body = text.strip_suffix('\n').unwrap_or(&text);
-        let (mut from, mut taken) = (body.len(), 0);
-        for line in body.rsplit('\n').take(LINES) {
-            let room = body.len() - from + line.len() + (taken > 0) as usize;
-            if room > BYTES {
-                break;
-            }
-            from = body.len() - room;
-            taken += 1;
-        }
+        let body = &text;
         let total = self.lines();
         if taken == 0 {
-            let mut at = body.len() - BYTES;
-            while !body.is_char_boundary(at) {
-                at += 1;
-            }
-            return (body[at..].to_string(), format!("[Showing last {} of line {total} (line is {}). {full}]", size(body.len() - at), size(self.line)));
+            return (body[from..].to_string(), format!("[Showing last {} of line {total} (line is {}). {full}]", size(body.len() - from), size(self.line)));
         }
         let limit = if taken < LINES { format!(" ({} limit)", size(BYTES)) } else { String::new() };
         (body[from..].to_string(), format!("[Showing lines {}-{total} of {total}{limit}. {full}]", total + 1 - taken.min(total)))
@@ -252,6 +243,56 @@ fn foreign(line: &[u8]) -> String {
 
 /// Without colors, Windows line ends and all but the last state of a progress bar.
 pub(crate) fn clean(text: &str) -> String {
+    #[cfg(feature = "blood")]
+    return blood_output::render(text, 0, 0).0;
+    #[cfg(not(feature = "blood"))]
+    clean_rust(text)
+}
+
+#[cfg(feature = "blood")]
+#[path = "blood_output.rs"]
+mod blood_output;
+
+fn visible(raw: &[u8], bytes: usize, lines: usize) -> (String, usize, usize) {
+    #[cfg(feature = "blood")]
+    {
+        // A single validation pass handles ordinary UTF-8 logs. Decode
+        // legacy console output line-by-line with the platform code pages.
+        let decoded;
+        let text = match std::str::from_utf8(raw) {
+            Ok(text) => text,
+            Err(_) => { decoded = decode(raw); &decoded }
+        };
+        return blood_output::render(text, bytes, lines);
+    }
+    #[cfg(not(feature = "blood"))]
+    visible_rust(raw, bytes, lines)
+}
+
+#[cfg(any(not(feature = "blood"), test))]
+fn visible_rust(raw: &[u8], bytes: usize, lines: usize) -> (String, usize, usize) {
+    let mut text = clean_rust(&decode(raw));
+    if lines == 0 { return (text, 0, 0); }
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    let (mut from, mut taken) = (body.len(), 0);
+    for line in body.rsplit('\n').take(lines) {
+        let room = body.len() - from + line.len() + (taken > 0) as usize;
+        if room > bytes {
+            break;
+        }
+        from = body.len() - room;
+        taken += 1;
+    }
+    if taken == 0 {
+        from = body.len() - bytes;
+        while !body.is_char_boundary(from) { from += 1; }
+    }
+    text.truncate(body.len());
+    (text, from, taken)
+}
+
+#[cfg(any(not(feature = "blood"), test))]
+fn clean_rust(text: &str) -> String {
     if !text.contains(['\x1b', '\r']) {
         return text.to_string();
     }
