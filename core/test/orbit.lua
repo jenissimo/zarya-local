@@ -14,7 +14,7 @@ app.folder = "C:/sandbox/scene-test"
 app.model, app.effort, app.phase, app.fx = "Muse", "xhigh", "think", "full"
 app.active, app.written, app.turn, app.rate = true, 0, 1, 0
 app.elapsed, app.now, app.limit, app.context = 0, 0, 1024, 0
-for _, name in ipairs { "look.lua", "orbit.lua", "scenes.lua", "scene_nature.lua", "scene_city.lua", "scene_road.lua" } do
+for _, name in ipairs { "look.lua", "rhythm.lua", "orbit.lua", "scenes.lua", "scene_nature.lua", "scene_city.lua", "scene_road.lua" } do
   local file = assert(io.open(root .. "/lua/" .. name, "rb"))
   local why = core.load(name, file:read("*a"), 1, "lua")
   file:close()
@@ -192,3 +192,50 @@ event("settled", "done")
 assert(settings.last_scene == "auto" and #buildings == 1)
 assert(not core.key("char", "q"))
 print("ok", "Scene gallery, fullscreen, live previews, private settings, project and radio")
+
+assert(not core.load("probe.lua", [[
+  zarya.on("measure", function(out)
+    local r = zarya.share.rhythm
+    local f = r.sample(zarya.app)
+    local level, speed = f.level, f.speed
+    assert(r.sample(zarya.app).level == level and f.speed == speed)
+    for k,v in pairs(f) do out[k] = v end
+  end)
+]], 1, "lua"))
+local function flow(tokens, pieces, frames)
+  local out = {}
+  for _ = 1, frames or 1 do
+    app.now = app.now + 50
+    app.live_tokens = app.live_tokens + tokens
+    app.pieces = app.pieces + (pieces or 0)
+    event("measure", out)
+  end
+  return out
+end
+app.private, app.active, app.reading, app.phase = false, true, false, "think"
+app.live_tokens, app.pieces, app.tps, app.rate = 0, 0, 999, 999
+event("task", "test")
+local think = flow(8, 1, 32)
+assert(think.phase == "think" and think.level > .3 and think.level < .55)
+app.phase, app.draft = "draft", "edit"
+local code = flow(17, 1, 32)
+assert(code.phase == "code" and code.level > .8 and code.pulse > 0)
+assert(flow(0, 100, 40).level < .14, "Stale TPS or fragments kept the decoder busy")
+app.phase, app.tool = "act", {mode="run"}
+local tool = flow(0, 0, 15)
+assert(tool.phase == "tool" and tool.level < .05 and tool.pulse == 0)
+app.tool = nil
+assert(flow(0).phase == "wait")
+event("test_passed", true)
+assert(flow(0).success > .9)
+event("result", {name="bash", bad=true, seconds=1})
+local bad = flow(0)
+assert(bad.error > .9 and bad.success == 0 and flow(0, 0, 30).error == 0)
+app.phase, app.active, app.reading = "done", false, true
+assert(flow(0).phase == "hold")
+app.reading = false
+assert(flow(0).phase == "done")
+app.phase, app.active, app.live_tokens, app.pieces = "think", true, 0, 0
+assert(flow(0).pulse == 0 and flow(0, 3, 30).level > .3)
+assert(flow(1500).pulse == 0, "Late counter produced a false burst")
+print("ok", "Shared token rhythm, stalls, tool results, review and fallback")

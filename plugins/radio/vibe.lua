@@ -11,7 +11,8 @@ local ALIAS = { industrial="press", classic="night", retro="synthwave", edm="tra
                 bass="dubstep", chill="lofi", calm="ambient", ["8bit"]="chiptune", chip="chiptune", drift="phonk",
                 reggae="dub", epic="cinematic", orchestral="cinematic", rock="metal" }
 -- app.phase of the client -> scene of the composer.
-local SCENE = { wait=0, think=1, write=2, draft=3, act=4, ask=5, fold=6 }
+local SCENE = { wait=0, think=1, answer=2, code=3, tool=4, hold=5, fold=6 }
+local LEGACY = { wait=0, think=1, write=2, draft=3, act=4, ask=5, fold=6 }
 local DOING = { [0]="reading", "thinking", "answering", "coding", "tools", "waiting for you", "folding" }
 local function allowed()
   return app.attended and not app.private and app.system == "windows"
@@ -21,6 +22,7 @@ local function connect()
   if not s.lib then
     ffi.cdef[[
       unsigned zv_abi(void);
+      unsigned zv_max_phase(void);
       void *zv_open(int offline, unsigned seed);
       int zv_set(void *, int style, int activity, int phase, int volume);
       void zv_close(void *);
@@ -40,6 +42,9 @@ local function connect()
     -- Older ABI 2 builds play normally but do not expose a meter.
     local ok, levels = pcall(function() return lib.zv_levels end)
     if ok then s.levels = levels end
+    -- Legacy DLLs clamp phase 5 to 4, which would finish the song.
+    local found, highest = pcall(function() return lib.zv_max_phase() end)
+    s.pass = found and highest >= 5
   end
   local lib = s.lib
   s.offline = os.getenv("ZARYA_VIBE_OFFLINE") == "1"
@@ -51,25 +56,28 @@ end
 
 local function off()
   if s.h then s.lib.zv_close(ffi.gc(s.h, nil)) end
-  s.h, s.style, s.level, s.phase, s.code = nil, nil, 0, 0, 0
+  s.tool_until, zarya.share.vibe_check_review = nil, nil
+  s.h, s.style, s.level, s.phase, s.code, s.review = nil, nil, 0, 0, 0, false
 end
-local function send()
+local function send(override)
   if not s.h then return end
   if not allowed() then off(); return end
-  local scene = SCENE[app.phase] or (s.phase == 2 and 3 or 2)
-  -- Preparing a command is work with tools, only files count as code.
-  if app.phase == "draft" and app.draft and app.draft ~= "write" and app.draft ~= "edit" then scene = 4 end
+  local rhythm = zarya.share.rhythm
+  local scene = override or (rhythm and SCENE[rhythm.phase(app)]) or LEGACY[app.phase] or 2
+  if not rhythm and app.phase == "draft" and app.draft and app.draft ~= "write" and app.draft ~= "edit" then scene = 2 end
+  if not override and scene ~= 5 and s.phase == 1 and (app.now or 0) < (s.tool_until or 0) then scene = 4 end
   s.scene = scene
   s.lib.zv_scene(s.h, scene, s.track, s.auto and 1 or 0)
-  s.code = s.lib.zv_set(s.h, NUMBER[s.style] or 0,
-                        math.floor(s.level+.5), s.phase, s.volume)
+  local phase = s.phase == 5 and (not s.pass or NUMBER[s.style] < 2) and 2 or s.phase
+  s.code = s.lib.zv_set(s.h, NUMBER[s.style] or 0, math.floor(s.level+.5), phase, s.volume)
 end
 local function begin()
   if not s.h then return end
+  s.tool_until, zarya.share.vibe_check_review = nil, nil
   s.last, s.count, s.until_ms = app.now or 0, app.written or 0, 0
   s.speed, s.heard = 0, s.last
-  s.phase, s.level = 1, 14
-  send()
+  s.phase, s.level, s.review = 1, 14, false
+  send(0)
 end
 local radio_help = "/radio [on | off | next | auto | list | status | 0-100 | " .. table.concat(STYLES, " | ") .. "]"
 local KEYS = { [0]="C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }
@@ -150,18 +158,47 @@ zarya.on("orbit_radio", function(meter)
 end)
 zarya.on("task", begin)
 zarya.on("vibe_pulse", function()
-  if not s.h or s.phase == 0 or s.phase == 4 then return end
-  -- Real TPS where the server reports it, streamed pieces otherwise. The curve
-  -- keeps 15 and 150 tokens a second apart. Smooth over ~1 s.
+  zarya.share.vibe_check_review = nil
+  if not s.h then return end
+  if not allowed() then off(); return end
+  if s.phase == 0 or s.phase == 4 then return end
+  if app.reading and not app.active then
+    s.review, s.phase, s.level = true, 1, 4
+    send(5)
+    zarya.animate(400, 120)
+    return
+  elseif s.review then
+    s.review = false
+    if not app.active then s.phase, s.level = 4, 0; send(); return end
+  end
   local now, count = app.now or 0, app.written or 0
   local dt = now - s.last
   if dt <= 0 then return end
-  local rate = math.max(0, count - s.count)*1000/dt
-  if rate > 0 then s.speed, s.heard = app.tps or rate, now
-  elseif now - (s.heard or 0) > 500 then s.speed = 0 end
-  s.level = s.level + (100*(1-math.exp(-s.speed/45)) - s.level)*(1-math.exp(-dt/950))
+  local rhythm = zarya.share.rhythm
+  if rhythm then
+    local f = rhythm.sample(app)
+    s.level = 100 * math.min(1, f.level + f.pulse * .07)
+  else
+    -- Standalone plugin in a client predating the shared clock.
+    local rate = math.max(0, count - s.count)*1000/dt
+    if rate > 0 then s.speed, s.heard = app.tps or rate, now
+    elseif now - (s.heard or 0) > 500 then s.speed = 0 end
+    s.level = s.level + (100*(1-math.exp(-s.speed/45)) - s.level)*(1-math.exp(-dt/950))
+  end
   s.last, s.count = now, count
   if now >= s.until_ms then s.phase = 1 end
+  send()
+end)
+-- Even a short process may finish between two screen updates.
+zarya.on("call", function(call)
+  if s.h and s.phase ~= 0 and s.phase ~= 4 and (call.name == "bash" or call.name == "job") then
+    s.level, s.tool_until = 4, (app.now or 0) + 210
+    pcall(send, 4)
+  end
+end)
+zarya.on("test_passed", function()
+  if not s.h or s.phase == 0 or s.phase == 4 then return end
+  s.phase, s.until_ms = 5, (app.now or 0) + 640
   send()
 end)
 zarya.on("result", function(r)
@@ -173,12 +210,18 @@ zarya.on("result", function(r)
   send()
 end)
 local function rest()
-  s.phase, s.level = 0, 0
+  s.phase, s.level, s.review = 0, 0, false
   send()
 end
 zarya.on("new", rest)
 zarya.on("settled", function(reason)
   if reason ~= "done" then rest()
+  elseif s.h and app.drafting then
+    -- The reader normally opens after settled. Check the next frame in
+    -- case SPEC.md was missing or could not be opened.
+    zarya.share.vibe_check_review = true
+    s.review, s.phase, s.level = true, 1, 4
+    send(5)
   elseif s.h and s.phase ~= 0 then
     s.phase = 4
     send()

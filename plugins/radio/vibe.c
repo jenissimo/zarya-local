@@ -288,9 +288,11 @@ fail:
     return NULL;
 }
 /* Caller owns the handle. No further access once zv_close returns. */
+API unsigned zv_max_phase(void) { return 5; }
 API int zv_set(Voice *v,int style,int activity,int step,int volume) {
     if (!v) return -1;
-    LONG word=(cap(style,CLASSIC+ENGINE_STYLES-1)<<19)|(cap(activity,100)<<1)|(cap(step,4)<<8)|(cap(volume,100)<<12);
+    if (step==5 && style<CLASSIC) step=2;
+    LONG word=(cap(style,CLASSIC+ENGINE_STYLES-1)<<19)|(cap(activity,100)<<1)|(cap(step,5)<<8)|(cap(volume,100)<<12);
     DWORD now=GetTickCount();
     DWORD last=(DWORD)InterlockedExchange(&v->heartbeat,(LONG)now);
     LONG old=InterlockedExchange(&v->params,word);

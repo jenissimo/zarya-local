@@ -14,6 +14,13 @@ pub struct Completion {
     pub evidence: bool,
 }
 
+impl Completion {
+    /// Musical feedback on this invocation only. Never used for project verification.
+    pub fn passed(&self) -> bool {
+        self.evidence && self.code == Some(0) && !self.stopped && !self.timed_out && !self.own
+    }
+}
+
 /// Read plain words up to the first control operator. An initial test followed
 /// by e.g. a pipe can be identified, but its exit code cannot be inferred.
 fn words(command: &str) -> Option<(Vec<String>, bool)> {
@@ -344,6 +351,17 @@ impl Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_success_cue_needs_an_agent_test_run_and_a_clean_exit() {
+        let ok = Completion { id: 1, code: Some(0), evidence: true, stopped: false, timed_out: false, own: false };
+        assert!(ok.passed());
+        for other in [Completion { code: None, ..ok }, Completion { code: Some(1), ..ok },
+                      Completion { evidence: false, ..ok }, Completion { stopped: true, ..ok },
+                      Completion { timed_out: true, ..ok }, Completion { own: true, ..ok }] {
+            assert!(!other.passed());
+        }
+    }
 
     #[test]
     fn identify_only_actual_invocations() {

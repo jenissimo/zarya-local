@@ -11,6 +11,20 @@ from unittest.mock import patch
 import run
 
 
+def test_patch():
+    plain = 'zarya.title(function(app)\n  return app.phase\nend)\n'
+    old = run.TITLE.sub(run.OLD_PULSE, plain)
+    current = run.patch(plain)
+    assert run.patch(current) == run.patch(old) == current
+    assert current.count("vibe_pulse") == 1 and "vibe_check_review" in current
+    for custom in (plain + plain, old.replace(">= 120", ">= 200")):
+        try:
+            run.patch(custom)
+        except ValueError:
+            continue
+        raise AssertionError("Replaced an unrecognized title hook")
+
+
 # This extra module sorts after vibe.lua, so it observes the actual handlers'
 # results without registering replacement callbacks in the music plugin.
 PROBE = """
@@ -182,6 +196,7 @@ if __name__ == "__main__":
     parser.add_argument("--prefix", type=Path, help="Exercise an installed /radio instead of the temporary overlay")
     parser.add_argument("--core", type=Path, help="Client source directory containing test/console.py")
     args = parser.parse_args()
+    test_patch()
     test_host(args.prefix, args.core)
     if args.prefix:
         print("PASS: installed /radio via ConPTY, toggle, styles, volume, stream, status, off, exit")

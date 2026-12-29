@@ -194,7 +194,7 @@ end
 local NIGHT = { 0x261f4a, 0x43428a, 0x7777ca, 0xa793f8 }
 local SEA = { 0x444080, 0x496de3, ICE, 0xfff2dc }
 local SUNRISE = { 0x503787, 0xba4e9d, CORAL, GOLD, CREAM }
-local function planet(c, x0, y0, w, h, t, heat, light, ratio)
+local function planet(c, x0, y0, w, h, t, heat, light, ratio, activity)
   local s = plan(w, h, ratio)
   for i = 1, #SIGNS do seen[i] = 0 end
   local turn, drift = t / 260, t / 190
@@ -205,6 +205,8 @@ local function planet(c, x0, y0, w, h, t, heat, light, ratio)
   local sx, sy, line = lx * 1.32, ly * 1.32, 0.5 / s.r
   local half = 1 / sqrt(2 + 2 * lz + 0.001)
   local bass = meter.glow and bands[1] or 0
+  local accent = max(activity.success, activity.error)
+  local tint = activity.error > 0 and ALERT or MINT
   for y = 0, h - 1 do
     for x = 0, w - 1 do
       local i = y * w + x
@@ -218,7 +220,7 @@ local function planet(c, x0, y0, w, h, t, heat, light, ratio)
           local row, u = v * MW, s.u[i] + turn
           ground = sample(land, row, u)
           veil = sample(cloud, row, s.u[i] + drift)
-          lamps = sample(towns, row, u) * clamp(-l * 5) * (0.64 + heat * 0.85)
+          lamps = sample(towns, row, u) * clamp(-l * 5) * (0.64 + heat * 0.85 + activity.pulse * 0.18)
         end
         -- A cool, dim night hemisphere keeps the globe legible at new
         -- moon. Independent cloud drift and the sea glint catch the dawn.
@@ -232,13 +234,13 @@ local function planet(c, x0, y0, w, h, t, heat, light, ratio)
         color = mix(color, ramp(SUNRISE, b), clamp(day * ground + dusk * 0.78 + glint))
         local air = (1 - z) ^ 3 * clamp(l + 0.7) + rim * 0.65
         b = b + air * 0.54
-        color = mix(color, ramp(GLOW, clamp(l + 0.55)), clamp(air))
+        color = mix(color, mix(ramp(GLOW, clamp(l + 0.55)), tint, accent * .85), clamp(air))
         local under = mix(0x0c0c20, 0x21204a, shade)
         under = mix(under, color, 0.13 * day + 0.09 * dusk + 0.09 * rim)
         bg = mix(INK, under, light * clamp(s.edge[i] + 0.5))
         if lamps > 0.23 and rim < 0.75 then
           city, b = true, 0.37 + lamps * 0.64
-          color = mix(AMBER, CREAM, lamps)
+          color = mix(mix(AMBER, CREAM, lamps), tint, accent)
         end
       else
         local d = -z
@@ -398,7 +400,7 @@ end
 share.scenes = share.scenes or {}
 share.scenes.orbit = function(c, s)
   survey(rows == 0 and 2 or 6)
-  planet(c, 0, 0, c.w, c.h, s.t, s.heat, clamp(s.age / 900), s.aspect)
+  planet(c, 0, 0, c.w, c.h, s.t, s.heat, clamp(s.age / 900), s.aspect, s)
 end
 
 -- The other scenes also use coloured backgrounds and block characters.
@@ -424,7 +426,7 @@ local function start(orbit, arg)
     if arg ~= "auto" and not ratio then return tr "Use /orbit 10x23, /orbit 2.3 or /orbit auto" end
     remember(ratio)
   end
-  local heat, frames, began = 0, {}, nil
+  local frames, began = {}, nil
   local player = share.scene_player(orbit)
   zarya.show { pass_chars = true, key = function(name, char, shift)
     if player:key(name, char, shift) then return true end
@@ -439,10 +441,10 @@ local function start(orbit, arg)
     if not began then began, speed.before = t, app.written end
     while frames[1] and frames[1] < t - 1000 do table.remove(frames, 1) end
     frames[#frames + 1] = t
-    heat = heat + ((app.active and 0.25 + 0.75 * clamp(app.rate / 60) or 0.12) - heat) * 0.04
+    local activity = share.rhythm.sample(app)
     c:fill(INK)
     listen(t, app)
-    player:update(t, heat, aspect(app), meter.style, meter.glow and bands, #log.fleet)
+    player:update(t, activity, aspect(app), meter.style, meter.glow and bands, #log.fleet)
     if player.menu then player:gallery(c); return true end
     if player.full then player:draw(c); return true end
 
@@ -465,7 +467,7 @@ local function start(orbit, arg)
       local view = c:window(1, 3, w - 2, h - 2 - (not globe and mini and 1 or 0))
       player:draw(view)
       if globe then
-        c:reveal(2, h, cut(tr("night lights {}%", floor(heat * 100 + 0.5)) .. "   " .. tr("satellites {}", #log.fleet + 1), w - (mini and 14 or 4)), 1, 0, FAINT)
+        c:reveal(2, h, cut(tr("night lights {}%", floor(activity.level * 100 + 0.5)) .. "   " .. tr("satellites {}", #log.fleet + 1), w - (mini and 14 or 4)), 1, 0, FAINT)
       elseif not meter.style and H >= 26 then
         histogram(view)
       end

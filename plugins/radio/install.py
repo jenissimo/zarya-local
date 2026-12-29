@@ -16,18 +16,9 @@ def install(prefix, upgrade=False):
         raise ValueError("Refusing to edit a linked look.lua")
     original = look.read_bytes()
     text = original.decode("utf-8").replace("\r\n", "\n")
-    matches = list(run.TITLE.finditer(text))
-    if len(matches) != 1:
-        raise ValueError(f"Expected a single standard title callback in {look}")
-    block = matches[0].expand(run.PULSE)
-    if "vibe_pulse" in text or "vibe_last_pulse" in text:
-        if block not in text or text.count("vibe_pulse") != 1:
-            raise ValueError(f"Unrecognized radio integration in {look}")
-        patched = original
-    else:
-        patched = run.patched_look([lua]).encode("utf-8")
-        if b"\r\n" in original:
-            patched = patched.replace(b"\n", b"\r\n")
+    patched = run.patch(text).encode("utf-8")
+    if b"\r\n" in original:
+        patched = patched.replace(b"\n", b"\r\n")
 
     assets = {name: (run.BUILD / name).read_bytes() for name in ("bank.bin", "vibe.dll", "vibe.lua")}
     if (assets["vibe.lua"] != (run.BUILD.parent / "vibe.lua").read_bytes()

@@ -357,6 +357,8 @@ pub enum Step {
     Guard(Option<String>),
     /// A line for the user that goes away by itself, true if it is bad news.
     Notice(String, bool),
+    /// Presentation only. A process finished with both test evidence and exit 0.
+    TestPassed,
     /// The answer to `Order::Next`.
     Next(String),
     /// The command of the user is over.
@@ -1255,8 +1257,16 @@ impl Work {
         wait.recv().map_err(|_| "Operation aborted".into())
     }
 
-    fn account_jobs(&mut self) -> Vec<String> {
+    fn finished_jobs(&mut self) -> Vec<crate::checks::Completion> {
         let events = self.shell.completions();
+        if self.setup.attended && events.iter().any(crate::checks::Completion::passed) {
+            (self.send)(Step::TestPassed);
+        }
+        events
+    }
+
+    fn account_jobs(&mut self) -> Vec<String> {
+        let events = self.finished_jobs();
         if let Some(safety) = self.setup.protection.as_mut() {
             let notes = safety.drain(events, (&self.setup.model.address, &self.setup.model.id));
             for note in &notes {
@@ -1381,6 +1391,7 @@ impl Work {
         };
         let last = self.shell.started();
         let result = self.execute(name, args, ticket.as_ref());
+        let finished = self.finished_jobs();
         if let Some(safety) = self.setup.protection.as_mut() {
             let endpoint = (&self.setup.model.address[..], &self.setup.model.id[..]);
             if let Some(ticket) = ticket {
@@ -1390,7 +1401,7 @@ impl Work {
                     notes.push(note);
                 }
             }
-            notes.extend(safety.drain(self.shell.completions(), endpoint));
+            notes.extend(safety.drain(finished, endpoint));
         }
         result
     }

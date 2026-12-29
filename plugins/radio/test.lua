@@ -108,7 +108,7 @@ do
   local folder = arg[2]:match("^(.*)[/\\]src[/\\]core.lua$") .. "/lua"
   core.tr = function(text) return text end
   core.setting = function() end
-  for _,name in ipairs({"look.lua","orbit.lua","scenes.lua","scene_road.lua","scene_city.lua","scene_nature.lua"}) do
+  for _,name in ipairs({"look.lua","rhythm.lua","orbit.lua","scenes.lua","scene_road.lua","scene_city.lua","scene_nature.lua"}) do
     local f = assert(io.open(folder .. "/" .. name,"rb"))
     local why = core.load(name,f:read("*a"),1,folder)
     f:close()
@@ -170,6 +170,7 @@ end
 assert(radio("status", "Radio techno 12%"):match("%d+ BPM [A-G]#?m?  %a+"))
 for phase, scene in pairs({ wait=0, think=1, write=2, act=4, ask=5, fold=6 }) do
   app.phase = phase
+  app.tool = phase == "act" and {mode="run"} or nil
   radio("status", "Radio techno")
   assert(probe.scene == scene)
 end
@@ -178,7 +179,7 @@ radio("status", "Radio techno")
 assert(probe.scene == 3)
 app.draft = "bash"
 radio("status", "Radio techno")
-assert(probe.scene == 4)
+assert(probe.scene == 2)
 app.phase, app.draft = nil, nil
 for _, style in ipairs({ "synthwave", "house", "trance", "dnb", "dubstep", "lofi", "ambient", "chiptune", "phonk",
                          "jazz", "funk", "disco", "dub", "cinematic", "metal", "techno" }) do
@@ -186,9 +187,52 @@ for _, style in ipairs({ "synthwave", "house", "trance", "dnb", "dubstep", "lofi
   for i = 1, 8 do pull() end
   assert(pull() ~= silence, style)
 end
-app.now, app.written = 200, 35
-emit("vibe_pulse")
-assert(probe.level > 14)
+app.now, app.written, app.live_tokens, app.phase = 200, 0, 0, "think"
+local function tick(tokens)
+  app.now, app.live_tokens = app.now + 125, app.live_tokens + tokens
+  app.written = app.written + tokens
+  emit("vibe_pulse")
+  return pull()
+end
+for i=1,12 do tick(15) end
+local think = probe.level
+assert(think > 25 and think < 65)
+app.phase, app.draft = "draft", "write"
+for i=1,12 do tick(40) end
+assert(probe.scene == 3 and probe.level > think + 20)
+emit("call", {name="bash"})
+assert(probe.scene == 4 and probe.level == 4)
+tick(0)
+assert(probe.scene == 4)
+tick(0)
+assert(probe.scene == 3)
+app.phase, app.tool = "act", {mode="run"}
+for i=1,8 do tick(0) end
+assert(probe.level < 6)
+emit("result", {name="bash", bad=false})
+assert(probe.phase == 1)
+emit("test_passed", true)
+assert(probe.pass and probe.phase == 5)
+for i=1,7 do tick(0) end
+assert(probe.phase == 1)
+app.drafting = true
+emit("settled","done")
+app.active, app.reading = false, true
+for i=1,145 do tick(0) end
+assert(probe.scene == 5 and probe.phase == 1 and tick(0) ~= silence)
+app.reading, app.drafting = false, false
+tick(0)
+assert(probe.phase == 4)
+app.active, app.tool, app.phase = true, nil, "think"
+emit("task", "resume")
+tick(12)
+assert(probe.phase == 1 and probe.scene == 1)
+app.drafting = true
+emit("settled","done")
+app.active, app.reading = false, false
+tick(0)
+assert(probe.phase == 4, "A failed reader open left review music running")
+app.active, app.drafting = true, false
 reload()
 radio("status", "Radio techno 12%")
 run("off", "Vibe off")
@@ -208,7 +252,7 @@ for _, style in ipairs({"night","press"}) do
   assert(pull()==silence)
   local track = assert(io.open(dir .. "/test-" .. style .. ".pcm","wb"))
   emit("task", "not stored")
-  app.active = true
+  app.active, app.phase, app.draft, app.live_tokens = true, "draft", "edit", 0
   assert(probe.phase==1)
   for i=1,144 do
     if i==40 then
@@ -231,10 +275,10 @@ for _, style in ipairs({"night","press"}) do
       assert(probe.phase==1)
     end
     app.now=app.now+125
-    if i>16 and i<86 or i>110 then app.written=app.written+22 end
+    if i>16 and i<86 or i>110 then app.written=app.written+22; app.live_tokens=app.live_tokens+22 end
     emit("vibe_pulse")
-    if i==85 then assert(probe.level>90) end
-    if i==110 then assert(probe.level<7) end
+    if i==85 then assert(probe.level>80) end
+    if i==110 then assert(probe.level<13) end
     track:write(pull())
   end
   emit("settled","done")

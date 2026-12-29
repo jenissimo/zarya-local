@@ -29,6 +29,9 @@ local function sprite(p, w, h, grid, colors, left, top, scale)
   end
 end
 local function tri(x) return abs((x % 1) * 2 - 1) end
+local function lamp_color(color, s)
+  return mix(mix(color, 0x68ffd4, s.success), 0xff324f, s.error)
+end
 
 -- Highway -----------------------------------------------------------------
 local SKY = { 0x0e0b31, 0x341362, 0x782575, 0xf1437b, 0xff9256 }
@@ -92,7 +95,7 @@ local function sunset(p, w, h, horizon, s, distance)
 end
 local function highway(p, w, h, horizon, distance, s)
   local turn, bass = distance * 0.12, s.bands[1]
-  local neon = mix(0xaf258e, 0xff74d7, bass)
+  local neon = mix(0xaf258e, 0xff74d7, bass + 0.32 * s.pulse)
   local depth = h - horizon
   for y = horizon, h - 1 do
     local q = (y - horizon + 1) / depth
@@ -125,13 +128,13 @@ local function highway(p, w, h, horizon, distance, s)
     local center, y = road_center(w, q, turn), horizon + round(q * depth)
     for side = -1, 1, 2 do
       local x, height = round(center + side * w * q * 0.71), round(h * 0.67 * q)
-      local lamp = side == 1 and 0x86f8ff or 0xff84d0
+      local lamp = lamp_color(mix(side == 1 and 0x86f8ff or 0xff84d0, 0xfff5db, 0.55 * s.pulse), s)
       rect(p, w, h, x, y - height, 1, height, 0x10082b)
       rect(p, w, h, x, y - height, 1, round(height * 0.25), mix(0x301a6b, lamp, 0.65))
       rect(p, w, h, x - (side > 0 and round(w * q * 0.09) or 0), y - height, round(w * q * 0.09) + 1, 1, lamp)
     end
   end
-  if s.app.phase == "fold" then
+  if s.phase == "fold" then
     -- Bright hoops recede into the tunnel while the context folds.
     for y = 0, horizon - 1 do
       for x = 0, w - 1 do
@@ -155,10 +158,11 @@ local function highway(p, w, h, horizon, distance, s)
   if w >= 54 and h >= 40 then
     local scale = max(1, floor(min(w / 73, h / 53)))
     local left, top = round(w * 0.5 - 12.5 * scale + sin(turn) * w * 0.035), h - 13 * scale
+    local brake = clamp(1 - s.state.speed) * (0.29 + 0.06 * sin(s.t * 0.004))
     for y = top + 8 * scale, h - 1 do
       for x = max(0, left), min(w - 1, left + 25 * scale) do
         local a = ((x - left) / scale - 12.5) / 8
-        local glow = clamp(1 - abs(abs(a) - 1)) * (0.25 + 0.27 * bass + hash(x, y) * 0.27)
+        local glow = clamp(1 - abs(abs(a) - 1)) * (0.25 + 0.27 * bass + hash(x, y) * 0.27 + brake)
         p[y * w + x] = mix(p[y * w + x], 0xe42374, glow)
       end
     end
@@ -171,13 +175,15 @@ scenes.highway = function(c, s)
   local st = s.state
   local p, w, h = surface(c, st)
   local horizon = floor(0.57 * h)
-  local throttle = clamp((s.app.tps or 0) / 200)
-  st.speed = (st.speed or 1) + (1 + 2.9 * throttle + s.heat - (st.speed or 1)) * clamp(s.dt / 600)
+  -- Coast into a tool call, brake for user input. The final reported TPS
+  -- may still be on screen after a turn, so drive from live activity only.
+  local target = s.phase == "hold" and 0 or s.phase == "tool" and 0.12 or 0.7 + 3.6 * s.heat
+  st.speed = target + ((st.speed or target) - target) * math.exp(-s.dt / (target < 0.5 and 190 or 420))
   st.drive = (st.drive or 0) + s.dt * 0.001 * st.speed
   sunset(p, w, h, horizon, s, st.drive)
   highway(p, w, h, horizon, st.drive, s)
   c:pixels(p)
-  if s.app.phase ~= "fold" then
+  if s.phase ~= "fold" then
     for i = 0, floor(w * h / 175) do
       local x, y = hash(i, 8) * (w - 1), hash(i, 17) * h * 0.13
       if abs(x - w * 0.5) > min(0.33 * w, h * 0.12 * s.aspect) then
@@ -257,7 +263,7 @@ local function country(p, w, h, s, st)
     rect(p, w, h, x, shore, 1, bank - shore + 1, forest)
   end
   local spacing = max(21, floor(w * 0.45))
-  local lamp = mix(0xffb557, 0xffdc8b, s.bands[4])
+  local lamp = lamp_color(mix(0xf49c43, 0xfff5b7, 0.65 * s.bands[4] + 0.6 * s.pulse), s)
   for n = 0, 2 + floor(w / spacing) do
     local id = floor(d * 0.12 / spacing) + n
     local left = n * spacing - floor(d * 0.12 % spacing) - 7
@@ -298,13 +304,13 @@ local function country(p, w, h, s, st)
   end
 end
 
-local function platform(p, w, h, offset)
+local function platform(p, w, h, offset, s)
   local roof, foot = floor(h * 0.36), floor(h * 0.8)
   local x, width = round(w * offset), round(w * 0.72)
   rect(p, w, h, x, foot, width, h - foot, 0x1b1a2c)
   rect(p, w, h, x, foot, width, 1, 0xd59157)
   rect(p, w, h, x, roof - 2, width, 2, 0x141329)
-  rect(p, w, h, x, roof, width, 1, 0xf69747)
+  rect(p, w, h, x, roof, width, 1, lamp_color(0xf69747, s))
   for i = x + 3, x + width - 5, 14 do
     rect(p, w, h, i, roof, 2, foot - roof, 0x1e1b2b)
     rect(p, w, h, i + 4, roof, 1, 2, 0x392036)
@@ -375,26 +381,23 @@ scenes.train = function(c, s)
     st.daylight = clamp(0.1 - 1.35 * cos((date.hour + date.min / 60) * math.pi / 12))
     st.clock = s.t
   end
-  -- A call makes a short stop. When the user has the turn, keep the train
-  -- at the platform until the agent starts moving again.
-  local arrival = st.results and s.results > st.results or (st.active and not s.app.active)
-  if arrival and not st.stop then st.stop = 0 end
-  st.results, st.active = s.results, s.app.active
+  -- Dwell during execution, not after each result. Quick tools are small
+  -- stations we pass without stopping. Rain and steam have their own clock.
+  local waiting = s.phase == "tool" or s.phase == "hold" or s.phase == "done"
+  if waiting and not st.stop then st.stop = 0 end
   local age = st.stop
   if age then
-    age = age + s.dt * 0.001
-    if not st.active and age > 3 and st.stop <= 4 then age = 3 end
-    if age > 6 then
-      -- If we had already left when the turn ended, stop at the next platform.
-      if st.active then age = nil else age = 0 end
-    end
+    if waiting and age <= 1 then age = min(1, age + s.dt / 850)
+    else age = age + s.dt / 620 end
+    if age >= 2 then age = nil end
     st.stop = age
   end
-  local speed = age and (clamp(1 - age / 2) + clamp((age - 4) / 2)) or 1
-  st.travel = (st.travel or 0) + (15 + s.heat * 11) * s.dt * 0.001 * speed
+  local target = waiting and 0 or 10 + s.heat * 25
+  st.speed = target + ((st.speed or target) - target) * math.exp(-s.dt / (waiting and 180 or 410))
+  st.travel = (st.travel or 0) + st.speed * s.dt * 0.001
   country(p, w, h, s, st)
   if age then
-    platform(p, w, h, 0.09 + clamp(1 - age / 2) ^ 2 - 0.9 * clamp((age - 4) / 2) ^ 2)
+    platform(p, w, h, 0.09 + (1 - age) * abs(1 - age), s)
   else
     local oncoming = s.t * 0.001 % 47 - 19
     if oncoming >= 0 and oncoming <= 4 then express(p, w, h, oncoming) end

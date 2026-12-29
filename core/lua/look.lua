@@ -392,7 +392,8 @@ zarya.slot("rule", 1, function(c, app)
   if beat.name ~= name then beat.last, beat.name, beat.since = beat.name, name, now end
   local age, passed = now - beat.since, min(100, now - beat.tick)
   beat.tick = now
-  local wanted = not app.active and 0 or SPEAKS[name] and clamp(0.15 + (app.tps and app.tps / 180 or app.rate / 70)) or 0.3
+  local flow = share.rhythm and share.rhythm.sample(app)
+  local wanted = not app.active and 0 or flow and flow.level or SPEAKS[name] and clamp(0.15 + app.rate / 70) or 0.3
   beat.energy = beat.energy + (wanted - beat.energy) * (1 - math.exp(-passed / 350))
   beat.clock = beat.clock + passed / 1000 * (0.6 + 1.6 * beat.energy)
 
@@ -400,7 +401,8 @@ zarya.slot("rule", 1, function(c, app)
   local list = beat.list
   if app.active and now - beat.at >= 120 then
     if app.elapsed < 200 then list = {}; beat.list = list end
-    list[#list + 1] = { SPEAKS[name] and max(0, app.written - beat.before) or 0, hue(name) }
+    local amount = flow and (flow.speed * .12) or max(0, app.written - beat.before)
+    list[#list + 1] = { SPEAKS[name] and amount or 0, hue(name) }
     beat.at, beat.before = now, app.written
     if #list > 1000 then table.remove(list, 1) end
   end

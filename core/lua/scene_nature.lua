@@ -54,7 +54,8 @@ local function pine(p, x, base, height, ink, rim)
   end
 end
 
-local function campsite(p, t, heat, bass)
+local function campsite(p, t, s)
+  local heat, bass = s.heat, s.bands[1]
   local w, h, a = p.w, p.h, p.a
   local n = min(h, w / a * 0.8)
   -- Lit A-frame, its left fly in shadow, open door facing the fire.
@@ -83,9 +84,10 @@ local function campsite(p, t, heat, bass)
   local fx, fy = round(w * 0.64), round(h * 0.86)
   local r = max(2, round(n * a * 0.093))
   local flame = max(3, n * (0.105 + 0.105 * heat + 0.035 * bass))
-  local pulse = 0.82 + 0.06 * sin(t * 8) + 0.08 * sin(t * 11.2) + 0.13 * bass
-  light(p, fx, fy, 4.1 * r, n * 0.18, 0xff6528, 0.65 * pulse)
-  light(p, fx, fy - flame * 0.5, r * 2.9, flame * 1.9, 0xff5622, 0.48 * pulse)
+  local pulse = 0.75 + 0.06 * sin(t * 8) + 0.08 * sin(t * 11.2) + 0.13 * bass + 0.23 * s.pulse
+  local glow = mix(mix(0xff6128, 0xffc85b, s.success), 0xfc2151, s.error)
+  light(p, fx, fy, 4.1 * r, n * 0.18, glow, 0.65 * pulse)
+  light(p, fx, fy - flame * 0.5, r * 2.9, flame * 1.9, glow, 0.48 * pulse)
   for j = -r, r do
     dot(p, fx + j, fy + 1 + abs(j % 2), 0x2a1421)
     dot(p, fx + j, fy + abs(j % 2), j % 3 == 0 and 0xff7e47 or 0x7c3630)
@@ -173,7 +175,7 @@ function scenes.camp(c, s)
     local tip = h - 1 - h * (0.12 * u ^ 3 + 0.04) * hash(x, 64)
     line(p, x, h - 1, x + hash(x, 3) * 2 - 1, tip, 0x070818)
   end
-  local fx, fy, flame = campsite(p, t, s.heat, s.bands[1])
+  local fx, fy, flame = campsite(p, t, s)
   fox(p, t)
   c:pixels(p)
 
@@ -183,8 +185,11 @@ function scenes.camp(c, s)
       c:over(x, y, i % 7 == 0 and 43 or 46, mix(0x8276b6, 0xfff0d8, sin(t + i) * 0.5 + 0.5))
     end
   end
+  -- Let the updraft carry the embers when the model is streaming. Integrate
+  -- speed so changes in activity never teleport a spark.
+  s.state.drift = (s.state.drift or 0) + s.dt * 0.001 * (0.14 + 0.25 * s.heat + 0.1 * s.pulse)
   for i = 1, 12 do
-    local d = (hash(i, 9) + t * 0.27) % 1
+    local d = (hash(i, 9) + s.state.drift) % 1
     local x = fx + (sin(i + t) * 0.07 + 0.14) * d * w + sin(8 * d - t * 1.5) * d * w * 0.048
     local y = fy - d * h * 0.39 - flame * 0.65
     c:over(x, y / 2, d < 0.37 and 39 or 46, mix(0xffae54, 0x967795, clamp(d * 2.2)))
@@ -295,6 +300,8 @@ function scenes.abyss(c, s)
   local lamp = sx + round(r * a * 1.75)
   local slope = 0.17 * sin(t * 0.56)
   local state = s.state
+  local beam = mix(mix(0xc8fff5, 0x54ffc3, s.success), 0xff6c84, s.error)
+  local power = 0.51 + s.heat * 0.33 + s.pulse * 0.16
   if state.calls and state.calls ~= s.calls then state.echo = t end
   state.calls = s.calls
   local age = state.echo and t - state.echo or 3
@@ -311,7 +318,7 @@ function scenes.abyss(c, s)
       if dx > 0 then
         local cone = 1 - abs(dy - slope * dx) / (r * 0.45 + dx * 0.29)
         if cone > 0 then
-          color = mix(color, 0xc8fff5, sqrt(cone) * (1 - (x - lamp) / w) ^ 3 * (0.66 + s.heat * 0.18))
+          color = mix(color, beam, sqrt(cone) * (1 - (x - lamp) / w) ^ 3 * power)
         end
       end
       if ping then
@@ -356,8 +363,9 @@ function scenes.abyss(c, s)
       c:over(x, y * 0.5, 46, mix(0x2f6583, 0x90e7f4, hash(i, 10)))
     end
   end
+  state.wake = (state.wake or 0) + s.dt * 0.001 * (0.17 + 0.4 * s.heat)
   for i = 1, 8 do
-    local q = (t * 0.35 + hash(i, 8)) % 1
+    local q = (state.wake + hash(i, 8)) % 1
     local x = sx - 2.3 * a * r - w * q * 0.23 + sin(i + 6 * q)
     c:over(x, (sy - q * q * h * 0.29) / 2, i % 3 == 0 and 111 or 46, mix(0xb0eef9, 0x275378, q))
   end

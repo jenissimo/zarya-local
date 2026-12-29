@@ -62,11 +62,59 @@ static double now(void) {
     return (double)a.QuadPart/(double)b.QuadPart;
 }
 
+static void advance(Engine *e,int style,int rows) {
+    int target=e->row+rows;
+    float out[2*Q];
+    while (e->row<target) {
+        engine_render(e,out,Q);
+        CHECK(e->playing && !e->ending && !e->fade);
+    }
+    CHECK(e->row==target);
+}
+
+/* A short shell command should open up the music within the same bar.
+   A hold may last indefinitely. Neither one should restart the piece. */
+static void phases(int style) {
+    Engine *e=calloc(1,engine_size());
+    int step;
+    engine_init(e,41);
+    engine_set(e,style,30,WORK,THINK,0,0);
+    advance(e,style,3);
+    step=e->step;
+    engine_set(e,style,95,WORK,CODE,0,0);
+    advance(e,style,2);
+    CHECK(e->scene==CODE && (e->layers&LK));
+    engine_set(e,style,0,WORK,TOOL,0,0);
+    advance(e,style,1);
+    CHECK(e->scene==TOOL && e->layers==LC);
+    advance(e,style,7);
+    CHECK(e->layers==LC);
+    engine_set(e,style,20,ERROR_PHASE,THINK,0,0);
+    advance(e,style,2);
+    CHECK(e->scene==THINK && e->glitch>0);
+    engine_set(e,style,55,PASS_PHASE,ANSWER,0,0);
+    advance(e,style,1);
+    CHECK(!e->glitch && !e->accent);
+    engine_set(e,style,65,PASS_PHASE,ANSWER,0,0);
+    CHECK(!e->accent);
+    advance(e,style,2);
+    engine_set(e,style,0,WORK,HOLD,0,0);
+    advance(e,style,1);
+    CHECK(e->scene==HOLD && e->layers==LC);
+    advance(e,style,21);
+    CHECK(e->scene==HOLD && e->energy<.05f && e->lp_goal<1500.f);
+    engine_set(e,style,90,WORK,CODE,0,0);
+    advance(e,style,2);
+    CHECK(e->scene==CODE && e->step==step && e->row==42);
+    free(e);
+}
+
 static void check(int only) {
     int style,scene;
     unsigned n,m,i;
     printf("state %.2f MB\n",(double)engine_size()/1048576);
     for (style=only<0 ? 0 : only;style<(only<0 ? STYLES : only+1);style++) {
+        phases(style);
         double t=now(),worst=0;
         float *a=render(style,0,7,0,0,960,&n),*b,peak=0.f,wide=0.f;
         t=now()-t;
@@ -119,7 +167,7 @@ static void check(int only) {
         CHECK(seen==0xffffu);
         free(e);
     }
-    puts("PASS: silence, block size, seeds, scenes, voices, mixtape");
+    puts("PASS: silence, block size, seeds, scenes, phase timing, voices, mixtape");
 }
 
 int main(int argc,char **argv) {

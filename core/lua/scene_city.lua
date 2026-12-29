@@ -111,7 +111,7 @@ local function lots(w, h, u, v, origin, buildings)
   return places
 end
 
-local function tower(p, w, h, u, v, lot, s, t, alert)
+local function tower(p, w, h, u, v, lot, s, t)
   local x, y, file = lot.x, lot.y, lot.file
   local seed = file and floor(file.id) or lot.key
   local style = hash(seed, 17)
@@ -130,7 +130,8 @@ local function tower(p, w, h, u, v, lot, s, t, alert)
   local active = recent * 0.45 + energy * 0.12 + s.heat * 0.11
   local windows = 0.22 + active + (file and min(0.22, file.reads * 0.04) or 0)
   local roof = mix(0x44366e, color, 0.15 + active * 0.45)
-  local trim = mix(0x5c437c, color, 0.52 + active)
+  local trim = mix(0x5c437c, color, 0.52 + active + s.pulse * 0.26)
+  trim = mix(mix(trim, 0x80ffd0, s.success * 0.78), 0xff4561, s.error * 0.78)
   for d = max(-width, -x), min(width, w - x - 1) do
     local side = d < 0
     local depth = floor((width - abs(d)) * v / u + 0.5)
@@ -160,8 +161,8 @@ local function tower(p, w, h, u, v, lot, s, t, alert)
       if py < h then p[py * w + x] = 0x20183a end
     end
     if top - antenna < h then
-      local power = max(alert, recent, clamp(sin(t * 3 + seed) * 3 - 2))
-      p[(top - antenna) * w + x] = mix(0x703864, alert > 0 and 0xff283c or 0xffdec0, power)
+      local power = max(s.error, recent, clamp(sin(t * 3 + seed) * 3 - 2))
+      p[(top - antenna) * w + x] = mix(0x703864, s.error > 0 and 0xff283c or 0xffdec0, power)
     end
   end
 end
@@ -180,10 +181,12 @@ scenes.city = function(c, s)
     state.pixels = state.pixels or {}
   end
   local p = state.pixels
-  local alert = s.failed and clamp(1 - (s.app.now - s.failed) / 2200) or 0
+  -- Street traffic and the shuttles accelerate together, independently
+  -- of the slow skyline clock.
+  state.traffic = (state.traffic or 0) + s.dt * 0.001 * (0.44 + s.heat * 1.15)
   skyline(p, w, origin, s.aspect / 2, t, s.bands[1])
-  streets(p, w, h, origin, u, v, t, s.bands[1])
-  for _, lot in ipairs(state.lots) do tower(p, w, h, u, v, lot, s, t, alert) end
+  streets(p, w, h, origin, u, v, state.traffic, s.bands[1])
+  for _, lot in ipairs(state.lots) do tower(p, w, h, u, v, lot, s, t) end
   c:pixels(p)
   for i = 1, floor(w / 5) do
     local k = hash(i, 37)
@@ -193,7 +196,7 @@ scenes.city = function(c, s)
     end
   end
   for i = 1, min(6, 1 + s.crew) do
-    local k = (t * (0.07 + i * 0.022) + i * 0.37) % 1
+    local k = (state.traffic * (0.07 + i * 0.022) + i * 0.37) % 1
     local x = (w + 14) * (i % 2 == 1 and k or 1 - k) - 7
     local y = (h * 0.14 + h * 0.07 * (i % 3) + sin(i + t) * 1.5)
     local color = i == 1 and 0xffb577 or 0x62fff7
@@ -361,21 +364,24 @@ end
 
 local reel = { donut, tunnel, plasma, roto, blobs, fire, mountains }
 scenes.demo = function(c, s)
-  local f, t = s.state, s.t * 0.001
+  local f, reel_time = s.state, s.t * 0.001
+  -- Keep the cuts on their own clock. Vary the motion inside each effect
+  -- and let token attacks add a small kick even when the radio is off.
+  local t = (f.t or 0) + s.dt * 0.001 * (0.59 + s.heat * 0.78)
   local bass = (s.bands[1] + s.bands[2]) * 0.5
-  local n = floor(t / 6)
+  local n = floor(reel_time / 6)
   -- A strong attack in the last half-second cues the next part early.
-  if t % 6 > 5.5 and bass > (f.bass or 0) + 0.08 and n >= (f.part or 0) then
-    f.start, f.part = t, n + 1
+  if reel_time % 6 > 5.5 and bass > (f.prev_bass or 0) + 0.08 and n >= (f.part or 0) then
+    f.start, f.part = reel_time, n + 1
   elseif n > (f.part or 0) then
     f.start, f.part = n * 6, n
   end
-  f.t, f.bass = t, bass
+  f.t, f.prev_bass, f.bass = t, bass, clamp(bass + 0.24 * s.pulse)
   local tilt = 0.73 + 0.6 * sin(t * 1.3)
   f.ct, f.st, f.ca, f.sa = cos(tilt), sin(tilt), cos(t * 0.83), sin(t * 0.83)
   local part = f.part or 0
   local draw, last = reel[1 + part % #reel], reel[1 + (part - 1) % #reel]
-  local wipe = f.start and clamp((t - f.start) * 1.7) or 1
+  local wipe = f.start and clamp((reel_time - f.start) * 1.7) or 1
   if draw == fire or wipe < 1 and last == fire then burn(c, f) end
   if draw == mountains or wipe < 1 and last == mountains then fly(c, f, s.aspect) end
   if draw == blobs or wipe < 1 and last == blobs then
@@ -386,13 +392,17 @@ scenes.demo = function(c, s)
     end
   end
   local radius = min(c.h, c.w / s.aspect) * 0.5
+  local response = max(s.success, s.error)
+  local tint = s.error > s.success and 0xff4267 or 0x53ffbd
   for j = 0, c.h - 1 do
     local y = (j + 0.5 - c.h * 0.5) / radius
+    local rim = 0.32 * response * clamp(1 - min(j, c.h - 1 - j) / (0.12 * c.h))
     local boundary = (wipe * 1.3 - 0.3 * j / c.h) * c.w
     for i = 0, c.w - 1 do
       local x = (i + 0.5 - c.w * 0.5) / (radius * s.aspect)
       if i < boundary then draw(c, i, j, x, y, f)
       else last(c, i, j, x, y, f) end
+      if rim > 0 then c:tint(i, j, tint, rim) end
     end
   end
 end

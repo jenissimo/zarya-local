@@ -56,7 +56,9 @@ The rest of the screen answers too. Typed letters glow and get hotter with speed
 
 Press **Enter** for the gallery. Browse live previews with the arrow keys, press **Enter** to keep one or **Esc** to cancel. Choose **Auto** to follow the radio style. Auto shows Orbit when the radio is off. The existing `/orbit` shortcut always opens the globe.
 
-A question or permission request pauses the view and takes keyboard focus. Arrow keys select an option and Enter confirms it. The same view resumes after an answer. Esc cancels the question and returns to the conversation.
+A question, permission request or spec review pauses the view and takes keyboard focus. For a question, use the arrow keys to select an option and Enter to confirm. The same view resumes after an answer or spec approval. Esc cancels a question and returns to the conversation.
+
+Watch Highway while the agent writes a file. Traffic speeds up as tokens arrive, coasts during reasoning and slows down for a command. All seven scenes and the optional radio follow changes in the live token counter. If the server has no counter, the client follows streamed text fragments. A stalled stream settles even when the last reported TPS stays high.
 
 City uses file activity from the read, edit, write and fetch tools. Directories group buildings, reads light windows and writes add floors. Opening City in a project enables a local cache of numerical file and directory identifiers and counters in `settings.json` for up to 64 files per project and four projects. City does not scan the disk. Private chats skip this cache and do not save the scene selection.
 

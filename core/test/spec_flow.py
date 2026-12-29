@@ -159,6 +159,22 @@ class SpecFlow(unittest.TestCase):
         self.assertTrue(any("let the judge look" in str(m.get("content", ""))
                             for req in self.requests[6:] for m in req["messages"]))
 
+    def test_review_suspends_and_resumes_scene(self):
+        self.launch([("reasoning_content", "Planning the list"), 1.5, WRITE], READ, REVIEWED, BUILD, DONE)
+        self.app.key("/spec Create a reading list.\r")
+        self.see("Planning the list")
+        self.app.key("\x1b[19~")
+        self.see("zarya · orbit")
+        self.app.key("\t")
+        self.see("zarya · highway")
+        self.reader()
+        self.assertNotIn("zarya · highway", self.app.screen())
+        self.quiet_key("a")
+        self.see("zarya · highway")
+        self.app.key("\x1b[19~")
+        self.see("DONE", DONE[1])
+        self.assertEqual(self.product.read_text(), "built")
+
     def test_return_a_whole_spec_to_chat_then_review_again(self):
         revised = "# Reading list\n\nSort all books by author.\n"
         patch = ("tool", "write", {"path":"SPEC.md", "content":revised})

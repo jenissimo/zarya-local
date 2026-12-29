@@ -3,7 +3,7 @@
 #include <stddef.h>
 /* A composer, sixteen styles and a synthesizer in one block of memory.
    One owner, no allocations, files, locks or callbacks.
-   phase: 0 rest, 1 working, 2 something was written, 3 error, 4 final cadence.
+   phase: 0 rest, 1 working, 2 file written, 3 error, 4 final cadence, 5 test passed.
    scene: 0 reading, 1 thinking, 2 answering, 3 coding, 4 tool, 5 waiting for
    the user, 6 folding the memory. activity: 0..100, the speed of the stream.
    track: another number asks for the next piece. mixtape: every new piece may

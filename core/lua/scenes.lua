@@ -89,7 +89,6 @@ end
 zarya.on("call", function() stats.calls = stats.calls + 1 end)
 zarya.on("result", function(done)
   stats.results = stats.results + 1
-  if done.bad then stats.failed = app.now end
   local path = type(done.args) == "table" and done.args.path
   local read = done.name == "read"
   if app.private or not app.attended or type(path) ~= "string" or path == "" or #path > 4096
@@ -152,7 +151,7 @@ function player:key(name, char, shift)
   return true
 end
 
-function player:update(t, heat, aspect, style, signal, tools)
+function player:update(t, activity, aspect, style, signal, tools)
   local selected = self.menu or self.choice
   local name = list[selected][1]
   self.auto = name == "auto"
@@ -173,9 +172,11 @@ function player:update(t, heat, aspect, style, signal, tools)
   self.dt = self.previous == name and min(100, max(0, t - self.before)) or 0
   memory.t = memory.t + self.dt
   self.before, self.previous, self.age = t, name, t
-  self.t, self.state, self.app, self.aspect, self.heat = memory.t, memory.state, app, aspect, heat
+  self.t, self.state, self.app, self.aspect, self.heat = memory.t, memory.state, app, aspect, activity.level
+  self.phase, self.pulse = activity.phase, app.fx == "full" and activity.pulse or 0
+  self.success, self.error = activity.success, activity.error
   self.calls, self.results, self.tools, self.crew = stats.calls, stats.results, tools, app.crew and 1 or 0
-  self.buildings, self.failed, self.style = stats.buildings, stats.failed, style
+  self.buildings, self.style = stats.buildings, style
   for i = 1, 8 do self.bands[i] = signal and signal[i] or 0 end
 end
 function player:draw(c)

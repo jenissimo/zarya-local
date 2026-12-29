@@ -14,10 +14,18 @@ ROOT = next((p for p in HERE.parents if (p / "core/src/core.lua").is_file()), HE
 EXE = Path(os.environ.get("ZARYA_EXE") or ROOT / "out/zarya/zarya.exe")
 BUILD = HERE / "build"
 TITLE = re.compile(r"^([ \t]*zarya\.title\(function\(app\))[ \t]*$", re.MULTILINE)
-PULSE = r"""local vibe_last_pulse = -120
+OLD_PULSE = r"""local vibe_last_pulse = -120
 \g<1>
   if app.active and app.now - vibe_last_pulse >= 120 then
     vibe_last_pulse = app.now
+    zarya.signal('vibe_pulse')
+  end"""
+PULSE = r"""local vibe_last_pulse, vibe_reading = -120, false
+\g<1>
+  local reading = app.reading and not app.active or false
+  if reading ~= vibe_reading or zarya.share.vibe_check_review or
+      (app.active or reading) and app.now - vibe_last_pulse >= 120 then
+    vibe_reading, vibe_last_pulse = reading, app.now
     zarya.signal('vibe_pulse')
   end"""
 
@@ -47,11 +55,20 @@ def patched_look(layers):
     for layer in reversed(layers):
         look = layer / "look.lua"
         if look.is_file():
-            text, count = TITLE.subn(PULSE, look.read_text(encoding="utf-8"))
-            if count != 1:
-                raise ValueError(f"Expected one zarya.title(function(app) in {look}")
-            return text
+            return patch(look.read_text(encoding="utf-8"))
     raise ValueError("No look.lua in Zarya's Lua directories")
+
+
+def patch(text):
+    matches = list(TITLE.finditer(text))
+    if len(matches) != 1:
+        raise ValueError("Expected one zarya.title(function(app) in look.lua")
+    old, new = (matches[0].expand(block) for block in (OLD_PULSE, PULSE))
+    if "vibe_pulse" not in text and "vibe_last_pulse" not in text:
+        return TITLE.sub(PULSE, text)
+    if text.count("vibe_pulse") == 1 and (old in text or new in text):
+        return text.replace(old, new)
+    raise ValueError("Unrecognized radio integration in look.lua")
 
 
 def layer_name(path):

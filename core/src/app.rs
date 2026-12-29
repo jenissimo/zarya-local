@@ -723,7 +723,7 @@ impl App {
         };
         // A question owns both the display and input, even if a key and the
         // question arrive before a single frame has been drawn.
-        if self.question.is_none() && self.ext.key(name, &if let Code::Char(ch) = key.code { ch.to_string() } else { String::new() }, key.shift) {
+        if self.question.is_none() && !self.reads() && self.ext.key(name, &if let Code::Char(ch) = key.code { ch.to_string() } else { String::new() }, key.shift) {
             self.says();
             return;
         }
@@ -1412,6 +1412,7 @@ impl App {
                 self.guard = trouble;
             }
             Step::Notice(text, bad) => self.note(text, bad),
+            Step::TestPassed => { self.ext.emit("test_passed", true.into()); }
             Step::NetworkSummary(text) => {
                 self.back = 0;
                 self.add(Block::new(Kind::Note, text));
@@ -1861,7 +1862,7 @@ impl App {
         let (screen, ext) = (&mut self.screen, &self.ext);
         // Suspend the show without calling its frame or key handler. A
         // normal answer resumes it, while Esc leaves the stopped task visible.
-        screen.bare = self.question.is_none() && ext.show(screen);
+        screen.bare = self.question.is_none() && !reading && ext.show(screen);
         if !screen.bare {
             let h = screen.h;
             screen.over(|screen| ext.draw("screen", screen, 0, h, h));

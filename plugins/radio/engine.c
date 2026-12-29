@@ -1,11 +1,11 @@
 /* The live composer. It writes a new piece from a seed: key, tempo, harmony,
    two themes, one set of patterns and slightly retuned instruments. What the
-   agent does decides the arrangement: a scene can change on every bar line. */
+   agent does decides the arrangement on the running sixteenth-note clock. */
 #include "engine.h"
 #include "library.h"
 #include <xmmintrin.h>
 
-enum { REST, WORK, WRITE, ERROR_PHASE, DONE };
+enum { REST, WORK, WRITE, ERROR_PHASE, DONE, PASS_PHASE };
 enum { READ, THINK, ANSWER, CODE, TOOL, HOLD, FOLD, SCENES };
 enum { COMP, STAB, LINE, LOW, ROLES };
 
@@ -18,7 +18,6 @@ enum { COMP, STAB, LINE, LOW, ROLES };
 /* Integrated loudness at full volume, and how far each scene stays below it. */
 #define LOUDNESS -16.f
 static const float quieter[SCENES]={2.5f,2.f,.5f,-.5f,.8f,5.f,3.f};
-static const float bias[SCENES]={1,1,1,1.5f,.9f,1.3f,1.2f};
 
 typedef struct { int n,alt,seq; unsigned char at[24],len[24]; signed char deg[24]; } Motif;
 typedef struct { unsigned short a,b; } Slot;
@@ -54,8 +53,8 @@ typedef struct {
     int last,low,solo_note,solo_way,solo_from,solo_to;
 
     /* The arrangement. */
-    float share[SCENES],energy,heat,tense,chance;
-    int scene,scene_bar,script,layers,entered,fill,fill_from,build,pending,accent,glitch,skip;
+    float energy,heat,tense,chance;
+    int scene,scene_start,scene_bar,script,layers,entered,fill,fill_from,build,accent,glitch,skip;
 
     /* The master. */
     float duck,duck_now,lp,hp,lp_goal,hp_goal,level,fold;
@@ -259,7 +258,7 @@ static void compose(Engine *e) {
     if (e->echo.time<=0.f) e->echo.time=e->echo.goal;
     e->row=0; e->bars=1;
     e->tall=0; e->last=0; e->low=0;
-    e->solo_note=0; e->fill=e->pending=-1; e->build=0; e->skip=0;
+    e->solo_note=0; e->fill=-1; e->build=0; e->skip=0;
 }
 
 static void enter(Engine *e,int scene) {
@@ -267,11 +266,16 @@ static void enter(Engine *e,int scene) {
     const Style *s=styles+e->style;
     Range r=scene_lib[s->form][scene];
     e->scene=scene;
+    e->scene_start=e->row;
     e->scene_bar=0;
     e->script=pick(e,r);
     e->entered=1;
+    e->fill=-1;
     e->build=0;
-    if (e->row && s->form!=DRIFT) {
+    /* Give notes already sounding a short release, leave their reverb alone.
+       Keep crash cymbals for downbeats, not rapid calls and returns. */
+    if (scene==HOLD || scene==TOOL) hush(e,.11f);
+    else if (e->row && e->row%16==0 && s->form!=DRIFT) {
         if (scene==CODE || from==TOOL) {
             strike(e,CRASH,scene==CODE ? .34f : .22f,.2f,e->at,1.f);
             if (scene==CODE && s->form==CLUB) strike(e,IMPACT,.42f,0.f,e->at,1.f);
@@ -290,7 +294,7 @@ void engine_init(void *state,unsigned seed) {
     e->dust=e->plan^0x5bd1e995u;
     e->worn.rng=0x1234567u;
     e->asked=-1;
-    e->fill=e->pending=-1;
+    e->fill=-1;
 }
 
 static void clear_effects(Engine *e) {
@@ -314,7 +318,7 @@ void engine_set(void *state,int style,int activity,int phase,int scene,int track
     Engine *e=(Engine *)state;
     int previous=e->phase,start;
     if (style<0 || style>=STYLES) style=0;
-    if (phase<REST || phase>DONE) phase=REST;
+    if (phase<REST || phase>PASS_PHASE) phase=REST;
     if (scene<0 || scene>=SCENES) scene=ANSWER;
     e->activity=clampf((float)activity*.01f,0.f,1.f);
     e->mixtape=mixtape!=0;
@@ -341,8 +345,6 @@ void engine_set(void *state,int style,int activity,int phase,int scene,int track
         e->accent=0;
         e->glitch=0;
         compose(e);
-        memset(e->share,0,sizeof(e->share));
-        e->share[scene]=1.f;
         e->until=0;
         e->at=0;
         enter(e,scene);
@@ -792,28 +794,17 @@ static void play(Engine *e,int j) {
 
 /* ---- the conductor -------------------------------------------------------- */
 
-static int wanted(const Engine *e) {
-    int k,best=e->scene;
-    float most=-1.f;
-    for (k=0;k<SCENES;k++) {
-        float x=e->share[k]*bias[k]+(k==e->scene ? .15f : 0.f);
-        if (x>most) { most=x; best=k; }
-    }
-    return best;
-}
 static void bar_line(Engine *e) {
     const Style *s=styles+e->style;
-    int bar=e->row/16,next=wanted(e),stay=e->scene==CODE ? 4 : e->bpm>130 ? 4 : 2;
+    int bar=e->row/16;
     e->fill=-1;
-    e->entered=0;
-    if (e->row) e->scene_bar++;
+    if (e->row && !e->entered) e->scene_bar++;
     if (e->build && !--e->build) {
         strike(e,CRASH,.4f,.2f,e->at,1.f);
         strike(e,IMPACT,.5f,0.f,e->at,tune_of(e,IMPACT));
         e->script=pick(e,scene_lib[s->form][e->scene]);
     }
-    if (next!=e->scene && !e->build && (e->scene_bar>=stay || (next==CODE && e->scene_bar>0) || next==HOLD || e->scene==HOLD)) enter(e,next);
-    else if (e->scene_bar && e->scene_bar%16==0) { e->script=pick(e,scene_lib[s->form][e->scene]); e->entered=1; }
+    if (e->scene_bar && e->scene_bar%16==0) { e->script=pick(e,scene_lib[s->form][e->scene]); e->entered=1; }
     /* Long coding gets a second climax instead of a plateau. */
     if (e->scene==CODE && s->form==CLUB && e->scene_bar%32==30 && !e->build) {
         e->build=2;
@@ -822,7 +813,7 @@ static void bar_line(Engine *e) {
     if (e->bars && bar>=96 && bar%16==0 && !e->build) {
         /* A new piece starts where a phrase has ended. */
         hush(e,.25f);
-        strike(e,CRASH,.3f,-.2f,e->at,1.f);
+        if (e->scene!=HOLD && e->scene!=TOOL) strike(e,CRASH,.3f,-.2f,e->at,1.f);
         compose(e);
         enter(e,e->scene);
         e->scene_bar=0;
@@ -834,32 +825,27 @@ static void bar_line(Engine *e) {
         if (dice(e)<.35f && comp_lib[e->style].count) e->role[COMP].b=(unsigned short)pick(e,comp_lib[e->style]);
         if (dice(e)<.3f) e->role[LOW].b=(unsigned short)relative(e,bass_lib[e->style],e->role[LOW].b);
     }
-    e->layers=scripts[e->script][e->scene_bar/4%4];
-    if (s->fill && e->row/16%4==3 && (e->layers&LS) && !e->build && dice(e)<(e->row/16%8==7 ? .9f : .45f)) {
+    if (s->fill && e->row/16%4==3 && (scripts[e->script][e->scene_bar/4%4]&LS)
+        && e->scene!=TOOL && !e->build && dice(e)<(e->row/16%8==7 ? .9f : .45f)) {
         e->fill=pick(e,fill_lib[s->fill-1]);
         e->fill_from=8;
     }
-    e->pending=-1;
-}
-/* A change of scene is announced as soon as it is known. */
-static void announce(Engine *e,int j) {
-    const Style *s=styles+e->style;
-    int next=wanted(e);
-    if (e->pending>=0 || e->build || next==e->scene || j>12 || e->scene_bar<1) return;
-    e->pending=next;
-    if (next!=CODE && next!=ANSWER) return;
-    if (s->fill && e->fill<0) {
-        e->fill=pick(e,fill_lib[s->fill-1]);
-        e->fill_from=j>8 ? j : 8;
-    }
-    if (next==CODE && s->form==CLUB) rise(e,.13f,(16-j)*e->step,2.2f);
 }
 
-static void listen(Engine *e) {
-    static const float floor_of[SCENES]={.22f,.12f,.25f,.5f,.42f,.04f,.15f};
-    float dt=(float)e->step/RATE,k=1.f-expf(-dt/1.5f),want;
-    int i;
-    for (i=0;i<SCENES;i++) e->share[i]+=((i==e->scene_in ? 1.f : 0.f)-e->share[i])*k;
+static void listen(Engine *e,int j) {
+    static const float floor_of[SCENES]={.22f,.12f,.25f,.50f,.12f,.04f,.15f};
+    int next=e->scene_in;
+    float want;
+    /* A command may last less than a beat. Break on the next sixteenth,
+       bring code in on an eighth and let other phrases turn on the beat.
+       No rewind of the pattern, harmony, transport or effects. */
+    e->entered=0;
+    if (next!=e->scene && (next==TOOL || next==HOLD || !(j%4) ||
+         (!(j%2) && (next==CODE || e->scene==TOOL || e->scene==HOLD)))) enter(e,next);
+    if (!j) bar_line(e);
+    e->layers=scripts[e->script][e->scene_bar/4%4];
+    /* Two beats of air. A long command then grows its own rhythm. */
+    if ((e->scene==TOOL && e->row-e->scene_start<8) || e->scene==HOLD) e->layers=LC;
     e->tense=e->scene==TOOL ? clampf((float)e->scene_bar/12.f,0.f,1.f) : 0.f;
     want=fmaxf(e->activity,floor_of[e->scene]+.35f*e->tense);
     if (e->scene==HOLD) want*=.4f;
@@ -871,7 +857,7 @@ static void set_filters(Engine *e,int j) {
     e->lp_goal=19500.f; e->hp_goal=20.f;
     switch (e->scene) {
     case READ: e->lp_goal=1300.f*exp2f(clampf(in*.55f,0.f,3.6f)); break;
-    case THINK: e->lp_goal=5200.f*exp2f(1.4f*e->energy); break;
+    case THINK: e->lp_goal=3000.f*exp2f(1.4f*e->energy+clampf(in*.5f,0.f,1.f)); break;
     case HOLD: e->lp_goal=1150.f; break;
     case FOLD: e->lp_goal=2600.f; break;
     case TOOL: e->hp_goal=20.f+55.f*e->tense; break;
@@ -918,7 +904,6 @@ static void tick(Engine *e,int at) {
     int j=e->row%16,k;
     e->at=at;
     e->chance=unit(&e->dust);
-    listen(e);
     if (e->phase==DONE) { cadence(e); return; }
     if (e->skip && j%4==0) {
         hush(e,.12f);
@@ -928,11 +913,16 @@ static void tick(Engine *e,int at) {
         enter(e,e->scene);
         j=0;
     }
-    if (!j) bar_line(e); else { e->entered=0; announce(e,j); }
+    listen(e,j);
     harmony(e);
     if (e->accent==WRITE) {
         for (k=0;k<3;k++) sing(e,e->style==CHIPTUNE ? CHIP_LEAD : BELL,(float)(e->stack[k%e->tall]+24),.036f,
                                .4f-.4f*(float)k,at+k*e->step,(float)e->step);
+    } else if (e->accent==PASS_PHASE) {
+        /* A small consonant answer in the current voicing, without ending
+           the piece. A successful retry also clears any lingering glitch. */
+        e->glitch=0;
+        chord(e,e->style==CHIPTUNE ? CHIP_ARP : BELL,.085f,at,3.f*e->step,120,12);
     } else if (e->accent==ERROR_PHASE) {
         for (k=0;k<2;k++) sing(e,e->style==CHIPTUNE ? CHIP_LEAD : BELL,(float)(e->stack[1]+12-k),.045f,
                                .3f-.6f*(float)k,at+k*e->step*2,(float)e->step*2.f);
