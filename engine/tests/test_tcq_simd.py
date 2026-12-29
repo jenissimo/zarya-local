@@ -21,9 +21,9 @@ class ShortRowsTests(unittest.TestCase):
             return [kwargs["output_shapes"][0]]
 
         with patch.object(tcq_simd, "_kernels", return_value=(kernel, kernel, kernel)):
-            for n in (0, 5):
+            for n in (0, 7):
                 x = SimpleNamespace(dtype="half", shape=(1, n, 512), size=n * 512)
-                with self.assertRaisesRegex(ValueError, "1 to 4"):
+                with self.assertRaisesRegex(ValueError, "1 to 6"):
                     tcq_simd.project(mx, x, code, left, right)
             with self.assertRaisesRegex(ValueError, "layout"):
                 tcq_simd.project(mx, x, code, right, left)
@@ -34,7 +34,7 @@ class ShortRowsTests(unittest.TestCase):
     def _check_shapes(self, mx, left, calls, out):
         code = SimpleNamespace(dtype="uint", shape=(out // 32, 32, 2, 16))
         right = SimpleNamespace(shape=(out,))
-        for n in (1, 2, 3, 4):
+        for n in range(1, 7):
             calls.clear()
             x = SimpleNamespace(dtype="half", shape=(1, n, 512), size=n * 512)
             self.assertEqual(tcq_simd.project(mx, x, code, left, right), (1, n, out))
@@ -61,21 +61,21 @@ class ShortRowsTests(unittest.TestCase):
 
         rng = np.random.default_rng(151)
         codes = rng.integers(0, 2**32, size=(out // 32, 32, 2, 16), dtype=np.uint32)
-        x = rng.standard_normal((1, 4, 512), dtype=np.float32)
+        x = rng.standard_normal((1, 6, 512), dtype=np.float32)
         with mx.stream(mx.gpu):
             code = mx.array(codes)
             left = mx.array(rng.standard_normal(512, dtype=np.float32))
             right = mx.array(rng.standard_normal(out, dtype=np.float32))
             for dtype, limit in ((mx.float32, 1e-5), (mx.float16, 1e-3)):
-                # Five rows force the original path even after integration.
+                # Include one row beyond the verification kernel's limit.
                 batch = mx.array(np.concatenate((x, x[:, :1]), axis=1)).astype(dtype)
                 expected = tcq_metal.project(mx, batch, code, left, right)
                 expected = np.asarray(expected.astype(mx.float32))
                 singles = np.concatenate([
                     np.asarray(tcq_simd.project(mx, batch[:, i:i+1], code, left, right))
-                    for i in range(4)
+                    for i in range(6)
                 ], axis=1)
-                for n in (1, 2, 3, 4):
+                for n in range(1, 7):
                     with self.subTest(n=n, dtype=dtype):
                         got = tcq_simd.project(mx, batch[:, :n], code, left, right)
                         self.assertEqual(got.dtype, dtype)

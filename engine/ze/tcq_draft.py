@@ -7,7 +7,7 @@ The capture points and draft score convention match mlx-vlm 0.8.6.
 """
 from __future__ import annotations
 
-from . import apple_split
+from . import apple_split, plan
 
 CAPTURE_LAYERS = (1, 13, 25, 37, 49)  # Zero-based residuals after each layer.
 MAX_CONTEXT = 2047
@@ -110,6 +110,27 @@ def _mix(mx, x, coefficients):
     return x * coefficients[:, :, 0] + past * coefficients[:, :, 1]
 
 
+def _shortlist(row):
+    """Find the top 16 without partitioning the full vocabulary, or defer on ties."""
+    import numpy as np
+
+    width = 64
+    keep = _TOP + 1
+    if row.size % width or row.size <= width * keep or not np.isfinite(row).all():
+        return None
+
+    # Each of the 17 retained blocks contains at least one score as
+    # high as every discarded score. Their union therefore contains the
+    # top 17 values, even when many leaders share a single block.
+    blocks = row.reshape(-1, width)
+    groups = np.argpartition(blocks.max(axis=1), -keep)[-keep:]
+    values = blocks[groups].reshape(-1)
+    best = np.argpartition(values, -keep)[-keep:]
+    if values[best[0]] == values[best[1:]].min():
+        return None  # The original partition decides who wins a tie at rank 16.
+    return groups[best[1:] // width] * width + best[1:] % width
+
+
 def _select(anchor, logits, features, pred, succ):
     """Score only top-16 pairs. Read sparse codebook rows on the CPU."""
     import numpy as np
@@ -118,11 +139,19 @@ def _select(anchor, logits, features, pred, succ):
         return (bits.astype(np.uint32) << np.uint32(16)).view(np.float32)
 
     scores = np.asarray(logits, dtype=np.float32)
-    candidates = np.argpartition(scores, -_TOP, axis=1)[:, -_TOP:]
     path = []
-    for row, codes, projected in zip(scores, candidates, np.asarray(features, dtype=np.float32), strict=True):
-        edge = expand(succ[codes]) @ (expand(pred[anchor]) * projected)
-        anchor = int(codes[np.argmax(row[codes] + edge)])
+    for row, projected in zip(scores, np.asarray(features, dtype=np.float32), strict=True):
+        context = expand(pred[anchor]) * projected
+        codes = _shortlist(row)
+        if codes is not None:
+            adjusted = row[codes] + expand(succ[codes]) @ context
+            # argmax breaks ties in partition order, which can differ here.
+            if not np.isfinite(adjusted).all() or np.count_nonzero(adjusted == adjusted.max()) != 1:
+                codes = None
+        if codes is None:
+            codes = np.argpartition(row, -_TOP)[-_TOP:]
+            adjusted = row[codes] + expand(succ[codes]) @ context
+        anchor = int(codes[np.argmax(adjusted)])
         path.append(anchor)
     return path
 
@@ -230,11 +259,11 @@ class Drafter:
         return x + _mix(mx, self._linear(p + "mlp.down_proj", h), outgoing)
 
     def propose(self, anchor: int, block_size: int) -> list[int]:
-        """Return 1 or 3 guesses. The target verifies [anchor, *guesses]."""
+        """The target verifies one block of [anchor, *guesses]."""
         if type(anchor) is not int or not 0 <= anchor < _VOCAB:
             raise ValueError("Invalid DFlash2 anchor")
-        if type(block_size) is not int or block_size not in (2, 4):
-            raise ValueError("DFlash2 requires a block of 2 or 4 rows")
+        if type(block_size) is not int or block_size not in plan.TCQ_DRAFT_BLOCKS:
+            raise ValueError("DFlash2 requires a block of 2, 4, 5 or 6 rows")
         if not self.offset or self.offset + block_size > MAX_CONTEXT + 1:
             raise ValueError("DFlash2 requires a nonempty, unrotated prefix")
         mx = self.mx

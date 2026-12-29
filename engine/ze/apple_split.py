@@ -143,12 +143,19 @@ def load(mx, target, cfg):
 
 
 @contextmanager
-def dispatch(mx, layers, count, before=None, *, group=4, guard=None, overlap=False):
+def dispatch(mx, layers, count, before=None, *, group=4, guard=None, overlap=False, window=None):
     """Run a fixed prefix on Metal, with at most one queued group in flight."""
     if overlap and (group != 1 or guard is None):
         raise ValueError("Overlap requires guarded single-layer execution")
+    if window is not None and not overlap:
+        raise ValueError("TCQ2 window requires guarded single-layer overlap")
     installed = []
     check = guard.check if guard else check_pressure
+
+    def wait_for(index):
+        mx.synchronize(mx.gpu)
+        if window is not None:
+            window.finish(index)
 
     def wrap(forward, index):
         def step(h, x, *args, **kwargs):
@@ -159,26 +166,26 @@ def dispatch(mx, layers, count, before=None, *, group=4, guard=None, overlap=Fal
                 if before:
                     before()
                 mx.eval(h, x)
+            if window is not None and window.start(index):
+                # Both layer buffers can be live until the previous GPU
+                # command completes. Check the budget before dropping either.
+                check()
             with mx.stream(mx.gpu):
                 if mx.default_device() != mx.gpu:
                     raise RuntimeError("Metal stream unavailable for hybrid inference")
                 h, x = forward(h, x, *args, **kwargs)
                 # Limit the graph and the amount of queued work. At the
                 # split both outputs must be ready for CPU consumption.
+                if overlap and index:
+                    wait_for(index - 1)
                 if overlap and index + 1 < count:
-                    # Build the next graph while the previous GPU pass runs.
-                    # Only streaming projections need a copy. Wait before
-                    # submitting the next layer. No speculative next token.
-                    if index:
-                        mx.synchronize(mx.gpu)
                     check()
                     mx.async_eval(h, x)
                 elif index + 1 == count or (index + 1) % group == 0:
                     if overlap and index:
-                        mx.synchronize(mx.gpu)
                         check()
                     mx.eval(h, x)
-                    mx.synchronize(mx.gpu)
+                    wait_for(index)
                     check()
             return h, x
         return step

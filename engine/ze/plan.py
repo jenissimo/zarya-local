@@ -28,6 +28,7 @@ MAPPED_DRAFT_CACHE_MIB = 16
 MAPPED_DRAFT_STREAM_CACHE_MIB = 160
 MAPPED_DRAFT_MLX_SCRATCH_MIB = 640
 TCQ_LAYERS = 52
+TCQ_DRAFT_BLOCKS = (2, 4, 5, 6)
 TCQ_LAYER_BYTES = 120_979_456  # Exact eight trellises per layer, pinned LayerFit build.
 TCQ_GROUP = 1
 # On the 16 GiB M1 Pro, two full-load attempts encountered a pressure
@@ -100,23 +101,25 @@ def resident(p):
     return chosen
 
 
-def mapped(p, *, warm_embeddings=False, layers=TCQ_LAYERS):
+def mapped(p, *, warm_embeddings=False, layers=TCQ_LAYERS, window=False):
     """Allow for Metal to pin every dense projection, even with no copy."""
     if (p.backend != "tcq" or p.target != "TCQ2" or p.draft not in (None, "MLX4") or p.vision_mib
             or p.context != 4096 or p.tcq_resident):
         raise ValueError("Mapped weights require text-only TCQ2 with no assistant or MLX4")
     if type(layers) is not int or not 1 <= layers <= TCQ_LAYERS or (warm_embeddings and layers != TCQ_LAYERS):
         raise ValueError("Use 1 to 52 mapped layers and all 52 for embedding warm-up")
+    if type(window) is not bool or (window and (p.draft != "MLX4" or layers == TCQ_LAYERS)):
+        raise ValueError("TCQ2 window requires a mapped prefix and MLX4")
     if p.draft and (warm_embeddings or p.draft_mib != MLX4_FILE_MIB
                     or p.kv_mib != _portable_kv(p.context, p.draft)):
         raise ValueError("Mapped DFlash2 needs its full weight and KV budget without embedding warm-up")
     check_apple_pressure()
     device = replace(p.device, host_free=min(p.device.host_total, resident_available()))
     # Retain the original conservative physical footprint even when mapped.
-    # One GPU layer may be in flight while the CPU copies the next.
+    # Reserve two suffix layers for either temporary copies or shared views.
     released = max(0, TCQ_LAYERS - layers - 2) * TCQ_LAYER_BYTES // MIB
     chosen = replace(p, device=device, tcq_mapped=True,
-                     tcq_mapped_layers=layers,
+                     tcq_mapped_layers=layers, tcq_window=window,
                      gpu_weights_mib=p.model_mib - released + (MLX4_GPU_WEIGHTS_MIB if p.draft else 0),
                      tcq_warm_embeddings=warm_embeddings)
     if not chosen.fits:
@@ -253,8 +256,12 @@ class Plan:
     tcq_mapped: bool = False
     tcq_mapped_layers: int = TCQ_LAYERS
     tcq_warm_embeddings: bool = False
+    tcq_window: bool = False
 
     def layer_placement(self, cached=0):
+        if self.tcq_window:
+            return dict(streamed_gpu_layers=0, mapped_gpu_layers=self.tcq_mapped_layers,
+                        window_gpu_layers=TCQ_LAYERS - self.tcq_mapped_layers, layers_per_group=1)
         if self.tcq_mapped:
             return dict(streamed_gpu_layers=TCQ_LAYERS - self.tcq_mapped_layers,
                         mapped_gpu_layers=self.tcq_mapped_layers, layers_per_group=1)
@@ -268,7 +275,7 @@ class Plan:
 
     @property
     def mapped_draft_cache_mib(self):
-        if self.tcq_mapped_layers < TCQ_LAYERS:
+        if self.tcq_mapped_layers < TCQ_LAYERS and not self.tcq_window:
             return MAPPED_DRAFT_STREAM_CACHE_MIB
         return MAPPED_DRAFT_CACHE_MIB
 

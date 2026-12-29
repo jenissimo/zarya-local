@@ -26,7 +26,7 @@ def gpu_layers_option(parser):
 
 
 def tcq_options(parser):
-    parser.add_argument("--draft-block-size", type=int, choices=(2, 4),
+    parser.add_argument("--draft-block-size", type=int, choices=plan.TCQ_DRAFT_BLOCKS,
                         help="Verification rows including the anchor for --draft MLX4 (default 4)")
     parser.add_argument("--tcq-cache-layers", type=int, metavar="N",
                         help="Cache up to N TCQ2 layers as memory allows (0 to 52, default 0). Text only.")
@@ -38,6 +38,9 @@ def tcq_options(parser):
     parser.add_argument("--tcq-mapped-layers", type=int, metavar="N",
                         help="With --tcq-mapped, map the first N decoder layers and stream the rest "
                              f"(1 to {plan.TCQ_LAYERS}, default {plan.TCQ_LAYERS}).")
+    parser.add_argument("--tcq-window", action="store_true",
+                        help="Experimental direct Metal access to the remaining decoder layers, "
+                             "one layer in flight. Requires a mapped prefix and MLX4.")
     parser.add_argument("--tcq-warm-embeddings", action="store_true",
                         help="With all decoder layers mapped and no drafter, read the entire input table "
                              "after the first forward pass")
@@ -46,6 +49,8 @@ def tcq_options(parser):
 def tcq_decode_options(a, vision):
     """Validate explicit Apple acceleration options before touching any weights."""
     mlx4 = a.draft == "MLX4"
+    if a.tcq_window and (not mlx4 or not a.tcq_mapped or a.tcq_mapped_layers in (None, plan.TCQ_LAYERS)):
+        raise ValueError("--tcq-window requires --tcq-mapped --tcq-mapped-layers 1..51 and --draft MLX4")
     if a.tcq_mapped_layers is not None:
         if a.backend != "tcq" or not a.tcq_mapped:
             raise ValueError("--tcq-mapped-layers requires --backend tcq --tcq-mapped")
@@ -81,6 +86,7 @@ def tcq_decode_options(a, vision):
         options["tcq_resident"] = True
     if a.tcq_mapped:
         options["tcq_mapped"] = True
+        options["tcq_window"] = a.tcq_window
         options["tcq_mapped_layers"] = a.tcq_mapped_layers or plan.TCQ_LAYERS
         options["tcq_warm_embeddings"] = a.tcq_warm_embeddings
     return options
@@ -92,7 +98,7 @@ def tcq_placement(a, p):
         return plan.resident(p)
     if a.tcq_mapped:
         return plan.mapped(p, warm_embeddings=a.tcq_warm_embeddings,
-                           layers=a.tcq_mapped_layers or plan.TCQ_LAYERS)
+                           layers=a.tcq_mapped_layers or plan.TCQ_LAYERS, window=a.tcq_window)
     return p
 
 
@@ -167,7 +173,7 @@ def guard_apple_execution(p, backend, args):
             raise ValueError("TCQ2 execution requires an explicit --backend tcq matching the plan")
         if p.draft != ("MLX4" if args.draft == "MLX4" else None):
             raise ValueError("TCQ2 drafter must match the explicit --draft selection")
-        for name in ("tcq_resident", "tcq_mapped", "tcq_warm_embeddings"):
+        for name in ("tcq_resident", "tcq_mapped", "tcq_warm_embeddings", "tcq_window"):
             if getattr(p, name) != getattr(args, name):
                 raise ValueError(f"TCQ2 plan must match the explicit --{name.replace('_', '-')} selection")
         if args.tcq_mapped and p.tcq_mapped_layers != (args.tcq_mapped_layers or plan.TCQ_LAYERS):
@@ -234,6 +240,8 @@ def run(a):
         mode = " (resident)" if p.tcq_resident else ""
         if p.tcq_mapped:
             mode = f" ({p.tcq_mapped_layers}/{plan.TCQ_LAYERS} layers mapped)"
+            if p.tcq_window:
+                mode = f" ({p.tcq_mapped_layers} persistent layers, remaining layers windowed)"
         print(f"Experimental TCQ2 inference on Apple Silicon{mode}.", file=sys.stderr, flush=True)
     print(json.dumps(details,ensure_ascii=False,indent=2),flush=True)
     if a.action=="plan":

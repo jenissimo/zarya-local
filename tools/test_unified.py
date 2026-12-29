@@ -332,6 +332,8 @@ class Unified(unittest.TestCase):
         flag="--tcq-mapped-layers"
         with patch.object(z.plan,"detect") as detect:
             for extra in (["--backend","tcq",flag,"32"],["--tcq-mapped",flag,"32"],
+                          [*opts,"--tcq-window",flag,"36"],[*opts,"--tcq-window","--draft","MLX4"],
+                          [*opts,"--tcq-window",flag,"52","--draft","MLX4"],
                           [*opts,flag,"-1"],[*opts,flag,"0"],[*opts,flag,"53"],
                           [*opts,flag,"51","--tcq-warm-embeddings"]):
                 with self.subTest(extra=extra),self.assertRaises(ValueError):
@@ -350,12 +352,22 @@ class Unified(unittest.TestCase):
             self.assertEqual((details["mapped_gpu_layers"],details["draft"],details["draft_block"]),(52,"MLX4",4))
             self.assertEqual(details["tcq_mapped_layers"],52)
             prepare.assert_not_called()
-            for block in (2,4):
+            for block in (2,4,5,6):
                 self.assertEqual(z.main(["prepare",*opts,"--draft-block-size",str(block)]),0)
                 cfg=prepare.call_args.args[0]
                 self.assertTrue(cfg.tcq_mapped)
                 self.assertFalse(cfg.tcq_warm_embeddings)
                 self.assertEqual((cfg.draft_block,cfg.tcq_cache),(block,0))
+            window=[*opts,"--tcq-mapped-layers","36","--tcq-window","--draft-block-size","6"]
+            self.assertEqual(z.main(["prepare",*window]),0)
+            self.assertTrue(prepare.call_args.args[0].tcq_window)
+            args=z.cli.parser().parse_args(["serve",*window])
+            selected=z.select(args)
+            self.assertEqual(selected.json()["window_gpu_layers"],16)
+            self.assertEqual(selected.json()["streamed_gpu_layers"],0)
+            args.tcq_window=False
+            with self.assertRaisesRegex(ValueError,"tcq-window"):
+                z.cli.config(args,selected)
 
     def test_mapped_prefix_with_mlx4_ask(self):
         mac=z.plan.Device("Apple",16384,12000,unified=True)

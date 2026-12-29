@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from functools import cache
 
+MAX_ROWS = 6
+
 
 # Each lane owns positions i, i + 32, i + 64, i + 96 in a block. Complete
 # the first five levels across lanes and the last two within registers.
@@ -79,7 +81,7 @@ _GEMV = """
         }
     }
     // For wide verification, all 16 SIMD groups in this threadgroup own
-    // the same 32 columns. Keep up to 16 * 4 * 32 floats (8 KiB) local.
+    // the same 32 columns. Keep up to 16 * 6 * 32 floats (12 KiB) local.
     threadgroup float scratch[LOCAL == 1 ? 1 : PARTS * ROWS * 32];
     const uint col = (lane & 16u) + ((lane >> 1) & 7u);
     for (uint j = 0; j < ROWS; ++j) {
@@ -141,7 +143,7 @@ def _kernels():
 
 
 def project(mx, x, code, suh, svh):
-    """Compute one to four rows, sharing decoded weights across all rows."""
+    """Compute one to six rows, sharing decoded weights across all rows."""
     groups, it, pairs, words = code.shape
     width, out = it * 16, groups * 32
     if (it <= 0 or groups <= 0 or (pairs, words) != (2, 16) or it % 16 or out % 128
@@ -149,8 +151,8 @@ def project(mx, x, code, suh, svh):
             or suh.shape != (width,) or svh.shape != (out,)):
         raise ValueError("Unexpected TCQ2 projection layout")
     rows = x.size // width
-    if not 1 <= rows <= 4:
-        raise ValueError("TCQ2 short projection requires 1 to 4 input rows")
+    if not 1 <= rows <= MAX_ROWS:
+        raise ValueError(f"TCQ2 short projection requires 1 to {MAX_ROWS} input rows")
 
     pack, gemv, finish = _kernels()
     parts = 16

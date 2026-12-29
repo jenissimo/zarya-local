@@ -172,6 +172,66 @@ class DraftArithmetic(unittest.TestCase):
                         reference[0, t, channel] += weight * x[0, t - lag, channel]
             np.testing.assert_allclose(actual, reference)
 
+    def test_shortlist_matches_global_partition_even_for_clustered_leaders(self):
+        np = self.np
+        rng = np.random.default_rng(23)
+        row = rng.permutation(td._VOCAB).astype(np.float32)
+        for clustered in (False, True):
+            if clustered:
+                row[-16:] = td._VOCAB + np.arange(16)
+            codes = td._shortlist(row)
+            self.assertIsNotNone(codes)
+            np.testing.assert_array_equal(np.sort(codes), np.sort(np.argpartition(row, -16)[-16:]))
+        self.assertIsNone(td._shortlist(row[:20]))
+        self.assertIsNone(td._shortlist(row[:-1]))
+        row.fill(0)
+        row[::64][:15] = 1
+        self.assertIsNone(td._shortlist(row))
+
+    def test_sparse_selector_matches_original_partition_and_bf16_scores(self):
+        np = self.np
+        rng = np.random.default_rng(111)
+
+        def bf16(values):
+            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+        def expand(bits):
+            return (bits.astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+        def reference(anchor, logits, features, pred, succ):
+            scores = logits.astype(np.float32)
+            candidates = np.argpartition(scores, -16, axis=1)[:, -16:]
+            path = []
+            for row, codes, projected in zip(scores, candidates, features.astype(np.float32), strict=True):
+                edge = expand(succ[codes]) @ (expand(pred[anchor]) * projected)
+                anchor = int(codes[np.argmax(row[codes] + edge)])
+                path.append(anchor)
+            return path
+
+        n = 2048
+        shape = (n, td._RANK)
+        pred = bf16(rng.standard_normal(shape, dtype=np.float32))
+        succ = bf16(rng.standard_normal(shape, dtype=np.float32))
+        features = rng.standard_normal((3, td._RANK)).astype(np.float16)
+        logits = rng.standard_normal((3, n)).astype(np.float16)
+        self.assertEqual(td._select(7, logits, features, pred, succ),
+                         reference(7, logits, features, pred, succ))
+        # Ties across the last slot, all equal, and nonfinite inputs.
+        logits.fill(0)
+        logits[0, :15] = 1
+        logits[2, :3] = [np.nan, np.inf, -np.inf]
+        self.assertEqual(td._select(7, logits, features, pred, succ),
+                         reference(7, logits, features, pred, succ))
+
+        # All adjusted scores tie while the raw top 16 are unique.
+        logits = rng.permutation(n).reshape(1, n).astype(np.float16)
+        self.assertIsNotNone(td._shortlist(logits[0]))
+        pred = bf16(np.ones((n, 1)))
+        succ = bf16((n - logits[0]).reshape(n, 1))
+        features = np.ones((1, 1), dtype=np.float16)
+        self.assertEqual(td._select(7, logits, features, pred, succ),
+                         reference(7, logits, features, pred, succ))
+
     def test_proposals_use_raw_target_head_and_chain_selector_decisions(self):
         np = self.np
         pred = np.zeros((20, 2), dtype=np.uint16)
@@ -197,6 +257,8 @@ class DraftArithmetic(unittest.TestCase):
         self.assertEqual(draft.propose(2, 2), [5])
         self.assertEqual(draft.propose(2, 4), [5, 7, 0])
         self.assertEqual(calls, [[[2, 201818]], [[2, 201818, 201818, 201818]]])
+        self.assertEqual(draft.propose(2, 5), [5, 7, 0, 0])
+        self.assertEqual(draft.propose(2, 6), [5, 7, 0, 0, 0])
         self.assertEqual(draft.offset, 25)
 
 

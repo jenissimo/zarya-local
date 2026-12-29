@@ -38,6 +38,25 @@ def io_counters():
     return None
 
 
+def sparse_rows(table):
+    """Hint random access for CPU-only token tables, never for a Metal mapping."""
+    import numpy as np
+
+    raw = table.base
+    if not (isinstance(raw, np.memmap) and isinstance(raw.base, mmap.mmap)
+            and not table.flags.writeable and table.flags.c_contiguous):
+        return False
+    offset = table.ctypes.data - raw.ctypes.data
+    start = offset - offset % mmap.PAGESIZE
+    if offset < 0 or offset + table.nbytes > raw.nbytes:
+        return False
+    try:
+        raw.base.madvise(mmap.MADV_RANDOM, start, offset - start + table.nbytes)
+    except (AttributeError, OSError, ValueError):
+        return False
+    return True
+
+
 def warm_embeddings(tables, guard):
     """Read a byte on each input page once, after releasing prefill scratch."""
     if sum(a.nbytes for a in tables) != plan.TCQ_EMBEDDING_BYTES:
@@ -137,13 +156,89 @@ def prepare(directory, verified, guard, report, *, draft=False):
         verified[profile.filename] = before
 
 
-def load(directory, verified, tensors, mx, guard, selected, *, draft=False):
-    """Each MLX array owns a separate read-only view until final synchronization."""
+def _share(mx, view):
+    import numpy as np
+
+    if (view.flags.writeable or not view.flags.c_contiguous or view.dtype != np.uint32
+            or view.ctypes.data % mmap.PAGESIZE or view.nbytes % mmap.PAGESIZE):
+        raise ValueError("Expected page-aligned read-only weights")
+    try:
+        code = mx.from_dlpack(view, copy=False)
+    except BufferError as error:
+        raise ValueError("Read-only DLPack export unavailable. Check NumPy and MLX.") from error
+    if (code.dtype != mx.uint32 or code.shape != view.shape
+            or np.asarray(code).ctypes.data != view.ctypes.data):
+        raise ValueError("MLX failed to share the projection buffer")
+    return code
+
+
+class LayerWindow:
+    """Keep the file views alive, but expose at most two suffix layers to MLX."""
+
+    def __init__(self, mx, tensors, resident, frames):
+        first = plan.TCQ_LAYERS - len(frames)
+        if not 1 <= first < plan.TCQ_LAYERS or len(resident) != first * len(_PROJECTIONS):
+            raise ValueError("Expected a complete mapped prefix")
+        self.mx, self.resident = mx, resident
+        self.layers = {}
+        for i in range(first, plan.TCQ_LAYERS):
+            keys = [f"language_model.model.layers.{i}.{name}.trellis" for name in _PROJECTIONS]
+            raw = frames[i]
+            offset = 0
+            rows = []
+            for key in keys:
+                a = tensors[key]
+                rows.append((key, offset, offset + a.size, a.shape))
+                offset += a.size
+            if (resident.keys() & keys or raw.nbytes != plan.TCQ_LAYER_BYTES or offset != raw.size):
+                raise ValueError("Incorrect TCQ2 window layout")
+            self.layers[i] = raw, rows
+        self.active = {}
+        self.bytes = 0
+
+    def start(self, index):
+        if index not in self.layers:
+            return False
+        if self.mx.default_device() != self.mx.cpu or self.active.keys() - {index - 1}:
+            raise RuntimeError("TCQ2 window is still in use")
+        # Export one contiguous allocation. Construct all eight views on
+        # the CPU stream before submitting any work to the GPU.
+        import numpy as np
+        raw, rows = self.layers[index]
+        layer = _share(self.mx, raw)
+        codes = {k: layer[start:stop].reshape(shape) for k, start, stop, shape in rows}
+        self.mx.eval(list(codes.values()))
+        for key, start, _, _ in rows:
+            if np.asarray(codes[key]).ctypes.data != raw.ctypes.data + start * raw.itemsize:
+                raise ValueError("MLX copied a TCQ2 layer slice")
+        self.active[index] = codes
+        self.bytes += plan.TCQ_LAYER_BYTES
+        return True
+
+    def finish(self, index):
+        # Called only after the GPU stream has completed this layer.
+        if index in self.layers:
+            del self.active[index]
+
+    def get(self, key):
+        if key in self.resident:
+            return self.resident[key]
+        for codes in self.active.values():
+            if key in codes:
+                return codes[key]
+        raise RuntimeError("Missing TCQ2 window projection")
+
+
+def load(directory, verified, tensors, mx, guard, selected, *, draft=False, frames=None):
+    """Map permanent matrices and optional whole-layer frames read-only."""
     import numpy as np
 
     profile = DRAFT_PACK if draft else PACK
     if draft and selected.draft != "MLX4":
         raise ValueError("Expected a mapped DFlash2 plan")
+    need_frames = not draft and getattr(selected, "tcq_window", False)
+    if (frames is not None) != need_frames or frames:
+        raise ValueError("Expected an empty TCQ2 window and a matching plan")
     if mx.default_device() != mx.cpu or not selected.tcq_mapped:
         raise ValueError("Expected a mapped TCQ2 plan and CPU staging")
     with mx.stream(mx.gpu):
@@ -157,6 +252,12 @@ def load(directory, verified, tensors, mx, guard, selected, *, draft=False):
             raise ValueError("Mapped weight file changed after verification")
         for i, (key, a, offset) in enumerate(_layout(tensors, profile)):
             guard.check()
+            if frames is not None and i >= selected.tcq_mapped_layers * len(_PROJECTIONS):
+                index, slot = divmod(i, len(_PROJECTIONS))
+                if slot == 0:
+                    frames[index] = np.memmap(stream, mode="r", offset=offset, dtype=np.uint32,
+                                              shape=(plan.TCQ_LAYER_BYTES // 4,))
+                continue
             # MAP_PRIVATE writable views can trigger a full copy on GPU use.
             # Never allow writable or copy-on-write fallback here.
             view = np.memmap(stream, mode="r", offset=offset, dtype=a.dtype, shape=a.shape)
@@ -167,14 +268,7 @@ def load(directory, verified, tensors, mx, guard, selected, *, draft=False):
                 # Avoid reading the same bytes again from the original shards.
                 tensors[key] = view
                 continue
-            try:
-                code = mx.from_dlpack(view, copy=False)
-            except BufferError as error:
-                raise ValueError("Read-only DLPack export unavailable. Check NumPy and MLX.") from error
-            if (code.dtype != mx.uint32 or code.shape != a.shape
-                    or np.asarray(code).ctypes.data != view.ctypes.data):
-                raise ValueError("MLX failed to share the projection buffer")
-            codes[key] = code
+            codes[key] = _share(mx, view)
         if tcq_files._check_size(stream, profile) != identity:
             raise ValueError("Mapped weight file changed during load")
     guard.check()

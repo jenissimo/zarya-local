@@ -62,6 +62,7 @@ class Config:
     tcq_mapped: bool = False
     tcq_mapped_layers: int = plan.TCQ_LAYERS
     tcq_warm_embeddings: bool = False
+    tcq_window: bool = False
 
     def __post_init__(self) -> None:
         if self.backend not in ("metal", "cpu", "hybrid", "tcq") or (
@@ -75,6 +76,9 @@ class Config:
         if (type(self.tcq_mapped_layers) is not int or not 1 <= self.tcq_mapped_layers <= plan.TCQ_LAYERS
                 or (self.tcq_mapped_layers != plan.TCQ_LAYERS and (not self.tcq_mapped or self.tcq_warm_embeddings))):
             raise ValueError("A mapped prefix requires mapped TCQ2 without embedding warm-up")
+        if type(self.tcq_window) is not bool or (self.tcq_window and (
+                not self.tcq_mapped or self.tcq_mapped_layers == plan.TCQ_LAYERS or not self.draft_block)):
+            raise ValueError("TCQ2 window requires a mapped prefix and MLX4")
         if (type(self.tcq_warm_embeddings) is not bool
                 or (self.tcq_warm_embeddings and (not self.tcq_mapped or self.draft_block))):
             raise ValueError("Input table warm-up requires mapped TCQ2 without a drafter")
@@ -82,9 +86,9 @@ class Config:
                 self.backend != "tcq" or self.vision or self.tcq_cache or self.tcq_resident)):
             raise ValueError("Mapped TCQ2 requires text only with no residency or partial cache")
         if (type(self.tcq_cache) is not int or not 0 <= self.tcq_cache <= plan.TCQ_LAYERS
-                or type(self.draft_block) is not int or self.draft_block not in (0, 2, 4)
+                or type(self.draft_block) is not int or self.draft_block not in (0, *plan.TCQ_DRAFT_BLOCKS)
                 or ((self.tcq_cache or self.draft_block) and (self.backend != "tcq" or self.vision))):
-            raise ValueError("TCQ2 text only: cache up to 52 layers and use a DFlash2 block of 2 or 4")
+            raise ValueError("TCQ2 text only: cache up to 52 layers and use a DFlash2 block of 2, 4, 5 or 6")
         if not isinstance(self.target, str):
             raise ValueError("Expected a Glimmer target name")
         key = self.target.upper()
@@ -488,7 +492,7 @@ def open_apple(
             selected = plan.resident(selected)
         elif cfg.tcq_mapped:
             selected = plan.mapped(selected, warm_embeddings=cfg.tcq_warm_embeddings,
-                                   layers=cfg.tcq_mapped_layers)
+                                   layers=cfg.tcq_mapped_layers, window=cfg.tcq_window)
         if cfg.mixed:
             apple_split.check_pressure()
         if cfg.gpu_layers:
@@ -498,6 +502,8 @@ def open_apple(
             report(f"Resident TCQ2, {selected.peak_host_mib} MiB estimated working set")
         elif cfg.tcq_mapped:
             report(f"Mapped TCQ2, read-only Metal projections ({cfg.tcq_mapped_layers}/52 layers)")
+            if cfg.tcq_window:
+                report("Direct read-only Metal window for the remaining TCQ2 layers")
         elif cfg.backend == "tcq":
             report(f"LayerFit TCQ2, streaming Metal weights ({selected.gpu_weights_mib} MiB base budget)")
         with _cpu_device() if cfg.backend != "metal" else nullcontext():
@@ -520,6 +526,7 @@ def _loaded(cfg, target, report, verified, selected):
     else:
         guard = apple_split.MemoryGuard() if guarded else None
     resident = {}
+    window = None
     cached = 0
     drafter = draft_codes = None
     if not tcq:
@@ -558,10 +565,14 @@ def _loaded(cfg, target, report, verified, selected):
                 tensors = mapped.enter_context(tcq_files.open_tensors(target, verified))
                 if cfg.tcq_mapped:
                     from . import tcq_mapped
-                    resident.update(tcq_mapped.load(target, verified, tensors, mx, guard, selected))
+                    frames = {} if cfg.tcq_window else None
+                    resident.update(tcq_mapped.load(target, verified, tensors, mx, guard, selected,
+                                                    frames=frames))
                     if len(resident) != cfg.tcq_mapped_layers * 8:
                         raise MetalError("Incomplete mapped TCQ2 decoder")
-            model, tokenizer = tcq_metal.load(mx, target, tensors, resident)
+            if cfg.tcq_window:
+                window = tcq_mapped.LayerWindow(mx, tensors, resident, frames)
+            model, tokenizer = tcq_metal.load(mx, target, tensors, window if window is not None else resident)
             if cfg.draft_block:
                 from . import tcq_draft
                 guard.check()
@@ -571,6 +582,11 @@ def _loaded(cfg, target, report, verified, selected):
                     draft_codes = tcq_mapped.load(directory, verified, draft_weights, mx, guard, selected,
                                                   draft=True)
                 drafter = tcq_draft.load(mx, model, draft_weights, mapped=draft_codes, guard=guard)
+                if cfg.tcq_window:
+                    tables = [a for k, a in tensors.items()
+                              if k.startswith("language_model.model.embed_tokens.")]
+                    hints = sum(tcq_mapped.sparse_rows(a) for a in (*tables, drafter.pred, drafter.succ))
+                    report(f"CPU token tables with random access hints: {hints}")
                 if mapped_draft:
                     mx.clear_cache()
                 guard.check()
@@ -610,6 +626,7 @@ def _loaded(cfg, target, report, verified, selected):
             if cfg.tcq_mapped:
                 identity["mapped"] = tcq_mapped.PACK.sha256
                 identity["mapped_layers"] = cfg.tcq_mapped_layers
+                identity["window"] = cfg.tcq_window
                 identity["warm_embeddings"] = cfg.tcq_warm_embeddings
             if cfg.draft_block:
                 identity["drafter"] = tcq_files.DRAFT.sha256
@@ -622,6 +639,7 @@ def _loaded(cfg, target, report, verified, selected):
         backend = Backend(runtime, model, tokenizer, cfg, fingerprint)
         backend._draft = drafter
         backend._guard = guard
+        backend._window = window
         backend.cached_layers = cached
         if cfg.tcq_mapped:
             backend.mapped_bytes = sum(v.nbytes for v in resident.values())
@@ -635,7 +653,7 @@ def _loaded(cfg, target, report, verified, selected):
             execution = apple_split.dispatch(mx, model.layers, tcq_metal.LAYERS,
                                              before=backend._count_pass if cfg.tcq_mapped else None,
                                              group=tcq_metal.GROUP, guard=guard,
-                                             overlap=cfg.tcq_mapped or bool(cfg.tcq_cache))
+                                             overlap=cfg.tcq_mapped or bool(cfg.tcq_cache), window=window)
         elif cpu:
             execution = _cpu_readahead(mx, model, target, gguf.profile(cfg.target), cfg.gpu_layers)
         else:
@@ -649,6 +667,8 @@ def _loaded(cfg, target, report, verified, selected):
                 backend._close()
             else:
                 mx.synchronize(device)
+            if window is not None:
+                window.active.clear()
             resident.clear()
             draft_codes = drafter = backend = model = tokenizer = None
             gc.collect()
@@ -688,6 +708,7 @@ class Backend:
         self.draft_mapped_bytes = 0
         self._target_passes = 0
         self._closed = False
+        self._window = None
         self._failed = False
         self.cfg = cfg
         self.context = cfg.context
@@ -926,6 +947,7 @@ class Backend:
         natural = False
         io_start = None
         self._target_passes = 0
+        window_start = self._window.bytes if self._window is not None else 0
         rt = self._runtime
         mx = rt.mx
         self._active = True
@@ -1075,7 +1097,10 @@ class Backend:
                     info["swap_growth_mib"] = plan.mib(self._guard.peak - self._guard.initial)
                 if self.cfg.tcq_mapped:
                     streamed = plan.TCQ_LAYERS - self.cfg.tcq_mapped_layers
-                    info["copied_bytes"] = self._target_passes * streamed * plan.TCQ_LAYER_BYTES
+                    if self._window is not None:
+                        info["window_bytes"] = self._window.bytes - window_start
+                    else:
+                        info["copied_bytes"] = self._target_passes * streamed * plan.TCQ_LAYER_BYTES
                 if io_start is not None and len(generated) > 1:
                     io_end = tcq_mapped.io_counters()
                     if io_end is not None:
@@ -1088,6 +1113,7 @@ class Backend:
         if threading.get_ident() != self._owner:
             raise MetalError("Metal session closed from a foreign thread")
         self._closed = True
+        self._window = None
         self._warm_tables = ()
         cache, self._cache = self._cache, []
         self._cache_tokens = []

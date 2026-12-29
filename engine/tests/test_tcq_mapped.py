@@ -19,6 +19,8 @@ class MappedConfigTests(unittest.TestCase):
             metal.Config(backend="tcq", target="TCQ2", tcq_warm_embeddings=True)
         for opts in (dict(tcq_resident=True), dict(vision=True), dict(tcq_cache=20),
                      dict(draft_block=4, tcq_warm_embeddings=True), dict(tcq_mapped_layers=0),
+                     dict(tcq_window=True, draft_block=6), dict(tcq_window=True, tcq_mapped_layers=36),
+                     dict(tcq_window=1, tcq_mapped_layers=36, draft_block=6),
                      dict(tcq_mapped=1), dict(backend="cpu", target="IQ2_XS")):
             with self.subTest(opts=opts), self.assertRaises(ValueError):
                 metal.Config(**(dict(backend="tcq", target="TCQ2", tcq_mapped=True) | opts))
@@ -100,6 +102,62 @@ class MappedTests(unittest.TestCase):
                 self.assertFalse(view.flags.writeable)
                 self.assertIsInstance(view, self.np.memmap)
                 self.np.testing.assert_array_equal(view, original)
+            self.selected.tcq_window = True
+            with self.assertRaisesRegex(ValueError, "matching plan"):
+                self.load()
+            frames = {}
+            self.mx.eval = lambda arrays: None
+            codes = mapped.load(self.tmp, self.verified, self.tensors, self.mx, self.guard,
+                                self.selected, frames=frames)
+            window = mapped.LayerWindow(self.mx, self.tensors, codes, frames)
+            key = next(iter(tail))
+            with self.assertRaisesRegex(RuntimeError, "Missing"):
+                window.get(key)
+            window.start(1)
+            with self.assertRaisesRegex(RuntimeError, "still in use"):
+                window.start(1)
+            self.assertIs(window.get(next(iter(codes))), next(iter(codes.values())))
+            self.assertEqual(window.get(key).ctypes.data, frames[1].ctypes.data)
+            window.finish(1)
+            self.assertFalse(window.active)
+            self.assertEqual(window.bytes, plan.TCQ_LAYER_BYTES)
+            self.mx.from_dlpack = lambda a, **_: a.copy()
+            with self.assertRaisesRegex(ValueError, "failed to share"):
+                window.start(1)
+            self.assertFalse(window.active)
+
+    @unittest.skipUnless(os.getenv("ZE_TEST_TCQ_METAL") == "1", "requires Apple Metal")
+    def test_metal_window_reuses_file_views_after_sync(self):
+        import mlx.core as mx
+        from ze import tcq_simd
+
+        self.tensors.update({k.replace("layers.0.", "layers.1."): a.copy()
+                             for k, a in self.tensors.items()})
+        payload = b"".join(a.tobytes() for a in self.tensors.values())
+        profile = tcq_files._file("trellis-v1.bin", len(payload), hashlib.sha256(payload).hexdigest())
+        with patch.object(plan, "TCQ_LAYERS", 2), patch.object(mapped, "PACK", profile), mx.stream(mx.cpu):
+            self.prepare()
+            self.mx = mx
+            self.selected.tcq_window = True
+            frames = {}
+            codes = mapped.load(self.tmp, self.verified, self.tensors, mx, self.guard,
+                                self.selected, frames=frames)
+            window = mapped.LayerWindow(mx, self.tensors, codes, frames)
+            prefix = list(codes)[-1]
+            suffix = prefix.replace("layers.0.", "layers.1.")
+            for _ in range(3):
+                window.start(1)
+                with mx.stream(mx.gpu):
+                    def project(key):
+                        return tcq_simd.project(mx, mx.ones((4, 512)), window.get(key),
+                                                mx.ones((512,)), mx.ones((256,)))
+                    want, got = project(prefix), project(suffix)
+                    mx.eval(want, got)
+                    mx.synchronize(mx.gpu)
+                    self.assertTrue(mx.array_equal(want, got).item())
+                window.finish(1)
+            self.assertFalse(window.active)
+            self.assertEqual(window.bytes, 3 * plan.TCQ_LAYER_BYTES)
 
     def test_draft_pack_contains_only_the_46_packed_matrices(self):
         # The complete layout can be checked without allocating a model.
@@ -117,6 +175,16 @@ class MappedTests(unittest.TestCase):
         del tensors["fc.weight"]
         with self.assertRaisesRegex(ValueError, "inventory"):
             list(mapped._layout(tensors, mapped.DRAFT_PACK))
+
+    @unittest.skipUnless(hasattr(mmap, "MADV_RANDOM") and hasattr(mmap.mmap, "madvise"),
+                         "mmap access hints unavailable")
+    def test_sparse_hint_is_limited_to_cpu_file_views(self):
+        self.prepare()
+        raw = self.np.memmap(self.path, dtype=self.np.uint8, mode="r")
+        table = self.np.ndarray((4, 256), dtype=self.np.uint16, buffer=raw, offset=mmap.PAGESIZE + 24)
+        self.assertTrue(mapped.sparse_rows(table))
+        self.assertFalse(mapped.sparse_rows(table.copy()))
+        self.assertFalse(mapped.sparse_rows(table[:, ::2]))
 
     def test_table_warmup_requires_memory_and_guard(self):
         data = next(iter(self.tensors.values()))

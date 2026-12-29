@@ -210,7 +210,7 @@ def _projection_type(mx, tensors, resident):
                 if len(resident) == LAYERS * 8:
                     raise RuntimeError("Missing resident TCQ2 projection")
                 code = mx.array(tensors[key])
-            fn = tcq_simd.project if x.size <= 4 * x.shape[-1] else project
+            fn = tcq_simd.project if x.size <= tcq_simd.MAX_ROWS * x.shape[-1] else project
             return fn(mx, x, code, self.suh, self.svh)
 
     return Trellis

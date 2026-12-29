@@ -263,7 +263,7 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(backend._draft.committed, expected)
 
     def test_exact_match_samples_bonus_and_counts_anchor_in_verify_rows(self):
-        for block in (2, 4):
+        for block in (2, 4, 5, 6):
             replies = list(range(10, 11 + block))
             rt, engine, draft = self.backend(replies, replies[1:-1], block=block)
             with self.subTest(block=block):
@@ -453,6 +453,40 @@ class MetalTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Overlap"):
                 with apple_split.dispatch(mx, layers, 3, group=group, guard=monitor, overlap=True):
                     self.fail("overlap must be bounded")
+
+    def test_window_exports_before_forward_and_releases_only_after_sync(self):
+        mx = FakeStreams()
+        mx.async_eval = lambda h, x: mx.calls.append(("async",))
+        layers = [FakeLayer(mx) for _ in range(3)]
+        active = set()
+
+        def start(index):
+            self.assertEqual(mx.default_device(), mx.cpu)
+            self.assertEqual(active, {index - 1} if index else set())
+            active.add(index)
+            return True
+
+        def finish(index):
+            self.assertEqual(mx.calls[-1], ("sync", "gpu"))
+            active.remove(index)
+
+        window = SimpleNamespace(start=start, finish=finish)
+        with self.assertRaisesRegex(ValueError, "window"):
+            with apple_split.dispatch(mx, layers, 3, window=window):
+                self.fail("window requires overlap")
+        checks = []
+        guard = SimpleNamespace(check=lambda: checks.append(active.copy()))
+        with apple_split.dispatch(mx, layers, 3, group=1, guard=guard, overlap=True, window=window):
+            for i, layer in enumerate(layers):
+                layer.forward_handoff(0, 0, None, cache=i)
+            self.assertEqual(active, set())
+            self.assertIn({0, 1}, checks)
+            self.assertIn({1, 2}, checks)
+            layers[0].forward_handoff(0, 0, None, cache=0)
+            with patch.object(mx, "synchronize", side_effect=RuntimeError("sync failed")):
+                with self.assertRaisesRegex(RuntimeError, "sync failed"):
+                    layers[1].forward_handoff(0, 0, None, cache=1)
+            self.assertEqual(active, {0, 1})
 
     def test_cpu_read_order_skips_exact_hybrid_prefix(self):
         spec = metal.gguf.profile("IQ2_XS")

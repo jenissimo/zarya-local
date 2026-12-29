@@ -131,6 +131,8 @@ def acquire_native(a,p):
 def backend_label(p):
     if p.backend == "tcq":
         if p.tcq_mapped:
+            if p.tcq_window:
+                return f"tcq ({p.tcq_mapped_layers} persistent layers, remaining layers windowed, experimental)"
             if p.tcq_mapped_layers != plan.TCQ_LAYERS:
                 return f"tcq ({p.tcq_mapped_layers}/{plan.TCQ_LAYERS} layers mapped, experimental)"
             return "tcq (mapped, experimental)"
@@ -228,7 +230,7 @@ def ask(argv):
                          elapsed_s=round(info["elapsed_s"], 3))
             for key in ("cached_layers", "copied_bytes", "mapped_bytes", "drafted", "accepted", "verified",
                         "verification_rows", "draft_block", "mlx_peak_mib", "swap_growth_mib",
-                        "draft_mapped_bytes", "embedding_warm_s",
+                        "draft_mapped_bytes", "window_bytes", "embedding_warm_s",
                         "decode_pageins", "decode_read_bytes"):
                 if key in info:
                     stats[key] = info[key]

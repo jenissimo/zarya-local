@@ -332,6 +332,15 @@ class AdmissionTests(unittest.TestCase):
             self.assertEqual(p.layer_placement(), dict(streamed_gpu_layers=20, mapped_gpu_layers=32,
                                                        layers_per_group=1))
             self.assertEqual((p.gpu_weights_mib, p.required_free_mib), (5948, 8181))
+            window = plan.mapped(base, layers=32, window=True)
+            self.assertEqual((window.gpu_weights_mib, window.required_free_mib), (5948, 8181))
+            self.assertEqual(window.json()["mlx_cache_mib"], 16)
+            self.assertEqual(window.layer_placement(), dict(mapped_gpu_layers=32, window_gpu_layers=20,
+                                                            streamed_gpu_layers=0, layers_per_group=1))
+            with self.assertRaisesRegex(ValueError, "prefix"):
+                plan.mapped(base, window=True)
+            with self.assertRaisesRegex(ValueError, "8181 MiB estimated"):
+                plan.mapped(base, layers=33, window=True)
             for n in (0, 33, 53, True, 1.5):
                 with self.subTest(n=n), self.assertRaises(ValueError):
                     plan.mapped(base, layers=n)
