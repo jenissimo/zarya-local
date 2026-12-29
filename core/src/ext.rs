@@ -47,6 +47,8 @@ impl Ext {
         // FFI lets extensions draw straight into the cells. They are the user's own code, like the plugins of an editor.
         let lua = unsafe { Lua::unsafe_new() };
         let core: Table = lua.load(include_str!("core.lua")).set_name("=core").eval()?;
+        #[cfg(all(windows, feature = "blood"))]
+        core.set("blood_tools", crate::direct::blood_bin().is_some())?;
         core.set("setting", lua.create_function(|lua, (name, more): (String, mlua::Variadic<mlua::Value>)| {
             if let Some(new) = more.first() {
                 crate::state::set(&name, value(new));

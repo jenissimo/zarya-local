@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+// Input starts on a line boundary. Each output triple is the one-based line
+// number, start offset and exclusive end before LF. A new batch begins after LF.
+@export("zarya_literal")
+pub fn literal(data: [u8], needle: [u8], mut rows: [u64]) -> u64 {
+    if needle.len == 0 { return 0 }
+    let pos = 0u64
+    let row = 1u64
+    let used = 0u64
+    while pos < data.len && used + 3 <= rows.len {
+        let hit = std.bytes.find(data, pos, data.len, needle)
+        if hit == data.len { break }
+        let start = pos
+        if std.bytes.rfind_byte(data[pos..hit], '\n') is .Some(last) {
+            start += last + 1
+            row += std.bytes.count_byte(data[pos..start], '\n')
+        }
+        let end = std.bytes.find_byte(data, hit + needle.len, data.len, '\n')
+        rows[used] = row
+        rows[used + 1] = start
+        rows[used + 2] = end
+        used += 3
+        pos = end + 1
+        row += 1
+    }
+    used / 3
+}
+
+test "literal returns each matching line once and stops at the caller's budget" {
+    let rows: [u64; 6] = [0; 6]
+    assert literal(b"\nx x\r\ny\nx\nx", b"x", mut rows) == 2
+    assert rows[0] == 2 && rows[1] == 1 && rows[2] == 5
+    assert rows[3] == 4 && rows[4] == 8 && rows[5] == 9
+    assert literal(b"last", b"st", mut rows) == 1
+    assert rows[0] == 1 && rows[1] == 0 && rows[2] == 4
+    assert literal(b"miss", b"x", mut rows) == 0
+}

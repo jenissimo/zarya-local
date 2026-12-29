@@ -25,9 +25,12 @@ core/agents/reviewer.md
 core/agents/scout.md
 core/agents/worker.md
 core/blood/README.md
+core/blood/args.blood
 core/blood/decode.blood
 core/blood/flow.blood
 core/blood/package.blood
+core/blood/read.blood
+core/blood/search.blood
 core/build.rs
 core/get-git.ps1
 core/lang/ru.json
@@ -73,6 +76,8 @@ core/src/activity.rs
 core/src/agent.rs
 core/src/app.rs
 core/src/blood.rs
+core/src/blood_args.rs
+core/src/blood_read.rs
 core/src/cascade.rs
 core/src/chat.rs
 core/src/checks.rs
@@ -111,6 +116,7 @@ core/src/term.rs
 core/src/tools.rs
 core/src/tr.rs
 core/src/wall.rs
+core/test/blood_tools.py
 core/test/chart.lua
 core/test/chart.py
 core/test/console.py
@@ -404,6 +410,7 @@ reader/vendor/quickjs/quickjs-libc.h
 reader/vendor/quickjs/quickjs.h
 reader/vendor/unicase/Cargo.toml
 reader/vendor/unicase/src/lib.rs
+tools/blood_tools.py
 tools/check_portability.py
 tools/check_sources.py
 tools/context_bench.py
@@ -415,6 +422,7 @@ tools/models.json
 tools/onboard.py
 tools/project.py
 tools/start.py
+tools/test_blood_tools.py
 tools/test_hardware.py
 tools/test_laptop.py
 tools/test_llama_runtime.py

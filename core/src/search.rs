@@ -250,16 +250,30 @@ pub fn grep(root: &Path, want: &Want, control: &Control, access: &Access) -> Res
     let filter = want.glob.map(|glob| Filter::new(glob, false)).transpose()?;
     let mut hits = Hits { lines: Vec::new(), bytes: 0, count: 0, more: false, cut: false };
     let mut huge = 0;
+    #[cfg(feature = "blood")]
+    let literal = !want.any_case && want.context == 0 && !want.pattern.is_empty()
+        && !want.pattern.contains(['\r', '\n']) && (want.literal || regex::escape(want.pattern) == want.pattern);
+    #[cfg(feature = "blood")]
+    let mut failed = None;
     let mut look = |full: &Path, name: &str| {
+        if control.stopped() {
+            return false;
+        }
         if std::fs::metadata(full).is_ok_and(|m| m.len() > HUGE) {
             huge += 1;
             return true;
         }
         if let Ok(data) = std::fs::read(full)
             && !data[..data.len().min(8192)].contains(&0)
-            && whole.is_match(&data)
         {
-            scan(&data, name, &one, want, &mut hits);
+            #[cfg(feature = "blood")]
+            if literal {
+                failed = scan_literal(&data, name, want, &mut hits, control).err();
+                return failed.is_none() && !hits.more && !control.stopped();
+            }
+            if whole.is_match(&data) {
+                scan(&data, name, &one, want, &mut hits, control);
+            }
         }
         !hits.more
     };
@@ -271,9 +285,13 @@ pub fn grep(root: &Path, want: &Want, control: &Control, access: &Access) -> Res
     if control.stopped() {
         return Err("Operation aborted".into());
     }
+    #[cfg(feature = "blood")]
+    if let Some(error) = failed {
+        return Err(error.into());
+    }
     let mut notices = Vec::new();
     if hits.more {
-        notices.push(format!("{} matches limit reached. Use limit={} for more, or refine pattern", want.limit, want.limit * 2));
+        notices.push(format!("{} matches limit reached. Use limit={} for more, or refine pattern", want.limit, want.limit.saturating_mul(2)));
     }
     if hits.cut {
         notices.push(format!("Some lines truncated to {WIDE} chars. Use read tool to see full lines"));
@@ -287,41 +305,198 @@ pub fn grep(root: &Path, want: &Want, control: &Control, access: &Access) -> Res
     Ok(Done::text(listed(hits.lines.into_iter(), notices)))
 }
 
-fn scan(data: &[u8], name: &str, regex: &bytes::Regex, want: &Want, hits: &mut Hits) {
-    let lines: Vec<&[u8]> = data.split_inclusive(|&b| b == b'\n').map(|l| l.strip_suffix(b"\n").unwrap_or(l)).map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
-    let found: Vec<usize> = (0..lines.len()).filter(|&i| regex.is_match(lines[i])).collect();
-    let mut shown = 0;
-    for (n, &at) in found.iter().enumerate() {
-        if hits.count == want.limit {
-            hits.more = true;
+impl Hits {
+    fn show(&mut self, name: &str, row: usize, data: &[u8], matched: bool) {
+        if self.bytes > BYTES {
             return;
         }
-        hits.count += 1;
-        let next = found.get(n + 1).copied().filter(|_| hits.count < want.limit).unwrap_or(usize::MAX);
-        for i in at.saturating_sub(want.context).max(shown)..(at + want.context + 1).min(lines.len()).min(next) {
-            // Beyond the limit of bytes nothing is shown, so nothing has to be kept.
-            if hits.bytes > BYTES {
+        let text = String::from_utf8_lossy(data.strip_suffix(b"\r").unwrap_or(data));
+        let sign = if matched { ':' } else { '-' };
+        let line = match text.char_indices().nth(WIDE) {
+            Some((end, _)) => {
+                self.cut = true;
+                format!("{name}{sign}{row}{sign} {}... [truncated]", &text[..end])
+            }
+            None => format!("{name}{sign}{row}{sign} {text}"),
+        };
+        self.bytes += line.len() + 1;
+        self.lines.push(line);
+    }
+}
+
+/// Even a huge context needs no line index. Walk back only in the part
+/// between the previous printed line and the next match.
+fn scan(data: &[u8], name: &str, regex: &bytes::Regex, want: &Want, hits: &mut Hits, control: &Control) {
+    let (mut start, mut shown, mut after) = (0, 0, 0);
+    for (i, raw) in data.split_inclusive(|&b| b == b'\n').enumerate() {
+        if i % 1024 == 0 && control.stopped() {
+            return;
+        }
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+        let matched = !hits.more && regex.is_match(line.strip_suffix(b"\r").unwrap_or(line));
+        if matched && hits.count < want.limit {
+            hits.count += 1;
+            if want.context != 0 && hits.bytes <= BYTES {
+                let mut begin = start;
+                let mut n = 0;
+                while begin > shown && n < want.context {
+                    begin = data[shown..begin - 1].iter().rposition(|&b| b == b'\n').map_or(shown, |p| shown + p + 1);
+                    n += 1;
+                }
+                for (j, prev) in data[begin..start].split_inclusive(|&b| b == b'\n').enumerate() {
+                    if hits.bytes > BYTES {
+                        break;
+                    }
+                    hits.show(name, i + 1 - n + j, &prev[..prev.len() - 1], false);
+                }
+            }
+            hits.show(name, i + 1, line, true);
+            after = want.context;
+            shown = start + raw.len();
+        } else {
+            // A match past the limit is still ordinary trailing context.
+            hits.more |= matched;
+            if after != 0 {
+                hits.show(name, i + 1, line, false);
+                after -= 1;
+                shown = start + raw.len();
+            }
+            if hits.more && (after == 0 || hits.bytes > BYTES) {
                 break;
             }
-            let text = String::from_utf8_lossy(lines[i]);
-            let sign = if i == at { ':' } else { '-' };
-            let line = match text.char_indices().nth(WIDE) {
-                Some((end, _)) => {
-                    hits.cut = true;
-                    format!("{name}{sign}{}{sign} {}... [truncated]", i + 1, &text[..end])
-                }
-                None => format!("{name}{sign}{}{sign} {text}", i + 1),
-            };
-            hits.bytes += line.len() + 1;
-            hits.lines.push(line);
-            shown = i + 1;
         }
+        start += raw.len();
     }
+}
+
+#[cfg(feature = "blood")]
+fn scan_literal(data: &[u8], name: &str, want: &Want, hits: &mut Hits, control: &Control) -> Result<(), &'static str> {
+    let mut rows = [[0u64; 3]; 128];
+    let (mut start, mut line) = (0, 0);
+    while start < data.len() && !control.stopped() {
+        // One extra result distinguishes an exact fit from a truncated answer.
+        let cap = (want.limit - hits.count).saturating_add(1).min(rows.len());
+        let buf = &data[start..];
+        let n = crate::blood::literal_batch(buf, want.pattern.as_bytes(), &mut rows[..cap])?;
+        let base = line;
+        for &[number, begin, end] in &rows[..n] {
+            if hits.count == want.limit {
+                hits.more = true;
+                return Ok(());
+            }
+            let text = buf.get(begin as usize..end as usize).ok_or("Invalid Blood search range")?;
+            line = base + number as usize;
+            hits.count += 1;
+            hits.show(name, line, text, true);
+        }
+        if n < cap {
+            break;
+        }
+        start += rows[n - 1][2] as usize + 1;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty() -> Hits {
+        Hits { lines: vec![], bytes: 0, count: 0, more: false, cut: false }
+    }
+
+    // The unbounded implementation is useful as an independent oracle on small fixtures.
+    fn reference(data: &[u8], re: &bytes::Regex, want: &Want) -> Hits {
+        let lines: Vec<_> = data.split_inclusive(|&b| b == b'\n').map(|s| s.strip_suffix(b"\n").unwrap_or(s)).collect();
+        let found: Vec<_> = (0..lines.len()).filter(|&i| re.is_match(lines[i].strip_suffix(b"\r").unwrap_or(lines[i]))).collect();
+        let mut out = empty();
+        let mut shown = 0;
+        out.more = found.len() > want.limit;
+        for (n, &at) in found.iter().take(want.limit).enumerate() {
+            out.count += 1;
+            let next = found.get(n + 1).filter(|_| out.count < want.limit).copied().unwrap_or(lines.len());
+            let end = at.saturating_add(want.context).saturating_add(1).min(next);
+            for i in at.saturating_sub(want.context).max(shown)..end {
+                if out.bytes > BYTES { break; }
+                out.show("test", i + 1, lines[i], i == at);
+                shown = i + 1;
+            }
+        }
+        out
+    }
+
+    fn same(a: &Hits, b: &Hits) {
+        assert_eq!(a.lines, b.lines);
+        assert_eq!((a.bytes, a.count, a.more, a.cut), (b.bytes, b.count, b.more, b.cut));
+    }
+
+    #[test]
+    fn scan_matches_reference() {
+        let control = Control::default();
+        let data = ["ЖЖЖ\r\n\nЖ\nskip\n", "ж\n\n\n\nЖЖЖx\n", "Ж\r\nЖ\r\nЖ"].concat().repeat(85);
+        let mut broken = vec![0xff, 10, 13, 10];
+        broken.extend_from_slice("Ж".repeat(1600).as_bytes());
+        broken.extend_from_slice(b"\nZ\n\n");
+        let many = "Z".repeat(570) + "\n";
+        let long = many.repeat(300);
+        for pattern in ["Ж", "Z", "^$", "x$", ".+", "skip", "ЖЖ", "no"] {
+            let re = bytes::Regex::new(pattern).unwrap();
+            for bytes in [data.as_bytes(), &broken, long.as_bytes(), b"", b"\n", b"Z\n\nZ\r"] {
+                for limit in [1, 2, 100, 127, 128, 129, usize::MAX] {
+                    for context in [0, 1, 3, usize::MAX] {
+                        let w = Want { pattern, glob: None, any_case: false, literal: false, limit, context };
+                        let expected = reference(bytes, &re, &w);
+                        let mut out = empty();
+                        scan(bytes, "test", &re, &w, &mut out, &control);
+                        same(&expected, &out);
+                        #[cfg(feature = "blood")]
+                        if context == 0 && regex::escape(pattern) == pattern {
+                            let mut other = empty();
+                            scan_literal(bytes, "test", &w, &mut other, &control).unwrap();
+                            same(&expected, &other);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "blood")]
+    #[test]
+    #[ignore = "release benchmark, set ZARYA_SEARCH_LOG to the Blood 50 MB fixture"]
+    fn search_speed() {
+        let data = std::fs::read(std::env::var_os("ZARYA_SEARCH_LOG").unwrap()).unwrap();
+        let control = Control::default();
+        for pattern in ["ERROR", "NEEDLE_A", "svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}"] {
+            let re = bytes::Regex::new(pattern).unwrap();
+            for limit in [100, usize::MAX] {
+                let w = Want { pattern, glob: None, any_case: false, literal: false, limit, context: 0 };
+                let expected = reference(&data, &re, &w);
+                let trials = if regex::escape(pattern) == pattern { 3 } else { 2 };
+                let mut ms = vec![vec![]; trials];
+                for run in 0..15 {
+                    for k in 0..trials {
+                        let arm = (run + k) % trials;
+                        let mut out = empty();
+                        let begin = std::time::Instant::now();
+                        match arm {
+                            0 => out = reference(&data, &re, &w),
+                            1 => scan(&data, "test", &re, &w, &mut out, &control),
+                            _ => scan_literal(&data, "test", &w, &mut out, &control).unwrap(),
+                        }
+                        let elapsed = begin.elapsed().as_secs_f64() * 1000.0;
+                        same(&expected, &out);
+                        if run >= 3 { ms[arm].push(elapsed); }
+                    }
+                }
+                let medians: Vec<_> = ms.iter_mut().map(|times| {
+                    times.sort_by(f64::total_cmp);
+                    (times[5] + times[6]) * 0.5
+                }).collect();
+                eprintln!("{pattern} {limit}: old / streaming / optional Blood {medians:.3?} ms");
+            }
+        }
+    }
 
     #[test]
     fn globs() {

@@ -5,6 +5,44 @@ use std::path::{Path, PathBuf};
 
 const CHOICE: &str = "bash: supply exactly one of command (Bash text) or argv (a nonempty string array starting with the executable)";
 
+// Installations opt in by building a dedicated directory next to the client.
+// No project search. Keep user commands first and never change the parent PATH.
+#[cfg(all(windows, feature = "blood"))]
+pub fn blood_bin() -> Option<&'static Path> {
+    use std::sync::OnceLock;
+    static BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = std::env::current_exe().ok()?.parent()?.join("blood-bin");
+        let names = ["manifest.json", "LICENSE", "bgrep.exe", "bfd.exe", "bjq.exe", "bsort.exe", "bsed.exe", "bdiff.exe", "bwc.exe"];
+        if !dir.symlink_metadata().ok()?.is_dir() || dir.to_str()?.contains(';') {
+            return None;
+        }
+        let mut seen = 0;
+        for item in dir.read_dir().ok()? {
+            let file = item.ok()?;
+            if !file.file_type().ok()?.is_file() || !names.contains(&file.file_name().to_str()?) {
+                return None;
+            }
+            seen += 1;
+        }
+        (seen == names.len()).then_some(dir)
+    }).as_deref()
+}
+
+#[cfg(windows)]
+pub fn tool_path(value: std::ffi::OsString) -> std::ffi::OsString {
+    #[cfg(feature = "blood")]
+    if let Some(dir) = blood_bin() {
+        let mut value = value;
+        if !value.is_empty() && !value.to_string_lossy().ends_with(';') {
+            value.push(";");
+        }
+        value.push(dir);
+        return value;
+    }
+    value
+}
+
 pub fn validate(args: &Value) -> Result<(), String> {
     if args.get("argv").is_none() {
         return match args["command"].as_str() {
@@ -122,7 +160,7 @@ pub fn resolve(name: &str, cwd: &Path) -> Result<Program, String> {
     } else if exe.contains(['/', '\\']) {
         Some(cwd.join(file))
     } else {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        std::env::split_paths(&tool_path(std::env::var_os("PATH").unwrap_or_default()))
             .filter(|dir| dir.is_absolute()).map(|dir| dir.join(file)).find(|p| p.is_file())
     };
     let path = path.ok_or_else(|| {

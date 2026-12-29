@@ -202,6 +202,12 @@ mod win {
             whole.extend(vars.iter().map(|(name, value)| (name.into(), value.into())));
             if matches!(mode, Launch::Shell) {
                 python_text_mode(&mut whole);
+                #[cfg(feature = "blood")]
+                if crate::direct::blood_bin().is_some() {
+                    let key = whole.keys().find(|key| key.eq_ignore_ascii_case(OsStr::new("PATH"))).cloned().unwrap_or_else(|| "PATH".into());
+                    let path = whole.entry(key).or_default();
+                    *path = crate::direct::tool_path(std::mem::take(path));
+                }
             }
             let mut block: Vec<u16> = Vec::new();
             for (name, value) in whole {

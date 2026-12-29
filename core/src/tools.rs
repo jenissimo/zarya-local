@@ -10,6 +10,10 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(feature = "blood")]
+#[path = "blood_read.rs"]
+mod blood_read;
+
 /// What one answer may hold.
 pub const LINES: usize = 2000;
 pub const BYTES: usize = 50 * 1024;
@@ -200,6 +204,12 @@ pub(crate) fn partial_read(path: &Path) {
 
 fn fingerprint(data: &[u8]) -> u64 {
     let mut hash = DefaultHasher::new();
+    // Use the same write boundaries as the active streaming reader.
+    #[cfg(feature = "blood")]
+    for block in data.chunks(blood_read::BLOCK) {
+        hash.write(block);
+    }
+    #[cfg(not(feature = "blood"))]
     for line in data.split_inclusive(|b| *b == b'\n') {
         hash.write(line);
     }
@@ -241,15 +251,38 @@ fn read(path: &Path, name: &str, offset: Option<f64>, limit: Option<f64>) -> Res
 
     let from = offset.map_or(0, |n| n.max(1.0) as usize - 1);
     let to = limit.map_or(usize::MAX, |n| from.saturating_add(n.max(0.0) as usize));
+    #[cfg(feature = "blood")]
+    let page = blood_read::scan(reader, from, to);
+    #[cfg(not(feature = "blood"))]
+    let page = scan(reader, from, to);
+    let page = page.map_err(|e| why(e, path, "read"))?;
+    if from >= page.total {
+        return Err(format!("Offset {} is beyond end of file ({} lines total)", from + 1, page.total));
+    }
+    remember(path, page.hash, bytes, from == 0 && page.taken == page.total && !page.clipped);
+    Ok(answer(page, name, from))
+}
+
+struct Page {
+    total: usize,
+    taken: usize,
+    first: usize,
+    clipped: bool,
+    hash: u64,
+    shown: String,
+}
+
+#[cfg(any(not(feature = "blood"), test))]
+fn scan(mut reader: impl BufRead, from: usize, to: usize) -> std::io::Result<Page> {
     // Lines as text.split("\n") counts them: a line break at the end begins one more, empty line.
     let (mut total, mut taken, mut held, mut ends_empty) = (0, 0, 0, false);
     let mut first = 0;
-    let mut shown: Vec<String> = Vec::new();
+    let mut shown = String::new();
     let mut line = Vec::new();
     let mut hash = DefaultHasher::new();
     loop {
         line.clear();
-        let n = reader.read_until(b'\n', &mut line).map_err(|e| why(e, path, "read"))?;
+        let n = reader.read_until(b'\n', &mut line)?;
         if n > 0 {
             hash.write(&line);
         }
@@ -260,8 +293,9 @@ fn read(path: &Path, name: &str, offset: Option<f64>, limit: Option<f64>) -> Res
             if taken == 0 {
                 first = end;
             }
-            if held <= BYTES && shown.len() <= LINES {
-                shown.push(String::from_utf8_lossy(&line[..end]).into_owned());
+            if held + end <= BYTES && taken <= LINES {
+                if taken > 0 { shown.push('\n'); }
+                shown.push_str(&String::from_utf8_lossy(&line[..end]));
             }
             held += end + 1;
             taken += 1;
@@ -272,29 +306,33 @@ fn read(path: &Path, name: &str, offset: Option<f64>, limit: Option<f64>) -> Res
             break;
         }
     }
-    if from >= total {
-        return Err(format!("Offset {} is beyond end of file ({total} lines total)", from + 1));
-    }
     let clipped = taken - (ends_empty as usize) > LINES || held.saturating_sub(1) > BYTES;
-    remember(path, hash.finish(), bytes, from == 0 && taken == total && !clipped);
+    Ok(Page { total, taken, first, clipped, hash: hash.finish(), shown })
+}
+
+fn answer(page: Page, name: &str, from: usize) -> Done {
+    let Page { total, taken, first, clipped, shown, .. } = page;
     if first > BYTES {
         let at = from + 1;
-        return Ok(Done::text(format!("[Line {at} is {}, exceeds 50.0KB limit. Use bash: sed -n '{at}p' {name} | head -c {BYTES}]", size(first))));
+        return Done::text(format!("[Line {at} is {}, exceeds 50.0KB limit. Use bash: sed -n '{at}p' {name} | head -c {BYTES}]", size(first)));
     }
     if clipped {
+        // Lossy UTF-8 conversion can expand a line after the raw byte check.
         let (mut fit, mut room) = (0, 0);
-        while fit < shown.len().min(LINES) && room + shown[fit].len() + (fit > 0) as usize <= BYTES {
-            room += shown[fit].len() + (fit > 0) as usize;
+        for line in shown.split('\n').take(LINES) {
+            let next = room + line.len() + (fit > 0) as usize;
+            if next > BYTES { break; }
+            room = next;
             fit += 1;
         }
         let limit = if fit < LINES { " (50.0KB limit)" } else { "" };
-        return Ok(Done::text(format!("{}\n\n[Showing lines {}-{} of {total}{limit}. Use offset={} to continue.]", shown[..fit].join("\n"), from + 1, from + fit, from + fit + 1)));
+        return Done::text(format!("{}\n\n[Showing lines {}-{} of {total}{limit}. Use offset={} to continue.]", &shown[..room], from + 1, from + fit, from + fit + 1));
     }
-    let mut out = shown.join("\n");
+    let mut out = shown;
     if from + taken < total {
         out += &format!("\n\n[{} more lines in file. Use offset={} to continue.]", total - from - taken, from + taken + 1);
     }
-    Ok(Done::text(out))
+    Done::text(out)
 }
 
 fn write(path: &Path, name: &str, content: &str, check: BeforeReplace<'_>) -> Result<Done, String> {

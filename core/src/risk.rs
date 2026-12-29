@@ -312,7 +312,9 @@ fn invocation(mut words: &[&str], depth: u8, in_subdir: bool) -> Risk {
         }
         "truncate" | "clear-content" if !in_subdir && args.iter().any(|a| project_mask(a) || whole(a)) => Destructive,
         "mv" | "cp" | "move-item" | "copy-item" | "clear-content" | "truncate" | "tee" => Ambiguous,
-        "sed" | "perl"
+        "bfd" if args.iter().any(|s| s.starts_with("--exec") || s.strip_prefix('-').is_some_and(|f| !f.starts_with('-') && f.contains(['x', 'X']))) => Destructive,
+        "bdiff" | "bsort" if args.iter().any(|s| s.starts_with("--apply") || s.starts_with("--output") || s.starts_with("-o")) => Ambiguous,
+        "bsed" | "sed" | "perl"
             if args.iter().any(|s| {
                 s.starts_with("--in-place")
                     || s.strip_prefix('-').is_some_and(|s| s.trim_start_matches(['p', 'n', 'E', 'r']).starts_with('i'))
@@ -701,6 +703,9 @@ mod tests {
                     "rm -f '*.mi'",
                     "mv old new",
                     "sed -i 's/~/=/g' single.mi",
+                    "bsed.exe -i 's/~/=/g' single.mi",
+                    "bsort --output=test.txt file.txt",
+                    "bdiff --apply changes.patch file.txt",
                     "perl -pi -e 's/a/b/' c*.mi",
                     "truncate -s 0 single.mi",
                     "git checkout -- code.mi",
@@ -728,6 +733,8 @@ mod tests {
                     "rm -f *.mi *.mbc *.txt *.png *.wav",
                     "rm -f *.mbc",
                     "sed -i 's/~/=/g' *.mi",
+                    "bsed -i 's/~/=/g' *.mi",
+                    "bfd -X rm {}",
                     "truncate -s 0 *.mi",
                     "rm *.{o,scala}",
                     "rm *{.pyc,.obj}",

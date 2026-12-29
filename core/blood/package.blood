@@ -2,5 +2,5 @@ Package {
     name: "zarya"
     toolchain: "0.0.26"
     caps: []
-    ffi: Ffi { symbols: ["zarya_feed", "zarya_step", "zarya_sample", "zarya_rate"] }
+    ffi: Ffi { symbols: ["zarya_feed", "zarya_step", "zarya_sample", "zarya_rate", "zarya_read", "zarya_literal", "zarya_arg"] }
 }

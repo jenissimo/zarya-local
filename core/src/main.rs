@@ -15,6 +15,8 @@ mod stable;
 mod app;
 #[cfg(feature = "blood")]
 mod blood;
+#[cfg(feature = "blood")]
+mod blood_args;
 mod chat;
 #[cfg(windows)]
 mod clip;
@@ -110,6 +112,148 @@ fn endpoint_transport_and_port_are_explicit() {
     }
 }
 
+// The only state shared with Blood. Option values and filesystem access stay here.
+#[repr(C)]
+#[derive(Debug, Default, PartialEq)]
+struct Flags {
+    events: bool,
+    chat: bool,
+    last: bool,
+    pick: bool,
+    private_chat: bool,
+    unload: bool,
+    trust_project: bool,
+    unix: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Arg {
+    Next, Task, Model, Effort, Protect, Allow, Anywhere,
+    Version, Help, Unknown, Conflict, Start,
+}
+
+#[cfg(any(not(feature = "blood"), test))]
+fn rust_arg(flags: &mut Flags, name: Option<&str>) -> Arg {
+    match name {
+        None if flags.private_chat && (flags.last || flags.pick) => return Arg::Conflict,
+        None => return Arg::Start,
+        Some("--core") => {} // Compatibility with the old launcher.
+        Some("--json") => flags.events = true,
+        Some("--chat") => flags.chat = true,
+        Some("--trust-project") => flags.trust_project = true,
+        Some("-c" | "--continue") => flags.last = true,
+        Some("-r" | "--resume") => flags.pick = true,
+        Some("--private" | "--incognito") => flags.private_chat = true,
+        Some("--stop" | "--unload") => flags.unload = true,
+        Some("-p") => return Arg::Task,
+        Some("--model" | "-m") => return Arg::Model,
+        Some("--effort") => return Arg::Effort,
+        Some("--protect" | "--host-checkpoints" | "--iterations" | "--extract" | "--only" | "--compare") => return Arg::Protect,
+        Some("--allow") => return Arg::Allow,
+        Some("--anywhere") if flags.unix => return Arg::Anywhere,
+        Some("--version") => return Arg::Version,
+        Some("--help" | "-h") => return Arg::Help,
+        Some(_) => return Arg::Unknown,
+    }
+    Arg::Next
+}
+
+#[derive(Debug, PartialEq)]
+struct Launch {
+    flags: Flags,
+    task: Option<String>,
+    wanted: Option<String>,
+    effort: Option<String>,
+    more: Vec<PathBuf>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Early {
+    Help(i32),
+    Version,
+    Error(String),
+}
+
+fn parse_args(
+    mut args: impl Iterator<Item = String>,
+    mut wanted: Option<String>,
+    mut effort: Option<String>,
+    safety: &mut protection::Options,
+    decide: impl Fn(&mut Flags, Option<&str>) -> Arg,
+) -> Result<Launch, Early> {
+    let mut flags = Flags { unix: cfg!(unix), ..Flags::default() };
+    let (mut task, mut more) = (None, Vec::new());
+    loop {
+        let arg = args.next();
+        match decide(&mut flags, arg.as_deref()) {
+            Arg::Next => {}
+            Arg::Task => task = args.next(),
+            Arg::Model => wanted = args.next(),
+            Arg::Effort => effort = args.next(),
+            Arg::Protect => safety.parse(arg.as_deref().unwrap(), &mut args).map_err(Early::Error)?,
+            Arg::Allow => match args.next().map(|dir| wall::real(Path::new(&dir))) {
+                Some(dir) if dir.is_dir() && !wall::never(&dir) => more.push(dir),
+                dir => return Err(Early::Error(tr!("This folder cannot be opened for the agent: {}", dir.unwrap_or_default().display()))),
+            },
+            // The container is its own fence. Never grant a root on Windows.
+            Arg::Anywhere if cfg!(unix) && arg.as_deref() == Some("--anywhere") => more.push("/".into()),
+            Arg::Version => return Err(Early::Version),
+            Arg::Help => return Err(Early::Help(0)),
+            Arg::Unknown | Arg::Anywhere => return Err(Early::Help(1)),
+            Arg::Conflict => return Err(Early::Error(tr!("A private chat cannot resume a saved conversation"))),
+            Arg::Start => return Ok(Launch { flags, task, wanted, effort, more }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(input: &[&str]) -> Result<Launch, Early> {
+        let run = |decide: fn(&mut Flags, Option<&str>) -> Arg| {
+            parse_args(input.iter().map(|s| s.to_string()), Some("env".into()), Some("high".into()),
+                &mut protection::Options::default(), decide)
+        };
+        let expected = run(rust_arg);
+        #[cfg(feature = "blood")]
+        assert_eq!(run(blood_args::argument), expected, "argv {input:?}");
+        expected
+    }
+
+    #[test]
+    fn operands_are_literal_and_missing_values_clear_defaults() {
+        let launch = parse(&["--core", "--json", "--chat", "-p", "привет", "-p", "--version",
+            "-m", "--effort", "--effort", "", "--trust-project", "--incognito", "--stop"]).unwrap();
+        assert_eq!(launch.task.as_deref(), Some("--version"));
+        assert_eq!(launch.wanted.as_deref(), Some("--effort"));
+        assert_eq!(launch.effort.as_deref(), Some(""));
+        assert!(launch.flags.events && launch.flags.chat && launch.flags.private_chat);
+        assert!(launch.flags.trust_project && launch.flags.unload);
+        assert_eq!(parse(&["-p", "-"]).unwrap().task.as_deref(), Some("-"));
+        assert_eq!(parse(&["-p", "task", "-p"]).unwrap().task, None);
+        assert_eq!(parse(&["--model"]).unwrap().wanted, None);
+        assert_eq!(parse(&["--effort"]).unwrap().effort, None);
+    }
+
+    #[test]
+    fn first_exit_wins_and_the_private_check_runs_last() {
+        assert_eq!(parse(&["--private", "-r", "--version", "--allow"]), Err(Early::Version));
+        assert_eq!(parse(&["-c", "--incognito", "-h", "--version"]), Err(Early::Help(0)));
+        assert_eq!(parse(&["--unknown", "--version"]), Err(Early::Help(1)));
+        assert_eq!(parse(&[""]), Err(Early::Help(1)));
+        for resume in ["-c", "-r", "--continue", "--resume"] {
+            assert!(matches!(parse(&["--private", resume]), Err(Early::Error(_))));
+        }
+        assert!(matches!(parse(&["--allow"]), Err(Early::Error(_))));
+        assert!(matches!(parse(&["--allow", "Cargo.toml", "--help"]), Err(Early::Error(_))));
+        assert_eq!(parse(&["--extract", "id", "--help"]), Err(Early::Error("Missing argument to --extract".into())));
+        assert_eq!(parse(&["--iterations", "--compare", "a", "b", "--version"]),
+            Err(Early::Error("Choose one recovery operation".into())));
+        assert_eq!(parse(&["--protect", "--only", "a", "--extract", "id", "dir", "--help"]), Err(Early::Help(0)));
+    }
+}
+
 fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
     let born = Instant::now();
     let looks: Vec<PathBuf> = std::env::var_os("ZARYA_LUA").map(|dirs| std::env::split_paths(&dirs).collect()).unwrap_or_else(|| {
@@ -125,55 +269,20 @@ fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
         vec![ours, own]
     });
     let mut trouble: Vec<String> = tr::open(looks.iter().filter_map(|dir| Some(dir.parent()?.to_path_buf())).collect()).into_iter().collect();
-    let (mut task, mut events, mut chat, mut more) = (None, false, false, Vec::new());
-    let (mut last, mut pick, mut private, mut unload) = (false, false, false, false);
-    let mut trust_project = false;
+    #[cfg(feature = "blood")]
+    use blood_args::argument as decide;
+    #[cfg(not(feature = "blood"))]
+    use rust_arg as decide;
     let mut safety = protection::Options::default();
-    let (mut wanted, mut effort) = (std::env::var("ZARYA_MODEL").ok(), std::env::var("ZARYA_EFFORT").ok());
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match &arg[..] {
-            "-p" => task = args.next(),
-            "--core" => {} // Compatibility with the old launcher.
-            "--json" => events = true,
-            "--chat" => chat = true,
-            "--trust-project" => trust_project = true,
-            "-c" | "--continue" => last = true,
-            "-r" | "--resume" => pick = true,
-            "--private" | "--incognito" => private = true,
-            "--protect" | "--host-checkpoints" | "--iterations" | "--extract" | "--only" | "--compare" => {
-                if let Err(reason) = safety.parse(&arg, &mut args) {
-                    eprintln!("{reason}");
-                    return 1;
-                }
-            }
-            "--model" | "-m" => wanted = args.next(),
-            "--effort" => effort = args.next(),
-            "--stop" | "--unload" => unload = true,
-            "--allow" => match args.next().map(|dir| wall::real(Path::new(&dir))) {
-                Some(dir) if dir.is_dir() && !wall::never(&dir) => more.push(dir),
-                dir => {
-                    eprintln!("{}", tr!("This folder cannot be opened for the agent: {}", dir.unwrap_or_default().display()));
-                    return 1;
-                }
-            },
-            // For a container, which is a fence of its own. The files of the benchmarks lie anywhere in it.
-            #[cfg(unix)]
-            "--anywhere" => more.push("/".into()),
-            "--version" => {
-                println!("zarya {}", env!("CARGO_PKG_VERSION"));
-                return 0;
-            }
-            _ => {
-                println!("{}", tr::word(HELP));
-                return (arg != "--help" && arg != "-h") as i32;
-            }
-        }
-    }
-    if private && (last || pick) {
-        eprintln!("{}", tr!("A private chat cannot resume a saved conversation"));
-        return 1;
-    }
+    let Launch { flags, task, wanted, effort, mut more } = match parse_args(
+        std::env::args().skip(1), std::env::var("ZARYA_MODEL").ok(), std::env::var("ZARYA_EFFORT").ok(), &mut safety, decide,
+    ) {
+        Ok(launch) => launch,
+        Err(Early::Help(code)) => { println!("{}", tr::word(HELP)); return code; }
+        Err(Early::Version) => { println!("zarya {}", env!("CARGO_PKG_VERSION")); return 0; }
+        Err(Early::Error(reason)) => { eprintln!("{reason}"); return 1; }
+    };
+    let Flags { events, mut chat, last, pick, private_chat: private, unload, trust_project, .. } = flags;
     let secret = std::env::temp_dir().join(format!("zarya-private-{}", std::process::id()));
     if private {
         state::hide(&secret);
