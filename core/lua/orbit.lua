@@ -395,14 +395,39 @@ local function stream(c, x, y, w, h)
   end
 end
 
-zarya.command("orbit", "F8 · the dawn from orbit and the instruments of the agent, over the screen while it works", function(arg)
+share.scenes = share.scenes or {}
+share.scenes.orbit = function(c, s)
+  survey(rows == 0 and 2 or 6)
+  planet(c, 0, 0, c.w, c.h, s.t, s.heat, clamp(s.age / 900), s.aspect)
+end
+
+-- The other scenes also use coloured backgrounds and block characters.
+-- Express the visible brightness as an equivalent nine-step ASCII ramp.
+local function histogram(view)
+  for i = 1, #SIGNS do seen[i] = 0 end
+  for y = 0, view.h - 1 do
+    for x = 0, view.w - 1 do
+      local cell = view:cell(x, y)
+      local color = cell.ch == 32 and cell.bg or cell.fg
+      if color < zarya.NONE then
+        local v = floor(color / 65536) * 0.3 + (floor(color / 256) % 256) * 0.6 + color % 256 * 0.1
+        local i = 2 + floor(v * 9 / 256)
+        seen[i] = seen[i] + 1
+      end
+    end
+  end
+end
+
+local function start(orbit, arg)
   if arg and arg ~= "" then
     local ratio = read_aspect(arg)
     if arg ~= "auto" and not ratio then return tr "Use /orbit 10x23, /orbit 2.3 or /orbit auto" end
     remember(ratio)
   end
   local heat, frames, began = 0, {}, nil
-  zarya.show { pass_chars = true, key = function(name)
+  local player = share.scene_player(orbit)
+  zarya.show { pass_chars = true, key = function(name, char, shift)
+    if player:key(name, char, shift) then return true end
     if name == "left" or name == "right" then
       local units = floor(aspect(zarya.app) * 20 + 0.5) + (name == "left" and -1 or 1)
       remember(max(10, min(80, units)) / 20)
@@ -411,18 +436,21 @@ zarya.command("orbit", "F8 · the dawn from orbit and the instruments of the age
   end, frame = function(c, t, app)
     local W, H = c.w, c.h
     if W < 40 or H < 14 then return false end
-    survey(rows == 0 and 2 or 6)
     if not began then began, speed.before = t, app.written end
     while frames[1] and frames[1] < t - 1000 do table.remove(frames, 1) end
     frames[#frames + 1] = t
     heat = heat + ((app.active and 0.25 + 0.75 * clamp(app.rate / 60) or 0.12) - heat) * 0.04
     c:fill(INK)
+    listen(t, app)
+    player:update(t, heat, aspect(app), meter.style, meter.glow and bands, #log.fleet)
+    if player.menu then player:gallery(c); return true end
+    if player.full then player:draw(c); return true end
 
     local x = 1
     for _, color in ipairs { CORAL, GOLD, MINT } do c:over(x, 0, 0x25a0, color); x = x + 1 end
-    local name = "zarya · orbit"
-    c:reveal(floor((W - len(name)) / 2), 0, name, 1, 0, SOFT)
+    local name = "zarya · " .. player.name
     local live = tr "LIVE" .. ("  %2d FPS"):format(#frames)
+    c:reveal(min(floor((W - len(name)) / 2), W - len(live) - 5 - len(name)), 0, name, 1, 0, SOFT)
     c:reveal(W - len(live) - 1, 0, live, 1, 0, SOFT)
     c:over(W - len(live) - 3, 0, 0x25cf, mix(INK, GOLD, 0.45 + 0.55 * abs(sin(t * 0.003))))
     x = c:reveal(1, 1, " ЗАРЯ ", 1, 0, INK, true, CREAM)
@@ -430,12 +458,17 @@ zarya.command("orbit", "F8 · the dawn from orbit and the instruments of the age
     c:reveal(x + 2, 1, cut(app.model .. " · " .. app.effort, W - x - 14), 1, 0, FAINT)
     c:reveal(W - #time - 1, 1, time, 1, 0, SOFT)
 
-    listen(t, app)
     local function window(w, h)
-      share.panel(c, 0, 2, w, h, "01 " .. tr "viewport", w - 2 .. "×" .. h - 2)
-      planet(c, 1, 3, w - 2, h - 2, t, heat, clamp(t / 900), aspect(app))
+      share.panel(c, 0, 2, w, h, "01 " .. tr "viewport" .. (player.auto and " · auto" or ""), w - 2 .. "×" .. h - 2)
       local mini = meter.style and H < 26
-      c:reveal(2, h, cut(tr("night lights {}%", floor(heat * 100 + 0.5)) .. "   " .. tr("satellites {}", #log.fleet + 1), w - (mini and 14 or 4)), 1, 0, FAINT)
+      local globe = player.name == "orbit"
+      local view = c:window(1, 3, w - 2, h - 2 - (not globe and mini and 1 or 0))
+      player:draw(view)
+      if globe then
+        c:reveal(2, h, cut(tr("night lights {}%", floor(heat * 100 + 0.5)) .. "   " .. tr("satellites {}", #log.fleet + 1), w - (mini and 14 or 4)), 1, 0, FAINT)
+      elseif not meter.style and H >= 26 then
+        histogram(view)
+      end
       if mini then
         for i = 1, 8 do
           c:over(w - 11 + i, h, BARS[max(1, floor(bands[i] * 8 + 0.5))], ramp(GLOW, bands[i]))
@@ -468,8 +501,18 @@ zarya.command("orbit", "F8 · the dawn from orbit and the instruments of the age
     local label = app.loading and tr "LOADING THE MODEL" or phase and tr(phase[1]) or tr "WAITING FOR A TASK"
     x = c:reveal(0, H - 1, " " .. label .. " ", 1, 0, INK, true, app.phase == "fail" and ALERT or CREAM)
     if phase then x = c:reveal(x + 1, H - 1, clock(app.elapsed), 1, 0, SOFT) end
-    local way = ("← →  %.2f  ·  F8 / Esc"):format(aspect(app))
-    if W - len(way) - 1 > x + 2 then c:reveal(W - len(way) - 1, H - 1, way, 1, 0, FAINT) end
+    local nav = tr "Tab next   Enter scenes   Space hide panels"
+    local sizes = ("← →  %.2f  ·  F8 / Esc"):format(aspect(app))
+    for _, way in ipairs { nav .. "   " .. sizes, nav, "Tab · Enter · Space", "Tab · Enter", "Tab" } do
+      if W - len(way) - 1 > x then
+        c:text(W - len(way) - 1, H - 1, way, SOFT)
+        break
+      end
+    end
     return true
   end }
+end
+zarya.on("open_scenes", function() start(false) end)
+zarya.command("orbit", "F8 · the dawn from orbit and the instruments of the agent, over the screen while it works", function(arg)
+  return start(true, arg)
 end, true)

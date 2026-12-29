@@ -44,7 +44,7 @@ end
 local MARK, SOLVE = share.logo(false), 700
 
 local function base(path) return path:match("[^/\\]+$") or path end
-local KEYS = { { "edits", "/diff  /undo  /redo" }, { "modes", "/plan  /check  /spec  /model  /orbit (F8)  /theme" } }
+local KEYS = { { "edits", "/diff  /undo  /redo" }, { "modes", "F8 " .. tr "scenes" .. "  /plan  /check  /spec  /model  /theme" } }
 
 zarya.slot("header", 8, function(c, app)
   -- It starts when it comes to light.

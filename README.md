@@ -50,11 +50,19 @@ Open `/theme` to preview 17 palettes. Use the arrow keys to browse, Enter to sav
 
 The rest of the screen answers too. Typed letters glow and get hotter with speed, a sent message flies off, a bar of light follows the choice in menus, errors shake their card, `/new` melts the old conversation, and a long task ends with fireworks. Effects never cover text, and the input field and questions never move. `/fx juice soft` keeps only the light, `/fx juice off` turns this part off.
 
-On Windows press **F8** to open or close `/orbit` without sending your draft. Questions and permission requests pause Orbit and take keyboard focus. Arrow keys select an option and Enter confirms it. Orbit resumes after an answer. Esc cancels the question and returns to the conversation.
+### Scenes on Windows
+
+**F8** opens the last scene or returns to your draft. **Tab** and **Shift+Tab** cycle through Orbit, Highway, Train, City, Abyss, Demo and Camp. **Space** hides or restores the instruments. Type a letter to resume editing.
+
+Press **Enter** for the gallery. Browse live previews with the arrow keys, press **Enter** to keep one or **Esc** to cancel. Choose **Auto** to follow the radio style. Auto shows Orbit when the radio is off. The existing `/orbit` shortcut always opens the globe.
+
+A question or permission request pauses the view and takes keyboard focus. Arrow keys select an option and Enter confirms it. The same view resumes after an answer. Esc cancels the question and returns to the conversation.
+
+City uses file activity from the read, edit, write and fetch tools. Directories group buildings, reads light windows and writes add floors. Opening City in a project enables a local cache of numerical file and directory identifiers and counters in `settings.json` for up to 64 files per project and four projects. City does not scan the disk. Private chats skip this cache and do not save the scene selection.
 
 If the globe looks tall, press **→** in Orbit to widen it. **←** narrows it. The setting persists. You can also specify a terminal cell's pixel dimensions with `/orbit 10x23` or its height divided by its width with `/orbit 2.3`. Use `/orbit auto` to return to the console's reported proportions. When the terminal hides its font metrics, Orbit assumes a cell twice as tall as it is wide.
 
-The optional Windows [radio](plugins/radio/README.md) composes music for the same states in 16 live styles. When `/radio` is playing, Orbit displays eight frequency bands from the audio stream. In `/fx full` the music also lights up the planet's rim. Build and install the radio plugin separately.
+The optional Windows [radio](plugins/radio/README.md) composes music in 16 live styles. With `/radio` on, the instruments display eight frequency bands from the audio stream. In `/fx full` each scene also reacts to the music. Build and install the radio plugin separately.
 
 ### Charts
 

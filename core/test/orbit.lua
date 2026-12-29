@@ -10,10 +10,11 @@ core.setting = function(name, ...)
   return settings[name]
 end
 app.attended, app.private, app.system = true, false, "windows"
+app.folder = "C:/sandbox/scene-test"
 app.model, app.effort, app.phase, app.fx = "Muse", "xhigh", "think", "full"
 app.active, app.written, app.turn, app.rate = true, 0, 1, 0
 app.elapsed, app.now, app.limit, app.context = 0, 0, 1024, 0
-for _, name in ipairs { "look.lua", "orbit.lua" } do
+for _, name in ipairs { "look.lua", "orbit.lua", "scenes.lua", "scene_nature.lua", "scene_city.lua", "scene_road.lua" } do
   local file = assert(io.open(root .. "/lua/" .. name, "rb"))
   local why = core.load(name, file:read("*a"), 1, "lua")
   file:close()
@@ -95,3 +96,99 @@ for _, invalid in ipairs { "0x2", "2x0", "-1", "9", "invalid" } do
   assert(not core.report())
 end
 print("ok", "Orbit disk geometry, calibration, reset and resize")
+
+local function event(name, data)
+  assert(not core.emit(name, data))
+  assert(not core.report())
+end
+local function picture(w, h, title)
+  local n = w * h
+  local cells = ffi.new("zarya_cell[?]", n + 2)
+  cells[0].ch, cells[n+1].ch = 999, 998
+  core.now = core.now + 50
+  app.now, app.elapsed = core.now, core.now
+  local on = core.show(cells + 1, w, h)
+  local report = core.report()
+  assert(on and not report, report or "Scene dismissed")
+  assert(cells[0].ch == 999 and cells[n+1].ch == 998)
+  local row, text = {}, {}
+  for i = 1, n do
+    local cp = cells[i].ch
+    assert(cp >= 32 and cp <= 0x10ffff, "Invalid glyph")
+    row[#row+1] = cp < 128 and string.char(cp) or " "
+    if i % w == 0 then text[#text+1] = table.concat(row); row = {} end
+  end
+  if title then assert(text[1]:find(title, 1, true), text[1] .. " missing " .. title) end
+  return ffi.string(cells, ffi.sizeof(cells)), text
+end
+local function key(name, char, shift)
+  assert(core.key(name, char or "", shift), name)
+  assert(not core.report())
+end
+local function restart()
+  core.dismiss()
+  event("open_scenes", true)
+end
+restart()
+local function file(name, path, bad)
+  local call = { name = name, args = { path = path }, bad = bad, seconds = 0.5 }
+  event("call", call)
+  event("result", call)
+end
+file("write", "./src/Example.rs")
+file("read", "C:/sandbox/scene-test/src/example.rs")
+file("edit", "src/example.rs", true)
+assert(settings.scene_cities == nil, "City saved before selection")
+local names = { "orbit", "highway", "train", "city", "abyss", "demo", "camp" }
+for i, name in ipairs(names) do
+  if i > 1 then key("tab") end
+  local _, rows = picture(128, 36, name)
+  assert(rows[3]:find("viewport") and rows[3]:find("agent"), "Damaged panel")
+  key("char", " ")
+  local start = picture(80, 31)
+  for step = 1, 10 do picture(80, 31) end
+  local later = picture(80, 31)
+  assert(start ~= later, "Frozen scene " .. name)
+  key("char", " ")
+  picture(40, 14, name)
+  picture(65, 26, name)
+  key("enter")
+  picture(40, 14, "SCENES")
+  key("down")
+  picture(96, 28, "SCENES")
+  key("esc")
+  picture(120, 40, name)
+end
+local buildings = settings.scene_cities[1][2]
+assert(#buildings == 1 and #buildings[1] == 4)
+for _, count in ipairs(buildings[1]) do assert(type(count) == "number") end
+assert(buildings[1][3] == 1 and buildings[1][4] == 1)
+key("tab")
+picture(128,36,"orbit")
+key("tab", "", true)
+restart()
+picture(128,36,"camp")
+key("enter")
+key("down")
+picture(128,36,"SCENES")
+assert(settings.last_scene == "camp", "Preview saved on browse")
+key("enter")
+picture(128,36,"orbit")
+assert(settings.last_scene == "auto")
+assert(not core.load("mock.lua", [[
+  zarya.on("orbit_radio", function(meter)
+    meter.style, meter.levels = zarya.app.station, 0x12345678
+  end)
+]], 1, "lua"))
+app.station = "synthwave"
+picture(128,36,"highway")
+app.station = "lofi"
+picture(128,36,"train")
+app.private = true
+picture(128,36,"orbit")
+key("tab")
+file("write", "secret")
+event("settled", "done")
+assert(settings.last_scene == "auto" and #buildings == 1)
+assert(not core.key("char", "q"))
+print("ok", "Scene gallery, fullscreen, live previews, private settings, project and radio")

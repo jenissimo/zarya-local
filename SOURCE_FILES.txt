@@ -44,6 +44,10 @@ core/lua/orbit.lua
 core/lua/prefer_edit.lua
 core/lua/prompt.lua
 core/lua/prompts.lua
+core/lua/scene_city.lua
+core/lua/scene_nature.lua
+core/lua/scene_road.lua
+core/lua/scenes.lua
 core/lua/servers.lua
 core/lua/shows.lua
 core/lua/themes.lua

@@ -108,7 +108,7 @@ do
   local folder = arg[2]:match("^(.*)[/\\]src[/\\]core.lua$") .. "/lua"
   core.tr = function(text) return text end
   core.setting = function() end
-  for _,name in ipairs({"look.lua","orbit.lua"}) do
+  for _,name in ipairs({"look.lua","orbit.lua","scenes.lua","scene_road.lua","scene_city.lua","scene_nature.lua"}) do
     local f = assert(io.open(folder .. "/" .. name,"rb"))
     local why = core.load(name,f:read("*a"),1,folder)
     f:close()
@@ -143,7 +143,24 @@ do
   assert(not meter() and not frame(120,38):find("03 radio"))
   app.private = false
   assert(frame(120,38):find("03 radio"))
+  -- Auto previews the live style and returns to the same instruments.
+  assert(core.key("enter", ""))
+  assert(core.key("up", ""))
+  assert(frame(120,38):find("Follow the radio"))
+  assert(core.key("enter", ""))
+  assert(frame(120,38):find("city"))
+  radio("synthwave", "Radio synthwave")
+  pull()
+  assert(frame(120,38):find("highway"))
+  radio("techno", "Radio techno")
+  pull()
+  assert(frame(120,38):find("city"))
+  core.dismiss()
   core.drop("orbit.lua")
+  core.drop("scenes.lua")
+  core.drop("scene_city.lua")
+  core.drop("scene_road.lua")
+  core.drop("scene_nature.lua")
   core.drop("look.lua")
   core.key("esc")
   app.phase = nil

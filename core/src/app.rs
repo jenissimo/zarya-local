@@ -64,6 +64,7 @@ const COMMANDS: [(&str, &str); 21] = [
 const KEYS: &str = "Enter         send, or tell the agent something while it works
 Enter twice   say it right now: the agent lets go of its step
 Tab           while a subagent works: who hears you
+F8            scenes · Tab / Shift+Tab switch · Enter gallery · Space hide panels
 Shift+Enter   new line
 Esc           cancel the question or stop the agent
 Ctrl+C        copy selection or exit Zarya if nothing is selected
@@ -722,13 +723,13 @@ impl App {
         };
         // A question owns both the display and input, even if a key and the
         // question arrive before a single frame has been drawn.
-        if self.question.is_none() && self.ext.key(name, &if let Code::Char(ch) = key.code { ch.to_string() } else { String::new() }) {
+        if self.question.is_none() && self.ext.key(name, &if let Code::Char(ch) = key.code { ch.to_string() } else { String::new() }, key.shift) {
             self.says();
             return;
         }
         if key.code == Code::F8 {
             // Bypass the editor and submit path. Keep drafts and queued work.
-            let _ = self.ext.run("orbit", "");
+            self.ext.emit("open_scenes", true.into());
             return;
         }
         if self.reads() {

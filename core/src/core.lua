@@ -73,6 +73,12 @@ function lib.letter(ch) return ch >= 0x30 and ch <= 0x39 or ch >= 0x41 and ch <=
 -- A part of the screen. Rows outside of it are cut off, so a header can be scrolled half away.
 local Canvas = {}
 Canvas.__index = Canvas
+--- A clipped view with its own origin. Only valid during the current frame.
+function Canvas:window(x, y, w, h)
+  assert(x >= 0 and y >= 0 and w >= 0 and h >= 0 and x + w <= self.w and y + h <= self.h)
+  return setmetatable({ cells = self.cells, stride = self.stride, x = self.x + x, y = self.y + y,
+    w = w, h = h, top = self.top, bottom = self.bottom }, Canvas)
+end
 function Canvas:put(x, y, ch, fg, bold, bg)
   local row = self.y + y
   if x < 0 or x >= self.w or y < 0 or y >= self.h or row < self.top or row >= self.bottom then return end
@@ -371,7 +377,7 @@ local function api(module)
     core.rest = math.min(core.rest, every or 16)
   end
   --- A picture above everything else: { frame, key, w, h, quiet, done }. `frame(c, t, app)` gets its age in milliseconds and
-  --- returns true as long as it goes on. `key(name, char)` returns true if the key was for the picture, any other one closes it.
+  --- returns true as long as it goes on. `key(name, char, shift)` returns true if the key was for the picture, any other one closes it.
   --- `w` and `h` up to 1 are a share of the screen. A quiet one leaves the keyboard to the field.
   --- `pass_chars` lets the editor receive an unhandled character even with a key handler.
   function z.show(show)
@@ -495,11 +501,11 @@ function core.show(cells, w, h)
   return not show.quiet
 end
 --- Whether the picture has taken this key. What was typed over it still goes to the field.
-function core.key(name, char)
+function core.key(name, char, shift)
   if not stage or stage.show.quiet then return false end
   local show = stage.show
   if show.key then
-    local ok, on = guard(stage.module, show.key, name, char)
+    local ok, on = guard(stage.module, show.key, name, char, shift)
     if ok and on then return true end
   end
   finish()

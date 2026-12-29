@@ -246,8 +246,8 @@ impl Ext {
         self.call("show", (cells, screen.w, screen.h)).unwrap_or(false)
     }
     /// Whether the picture takes this key.
-    pub fn key(&self, name: &str, ch: &str) -> bool {
-        self.call("key", (name, ch)).unwrap_or(false)
+    pub fn key(&self, name: &str, ch: &str, shift: bool) -> bool {
+        self.call("key", (name, ch, shift)).unwrap_or(false)
     }
 
     pub fn dismiss(&self) {
