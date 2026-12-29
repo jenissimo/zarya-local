@@ -165,6 +165,14 @@ core/src/term.rs
 core/src/tools.rs
 core/src/tr.rs
 core/src/wall.rs
+core/standalone/README.md
+core/standalone/console.blood
+core/standalone/lua.blood
+core/standalone/main.blood
+core/standalone/package.blood
+core/standalone/response.blood
+core/standalone/transport.blood
+core/test/blood_chat.py
 core/test/blood_speed.py
 core/test/blood_tools.py
 core/test/chart.lua
@@ -461,6 +469,7 @@ reader/vendor/quickjs/quickjs-libc.h
 reader/vendor/quickjs/quickjs.h
 reader/vendor/unicase/Cargo.toml
 reader/vendor/unicase/src/lib.rs
+tools/blood_chat.py
 tools/blood_client.py
 tools/blood_tools.py
 tools/check_portability.py

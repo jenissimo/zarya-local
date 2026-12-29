@@ -1,14 +1,16 @@
 # Building and testing the Blood port on Windows
 
-The experimental client enters through [main.blood](../client/main.blood). The executable contains a Blood runtime and a [Rust session host](../host/abi.rs). Building it still requires Cargo. The host owns the Windows sandbox, project journal, LuaJIT and reader bindings, managed model processes, sockets, and parts of the interactive UI. Glimmer, DFlash2 and CUDA stay in the existing local inference engine.
+The full experimental agent enters through [main.blood](../client/main.blood). The executable contains a Blood runtime and a [Rust session host](../host/abi.rs). Building it still requires Cargo. The host owns the Windows sandbox, project journal, LuaJIT and reader bindings, managed model processes, sockets, and parts of the interactive UI. Glimmer, DFlash2 and CUDA stay in the existing local inference engine.
+
+The [standalone private chat](../standalone/README.md) builds without the Rust host. It uses Blood, static LuaJIT and a running local server. It shares the model protocol with the full agent. Project tools, managed startup, the journal and the graphical terminal are still exclusive to the full agent.
 
 | Area | Implemented in Blood | Host responsibility |
 | --- | --- | --- |
 | CLI and agent | Arguments, headless events, task loop, retries, stop conditions, Intent and Spec gates | Operator input, synchronization, plug-ins, I/O and dispatch |
 | Model | Request formatting, HTTP framing, SSE events, token timing, repetition limits, history budgets and summary selection | Sockets, timeouts, cancellation, message ownership and journal |
-| Tools | Read windows, literal grep, glob compilation and common masks, edit planning, result limits and test evidence | Directory traversal, full regular expressions, filesystem identity, atomic replacement and shell |
+| Tools | Read windows, literal grep, glob compilation and common masks, edit planning, result limits, command classification, log cleanup and test evidence | Directory traversal, full regular expressions, filesystem identity, atomic replacement, legacy code pages, local executable checks and shell |
 | Recovery | Manifest path rules, permission and evidence decisions, completion and reminder policy | OS grants, durable snapshots, version checks, incident state and recovery |
-| Terminal | Editor and history transitions, activity, timing, colours, cascade, ANSI frame encoding | Unicode widths, frame buffers, terminal handles, keyboard and mouse |
+| Terminal | Editor and history transitions, chat layout and drawing, activity, timing, colours, cascade, ANSI frame encoding | Unicode widths, frame buffers, terminal handles, keyboard and mouse |
 
 [driver.blood](driver.blood) runs a synchronous task on the agent thread. Calls into the host borrow an opaque context for the duration of that task. A nested job receives its own context. [sse.blood](sse.blood) consumes the response incrementally via callbacks. Neither module keeps foreign pointers after return. Treat Blood and the native host as a single trusted executable. The library requests no ambient capabilities, but its allowlisted native callbacks have host privileges. The child-process sandbox and filesystem checks remain mandatory wherever the original client required them.
 

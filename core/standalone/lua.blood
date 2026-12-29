@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: Apache-2.0
+// A short-lived LuaJIT VM for the private client. The extension source is
+// trusted and embedded at build time. Do not use this for user-provided Lua.
+// No search paths, files or conversation messages enter its environment.
+pub struct ChatConfig {
+    pub system: str
+    pub max_tokens: u64
+    pub effort: str
+}
+
+@repr(transparent) @derive(Copy)
+priv struct ChatVm { priv address: u64 }
+@repr(transparent) @derive(Copy)
+priv struct ChatString { priv address: u64 }
+
+extern service ChatLua {
+    fn create() -> Option<ChatVm> = "luaL_newstate"
+    fn open(vm: ChatVm) = "luaL_openlibs"
+    fn close(vm: ChatVm) = "lua_close"
+    fn compile(vm: ChatVm, source: [u8], name: std.ffi.CStr, mode: std.ffi.CStr) -> i32 = "luaL_loadbufferx"
+    fn push(vm: ChatVm, text: [u8]) = "lua_pushlstring"
+    fn number(vm: ChatVm, value: f64) = "lua_pushnumber"
+    fn invoke(vm: ChatVm, args: i32, results: i32, handler: i32) -> i32 = "lua_pcall"
+    fn kind(vm: ChatVm, index: i32) -> i32 = "lua_type"
+    fn read_number(vm: ChatVm, index: i32) -> f64 = "lua_tonumber"
+    fn read_string(vm: ChatVm, index: i32, mut size: std.ffi.CSize) -> Option<ChatString> = "lua_tolstring"
+    fn copy(@ptr mut dst: [u8], src: ChatString, n: std.ffi.CSize) -> Option<ChatString> = "memcpy"
+}
+
+// prompt.lua also describes an agent with filesystem access. Keep only its
+// general rules and model identity. This client has no tools, grants, guides
+// or skills. The tool-specific preamble and cwd must never reach the model.
+priv const PRIVATE_PROMPT: str = r#"
+local configure, model, effort, limit = ...
+local app = {
+  model = model, model_id = model, folder = "", guides = {}, anywhere = true,
+  effort = effort ~= "" and effort or "xhigh", max_tokens = limit,
+}
+local rules, build = {}
+local api = {
+  app = app,
+  texts = function() return {} end,
+  rule = function(value)
+    if value == "Be concise in your responses" then rules[#rules + 1] = value end
+  end,
+  prompt = function(fn) build = fn end,
+}
+setfenv(configure, { zarya = api, ipairs = ipairs, table = { concat = table.concat } })
+configure()
+local prompt = assert(build)({}, rules)
+local general = assert(prompt:match("(<rules>.-</rules>)"))
+local identity = assert(prompt:match("(<model>.-</model>)"))
+local system = "You are Zarya, a private chat assistant. Answer using the conversation. "
+  .. "You have no tools, filesystem, shell or network access. Never request tool calls or claim to have performed actions."
+  .. "\n\n" .. general .. "\n\n" .. identity
+assert(type(app.effort) == "string" and app.effort:match("^[%w_-]+$"))
+assert(type(app.max_tokens) == "number" and app.max_tokens >= 1 and app.max_tokens <= limit)
+assert(app.max_tokens == math.floor(app.max_tokens))
+return system, app.effort, app.max_tokens
+"#
+
+// The string is rooted by its stack slot until close. Copy exactly the Lua
+// byte length before invoking any other Lua API or releasing the state.
+priv fn chat_string(vm: ChatVm, index: i32, limit: u64) -> Option<str> needs { ChatLua } {
+    if ChatLua.kind(vm, index) != 4 { return .None }
+    let size = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = ChatLua.read_string(vm, index, mut size) else { return .None }
+    let n = size.to_u64()
+    if n == 0 || n > limit { return .None }
+    let bytes = std.bytes.Bytes.zeroed(n)
+    let dst = bytes.slice_mut(0, n)
+    let _ = ChatLua.copy(mut dst, ptr, size)
+    let value = std.bytes.Bytes.into_str(move bytes) catch { std.Malformed { .. } => return .None }
+    .Some(move value)
+}
+
+pub fn chat_config(source: str, model: str, effort: str, max_tokens: u64) -> Option<ChatConfig> needs { ChatLua } {
+    if source.len == 0 || model.len == 0 || max_tokens == 0 { return .None }
+    for i in 0u64..model.len {
+        let c = model.byte(i)
+        if c < 32 || c == 127 || c == '<' || c == '>' { return .None }
+    }
+    let .Some(vm) = ChatLua.create() else { return .None }
+    defer ChatLua.close(vm)
+    ChatLua.open(vm)
+    // Stack before pcall: adapter, prompt function, model, effort, answer cap.
+    // Text-only chunks and data arguments avoid interpolation into Lua code.
+    if ChatLua.compile(vm, PRIVATE_PROMPT, c"=private", c"t") != 0 { return .None }
+    if ChatLua.compile(vm, source, c"@prompt.lua", c"t") != 0 { return .None }
+    ChatLua.push(vm, model)
+    ChatLua.push(vm, effort)
+    ChatLua.number(vm, std.num.min(max_tokens, 98304u64).to_f64())
+    if ChatLua.invoke(vm, 4, 3, 0) != 0 || ChatLua.kind(vm, 3) != 3 { return .None }
+    let .Some(system) = chat_string(vm, 1, 65536) else { return .None }
+    let .Some(selected) = chat_string(vm, 2, 64) else { return .None }
+    let tokens = ChatLua.read_number(vm, 3).to_u64()
+    .Some(ChatConfig { system, effort: selected, max_tokens: tokens })
+}
+
+test "private Lua sees no module loader or native libraries" {
+    provide { ChatLua } {
+        let source = r#"
+if require or loadstring or loadfile or dofile or package or os or io or debug or ffi or _G then
+  return
+end
+zarya.prompt(function(tools)
+  if #tools ~= 0 or #zarya.texts("skills") ~= 0 then return end
+  return "omit<rules>ok</rules><model>"..zarya.app.model_id.."</model><cwd>hidden</cwd>"
+end)
+"#
+        let .Some(c) = chat_config(source, "Модель-'2", "", 200000) else { assert false; return }
+        assert c.max_tokens == 98304 && c.effort == "xhigh"
+        assert c.system.ends_with("<rules>ok</rules>\n\n<model>Модель-'2</model>")
+        assert chat_config(source, "bad\nname", "", 7) is .None
+        assert chat_config(source, "ok", "bad\nvalue", 7) is .None
+        assert chat_config(source, "ok", "low", 0) is .None
+    }
+}
+
+test "failed Lua configuration cannot carry over into a new chat" {
+    provide { ChatLua } {
+        for bad in ["", "invalid lua", "\x1bLJ", "require('user')", "zarya.prompt(function() return '' end)"] {
+            assert chat_config(bad, "ok", "low", 1234) is .None
+        }
+        let .Some(c) = chat_config("zarya.prompt(function() return '<rules>ok</rules><model>id</model>' end)",
+                                   "id", "medium", 1234) else { assert false; return }
+        assert c.effort == "medium" && c.max_tokens == 1234
+    }
+}

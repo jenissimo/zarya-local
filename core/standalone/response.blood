@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+// Decode as the socket delivers bytes. No second copy of the entire wire
+// response. The caller publishes a reply only after HTTP and SSE both finish.
+priv struct ChatStream {
+    answer: Answer
+    line: std.bytes.Bytes
+    thoughts: u64
+    status: SseStatus = .More
+}
+
+priv fn chat_stream(thoughts: u64) -> ChatStream {
+    ChatStream {
+        answer: new_answer(), line: std.bytes.Bytes.new(),
+        thoughts,
+    }
+}
+
+priv fn detached_sink() -> Transport {
+    Transport { detached: true, context: 0, line: 0, send: 0 }
+}
+
+priv fn chat_event(mut stream: ChatStream, line: [u8]) -> bool needs { SseHost } {
+    if !std.bytes.is_valid_utf8(line) { return false }
+    if stream.status == .Ok { return blank(line) }
+    let end = line.len
+    if end > 0 && line[end - 1] == 13 { end -= 1 }
+    let missing = std.json.Doc.new()
+    let doc = std.json.Doc.new()
+    let thoughts = stream.thoughts
+    let status = sse_line(mut stream.answer, detached_sink(), mut doc, missing.root(), thoughts, line[..end])
+    stream.status = status
+    if status != .More && status != .Ok { return false }
+    if stream.answer.finish != "" && stream.answer.finish != "stop" { return false }
+    stream.answer.calls.len() == 0 && stream.answer.draft.len() == 0
+}
+
+priv fn chat_chunk(mut stream: ChatStream, part: [u8]) -> bool needs { SseHost } {
+    let i = 0u64
+    while i < part.len {
+        let end = std.bytes.find_byte(part, i, part.len, 10)
+        if end == part.len {
+            stream.line.push_bytes(part[i..])
+            break
+        }
+        if stream.line.len() == 0 {
+            if !chat_event(mut stream, part[i..end]) { return false }
+        } else {
+            stream.line.push_bytes(part[i..end])
+            let line = std.mem.replace(mut stream.line, std.bytes.Bytes.new())
+            if !chat_event(mut stream, line.view_of()) { return false }
+        }
+        i = end + 1
+    }
+    true
+}
+
+priv fn chat_reply(mut stream: ChatStream) -> Option<str> needs { SseHost } {
+    if stream.line.len() != 0 {
+        let last = std.mem.replace(mut stream.line, std.bytes.Bytes.new())
+        if !chat_event(mut stream, last.view_of()) { return .None }
+    }
+    if stream.status == .More { stream.status = complete_answer(mut stream.answer, detached_sink()) }
+    if stream.status != .Ok || stream.answer.finish != "stop" || blank(stream.answer.text.view_of()) { return .None }
+    let full = std.mem.replace(mut stream.answer.text, std.bytes.Bytes.new())
+    let text = full.into_str() ?? return .None
+    .Some(text)
+}
+
+priv fn chat_response(payload: [u8], thoughts: u64) -> Option<str> needs { SseHost } {
+    let stream = chat_stream(thoughts)
+    for i in 0..payload.len {
+        if !chat_chunk(mut stream, payload[i..i + 1]) { return .None }
+    }
+    chat_reply(mut stream)
+}
+
+test "private client commits only complete text without a call or a draft" {
+    provide { std.Unsafe } {
+        provide { SseHost } {
+            let start = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret\",\"content\":\"Привет\"}}]}\r\n"
+            let stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n"
+            let done = "data: [DONE]\r\n"
+            let answer = chat_response("$start$stop$done", 0)
+            assert answer == .Some("Привет")
+            assert chat_response("$start$done", 0) is .None
+            assert chat_response("$start$stop$done$start", 0) is .None
+            assert chat_response("data: {\"x\":1e9999}\n$start$stop$done", 0) is .None
+            assert chat_response("data: {\"t\":1e-7}\n$start$stop", 0) == .Some("Привет")
+            let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"x\",\"function\":{\"name\":\"read\"}}]}}]}\n"
+            assert chat_response("$start$call$stop$done", 0) is .None
+        }
+    }
+}

@@ -1,0 +1,21 @@
+// Standalone client. No Zarya session library, host callbacks or Cargo.
+Package {
+    name: "zarya"
+    toolchain: "0.0.26"
+    entry: "main"
+    caps: [.Env, .Stdio, .Net, .Clock]
+    ffi: Ffi {
+        symbols: [
+            "zarya_arg", "zarya_stalled", "zarya_circle", "zarya_budget",
+            "zarya_http_request", "zarya_http_response", "zarya_request",
+            "zarya_stream", "zarya_repetition", "zarya_sse", "@indirect",
+            "luaL_newstate", "luaL_openlibs", "lua_close", "luaL_loadbufferx",
+            "lua_pushlstring", "lua_pushnumber", "lua_pcall", "lua_tolstring",
+            "lua_tonumber", "lua_type", "memcpy"
+        ]
+        windows: Link {
+            lib_dirs: ["lib"]
+            libs: ["luajit", "ws2_32"]
+        }
+    }
+}

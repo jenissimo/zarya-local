@@ -89,6 +89,10 @@ pub struct Budget {
 
 @export("zarya_budget")
 pub fn budget(limit: u64, prompt: u64, thoughts: u64, mut result: Budget) {
+    answer_budget(limit, prompt, thoughts, mut result)
+}
+
+priv fn answer_budget(limit: u64, prompt: u64, thoughts: u64, mut result: Budget) {
     let margin = std.num.min(limit / 16, 1024)
     let space = limit.saturating_sub(prompt).saturating_sub(margin)
     result.answer = std.num.clamp(space, 1, 98304)

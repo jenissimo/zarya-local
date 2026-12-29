@@ -25,7 +25,7 @@ priv extern service SseHost {
 // One synchronous call owns all the data accumulated during a request. The
 // host borrows slices only while reading a line or reporting a piece/result.
 @derive(Copy)
-priv struct Transport { context: u64, line: u64, send: u64 }
+priv struct Transport { context: u64, line: u64, send: u64, detached: bool = false }
 
 priv struct SseCall {
     id: str = ""
@@ -50,7 +50,7 @@ priv struct Answer {
 }
 
 priv fn report(t: Transport, packet: SsePacket, a: [u8], b: [u8], c: [u8]) -> bool needs { SseHost } {
-    SseHost.send(t.send, t.context, packet, a, b, c) == .Ok
+    t.detached || SseHost.send(t.send, t.context, packet, a, b, c) == .Ok
 }
 
 priv fn present(n: Option<std.json.DocNode>) -> bool {
@@ -77,21 +77,24 @@ priv fn blank(text: [u8]) -> bool {
 // f64 overflow boundary even when correctly rounded f64 would be finite.
 // Check the original JSON once in that consumer only for possible overflow,
 // including ignored fields and shadowed occurrences of duplicate keys.
-priv fn needs_number_check(n: std.json.DocNode) -> bool {
+priv fn needs_number_check(n: std.json.DocNode, detached: bool) -> bool {
     if n.is_number() {
         let raw = n.raw_bytes()
-        return raw.len() >= 309 || std.bytes.find_byte(raw, 0, raw.len(), 'e') < raw.len()
+        let check = raw.len() >= 309 || std.bytes.find_byte(raw, 0, raw.len(), 'e') < raw.len()
             || std.bytes.find_byte(raw, 0, raw.len(), 'E') < raw.len()
+        if !check || !detached { return check }
+        if n.as_f64() is .Some(value) { return !value.is_finite() }
+        return true
     }
     if n.is_array() {
         let it = n.elems()
         while it.next(n) is .Some(elem) {
-            if needs_number_check(elem) { return true }
+            if needs_number_check(elem, detached) { return true }
         }
     } else if n.is_object() {
         let it = n.fields()
         while it.next(n) is .Some(field) {
-            if needs_number_check(field.value) { return true }
+            if needs_number_check(field.value, detached) { return true }
         }
     }
     false
@@ -99,7 +102,8 @@ priv fn needs_number_check(n: std.json.DocNode) -> bool {
 
 priv fn decode(mut doc: std.json.Doc, data: [u8], t: Transport) -> SseStatus needs { SseHost } {
     doc.parse_bytes_into_with(data, std.json.ParseOptions { max_depth: 127, surrogates: .Reject }) catch { std.json.Bad { .. } => return .Broken }
-    if needs_number_check(doc.root()) {
+    if needs_number_check(doc.root(), t.detached) {
+        if t.detached { return .Broken }
         return SseHost.send(t.send, t.context, SsePacket { kind: .Validate }, data, "", "")
     }
     .Ok
@@ -315,6 +319,25 @@ priv fn consume(mut a: Answer, t: Transport, event: std.json.DocNode, missing: s
     .More
 }
 
+priv fn new_answer() -> Answer {
+    Answer {
+        think: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), draft: std.bytes.Bytes.new(),
+        looped: std.bytes.Bytes.new(), calls: [], now: Observation {}, stream: Stream { previous: Observation {} },
+    }
+}
+
+priv fn sse_line(mut a: Answer, t: Transport, mut doc: std.json.Doc, missing: std.json.DocNode,
+                 budget: u64, line: [u8]) -> SseStatus needs { SseHost } {
+    if line.len() < 5 || !std.bytes.eq(line[..5], "data:") { return .More }
+    let data = line[5..]
+    if data.len() >= 6 && std.bytes.eq(data[data.len() - 6..], "[DONE]") && blank(data[..data.len() - 6]) {
+        return complete_answer(mut a, t)
+    }
+    let decoded = decode(mut doc, data, t)
+    if decoded != .Ok { return decoded }
+    consume(mut a, t, doc.root(), missing, budget)
+}
+
 priv fn receive(mut a: Answer, t: Transport, budget: u64) -> SseStatus needs { SseHost } {
     let buf = std.bytes.Bytes.new()
     buf.resize(4096, 0)
@@ -336,14 +359,7 @@ priv fn receive(mut a: Answer, t: Transport, budget: u64) -> SseStatus needs { S
             continue
         }
         let line = buf.view_of()[..n.to_u64()]
-        if line.len() < 5 || !std.bytes.eq(line[..5], "data:") { continue }
-        let data = line[5..]
-        if data.len() >= 6 && std.bytes.eq(data[data.len() - 6..], "[DONE]") && blank(data[..data.len() - 6]) {
-            return complete_answer(mut a, t)
-        }
-        let decoded = decode(mut doc, data, t)
-        if decoded != .Ok { return decoded }
-        let result = consume(mut a, t, doc.root(), empty.root(), budget)
+        let result = sse_line(mut a, t, mut doc, empty.root(), budget, line)
         if result != .More { return result }
     }
 }
@@ -370,10 +386,7 @@ pub fn sse(
     line: std.ffi.CFn<fn(u64, bool, mut [u8]) -> i64>,
     send: std.ffi.CFn<fn(u64, SsePacket, [u8], [u8], [u8]) -> SseStatus>,
 ) -> SseStatus {
-    let a = Answer {
-        think: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), draft: std.bytes.Bytes.new(),
-        looped: std.bytes.Bytes.new(), calls: [], now: Observation {}, stream: Stream { previous: Observation {} },
-    }
+    let a = new_answer()
     provide { std.Unsafe } {
         provide { SseHost } {
             let t = Transport { context, line: std.ffi.CFn.raw(line), send: std.ffi.CFn.raw(send) }

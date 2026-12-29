@@ -3,16 +3,18 @@
 // only the header is formatted here. Return the required space on retry.
 @export("zarya_http_request")
 pub fn http_request(host: [u8], route: [u8], post: bool, length: u64, mut out: [u8]) -> u64 {
-    http_request_head(host, route, post, length, mut out)
+    http_request_head(host, route, post, length, false, mut out)
 }
 
-priv fn http_request_head(host: [u8], route: [u8], post: bool, length: u64, mut out: [u8]) -> u64 {
+priv fn http_request_head(host: [u8], route: [u8], post: bool, length: u64, events_only: bool, mut out: [u8]) -> u64 {
     let head = std.bytes.Bytes.with_capacity(host.len() + route.len() + 192)
     if post { head.push_str("POST /") } else { head.push_str("GET /") }
     head.push_bytes(route)
     head.push_str(" HTTP/1.1\r\nHost: ")
     head.push_bytes(host)
-    head.push_str("\r\nContent-Type: application/json\r\nAccept: text/event-stream, application/json\r\n")
+    head.push_str("\r\nContent-Type: application/json\r\nAccept: text/event-stream")
+    if !events_only { head.push_str(", application/json") }
+    head.push_str("\r\n")
     let suffix = "/chat/completions"
     if post && route.len() >= suffix.len() && std.bytes.eq(route[route.len() - suffix.len()..], suffix) {
         head.push_str("X-Zarya-Progress: 1\r\n")
