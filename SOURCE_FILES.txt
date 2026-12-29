@@ -92,6 +92,15 @@ core/lua/servers.lua
 core/lua/shows.lua
 core/lua/themes.lua
 core/lua/tools.lua
+core/native/README.md
+core/native/files.blood
+core/native/main.blood
+core/native/package.blood
+core/native/paths.blood
+core/native/setup.lua
+core/native/tools.blood
+core/native/tools.json
+core/native/turn.blood
 core/prompts/check.md
 core/prompts/implement-and-review.md
 core/prompts/implement.md
@@ -171,6 +180,7 @@ core/src/tr.rs
 core/src/wall.rs
 core/standalone/README.md
 core/standalone/console.blood
+core/standalone/conversation.blood
 core/standalone/lua.blood
 core/standalone/main.blood
 core/standalone/package.blood
@@ -195,6 +205,7 @@ core/test/keeper.lua
 core/test/loopback.py
 core/test/managed_probe.py
 core/test/model_meter.py
+core/test/native_agent.py
 core/test/network.py
 core/test/orbit.lua
 core/test/orbit.py

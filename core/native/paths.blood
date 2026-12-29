@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: Apache-2.0
+// Windows x64, local DOS paths. Never resolve a caller-supplied absolute
+// path, device name, alternate stream or parent component.
+priv extern service ProjectFs {
+    fn full(@ptr path: [u16], capacity: u32, @ptr mut out: [u16], tail: u64) -> u32 = "GetFullPathNameW"
+    fn final_path(h: u64, @ptr mut out: [u16], capacity: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
+    fn compare(@ptr a: [u16], n: i32, @ptr b: [u16], m: i32, fold: i32) -> i32 = "CompareStringOrdinal"
+    fn open(@ptr name: [u16], mode: u32, share: u32, security: u64, disposition: u32,
+            flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn info(h: u64, @ptr mut out: [u32]) -> i32 = "GetFileInformationByHandle"
+    fn list(h: u64, kind: u32, @ptr mut out: [u8], capacity: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn read(h: u64, @ptr mut out: [u8], count: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn device(@ptr name: [u16], @ptr mut target: [u16], size: u32) -> u32 = "QueryDosDeviceW"
+    fn control(h: u64, code: u32, input: u64, n: u32, @ptr mut data: [u8], capacity: u32,
+               mut got: u32, overlapped: u64) -> i32 = "DeviceIoControl"
+    fn close(h: u64) -> i32 = "CloseHandle"
+    fn error() -> u32 = "GetLastError"
+}
+
+priv fn project_name(raw: str) -> bool {
+    if raw == "" || raw.starts_with(".") || raw.ends_with(".") || raw.ends_with(" ") { return false }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < 32 || c == 127 { return false }
+        match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => return false,
+            // A DOS short name could alias a forbidden long name.
+            '~' => if i + 1 < raw.len() && raw.byte(i + 1) >= '0' && raw.byte(i + 1) <= '9' { return false },
+            _ => {},
+        }
+    }
+    let name = std.text.ascii_lower_str(raw)
+    let stem = name[..name.find(".") ?? name.len()].clone()
+    if stem.ends_with(" ") { return false }
+    match stem {
+        "aux" | "con" | "conin$" | "conout$" | "nul" | "prn" | "clock$"
+        | "credentials" | "secrets" | "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519" | "_netrc" => return false,
+        _ => {},
+    }
+    if stem.starts_with("com") || stem.starts_with("lpt") {
+        let digit = stem[3..]
+        if digit == "¹" || digit == "²" || digit == "³"
+            || (digit.len() == 1 && digit.byte(0) >= '0' && digit.byte(0) <= '9') { return false }
+    }
+    !name.ends_with(".key") && !name.ends_with(".pem") && !name.ends_with(".p12")
+        && !name.ends_with(".pfx") && !name.ends_with(".kdbx") && !name.ends_with(".env")
+}
+
+priv fn project_parts(path: str, folder: bool) -> Option<Vec<str>> {
+    if path == "" || path.len() > 32767 { return .None }
+    let clean = path.replace("\\", "/")
+    if clean.starts_with("/") || clean.contains("//") { return .None }
+    let parts: Vec<str> = []
+    if folder && (clean == "." || clean == "./") { return .Some(parts) }
+    let relative = std.text.strip_prefix(clean, "./") ?? clean.clone()
+    let n = if folder && relative.ends_with("/") { relative.len() - 1 } else { relative.len() }
+    if n == 0 { return .None }
+    for name in std.text.split(relative[..n].clone(), "/") {
+        if !project_name(name) { return .None }
+        parts.push(name.clone())
+    }
+    .Some(parts)
+}
+
+priv fn project_drive(path: str) -> bool {
+    if path.len() < 3 || path.byte(1) != ':' || (path.byte(2) != '\\' && path.byte(2) != '/') { return false }
+    let drive = std.text.ascii_lower(path.byte(0))
+    drive >= 'a' && drive <= 'z'
+}
+
+// GetFullPathNameW only normalizes the roots supplied by the environment.
+// The model's relative path never enters this call.
+priv fn project_full(name: str) -> Option<str> needs { ProjectFs } {
+    if name.contains("\x00") { return .None }
+    let path = std.sys.utf8_to_utf16_nul(name)
+    let buffer = Vec.filled<u16>(32768, 0)
+    let n = ProjectFs.full(path, 32768, mut buffer.slice_mut(0, 32768), 0).to_u64()
+    if n == 0 || n >= 32768 { return .None }
+    let text = std.sys.utf16_slice_to_utf8(buffer.view_linear()[..n]) ?? return .None
+    if !project_drive(text) { return .None }
+    .Some(text)
+}
+
+// A drive letter can hide a network mapping. Query its local DOS device
+// mapping before opening any component, including after a link redirect.
+priv fn project_local(path: str) -> bool needs { ProjectFs } {
+    if !project_drive(path) { return false }
+    let drive = std.sys.utf8_to_utf16_nul(path[..2].clone())
+    let target: [u16; 1024] = [0; 1024]
+    let n = ProjectFs.device(drive, mut target, 1024).to_u64()
+    if n == 0 || n > 1024 { return false }
+    let end = 0u64
+    while end < n && target[end] != 0 { end += 1 }
+    if end == n { return false }
+    let device = std.sys.utf16_slice_to_utf8(target[..end]) ?? return false
+    let id = std.text.strip_prefix(device, "\\Device\\HarddiskVolume") ?? return false
+    if id == "" { return false }
+    for i in 0..id.len() {
+        if id.byte(i) < '0' || id.byte(i) > '9' { return false }
+    }
+    true
+}
+
+priv fn project_final(h: u64) -> Option<str> needs { ProjectFs } {
+    let out = Vec.filled<u16>(32768, 0)
+    let n = ProjectFs.final_path(h, mut out.slice_mut(0, 32768), 32768, 0).to_u64()
+    if n == 0 || n >= 32768 { return .None }
+    let absolute = std.sys.utf16_slice_to_utf8(out.view_linear()[..n]) ?? return .None
+    let name = std.text.strip_prefix(absolute, "\\\\?\\") ?? return .None
+    if !project_drive(name) { return .None }
+    .Some(name)
+}
+
+// The print name in REPARSE_DATA_BUFFER is optional and untrusted. Force
+// the standard decoder to use the substitute name the kernel would follow.
+priv fn project_target(mut data: [u8], parent: str) -> Option<str> {
+    if data.len < 16 || std.bytes.load_u16_le(data, 4).to_u64() + 8 != data.len { return .None }
+    let tag = std.bytes.load_u32_le(data, 0)
+    let relative = false
+    if tag == std.sys.WIN_REPARSE_TAG_SYMLINK {
+        if data.len < 20 { return .None }
+        let flags = std.bytes.load_u32_le(data, 16)
+        if flags > 1 { return .None }
+        relative = flags == 1
+    } else if tag != std.sys.WIN_REPARSE_TAG_MOUNT_POINT { return .None }
+    data[14] = 0
+    data[15] = 0
+    let dest = std.sys.win_decode_reparse_target(data, data.len) ?? return .None
+    if dest == "" || dest.contains("\x00") { return .None }
+    if relative {
+        if dest.starts_with("\\") || dest.starts_with("/") || dest.contains(":") { return .None }
+        return .Some(secret_join(parent, dest))
+    }
+    if !project_drive(dest) { return .None }
+    .Some(dest)
+}
+
+priv fn project_redirect(h: u64, parent: str) -> Option<str> needs { ProjectFs } {
+    let data = std.bytes.Bytes.new()
+    data.resize(16384, 0)
+    let got = 0u32
+    // FSCTL_GET_REPARSE_POINT reads link metadata, never target contents.
+    if ProjectFs.control(h, 0x900a8, 0, 0, mut data.slice_mut(0, 16384), 16384, mut got, 0) == 0
+        || got > 16384 { return .None }
+    project_target(mut data.slice_mut(0, got.to_u64()), parent)
+}
+
+// Examine one component at a time, holding each ancestor against rename
+// and reparse changes. On a link, restart from a checked local drive. Never
+// ask CreateFileW to follow an unchecked link, even for a metadata query.
+priv fn project_resolve_once(path: str) -> Option<(str, bool)> needs { ProjectFs } {
+    if !project_local(path) { return .None }
+    let open: Vec<u64> = []
+    defer project_release(open)
+    let at = 3u64
+    let parent = path[..at].clone()
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '\\')
+        let part = path[at..end].clone()
+        if part == "" || part == "." || part == ".." || part.contains(":") { return .None }
+        let child = path[..end].clone()
+        let name = std.sys.utf8_to_utf16_nul("\\\\?\\$child")
+        // FILE_READ_ATTRIBUTES only. No contents or directory listings.
+        let h = ProjectFs.open(name, 0x80, 1, 0, 3, 0x02200000, 0)
+        if h == std.u64.MAX || h == 0 {
+            let error = ProjectFs.error()
+            if error != 2 && error != 3 { return .None }
+            // Only an absent component permits appending an unresolved suffix.
+            if !open.is_empty() { parent = project_final(open[open.len() - 1]) ?? return .None }
+            return .Some((secret_join(parent, path[at..].clone()), false))
+        }
+        open.push(h)
+        let info: [u32; 13] = [0; 13]
+        if ProjectFs.info(h, mut info) == 0 { return .None }
+        if (info[0] & 0x400) != 0 {
+            let dest = project_redirect(h, parent) ?? return .None
+            let target = if end == path.len() { dest } else { secret_join(dest, path[end + 1..].clone()) }
+            return .Some((project_full(target) ?? return .None, true))
+        }
+        if end == path.len() { return .Some((project_final(h) ?? return .None, false)) }
+        if (info[0] & 0x10) == 0 { return .None }
+        parent = child
+        at = end + 1
+    }
+    .Some((parent, false))
+}
+
+priv fn project_resolve(path: str) -> Option<str> needs { ProjectFs } {
+    let current = path.clone()
+    for _ in 0..32 {
+        let (name, redirect) = project_resolve_once(current) ?? return .None
+        if !redirect { return .Some(name) }
+        current = name
+    }
+    .None
+}
+
+priv fn project_protected() -> Option<Vec<Vec<u16>>> needs { ProjectFs, std.sys.Env } {
+    let home = std.sys.Env.var("USERPROFILE") ?? return .None
+    if !project_drive(home) { return .None }
+    let state = std.sys.Env.var("ZARYA_HOME") ?? secret_join(home, ".zarya")
+    if state == "" { return .None }
+    let profiles: Map<str, str> = Map.new()
+    profiles.insert("HOME", home.clone())
+    profiles.insert("STATE", state.clone())
+    for key in ["XDG_CONFIG_HOME", "CARGO_HOME", "DOCKER_CONFIG", "GH_CONFIG_DIR", "CLOUDSDK_CONFIG",
+                "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "NPM_CONFIG_USERCONFIG",
+                "NETRC", "APPDATA", "LOCALAPPDATA"] {
+        if std.sys.Env.var(key) is .Some(path) && path != "" {
+            // Never silently drop an override. Normalize a local extended
+            // drive path and reject remote, relative and device namespaces.
+            let local = std.text.strip_prefix(path, "\\\\?\\") ?? path.clone()
+            if !project_drive(local) { return .None }
+            profiles.insert(key.clone(), local)
+        }
+    }
+    let protected = windows_secret_paths(move profiles) ?? return .None
+    protected.push(state)
+    let closed: Vec<Vec<u16>> = []
+    for item in protected {
+        let full = project_full(item) ?? return .None
+        let n = full.len()
+        while n > 3 && full.byte(n - 1) == '\\' { n -= 1 }
+        let logical = full[..n].clone()
+        closed.push(std.sys.utf8_to_utf16_nul(logical))
+        let resolved = project_resolve(logical) ?? return .None
+        if resolved != logical { closed.push(std.sys.utf8_to_utf16_nul(resolved)) }
+    }
+    .Some(closed)
+}
+
+priv struct ProjectRoot {
+    path: str
+    closed: Vec<Vec<u16>>
+}
+
+priv fn project_root() -> Option<ProjectRoot> needs { ProjectFs, std.sys.Env } {
+    let path = project_full(".") ?? return .None
+    if path.len() <= 3 { return .None }
+    let resolved = project_resolve(path) ?? return .None
+    let requested = std.sys.utf8_to_utf16_nul(path)
+    let actual = std.sys.utf8_to_utf16_nul(resolved)
+    if requested.len() != actual.len() || ProjectFs.compare(requested, -1, actual, -1, 1) != 2 { return .None }
+    let closed = project_protected() ?? return .None
+    .Some(ProjectRoot { path, closed })
+}
+
+priv fn project_allowed(name: [u16], closed: [Vec<u16>]) -> bool needs { ProjectFs } {
+    for path in closed {
+        let n = path.len() - 1
+        if name.len <= n { continue }
+        if path[n - 1] != '\\' && name[n] != 0 && name[n] != '\\' { continue }
+        let status = ProjectFs.compare(name, n.to_i32(), path.view_linear(), n.to_i32(), 1)
+        if status == 0 || status == 2 { return false }
+    }
+    true
+}
+
+test "Project paths accept only ordinary relative components" {
+    assert project_parts(".", true) is .Some(_)
+    assert project_parts("./src/код.rs", false) is .Some(_)
+    assert project_parts("src\\dir/", true) is .Some(_)
+    for path in ["", ".", "../x", "a/../b", "\\\\host\\share", "X:foo", "/x", "a//b", "NUL.dat",
+                 "LPT²", "con .txt", "a\\PRN", "a.", "a ", "b:stream", "x\x00y", ".git/config", ".env",
+                 "GIT~1/config", "x/.ssh/key", "private.pem", "id_ed25519", "credentials.json"] {
+        assert project_parts(path, false) is .None
+    }
+}

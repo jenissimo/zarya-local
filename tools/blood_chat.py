@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build the Windows private chat client from Blood and static LuaJIT without Cargo."""
+"""Build standalone Windows clients from Blood and static LuaJIT without Cargo."""
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,27 +14,55 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / 'core'
 MODULES = 'agent args http request sse stream'.split()
+INSPECTION = 'entries find read search secrets'.split()
 
 
 def literal(value):
     # Blood interpolates dollar signs even in quoted strings.
-    return json.dumps(value, ensure_ascii=False).replace('$', '\\$')
+    return json.dumps(value, ensure_ascii=False).replace('$', '$$')
 
 
-def stage_sources(stage, library):
+def agent_constants():
+    native = CORE / 'native'
+    specs = json.loads((native / 'tools.json').read_text(encoding='utf-8'))
+    schema, descriptions = [], []
+    for name, tool in specs.items():
+        params = dict(type='object', properties=tool['properties'],
+                      required=tool.get('required', []), additionalProperties=False)
+        fn = dict(name=name, description=tool['about'], parameters=params)
+        schema.append(dict(type='function', function=fn))
+        descriptions.append('{ name = %s, about = %s }' % (json.dumps(name), json.dumps(tool['about'], ensure_ascii=False)))
+    adapter = 'local tools = {' + ','.join(descriptions) + '}\n' + (native / 'setup.lua').read_text(encoding='utf-8')
+    wire = json.dumps(schema, ensure_ascii=False, separators=(',', ':'))
+    return (f'priv const AGENT_PROMPT: str = {literal(adapter)}\n'
+            f'priv const AGENT_SCHEMA: str = {literal(wire)}\n')
+
+
+def stage_sources(stage, library, agent=False):
     (stage / 'lib').mkdir()
     shutil.copy2(library, stage / 'lib' / 'luajit.lib')
-    for name in MODULES:
-        shutil.copy2(CORE / 'blood' / (name + '.blood'), stage)
-    for file in (CORE / 'standalone').glob('*.blood'):
-        if (stage / file.name).exists():
-            raise ValueError(f'Duplicate module {file.name}')
-        shutil.copy2(file, stage)
+    for name in MODULES + (INSPECTION if agent else []):
+        module = CORE / 'blood' / (name + '.blood')
+        # An exported C entry point may not be called from a function that
+        # requires services. The native agent calls these modules directly.
+        if agent:
+            src = re.sub(r'(?m)^@export\("zarya_\w+"\)\n', '', module.read_text(encoding='utf-8'))
+            (stage / module.name).write_text(src, encoding='utf-8')
+        else:
+            shutil.copy2(module, stage)
+    for source in (['standalone', 'native'] if agent else ['standalone']):
+        for file in (CORE / source).glob('*.blood'):
+            if agent and source == 'standalone' and file.name in ('main.blood', 'package.blood'):
+                continue
+            if (stage / file.name).exists():
+                raise ValueError(f'Duplicate module {file.name}')
+            shutil.copy2(file, stage)
     prompt = (CORE / 'lua/prompt.lua').read_text(encoding='utf-8')
     version = tomllib.loads((CORE / 'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
     (stage / 'info.blood').write_text(
         f'priv const VERSION: str = {literal(version)}\n'
-        f'priv const PROMPT_SOURCE: str = {literal(prompt)}\n', encoding='utf-8')
+        f'priv const PROMPT_SOURCE: str = {literal(prompt)}\n'
+        + (agent_constants() if agent else ''), encoding='utf-8')
 
 
 def check_imports(exe):
@@ -57,9 +86,9 @@ def build(args):
         raise ValueError('Use a new prefix and a Windows x64 compiler')
     with tempfile.TemporaryDirectory(prefix='zarya-chat-') as tmp:
         stage = Path(tmp)
-        stage_sources(stage, library)
+        stage_sources(stage, library, args.agent)
         env = {**os.environ, 'BLOOD_TOOLCHAIN': 'local'}
-        exe = stage / 'zarya-chat.exe'
+        exe = stage / ('zarya.exe' if args.agent else 'zarya-chat.exe')
         mode = '--dev' if args.dev else '--release'
         def blood(*options):
             subprocess.run([compiler, *options, '--offline'], cwd=stage, env=env,
@@ -80,10 +109,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--luajit', type=Path, required=True, help='Static LuaJIT library built for Windows x64')
-    parser.add_argument('--prefix', type=Path, default=ROOT / 'out/chat')
+    parser.add_argument('--prefix', type=Path)
+    parser.add_argument('--agent', action='store_true', help='Enable project inspection for non-private -p tasks')
     parser.add_argument('--dev', action='store_true')
     parser.add_argument('--test', action='store_true')
     try:
-        build(parser.parse_args())
+        args = parser.parse_args()
+        if args.prefix is None:
+            args.prefix = ROOT / ('out/native' if args.agent else 'out/chat')
+        build(args)
     except (OSError, ValueError, subprocess.SubprocessError) as err:
         sys.exit(str(err))

@@ -1,0 +1,38 @@
+{
+  "read": {
+    "about": "Read a UTF-8 project file up to 8 MiB. The first line is 1. Page long files with offset and limit.",
+    "required": ["path"],
+    "properties": {
+      "path": {"type": "string", "description": "Project-relative file path"},
+      "offset": {"type": "integer", "minimum": 1},
+      "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
+    }
+  },
+  "ls": {
+    "about": "List one project directory. Directory names end in /.",
+    "properties": {
+      "path": {"type": "string", "description": "Project-relative directory, default ."},
+      "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
+    }
+  },
+  "find": {
+    "about": "Find relative paths with a simple glob. Use *.lua or src/**/*.c. Supports one * in a name and an optional **/ after a literal directory prefix.",
+    "required": ["pattern"],
+    "properties": {
+      "pattern": {"type": "string"},
+      "path": {"type": "string", "description": "Project-relative directory, default ."},
+      "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
+    }
+  },
+  "grep": {
+    "about": "Find a case-sensitive literal string in project text. Returns paths and line numbers. No regular expressions.",
+    "required": ["pattern"],
+    "properties": {
+      "pattern": {"type": "string"},
+      "path": {"type": "string", "description": "Project-relative file or directory, default ."},
+      "glob": {"type": "string", "description": "Optional filter with the same syntax as find"},
+      "literal": {"type": "boolean", "enum": [true]},
+      "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
+    }
+  }
+}

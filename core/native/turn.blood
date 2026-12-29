@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+// One user task. Store only valid OpenAI message rows. Never insert a bare
+// argument fragment, tool result, file name or model delta into a JSON string.
+priv struct Inspection {
+    id: str
+    name: str
+    args: str
+    valid: bool
+    input: ToolInput
+    error: str
+}
+
+priv fn instructions(a: Answer) -> Option<Vec<Inspection>> needs { SseHost } {
+    let batch: Vec<Inspection> = []
+    let doc = std.json.Doc.new()
+    for i in 0..a.calls.len() {
+        let c = a.calls[i]
+        let name = c.name.to_str() ?? return .None
+        let args = c.args.to_str() ?? return .None
+        let valid = decode(mut doc, args, detached_sink()) == .Ok && doc.root().is_object()
+        let input = ToolInput {}
+        let error = if valid { tool_arguments(name, doc.root(), mut input) } else { "error: expected a JSON argument object" }
+        if error != "" && a.calls.len() > 1 { return .None }
+        batch.push(Inspection { id: c.id.clone(), name, args, valid, input, error })
+    }
+    .Some(move batch)
+}
+
+priv fn assistant_row(a: Answer, batch: [Inspection]) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"role\":\"assistant\",\"content\":")
+    if blank(a.text.view_of()) {
+        data.push_str("null")
+    } else {
+        std.json.push_str_bytes(mut data, a.text.view_of())
+    }
+    if !blank(a.think.view_of()) {
+        data.push_str(",\"reasoning_content\":")
+        std.json.push_str_bytes(mut data, a.think.view_of())
+    }
+    data.push_str(",\"tool_calls\":[")
+    for i in 0..batch.len() {
+        let c = batch[i]
+        if i != 0 { data.push_byte(',') }
+        data.push_str("{\"id\":")
+        std.json.push_str_bytes(mut data, c.id)
+        data.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+        std.json.push_str_bytes(mut data, c.name)
+        data.push_str(",\"arguments\":")
+        if c.valid { std.json.push_str_bytes(mut data, c.args) } else { data.push_str("\"{}\"") }
+        data.push_str("}}")
+    }
+    data.push_str("]}")
+    data.into_str() ?? ""
+}
+
+priv fn result_row(id: str, content: str) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"role\":\"tool\",\"tool_call_id\":")
+    std.json.push_str_bytes(mut data, id)
+    data.push_str(",\"content\":")
+    std.json.push_str_bytes(mut data, content)
+    data.push_byte('}')
+    data.into_str() ?? ""
+}
+
+priv fn inspect_project(settings: Options, config: ChatConfig, task: str) -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs }
+{
+    let history: Vec<str> = [chat_row("system", config.system), chat_row("user", task)]
+    let bytes = history[0].len() + history[1].len() + AGENT_SCHEMA.len()
+    let trail: Vec<u64> = []
+    let calls = 0u64
+    loop {
+        let turn = Budget {}
+        answer_budget(settings.limit, bytes / 3 + 8 * history.len(), 48000, mut turn)
+        if bytes > CHAT_INPUT_LIMIT || turn.answer <= 1 { return fail_chat("Project task exceeds the configured context.") }
+        let body = request_json(history.view_linear(), RequestOptions {
+            model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
+            effort: config.effort.clone(), tools: AGENT_SCHEMA,
+        })
+        let stream = chat_stream(turn.thoughts)
+        stream.allow_tools = true
+        if !post_chat(settings.address, body.view_of(), mut stream) || !finish_stream(mut stream) {
+            return fail_chat("Local model request failed or returned an incomplete response.")
+        }
+        if stream.answer.calls.len() == 0 {
+            let text = chat_reply(mut stream) ?? return fail_chat("Expected a final response.")
+            return if say(text, false) { 0 } else { 1 }
+        }
+        let batch = instructions(stream.answer) ?? return fail_chat("Invalid tool call batch.")
+        calls += batch.len()
+        if calls > 128 { return fail_chat("Project inspection call limit reached.") }
+        let row = assistant_row(stream.answer, batch.view_linear())
+        bytes += row.len()
+        history.push(move row)
+        for i in 0..batch.len() {
+            let c = batch[i]
+            let result = if c.error == "" { project_tool(c.name, c.input) } else { c.error.clone() }
+            let reply = result_row(c.id, result)
+            bytes += reply.len()
+            history.push(move reply)
+            // IDs change on each retry. A changed result is new evidence.
+            let name = c.name
+            let args = c.args
+            let key = "$name\x00$args\x00$result"
+            trail.push(key.hash())
+            trail.push(1)
+            if stalled(trail.view_linear(), 0) { return fail_chat("Repeated tool results. Stopped project inspection.") }
+        }
+    }
+}
+
+test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs" {
+    provide { std.Unsafe } {
+        provide { SseHost } {
+            let a = new_answer()
+            a.text.push_str("test\"")
+            a.think.push_str("x\n")
+            let name = std.bytes.Bytes.new()
+            name.push_str("read")
+            let args = std.bytes.Bytes.new()
+            args.push_str("{\"path\":\"я\"}")
+            a.calls.push(SseCall { id: "\"x", name, args })
+            let .Some(batch) = instructions(a) else { assert false; return }
+            assert batch[0].valid
+            let row = assistant_row(a, batch.view_linear())
+            let doc = std.json.Doc.new()
+            assert decode(mut doc, row, detached_sink()) == .Ok
+            assert row.contains("\"reasoning_content\":\"x\\n\"")
+            assert row.contains("\"arguments\":\"{\\\"path\\\":\\\"я\\\"}\"")
+            assert result_row("\"x", "\n") == "{\"role\":\"tool\",\"tool_call_id\":\"\\\"x\",\"content\":\"\\n\"}"
+        }
+    }
+}

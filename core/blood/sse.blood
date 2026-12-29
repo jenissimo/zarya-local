@@ -162,6 +162,22 @@ priv fn append_call(mut a: Answer, t: Transport, part: std.json.DocNode, missing
         at = idx.as_u64() ?? return unread(mut a, "Invalid tool call index")
         if at > a.calls.len() { return unread(mut a, "Invalid tool call index") }
     }
+    let f = part.get("function") ?? missing
+    let args = (f.get("arguments") ?? missing).as_str_bytes() ?? ""
+    let name = (f.get("name") ?? missing).as_str_bytes() ?? ""
+    // A standalone client buffers calls locally. Bound each fragment before
+    // allocating a slot, even for many calls packed into a single SSE event.
+    if t.detached {
+        if at >= 32 || !part.is_object() { return .Broken }
+        if part.get("type") is .Some(kind) && kind.as_str() != .Some("function") { return .Broken }
+        if part.get("id") is .Some(key) && (!key.is_str() || (key.as_str_bytes() ?? "").len() > 512) { return .Broken }
+        if part.get("function") is .Some(fun) && !fun.is_object() { return .Broken }
+        if f.get("arguments") is .Some(raw) && !raw.is_str() { return .Broken }
+        if f.get("name") is .Some(label) && !label.is_str() { return .Broken }
+        let old_name = if at < a.calls.len() { a.calls[at].name.len() } else { 0u64 }
+        let old_args = if at < a.calls.len() { a.calls[at].args.len() } else { 0u64 }
+        if old_name + name.len() > 128 || old_args + args.len() > 65536 { return .Broken }
+    }
     if at == a.calls.len() {
         a.calls.push(SseCall { name: std.bytes.Bytes.new(), args: std.bytes.Bytes.new() })
     }
@@ -174,10 +190,8 @@ priv fn append_call(mut a: Answer, t: Transport, part: std.json.DocNode, missing
             a.calls[at].id = id
         }
     }
-    let f = part.get("function") ?? missing
-    let args = (f.get("arguments") ?? missing).as_str_bytes() ?? ""
     a.args += args.len()
-    a.calls[at].name.push_bytes((f.get("name") ?? missing).as_str_bytes() ?? "")
+    a.calls[at].name.push_bytes(name)
     a.calls[at].args.push_bytes(args)
     let packet = SsePacket { kind: .Draft, index: at, bytes: a.calls[at].args.len() }
     if !report(t, packet, a.calls[at].name.view_of(), "", "") { return .Interrupted }

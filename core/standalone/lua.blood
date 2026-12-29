@@ -75,6 +75,10 @@ priv fn chat_string(vm: ChatVm, index: i32, limit: u64) -> Option<str> needs { C
 }
 
 pub fn chat_config(source: str, model: str, effort: str, max_tokens: u64) -> Option<ChatConfig> needs { ChatLua } {
+    prompt_config(PRIVATE_PROMPT, source, model, effort, max_tokens)
+}
+
+priv fn prompt_config(adapter: str, source: str, model: str, effort: str, max_tokens: u64) -> Option<ChatConfig> needs { ChatLua } {
     if source.len == 0 || model.len == 0 || max_tokens == 0 { return .None }
     for i in 0u64..model.len {
         let c = model.byte(i)
@@ -85,7 +89,7 @@ pub fn chat_config(source: str, model: str, effort: str, max_tokens: u64) -> Opt
     ChatLua.open(vm)
     // Stack before pcall: adapter, prompt function, model, effort, answer cap.
     // Text-only chunks and data arguments avoid interpolation into Lua code.
-    if ChatLua.compile(vm, PRIVATE_PROMPT, c"=private", c"t") != 0 { return .None }
+    if ChatLua.compile(vm, adapter, c"=adapter", c"t") != 0 { return .None }
     if ChatLua.compile(vm, source, c"@prompt.lua", c"t") != 0 { return .None }
     ChatLua.push(vm, model)
     ChatLua.push(vm, effort)

@@ -1,0 +1,23 @@
+// Standalone agent with project inspection via Win32 and an embedded Lua prompt.
+Package {
+    name: "zarya"
+    toolchain: "0.0.26"
+    entry: "main"
+    caps: [.Env, .Stdio, .Net, .Clock]
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "luaL_newstate", "luaL_openlibs", "lua_close", "luaL_loadbufferx",
+            "lua_pushlstring", "lua_pushnumber", "lua_pcall", "lua_tolstring",
+            "lua_tonumber", "lua_type", "memcpy",
+            "CreateFileW", "GetFinalPathNameByHandleW",
+            "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFullPathNameW",
+            "GetLastError", "CloseHandle", "ReadFile", "CompareStringOrdinal",
+            "DeviceIoControl", "QueryDosDeviceW"
+        ]
+        windows: Link {
+            lib_dirs: ["lib"]
+            libs: ["luajit", "ws2_32"]
+        }
+    }
+}

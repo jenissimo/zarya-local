@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+// Windows x64. Keep all opened ancestors alive without write or delete
+// sharing. Check the exact handle we read or enumerate; never reopen a
+// checked file by name. No create, write or executable access is requested.
+@derive(Copy)
+priv struct ProjectLimit {}
+
+priv const PROJECT_BYTES: u64 = 8 * 1024 * 1024
+priv const PROJECT_NAMES: u64 = 4096
+
+priv struct ProjectView {
+    seen: u64 = 0
+    path: str
+    handles: Vec<u64> = []
+    size: u64 = 0
+}
+
+priv fn project_release(handles: [u64]) needs { ProjectFs } {
+    for h in handles { let _ = ProjectFs.close(h) }
+}
+
+// Reject hidden, system, device and reparse entries, including junctions.
+priv fn project_attrs(attrs: u32, folder: bool) -> bool {
+    (attrs & 0x446) == 0 && ((attrs & 0x10) != 0) == folder
+}
+
+priv fn project_open(path: str, closed: [Vec<u16>], folder: bool, mut size: u64) -> Option<u64> needs { ProjectFs } {
+    let plain = std.sys.utf8_to_utf16_nul(path)
+    if plain.len() > 32763 || !project_allowed(plain, closed) { return .None }
+    let name = std.sys.utf8_to_utf16_nul("\\\\?\\$path")
+    // FILE_READ_DATA / FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+    // FILE_SHARE_READ, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+    let h = ProjectFs.open(name, 0x81, 1, 0, 3, 0x02200000, 0)
+    if h == std.u64.MAX || h == 0 { return .None }
+    let keep = false
+    defer { if !keep { let _ = ProjectFs.close(h) } }
+    // BY_HANDLE_FILE_INFORMATION consists of thirteen DWORDs.
+    let info: [u32; 13] = [0; 13]
+    if ProjectFs.info(h, mut info) == 0 || !project_attrs(info[0], folder) { return .None }
+    if !folder && info[10] != 1 { return .None }
+    // Compare the normalized long name, rejecting aliases and unexpected
+    // resolutions of the root as well as of every child.
+    let n = name.len()
+    let actual = Vec.filled<u16>(n, 0)
+    let got = ProjectFs.final_path(h, mut actual.slice_mut(0, n), n.to_u32(), 0).to_u64()
+    if got + 1 != n || ProjectFs.compare(name, got.to_i32(), actual, got.to_i32(), 1) != 2 { return .None }
+    size = (info[8].to_u64() << 32) | info[9].to_u64()
+    keep = true
+    .Some(h)
+}
+
+priv fn project_enter(project: ProjectRoot, mut view: ProjectView, parts: [str], folder: bool) -> bool needs { ProjectFs } {
+    if view.path.len() <= 3 { return false }
+    for part in std.text.split(view.path, "\\") {
+        match std.text.ascii_lower_str(part) {
+            ".git" | ".ssh" | ".aws" | ".azure" | ".kube" | ".gnupg" | ".zarya" | ".docker" => return false,
+            _ => {},
+        }
+    }
+    let root = project_open(view.path, project.closed.view_linear(), true, mut view.size) ?? return false
+    view.handles.push(root)
+    for i in 0..parts.len {
+        view.path.push("\\")
+        view.path.push(parts[i])
+        let directory = folder || i + 1 < parts.len
+        let child = project_open(view.path, project.closed.view_linear(), directory, mut view.size) ?? return false
+        view.handles.push(child)
+    }
+    true
+}
+
+priv fn project_read(project: ProjectRoot, path: str) -> Option<std.bytes.Bytes> needs { ProjectFs } fails { ProjectLimit } {
+    let parts = project_parts(path, false) ?? return .None
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, parts, false) { return .None }
+    if view.size > PROJECT_BYTES { fail ProjectLimit {} }
+    let h = view.handles[view.handles.len() - 1]
+    let bytes = std.bytes.Bytes.new()
+    let capacity = view.size + 1
+    bytes.resize(capacity, 0)
+    let at = 0u64
+    while at < capacity {
+        let got = 0u32
+        if ProjectFs.read(h, mut bytes.slice_mut(at, capacity), (capacity - at).to_u32(), mut got, 0) == 0 {
+            return .None
+        }
+        if got == 0 { break }
+        at += got.to_u64()
+    }
+    if at > PROJECT_BYTES { fail ProjectLimit {} }
+    if at != view.size { return .None }
+    bytes.resize(at, 0)
+    .Some(bytes)
+}
+
+// FILE_FULL_DIR_INFO records are aligned to 8 bytes. Names start at byte
+// 68, have an explicit byte count and carry no trailing NUL.
+priv fn project_batch(data: [u8], project: ProjectRoot, mut view: ProjectView, mut names: Vec<str>) -> bool
+    needs { ProjectFs } fails { ProjectLimit }
+{
+    let at = 0u64
+    loop {
+        if at + 68 > data.len { return false }
+        view.seen += 1
+        if view.seen > 16384 { fail ProjectLimit {} }
+        let next = std.bytes.load_u32_le(data, at).to_u64()
+        let attrs = std.bytes.load_u32_le(data, at + 56)
+        let length = std.bytes.load_u32_le(data, at + 60).to_u64()
+        if length == 0 || length % 2 != 0 || at + 68 + length > data.len { return false }
+        let folder = (attrs & 0x10) != 0
+        if project_attrs(attrs, folder) {
+            let units: Vec<u16> = []
+            for i in 0..length / 2 { units.push(std.bytes.load_u16_le(data, at + 68 + 2 * i)) }
+            let leaf = std.sys.utf16_slice_to_utf8(units) ?? return false
+            if project_name(leaf) {
+                let full = secret_join(view.path, leaf)
+                let size = 0u64
+                if project_open(full, project.closed.view_linear(), folder, mut size) is .Some(child) {
+                    let _ = ProjectFs.close(child)
+                    if names.len() >= PROJECT_NAMES { fail ProjectLimit {} }
+                    if folder { leaf.push("/") }
+                    names.push(leaf)
+                }
+            }
+        }
+        if next == 0 { return true }
+        if next % 8 != 0 || next < 68 + length || at + next >= data.len { return false }
+        at += next
+    }
+}
+
+priv fn project_list(project: ProjectRoot, path: str) -> Option<Vec<str>> needs { ProjectFs } fails { ProjectLimit } {
+    let parts = project_parts(path, true) ?? return .None
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, parts, true) { return .None }
+    let h = view.handles[view.handles.len() - 1]
+    let names: Vec<str> = []
+    let buffer = std.bytes.Bytes.new()
+    buffer.resize(65536, 0)
+    loop {
+        if ProjectFs.list(h, 14, mut buffer.slice_mut(0, 65536), 65536) == 0 {
+            if ProjectFs.error() != 18 { return .None }
+            break
+        }
+        if !project_batch(buffer.view_of(), project, mut view, mut names)? { return .None }
+    }
+    names.sort()
+    .Some(names)
+}
+
+test "Project handles reject reparse points, devices and hidden entries" {
+    assert project_attrs(0x80, false) && project_attrs(0x10, true)
+    assert !project_attrs(0x10, false) && !project_attrs(0x80, true)
+    for flag in [2u32, 4, 0x40, 0x400] {
+        assert !project_attrs(flag, false)
+        assert !project_attrs(flag | 0x10, true)
+    }
+}

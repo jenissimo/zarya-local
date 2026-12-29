@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+priv const AGENT_HELP: str = "zarya [-m model] [--effort level] -p -|text\nInspect the current project with read, ls, find and literal grep.\nUse --private or --chat for tool-free chat, with optional -p.\nSet ZARYA_URL to a loopback HTTP server. Use -p - for UTF-8 stdin."
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live,
+                  std.sys.Clock.Live, ChatLua, SseHost, ProjectFs } {
+            let settings = options("zarya", AGENT_HELP, false) catch { Exit { code } => return code }
+            if settings.flags.private_chat || settings.flags.chat { return private_session(settings) }
+            let task = settings.task.clone() ?? return fail_chat(AGENT_HELP)
+            if blank(task) { return fail_chat("Provide a non-empty task.") }
+            let config = prompt_config(AGENT_PROMPT, PROMPT_SOURCE, settings.model, settings.effort, 98304)
+                ?? return fail_chat("Invalid Lua prompt or model settings.")
+            inspect_project(settings, config, task)
+        }
+    }
+}

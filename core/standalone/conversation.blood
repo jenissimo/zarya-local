@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+priv fn fail_chat(message: str) -> u8 needs { std.sys.Stdio } {
+    let _ = say(message, true)
+    1
+}
+
+priv fn chat_row(role: str, content: str) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"role\":")
+    std.json.push_str_bytes(mut data, role)
+    data.push_str(",\"content\":")
+    std.json.push_str_bytes(mut data, content)
+    data.push_byte('}')
+    data.into_str() ?? ""
+}
+
+priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task: Option<str>) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost }
+{
+    let system = chat_row("system", config.system)
+    let history: Vec<str> = [system.clone()]
+    let reader = chat_reader()
+    let bytes = system.len()
+    if !say("Private chat keeps no local history. The local server controls its cache and logs.", true) { return 1 }
+    if task is .None && !say("ZARYA   /clear   /exit", true) { return 1 }
+    loop {
+        let question = ""
+        if task is .Some(once) {
+            question = once.clone()
+        } else {
+            let line = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
+            question = line ?? return 0
+            if question == "/exit" || question == "/quit" { return 0 }
+            if question == "/clear" {
+                history.clear()
+                history.push(system.clone())
+                bytes = system.len()
+                continue
+            }
+            if blank(question) { continue }
+        }
+        let user = chat_row("user", question)
+        let estimated = (bytes + user.len()) / 3 + 8 * (history.len() + 1)
+        let turn = Budget {}
+        answer_budget(limit, estimated, 48000, mut turn)
+        if turn.answer <= 1 {
+            if task is .Some(_) { return fail_chat("Input exceeds the configured context.") }
+            if !say("Context full. Use /clear or send a shorter message.", true) { return 1 }
+            continue
+        }
+        let body = request_json(history.view_linear(), RequestOptions {
+            model: model.clone(), most: std.num.min(config.max_tokens, turn.answer),
+            question: .Some(question), effort: config.effort.clone(),
+        })
+        let stream = chat_stream(turn.thoughts)
+        if !post_chat(address, body.view_of(), mut stream) {
+            return fail_chat("Local model request failed. Check the server and ZARYA_URL.")
+        }
+        let .Some(reply) = chat_reply(mut stream) else {
+            return fail_chat("Incomplete or invalid model response. Nothing was added to history.")
+        }
+        if !say(reply, false) { return 1 }
+        if task is .Some(_) { return 0 }
+        let assistant = chat_row("assistant", reply)
+        bytes += user.len() + assistant.len()
+        history.push(user)
+        history.push(assistant)
+    }
+}
+
+priv struct Options {
+    address: str
+    model: str
+    effort: str
+    limit: u64
+    task: Option<str>
+    flags: Flags
+}
+
+@derive(Copy)
+priv struct Exit { code: u8 }
+
+priv fn options(program: str, help: str, chat_only: bool) -> Options
+    needs { std.sys.Env, std.sys.Stdio } fails { Exit }
+{
+    let args = std.os.args()
+    let flags = Flags { private_chat: chat_only, chat: chat_only }
+    let task: Option<str> = .None
+    let model = std.sys.Env.var("ZARYA_MODEL") ?? "muse-sm86"
+    let effort = std.sys.Env.var("ZARYA_EFFORT") ?? "xhigh"
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match argument_step(mut flags, arg, false) {
+            .Next => {
+                if flags.events || flags.last || flags.pick || flags.trust_project || flags.unload {
+                    fail Exit { code: fail_chat(help) }
+                }
+            },
+            .Task => {
+                if task is .Some(_) { fail Exit { code: fail_chat(help) } }
+                task = args.get_cloned(i)
+                if task is .None { fail Exit { code: fail_chat(help) } }
+                i += 1
+            },
+            .Model => { model = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }; i += 1 },
+            .Effort => { effort = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }; i += 1 },
+            .Help => fail Exit { code: if say(help, false) { 0 } else { 1 } },
+            .Version => fail Exit { code: if say("$program $VERSION", false) { 0 } else { 1 } },
+            _ => fail Exit { code: fail_chat(help) },
+        }
+    }
+    if !flags.chat && !flags.private_chat && task is .None { fail Exit { code: fail_chat(help) } }
+    let raw = std.sys.Env.var("ZARYA_URL") ?? fail Exit { code: fail_chat(help) }
+    let address = std.text.strip_prefix(raw, "http://") ?? raw.clone()
+    if chat_endpoint(address) is .None {
+        fail Exit { code: fail_chat("ZARYA_URL needs a loopback HTTP address and port.") }
+    }
+    let limit = std.num.parse_u64(std.sys.Env.var("ZARYA_CONTEXT") ?? "262144") ?? 0
+    if limit == 0 { fail Exit { code: fail_chat("Invalid ZARYA_CONTEXT.") } }
+    if task is .Some(v) && v == "-" {
+        task = read_task()
+        if task is .None { fail Exit { code: fail_chat("Unable to read UTF-8 input.") } }
+    }
+    Options { address, model, effort, limit, task, flags }
+}
+
+priv fn private_session(settings: Options) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ChatLua }
+{
+    let config = chat_config(PROMPT_SOURCE, settings.model, settings.effort, 98304)
+        ?? return fail_chat("Invalid Lua prompt or model settings.")
+    converse(settings.address, settings.model, config, settings.limit, settings.task)
+}
