@@ -450,7 +450,7 @@
  "three subagents in a row: a scout finds the code, a planner writes a plan, a worker builds": "три субагента подряд: разведчик ищет нужный код, планировщик пишет план, рабочий делает",
  "look into it and show a plan first, build after a yes": "сначала разобраться и показать план, а делать после согласия",
  "two subagents: a scout finds the code, a planner writes a plan, nothing is changed": "два субагента: разведчик ищет нужный код, планировщик пишет план, ничего не меняя",
- "turn an idea into SPEC.md: decisions, promises with numbers and tools that check them": "превратить идею в спеку SPEC.md: решения, обещания с числами и инструменты самопроверки",
+ "turn an idea into SPEC.md: decisions, examples and acceptance checks": "описать в SPEC.md решения, примеры и критерии приёмки",
  "stand in for the user: try SPEC.md on what they would do with the thing, and repair it": "вместо пользователя: примерить SPEC.md на то, что он будет делать с готовой вещью, и поправить",
  "<the idea in your own words>": "<идея своими словами>",
  "Find the cause of a bug that can be reproduced, make the smallest fix and check it.": "Найти причину воспроизводимой ошибки, предложить минимальную правку и проверить её.",

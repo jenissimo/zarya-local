@@ -112,7 +112,9 @@ For a substantial new build with open decisions, the model is prompted to offer 
 | Write a spec | The agent resolves open questions and drafts `SPEC.md`. Shortcut `/spec <task>`. |
 | Interview, then write a spec | The agent inspects the project and asks one to four questions before drafting. Pick an option or type your own answer. Shortcut `/interview <task>`. |
 
-In both draft modes the agent can inspect files and change only the project's `SPEC.md`. Shell commands and delegation stay blocked. The agent checks the spec against the request and reads back the final file. The reader then opens for comments. The agent uses the margins only for unresolved questions in your language.
+For small changes, both draft modes aim for about one screen. This is a guideline. Explicit requirements, risks and interactions between features take priority. Ask for a detailed spec when you need one.
+
+The agent can inspect files and change only the project's `SPEC.md`. Shell commands and delegation stay blocked. The agent reads back the draft and checks the requirements, examples and verification plan together. Every correction requires a fresh read of the complete file before you can approve it. The agent uses the margins only for unresolved questions in your language.
 
 The [test strategy](docs/HARNESS.md#fast-test-feedback) groups logic cases in one process when safe and keeps real end-to-end tests for public interfaces. During repairs, the agent can focus on a failing case and then rerun the original suite on the final revision.
 

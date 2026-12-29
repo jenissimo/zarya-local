@@ -179,6 +179,26 @@ class SpecFlow(unittest.TestCase):
         self.assertEqual(self.product.read_text(), "built")
         self.assertIn("original suite on the final revision", self.requests[3]["messages"][0]["content"])
 
+    def test_short_draft_still_requires_a_full_read_after_a_correction(self):
+        corrected = "# Reading list\n\nKeep the original order, including duplicate titles.\n"
+        correction = ("tool", "write", {"path": "SPEC.md", "content": corrected})
+        self.launch(WRITE, READ, correction, ("content", "Ready."), READ, REVIEWED, BUILD, DONE)
+        task = "Make a short spec for a reading list. Keep duplicate titles in order."
+        self.app.key("/spec " + task + "\r")
+        self.see("SPEC.md", "accept, do it", "including duplicate titles")
+        prompt = next(str(m["content"]) for m in self.requests[0]["messages"]
+                      if m["role"] == "user" and task in str(m["content"]))
+        self.assertIn("one screen", prompt)
+        self.assertIn("Never drop requirements", prompt)
+        self.assertIn("in one pass", prompt.lower())
+        self.assertEqual(self.spec.read_text(encoding="utf-8"), corrected)
+        self.assertEqual(len(self.requests), 6)
+        self.assertIn("Read all of SPEC.md again", self.requests[4]["messages"][-1]["content"])
+        self.assertFalse(self.product.exists())
+        self.quiet_key("a")
+        self.see("DONE", DONE[1])
+        self.assertEqual(self.product.read_text(), "built")
+
     def test_return_a_whole_spec_to_chat_then_review_again(self):
         revised = "# Reading list\n\nSort all books by author.\n"
         patch = ("tool", "write", {"path":"SPEC.md", "content":revised})
