@@ -68,8 +68,49 @@ These release-mode comparisons use the in-process reference tests. They exclude 
 
 The width lookup uses 272 KiB and took 1.17 ms to initialize once. HTTP header and chunk processing were similar in both implementations.
 
+## Windows process startup and external tools
+
+The native client at `b195517` includes the Blood Windows launcher and job supervision.
+The candidate SHA-256 was `521ed4e16bada3cfe5b8b08f1e29d5c29f0fc88da7bf30fd5b66ec4bca737fad`.
+Set `ZARYA_BASH` to the installed Git for Windows `bin/bash.exe`, and install the optional
+Blood utilities beside the candidate under `blood-bin`. Use the same reference as above.
+
+~~~powershell
+python -B core/test/blood_speed.py out/reference/zarya.exe out/client/zarya.exe --utilities same --pairs 16
+python -B core/test/blood_speed.py out/reference/zarya.exe out/client/zarya.exe --utilities blood --pairs 16
+~~~
+
+Each run executes four tiny commands directly and again via Bash. The commands use absolute
+executable paths and check line counts, numeric sorting with deduplication, a regular expression
+common to both implementations, and substitution in UTF-8 text in a filename with spaces.
+The test checks exact output including newlines. A failed tool excludes its entire pair from
+timing, remains in the report, and makes the benchmark exit unsuccessfully.
+
+| Median, ms | Release with Git | Port with Git | Release with Git | Port with Blood tools |
+| --- | ---: | ---: | ---: | ---: |
+| Direct wc | 48.85 | 49.09 | 49.20 | 47.99 |
+| Direct sort | 38.97 | 39.13 | 39.45 | 38.94 |
+| Direct grep | 61.85 | 61.16 | 60.70 | 29.51 |
+| Direct sed | 44.99 | 45.08 | 45.19 | 29.24 |
+| Bash grep | 92.20 | 92.23 | 91.87 | 76.08 |
+| Total for all eight calls | 531.42 | 517.46 | 512.33 | 466.64 |
+| Full client run | 766.18 | 758.35 | 734.48 | 690.43 |
+| Completed measured pairs | 14/16 | 14/16 | 16/16 | 16/16 |
+
+The first experiment failed on two direct calls on the candidate, Git grep in pair 8 and
+Git sed in pair 14, both with Windows status `0xC0000142`. Two shorter preliminary runs also
+hit that status. The existing shell code documents this intermittent start failure under PSEC.
+Replaying an arbitrary argv command can repeat its side effects. The client leaves the failure
+visible. Identical programs show little difference in launch times. In the second experiment
+the eight-call total decreased by 8.9%. These measurements reflect startup on tiny inputs.
+They do not establish equivalence of command-line options or throughput on large files.
+Keep the Blood programs available under their own names.
+
 ## Real model smoke test
 
 A separate task used Glimmer xhigh with local QEngine, INT4 and DFlash2 on an RTX 3090. The agent received 100,000 JSONL events, aggregated failed requests by service using the packaged tools, wrote a JSON file and read it back. A separate program checked all four counts, the input digest and the exact set of project files. Results matched for three runs with the original tool description and three with an expanded description. The medians were 33.94 and 37.55 seconds. Both groups showed variable verification behaviour. Some runs triggered additional disposable failure checks without convincing the harness that the checks were conclusive. The original description was retained. These six runs compare prompts on one build and cannot establish end-to-end model speedup over the Rust release.
 
 A subsequent protected smoke test of `efb2566` finished in 10.96 seconds with the correct counts for all four services, the original input intact and one new file. The server was already running. The model selected its own ten tool calls. This single run is a functional check. Only the paired test above fixes the workload for a speed comparison.
+
+The same independent checks passed with `b195517` in 17.48 seconds and seven tool calls.
+The number of generated tokens, tool plan and inference latency vary across live runs.

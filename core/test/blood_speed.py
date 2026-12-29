@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import statistics
 import subprocess
 import tempfile
@@ -39,28 +40,61 @@ def fixtures(work, unique):
     return original, expected.encode(), steps, (work / "test.log").stat().st_size
 
 
-def bench(exes, pairs, unique):
+def commands(work, exes, variant):
+    # Compare identical executables first. A second run can additionally
+    # substitute the optional Blood tools, keeping the same output checks.
+    bash = Path(os.environ["ZARYA_BASH"]).resolve(strict=True)
+    git = bash.parents[1] / "usr" / "bin"
+    data = "line-1\nline-2\nline-3\n".encode()
+    (work / "numbers.txt").write_bytes(b"10\n2\n2\n-3\n")
+    (work / "sample log.txt").write_text("hello\nERROR 12 Привет\n", encoding="utf8", newline="\n")
+    steps = []
+    for mode in ("argv", "command"):
+        for name, args in [
+            ("wc", ["-l", "target.txt"]),
+            ("sort", ["-nu", "numbers.txt"]),
+            ("grep", ["-n", "ERROR [0-9][0-9]*", "sample log.txt"]),
+            ("sed", ["-n", "s/ERROR/Found/p", "sample log.txt"]),
+        ]:
+            calls = []
+            for index in (0, 1):
+                alt = index == 1 and variant == "blood"
+                path = exes[index].parent / "blood-bin" / f"b{name}.exe" if alt else git / f"{name}.exe"
+                actual = [path.resolve(strict=True).as_posix()]
+                if alt and name == "grep":
+                    actual.append("--no-config")
+                actual.extend(args)
+                calls.append({mode: actual if mode == "argv" else shlex.join(actual)})
+            steps.append((f"{mode} {name}", "bash", calls))
+    return data, data, steps, 0
+
+
+def bench(exes, pairs, unique, utilities=None):
     samples = []
     signatures = None
+    if utilities:
+        expected_output = ["3 target.txt\n", "-3\n2\n10\n", "2:ERROR 12 Привет\n", "Found 12 Привет\n"]
+        signatures = [hashlib.sha256(text.encode()).hexdigest() for text in expected_output] * 2
+    failed = []
     with tempfile.TemporaryDirectory(prefix="zarya time ") as tmp:
         root = Path(tmp).resolve()
         work = root / "work"
         work.mkdir()
-        original, expected, steps, log_bytes = fixtures(work, unique)
+        original, expected, steps, log_bytes = commands(work, exes, utilities) if utilities else fixtures(work, unique)
         # A fixed output for both clients. Use a fresh connection and a clean
         # transcript on each run, never let a live model determine the workload.
-        def answer(n, _):
+        def answer(n, _, index):
             if n > len(steps):
                 return [("content", "All done.")]
             _, name, args = steps[n - 1]
-            return [("tool", name, args)]
+            return [("tool", name, args[index] if utilities else args)]
         for pair in range(pairs + 1):
             for which in ([1, 0] if pair % 2 else [0, 1]):
                 exe = exes[which]
                 (work / "target.txt").write_bytes(original)
                 home = root / f"history-{pair}-{which}"
                 home.mkdir()
-                url, requests = serve(answer)
+                url, requests = serve(lambda n, body, index=which: answer(n, body, index))
                 env = {k: v for k, v in os.environ.items()
                        if not k.upper().startswith("ZARYA_") or k.upper() == "ZARYA_BASH"}
                 env.update(ZARYA_HOME=str(home), ZARYA_URL=url, ZARYA_WALL="1",
@@ -76,9 +110,10 @@ def bench(exes, pairs, unique):
                 results = [e for e in events if e["type"] == "result"]
                 if len(results) != len(steps) or len(requests) != len(steps) + 1:
                     raise ValueError(f"Unexpected steps: {len(results)} results, {len(requests)} requests")
+                errors = []
                 for (name, *_), result in zip(steps, results):
                     if result["bad"]:
-                        raise ValueError((name, result["text"][:250]))
+                        errors.append((name, result["text"][:250]))
                 if (work / "target.txt").read_bytes() != expected:
                     raise ValueError("Wrong final file")
                 journal, = (home / "iterations").glob("*/events.jsonl")
@@ -86,8 +121,16 @@ def bench(exes, pairs, unique):
                            for e in map(json.loads, journal.read_bytes().splitlines())):
                     raise ValueError("Windows sandbox is inactive")
                 current = [hashlib.sha256(e["text"].encode()).hexdigest() for e in results]
-                if signatures is not None and current != signatures:
-                    raise ValueError(("Mismatched output", [s[0] for s, x, y in zip(steps, current, signatures) if x != y]))
+                if signatures is not None:
+                    mismatch = [s[0] for s, e, x, y in zip(steps, results, current, signatures)
+                                if not e["bad"] and x != y]
+                    if mismatch:
+                        raise ValueError(("Mismatched output", mismatch))
+                if errors:
+                    failure = {"pair": pair, "exe": which, "errors": errors}
+                    failed.append(failure)
+                    print(json.dumps(failure), flush=True)
+                    continue
                 signatures = current
                 row = {"pair": pair, "exe": which, "wall": elapsed,
                        "tools": [1000 * e["seconds"] for e in results]}
@@ -95,18 +138,34 @@ def bench(exes, pairs, unique):
                 print(json.dumps(row), flush=True)
     data = {"executables": [hashlib.sha256(exe.read_bytes()).hexdigest() for exe in exes],
             "step_sha256": signatures, "pairs": pairs, "log_bytes": log_bytes, "unique": unique}
+    if utilities:
+        data["utilities"] = utilities
+    excluded = {row["pair"] for row in failed}
+    samples = [row for row in samples if row["pair"] not in excluded]
+    data["complete_pairs"] = len(samples) // 2 - int(0 not in excluded)
+    data["failed_runs"] = failed
+    if not data["complete_pairs"]:
+        print(json.dumps(data), flush=True)
+        raise SystemExit(1)
     for key, f in [(s[0], lambda r, i=i: r["tools"][i]) for i, s in enumerate(steps)] + [
             ("sum", lambda r: sum(r["tools"])), ("wall", lambda r: r["wall"])]:
         data[key] = [statistics.median(f(r) for r in samples if r["pair"] and r["exe"] == i) for i in [0, 1]]
     print(json.dumps(data), flush=True)
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("executables", nargs=2, type=Path)
     cli.add_argument("--pairs", type=int, default=8)
-    cli.add_argument("--unique", action="store_true", help="Write a different payload in each of the 1300 source files")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--unique", action="store_true", help="Write a different payload in each of the 1300 source files")
+    mode.add_argument("--utilities", choices=["same", "blood"],
+                      help="Run four Git tools via argv and Bash. 'blood' substitutes the second client's packaged utilities.")
     args = cli.parse_args()
     if args.pairs < 1:
         cli.error("Expected at least one measured pair")
-    bench([p.resolve(strict=True) for p in args.executables], args.pairs, args.unique)
+    if args.utilities and not os.environ.get("ZARYA_BASH"):
+        cli.error("Set ZARYA_BASH to the absolute path of Git's bin/bash.exe")
+    bench([p.resolve(strict=True) for p in args.executables], args.pairs, args.unique, args.utilities)
