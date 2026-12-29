@@ -76,6 +76,9 @@ priv fn check_env(system: str, git: str) -> Option<Vec<(str, str)>> needs { std.
 
 priv const CHECK_PROBE: str = "x=$$(echo a | /usr/bin/cat); (exit 0) & wait; [ \"$$x\" = a ] && cd /tmp && printf 'psec-ok'"
 priv const CHECK_CLOSED: str = "error: PSEC command unavailable. Check the Windows sandbox, project access and Git Bash."
+// Match the full shell's startup protocol. Only this trusted script is on
+// the command line. Clear the transport variable before the first user line.
+priv const CHECK_RUNNER: str = "builtin printf '\\0' && builtin eval -- \"unset ZARYA_COMMAND; $$ZARYA_COMMAND\""
 
 priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], command: str,
                     timeout: u64, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial)
@@ -84,6 +87,13 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
     let system = program_system() ?? return CHECK_CLOSED
     if !check_install(project, git.root) || !check_install(project, system) { return CHECK_CLOSED }
     let vars = check_env(system, git.root) ?? return CHECK_CLOSED
+    let handshake = !probe && command != ""
+    if handshake {
+        if std.sys.utf8_to_utf16_nul(command).len() > 32767 {
+            return "error: command exceeds the Windows shell variable limit"
+        }
+        vars.push(("ZARYA_COMMAND", command.clone()))
+    }
     let rules = SandboxRules {}
     check_drive(mut rules, system)
     check_drive(mut rules, git.root)
@@ -102,11 +112,23 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
     if !check_sources(project, mut rules, mut pins) { return "error: PSEC cannot establish a bounded project file list." }
     let sandbox = sandbox_open(rules) ?? return "error: PSEC policy unavailable."
     defer sandbox_close(move sandbox)
-    let count = if probe { 3u64 } else { 1u64 }
+    let count = if probe || handshake { 3u64 } else { 1u64 }
+    let deadline = std.sys.Clock.now().saturating_add(timeout * 1000000)
+    let budget = timeout
     for i in 0..count {
-        let result = protected_child(exe, args, project.path, vars, sandbox_handle(sandbox), timeout, trial)
+        let result = protected_child(exe, args, project.path, vars, sandbox_handle(sandbox), budget, trial, handshake)
         if result.stop == .Unconfirmed { stop = true }
         if !probe {
+            if i + 1 < count && shell_not_started(result) {
+                let now = std.sys.Clock.now()
+                if now < deadline && deadline - now >= 1000000 {
+                    budget = (deadline - now) / 1000000
+                    continue
+                }
+            }
+            if result.awaiting_shell && result.error == 0 && result.code == 0 {
+                return "error: shell did not acknowledge startup. Check for partial work before retrying."
+            }
             trial.evidence = result.stop == .None && result.error == 0 && trial_result(mut result.log)
             return check_text(result, command, mut fields)
         }
@@ -141,7 +163,7 @@ priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: 
         defer project_release(program.handles)
         return run_checked(project, git, program.path, check.words.view_linear()[1..], "", check.timeout, false, mut fields, mut stop, mut trial)
     }
-    let command = if probe { CHECK_PROBE } else { check.command.clone() }
+    let command = if probe { CHECK_PROBE } else { CHECK_RUNNER }
     let args: Vec<str> = ["--noprofile", "--norc", "-c", command]
     run_checked(project, git, git.path, args, check.command, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop, mut trial)
 }

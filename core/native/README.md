@@ -97,7 +97,9 @@ The [launcher](guard.blood) rebuilds the file list before each command, pins the
 
 Use exactly one of `command` for Git Bash or `argv` for an executable. Arguments remain separate, including empty and quoted values. Shell startup files are disabled. Each command has closed stdin and runs inside a Windows Job Object with a 30 second default timeout, configurable up to 300 seconds. The client retains the last 50 KiB and up to 2,000 lines of merged output and stops the job above 50 MiB. It attempts UTF-8, then the system ANSI and OEM code pages line by line. Failure to confirm job termination stops the task. The sandbox does not persist build products between calls.
 
-When commands fail, the client can add a fixed PSEC hint about launch permissions, a possible loader failure, file access or external networking. A hint leaves the reported exit status intact. It does not grant permission or trigger a replay. In particular, a silent Windows exit with `0xC0000142` does not establish which side effects occurred. Check the files before repeating a command.
+When commands fail, the client can add a fixed PSEC hint about launch permissions, a possible loader failure, file access or external networking. A hint leaves the reported exit status intact. It does not grant permission or trigger a replay. In particular, a silent Windows exit with `0xC0000142` alone does not establish which side effects occurred. Check the files before repeating a command.
+
+The Git Bash wrapper acknowledges startup before evaluating the command. It removes the transport variable first. Only a silent `0xC0000142` before this acknowledgement, with a fully drained pipe and confirmed job termination, permits another shell launch. All three attempts share the command timeout. The client never retries an acknowledged command or a direct argv invocation.
 
 ## Editing and limits
 

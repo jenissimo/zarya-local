@@ -107,6 +107,31 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(failed["exit"], 23, failed)
         self.assertIn("diagnostic", failed["text"])
 
+    def test_shell_start_ack_and_command_variable_are_private(self):
+        self.env["ZARYA_COMMAND"] = agent.SECRET
+        script = r"""if [[ -v ZARYA_COMMAND ]]; then exit 31; fi
+/usr/bin/bash --noprofile --norc -c '[[ ! -v ZARYA_COMMAND ]]' || exit 32
+printf '%s\n' 'Ж "$HOME" C:\work dir; &&'
+printf '%s' "don't expand \$HOME or \"quotes\""
+"""
+        empty, quoted = self.commands({"command": ":"}, {"command": script})
+        for row in (empty, quoted):
+            self.assertIs(row["bad"], False, row)
+            self.assertEqual(row["exit"], 0)
+        self.assertEqual(empty["text"], "(no output)")
+        self.assertEqual(quoted["text"], 'Ж "$HOME" C:\\work dir; &&\ndon\'t expand $HOME or "quotes"')
+
+    def test_shell_removes_only_its_ack_and_direct_argv_keeps_leading_nul(self):
+        # The NULs here belong to the program, even when the first one
+        # shares a pipe read with the launcher's own acknowledgement.
+        shell, direct = self.commands(
+            {"command": r"printf '\000%s\000B' 'Ж'"},
+            {"argv": [str(self.tools / "printf.exe"), r"\000%s\000B", "Ж"]})
+        for row in (shell, direct):
+            self.assertIs(row["bad"], False, row)
+            self.assertEqual(row["exit"], 0)
+            self.assertEqual(row["text"], "\x00Ж\x00B")
+
     def test_process_hints_preserve_exit_and_do_not_retry(self):
         denied, success, network, local, remote = self.commands(
             {"command": "printf 'EPERM: open'; exit 3"},

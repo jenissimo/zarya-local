@@ -21,6 +21,8 @@ priv struct ChildReport {
     code: u32 = 0
     error: u32 = 0
     launch_error: bool = false
+    awaiting_shell: bool = false
+    drained: bool = false
     stop: ChildStop = .None
     truncated: bool = false
 }
@@ -42,11 +44,32 @@ priv fn child_trim(mut report: ChildReport) {
 }
 
 priv fn child_payload(mut report: ChildReport, mut received: u64, data: [u8]) -> bool {
+    // Bash acknowledges startup before evaluating the payload. Remove only
+    // the first NUL, preserving even warnings printed before the marker.
+    if report.awaiting_shell {
+        let marker = std.bytes.find_byte(data, 0, data.len, 0)
+        if marker != data.len {
+            report.awaiting_shell = false
+            return child_bytes(mut report, mut received, data[..marker])
+                && child_bytes(mut report, mut received, data[marker + 1..])
+        }
+    }
+    child_bytes(mut report, mut received, data)
+}
+
+priv fn child_bytes(mut report: ChildReport, mut received: u64, data: [u8]) -> bool {
     trial_bytes(mut report.log, data)
     report.output.push_bytes(data)
     if report.output.len() >= CHILD_TAIL * 2 { child_trim(mut report) }
     received += data.len()
     received <= CHILD_FLOOD
+}
+
+// A direct program has no handshake. Its exit status can never establish
+// that the program did no work, even if it returned no visible output.
+priv fn shell_not_started(report: ChildReport) -> bool {
+    report.awaiting_shell && report.drained && report.error == 0 && report.stop == .None
+        && report.code == 0xc0000142 && report.output.len() == 0 && !report.truncated
 }
 
 // WinLaunch duplicates only the two endpoints handed to win_start. Closing
@@ -106,7 +129,7 @@ priv fn child_collect(child: WinChild, reader: u64, deadline: u64, mut report: C
             }
         }
         if ended {
-            if eof && !job_active(child.job) { return 0 }
+            if eof && !job_active(child.job) { report.drained = true; return 0 }
             if now >= linger { report.stop = .Descendants; return 128 }
             ChildPipe.pause(2)
         } else {
@@ -151,7 +174,8 @@ priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
     result
 }
 
-priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)], psec: u64, timeout_ms: u64, trial: Trial)
+priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)], psec: u64, timeout_ms: u64,
+                        trial: Trial, handshake: bool)
     -> ChildReport needs { std.sys.Clock, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs }
 {
     let bad = ChildReport { output: std.bytes.Bytes.new(), error: 87 }
@@ -164,6 +188,7 @@ priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)],
     let inherited: Vec<std.sys.EnvEntryBytes> = []
     let env = win_env_block(move inherited, vars, true, .None) ?? return bad
     let result = ChildReport { output: std.bytes.Bytes.new() }
+    result.awaiting_shell = handshake
     result.log.watch = trial.direct && trial.suite != ""
     result.log.report.explicit_only = trial.reporter
     result.log.report.go_verbose = trial.verbose
@@ -189,9 +214,9 @@ test "invalid protected requests fail before creating a child" {
         provide { std.sys.Clock.Live, ChildPipe, WinJobs, WinLaunch, ProjectFs } {
             let args: Vec<str> = []
             let vars: Vec<(str, str)> = []
-            let result = protected_child("X:\\tools\\test.exe", args, "X:\\fixture", vars, 0, 500, Trial {})
+            let result = protected_child("X:\\tools\\test.exe", args, "X:\\fixture", vars, 0, 500, Trial {}, false)
             assert result.error == 87 && result.output.len() == 0
-            let malformed = protected_child("X:\\tools\\test.exe", ["a\x00b"], "X:\\fixture", vars, 44, 500, Trial {})
+            let malformed = protected_child("X:\\tools\\test.exe", ["a\x00b"], "X:\\fixture", vars, 44, 500, Trial {}, false)
             assert malformed.error == 87 && malformed.output.len() == 0
         }
     }
@@ -213,4 +238,39 @@ test "protected output keeps only the final raw bytes and stops at the flood bou
     child_trim(mut report)
     assert report.output.len() == CHILD_TAIL
     assert report.output.view_of()[CHILD_TAIL - 4..] == b"a\xff\x00z"
+}
+
+test "only a silent pre-acknowledgement failure after EOF permits another Bash launch" {
+    let r = ChildReport { output: std.bytes.Bytes.new(), code: 0xc0000142 }
+    r.drained = true
+    assert !shell_not_started(r)
+    r.awaiting_shell = true
+    r.drained = false
+    assert !shell_not_started(r)
+    r.drained = true
+    assert shell_not_started(r)
+    r.stop = .Timeout
+    assert !shell_not_started(r)
+    r.stop = .None
+    r.error = 5
+    assert !shell_not_started(r)
+    r.error = 0
+    r.code = 1
+    assert !shell_not_started(r)
+    r.code = 0xc0000142
+    let n = 0u64
+    assert child_payload(mut r, mut n, b"\x00")
+    assert !r.awaiting_shell && !shell_not_started(r) && n == 0 && r.output.len() == 0
+}
+
+test "a shell marker is removed before clipping and evidence, preserving all real bytes" {
+    let r = ChildReport { output: std.bytes.Bytes.new(), awaiting_shell: true, code: 0xc0000142, drained: true }
+    r.log.watch = true
+    let n = 0u64
+    assert child_payload(mut r, mut n, "warn")
+    assert !shell_not_started(r) && r.awaiting_shell
+    assert child_payload(mut r, mut n, b"ing\n\x001 test passed\n")
+    assert !r.awaiting_shell && trial_result(mut r.log)
+    assert child_payload(mut r, mut n, b"\x00data")
+    assert r.output.view_of() == b"warning\n1 test passed\n\x00data" && n == r.output.len()
 }
