@@ -13,6 +13,46 @@ import start
 
 
 class Setup(unittest.TestCase):
+    @patch("builtins.print")
+    @patch.object(project, "RESOURCES", ())
+    def test_blood_build_modes(self, _print):
+        with tempfile.TemporaryDirectory() as temp, patch.object(project, "run") as cargo:
+            root = Path(temp)
+            target = root/"target"
+            (target/"release").mkdir(parents=True)
+            (target/"release"/project.PROGRAM).write_bytes(b"client")
+            compiler = root/"patched blood.exe"
+            compiler.touch()
+            # The same target can hold several old DLLs from other builds.
+            for name in ("stale", "current"):
+                folder = target/name
+                folder.mkdir()
+                (folder/"zarya_blood.dll").write_bytes(name.encode())
+            cargo.return_value.stdout = json.dumps({
+                "reason":"build-script-executed", "out_dir":str(target/"current"),
+                "linked_libs":["dylib=zarya_blood"],
+            }).encode()
+            for mode in ("default", "blood", "blood-static"):
+                with self.subTest(mode=mode):
+                    prefix = root/mode
+                    args = Namespace(target=target, prefix=prefix, offline=True, blood=mode=="blood",
+                                     blood_static=compiler if mode=="blood-static" else None)
+                    project.build(args)
+                    command = cargo.call_args.args[0]
+                    self.assertEqual(cargo.call_args.kwargs["cwd"], project.CORE)
+                    self.assertIn("--offline", command)
+                    if mode == "default":
+                        self.assertNotIn("--features", command)
+                    else:
+                        self.assertEqual(command[command.index("--features")+1], mode)
+                    if mode == "blood-static":
+                        self.assertEqual(cargo.call_args.kwargs["env"]["ZARYA_BLOOD_COMPILER"], str(compiler.resolve()))
+                    library = prefix/"zarya_blood.dll"
+                    if mode == "blood":
+                        self.assertEqual(library.read_bytes(), b"current")
+                    else:
+                        self.assertFalse(library.exists())
+
     def test_server_limit(self):
         self.assertEqual(start.choose([{"id":"model","max_model_len":32768}]),
                          {"model":"model","context":32768})

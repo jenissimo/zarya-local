@@ -10,18 +10,68 @@ fn build_blood() {
     use std::{env, path::PathBuf, process::Command};
 
     println!("cargo:rerun-if-changed=blood");
-    println!("cargo:rerun-if-env-changed=BLOOD_CC");
-    println!("cargo:rerun-if-env-changed=BLOOD_CPU");
+    for var in [
+        "BLOOD_CC",
+        "BLOOD_CPU",
+        "BLOOD_STD_STORE",
+        "ZARYA_BLOOD_COMPILER",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let lib = format!("{}zarya_blood{}", env::consts::DLL_PREFIX, env::consts::DLL_SUFFIX);
-    let status = Command::new("blood")
+    let archive = cfg!(feature = "blood-static");
+    let compiler = if archive {
+        assert_eq!(
+            env::var("TARGET").unwrap(),
+            "x86_64-pc-windows-msvc",
+            "blood-static requires the Windows x64 MSVC target"
+        );
+        let path =
+            PathBuf::from(env::var_os("ZARYA_BLOOD_COMPILER").expect(
+                "Set ZARYA_BLOOD_COMPILER to a Blood compiler with Windows staticlib support",
+            ));
+        assert!(
+            path.is_absolute() && path.is_file(),
+            "Expected a full path to the patched blood.exe"
+        );
+        println!("cargo:rerun-if-changed={}", path.display());
+        path
+    } else {
+        PathBuf::from("blood")
+    };
+    let mut build = Command::new(compiler);
+    build
         .current_dir("blood")
-        .args(["build", "zarya", "--offline", "--emit", "cdylib"])
-        .arg("-o")
-        .arg(out.join(lib))
-        .status()
-        .expect("Install Blood 0.0.26 to build the blood feature");
+        .args(["build", "zarya", "--offline"]);
+    if archive {
+        // Keep the local compiler selected even if its version differs from the release pin.
+        build
+            .env("BLOOD_TOOLCHAIN", "local")
+            .args(["--release", "--emit", "staticlib", "--lto", "off", "-o"])
+            .arg(out.join("zarya_blood.lib"));
+    } else {
+        let lib = format!(
+            "{}zarya_blood{}",
+            env::consts::DLL_PREFIX,
+            env::consts::DLL_SUFFIX
+        );
+        build.args(["--emit", "cdylib", "-o"]).arg(out.join(lib));
+    }
+    let status = build.status().expect("Could not run the Blood compiler");
     assert!(status.success(), "Blood build failed with {status}");
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=dylib=zarya_blood");
+    if archive {
+        println!("cargo:rustc-link-lib=static=zarya_blood");
+        for lib in [
+            "kernel32",
+            "synchronization",
+            "bcrypt",
+            "ws2_32",
+            "legacy_stdio_definitions",
+        ] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    } else {
+        println!("cargo:rustc-link-lib=dylib=zarya_blood");
+    }
 }

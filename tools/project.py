@@ -28,6 +28,13 @@ def minimal_env():
             if not k.upper().startswith('ZARYA_') or k.upper() == 'ZARYA_BASH'}
 
 
+def static_env(compiler):
+    compiler = compiler.resolve()
+    if not compiler.is_file():
+        raise ValueError(f'Blood compiler not found at {compiler}')
+    return {**minimal_env(), 'ZARYA_BLOOD_COMPILER': str(compiler)}
+
+
 def build(args):
     prefix = args.prefix.resolve()
     if prefix.exists() or any((CORE/part).resolve() in prefix.parents for part in RESOURCES):
@@ -39,7 +46,9 @@ def build(args):
     if args.offline:
         cargo.append('--offline')
     library = None
-    if getattr(args, 'blood', False):
+    if compiler := getattr(args, 'blood_static', None):
+        run([*cargo, '--features', 'blood-static'], cwd=CORE, env=static_env(compiler))
+    elif getattr(args, 'blood', False):
         # Use this build's exact OUT_DIR. Another feature set may have left
         # an older DLL under the same Cargo target.
         messages = run([*cargo, '--features', 'blood', '--message-format=json-render-diagnostics'],
@@ -163,7 +172,10 @@ def check(args):
     if sys.flags.optimize:
         raise RuntimeError('Run checks without -O')
     cargo=['cargo','test','--locked','--target-dir',(args.target or ROOT/'target').resolve()]
-    if (args.prefix/'zarya_blood.dll').is_file():
+    compiler = getattr(args, 'blood_static', None)
+    if compiler:
+        cargo.extend(['--features', 'blood-static'])
+    elif (args.prefix/'zarya_blood.dll').is_file():
         cargo.extend(['--features', 'blood'])
     if args.offline:
         cargo.append('--offline')
@@ -171,7 +183,7 @@ def check(args):
     # Exercise the launcher against the copy under test, including relocated installations.
     run([sys.executable,'-B','-m','unittest','discover','-s','tools'],cwd=ROOT,
         env={**env, 'ZARYA_TEST_PREFIX': str(args.prefix.resolve())})
-    run([*cargo,'--','--test-threads=2'],cwd=CORE,env=env)
+    run([*cargo,'--','--test-threads=2'],cwd=CORE,env=static_env(compiler) if compiler else env)
     prefix=args.prefix.resolve()
     demo(prefix)
     env.update(ZARYA_EXE=str(prefix/PROGRAM),ZARYA_LUA=str(prefix/'lua'))
@@ -200,8 +212,12 @@ def main():
         if name in ('build','check','setup'):
             p.add_argument('--offline',action='store_true')
             p.add_argument('--target',type=Path)
-        if name == 'build' and os.name == 'nt':
-            p.add_argument('--blood', action='store_true', help='Build the experimental Blood TUI backend')
+        if name in ('build', 'check') and os.name == 'nt':
+            backend = p.add_mutually_exclusive_group()
+            if name == 'build':
+                backend.add_argument('--blood', action='store_true', help='Build the experimental Blood DLL')
+            backend.add_argument('--blood-static', type=Path, metavar='COMPILER',
+                                 help='Link Blood statically using this patched Windows x64 compiler')
         if name=='setup':
             p.add_argument('--connect',type=int,metavar='PORT',help='trusted loopback server port')
             p.add_argument('--model')

@@ -8,6 +8,7 @@ publish = false
 
 [features]
 blood = []
+blood-static = ["blood"]
 
 [dependencies]
 mlua = { version = "0.10.5", default-features = false, features = ["luajit", "vendored"] }

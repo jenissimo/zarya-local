@@ -10,12 +10,13 @@ import check_sources as inventory
 class SourceChecks(unittest.TestCase):
     def test_manifest_paths(self):
         for name in ("engine/native/src/models/glimmer/format.h", "core/.cargo/config.toml",
-                     ".github/workflows/check.yml", "engine/licenses/QEngine.txt"):
+                     ".github/workflows/check.yml", "engine/licenses/QEngine.txt", "core/blood/flow.blood"):
             inventory.review_path(name)
         for name in ("../other.txt", "/absolute.txt", "core/.git/config.txt",
                      "worker/.env.py", "out/file.py", "core/target/report.txt",
                      "engine/cache/state.json", "model.safetensors",
-                     "model.onnx", "model.gguf", "test.wav", "unreviewed.png", "aux.txt"):
+                     "model.onnx", "model.gguf", "test.wav", "unreviewed.png", "aux.txt",
+                     "core/blood/zarya_blood.dll", "core/blood/zarya_blood.lib"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 inventory.review_path(name)
 

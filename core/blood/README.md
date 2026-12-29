@@ -18,7 +18,46 @@ out/blood/zarya.exe --version
 python -B tools/project.py demo --prefix out/blood
 ~~~
 
-Add `--offline` to the build command when the Cargo cache is populated. The build script invokes Blood offline. Blood 0.0.26 does not emit Windows static libraries. Keep `zarya_blood.dll` beside `zarya.exe` in the installed prefix. Cargo locates it automatically for `cargo test` and `cargo run`. The headless demo checks installation and the local tool protocol. The interactive Windows chat and focused tests below exercise the ported code.
+Add `--offline` to the build command when the Cargo cache is populated. The build script invokes Blood offline. Keep `zarya_blood.dll` beside `zarya.exe` in the installed prefix. Cargo locates it automatically for `cargo test` and `cargo run`. The headless demo checks installation and the local tool protocol. The interactive Windows chat and focused tests below exercise the ported code.
+
+## Link Blood into the executable
+
+The official 0.0.26 compiler refuses Windows static archives. The optional static build uses [our Windows x64 compiler branch](https://github.com/jenissimo/blood/tree/contribution/windows-coff). The [upstream discussion](https://github.com/anomalyco/blood/issues/354) includes [patcito's proposal](https://github.com/anomalyco/blood/issues/354#issuecomment-7981108643) and [acomarcho's embedding notes](https://github.com/anomalyco/blood/issues/354#issuecomment-8114937459). The compiler branch implements the feature independently.
+
+In a new PowerShell session at the Zarya root, put the LLVM tools on PATH and build the compiler in a separate, fresh directory. We tested LLVM 21 with Clang, lld-link, llvm-ar, llvm-objcopy and llvm-nm, plus the MSVC x64 tools and Windows SDK. Start from the official Blood 0.0.26 installation. The new compiler needs a standard library built with that same compiler.
+
+~~~powershell
+$env:Path = "$env:ProgramFiles\LLVM\bin;" + $env:Path
+git clone --single-branch --branch contribution/windows-coff https://github.com/jenissimo/blood.git ../blood-coff
+if ($LASTEXITCODE) { throw 'Clone failed' }
+Push-Location ../blood-coff
+try {
+    blood load --stage-only .
+    if ($LASTEXITCODE) { throw 'Staging failed' }
+    blood build --dev --offline blood.drive.main -o target/blood.exe
+    if ($LASTEXITCODE) { throw 'Compiler build failed' }
+    $build = (Resolve-Path target).Path
+    & "$build\blood.exe" build --std-store "$build\std-store"
+    if ($LASTEXITCODE) { throw 'Standard library build failed' }
+} finally { Pop-Location }
+~~~
+
+Use that session for the static build. The installed compiler remains available for other projects. Run Cargo from `core` so its Windows x64 MSVC flags include `+crt-static`.
+
+~~~powershell
+$compiler = Join-Path $build 'blood.exe'
+$env:BLOOD_STD_STORE = Join-Path $build 'std-store'
+$env:BLOOD_CC = (Get-Command clang.exe).Source
+python -B tools/project.py build --blood-static "$compiler" --prefix out/blood-static
+out/blood-static/zarya.exe --version
+python -B tools/project.py demo --prefix out/blood-static
+Push-Location core
+$env:ZARYA_BLOOD_COMPILER = $compiler
+cargo test --locked --features blood-static -- blood flow:: chat:: activity::
+Pop-Location
+~~~
+
+The [build script](../build.rs) requests `--release --emit staticlib --lto off` and links `zarya_blood.lib` into the client. This installation needs the usual LuaJIT resources but no adjacent Blood DLL. The installed [Blood MIT notice](../../LICENSES/Blood-MIT.txt) applies to the embedded runtime too. Include `--blood-static "$compiler"` with `tools/project.py check` to run the full suite against this configuration. Use a fresh shell for the stock toolchain so it locates its own standard library.
 
 ## Compare the implementations
 
