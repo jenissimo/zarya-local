@@ -5,6 +5,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "blood")]
+#[path = "blood_talk.rs"]
+mod blood;
+
 /// Bytes in a token, rather too few than too many.
 const DENSITY: u64 = 3;
 const PICTURE: u64 = 1500;
@@ -53,11 +57,31 @@ pub struct Talk {
     folder: PathBuf,
 }
 
-fn weight(message: &Value) -> u64 {
-    match &message["content"] {
+// Reuse the serialized message when pricing it, especially for large results.
+fn serialize(message: &Value) -> (String, u64) {
+    let wire = message.to_string();
+    let tokens = match &message["content"] {
         Value::Array(parts) => parts.iter().map(|part| part["text"].as_str().map_or(PICTURE, |text| text.len() as u64 / DENSITY)).sum(),
-        _ => message.to_string().len() as u64 / DENSITY,
-    }
+        _ => wire.len() as u64 / DENSITY,
+    };
+    (wire, tokens)
+}
+
+#[cfg(any(not(feature = "blood"), test))]
+fn weight(message: &Value) -> u64 {
+    serialize(message).1
+}
+
+// Compile the original calculations on Talk in standard builds, and on a
+// borrowed transcript for side-by-side checks in Blood builds.
+#[cfg(not(feature = "blood"))]
+type Reference<'a> = Talk;
+#[cfg(all(feature = "blood", test))]
+struct Reference<'a>(&'a Talk);
+#[cfg(all(feature = "blood", test))]
+impl std::ops::Deref for Reference<'_> {
+    type Target = Talk;
+    fn deref(&self) -> &Talk { self.0 }
 }
 
 impl Talk {
@@ -87,6 +111,10 @@ impl Talk {
             self.known = (tokens, self.entries.len());
         }
     }
+}
+
+#[cfg(any(not(feature = "blood"), test))]
+impl Reference<'_> {
     pub fn tokens(&self) -> u64 {
         let system = if self.known.1 == 0 { self.system.len() as u64 / DENSITY } else { 0 };
         self.known.0 + system + self.entries[self.known.1..].iter().map(|entry| entry.tokens).sum::<u64>()
@@ -133,7 +161,18 @@ impl Talk {
         let tail = self.entries[cut..].iter().map(|entry| entry.tokens).sum::<u64>();
         !text.trim().is_empty() && fixed + notes + tail < ceiling.min(self.prompt_tokens(tools))
     }
+}
 
+#[cfg(any(not(feature = "blood"), test))]
+fn rust_shorter(wire: &str, room: u64) -> Option<String> {
+    let mut row: Value = serde_json::from_str(wire).ok()?;
+    let text = row["content"].as_str()?;
+    let shorter = crate::compact::bounded(text, (room as usize * DENSITY as usize).saturating_sub(80), None)?;
+    row["content"] = json!(shorter);
+    Some(row.to_string())
+}
+
+impl Talk {
     /// Last resort after a failed summary. Only the model's working view
     /// of large tool results changes. Leave the journal, user messages,
     /// assistant turns, call IDs and arguments intact. Work on a copy first.
@@ -144,15 +183,15 @@ impl Talk {
         for (i, entry) in self.entries.iter().enumerate() {
             if total <= target { break; }
             if !entry.result || entry.tokens < 128 { continue; }
-            let Ok(mut row) = serde_json::from_str::<Value>(&entry.wire) else { continue };
-            let Some(text) = row["content"].as_str() else { continue };
             let room = entry.tokens.saturating_sub(total - target).max(96);
-            let Some(shorter) = crate::compact::bounded(text, (room as usize * DENSITY as usize).saturating_sub(80), None) else { continue };
-            row["content"] = json!(shorter);
-            let cost = weight(&row);
+            #[cfg(not(feature = "blood"))]
+            let Some(wire) = rust_shorter(&entry.wire, room) else { continue };
+            #[cfg(feature = "blood")]
+            let Some(wire) = blood::excerpt(&entry.wire, room, true) else { continue };
+            let cost = wire.len() as u64 / DENSITY;
             if cost >= entry.tokens { continue; }
             total -= entry.tokens - cost;
-            replacements.push((i, row.to_string(), cost));
+            replacements.push((i, wire, cost));
         }
         if total < self.prompt_tokens(tools) && !replacements.is_empty() {
             for (i, wire, tokens) in replacements {
@@ -162,7 +201,10 @@ impl Talk {
             self.known = (0, 0);
         }
     }
+}
 
+#[cfg(any(not(feature = "blood"), test))]
+impl Reference<'_> {
     /// Make a bounded copy for the summarizer, leaving the transcript intact.
     /// A single large tool result can otherwise displace the summary itself.
     pub fn summary_wire(&self, end: usize, ask: &str, tools: Option<&str>, limit: u64, notes: u64) -> Option<(String, u64)> {
@@ -219,7 +261,9 @@ impl Talk {
         messages.push_str(&question);
         Some((messages, output))
     }
+}
 
+impl Talk {
     fn take(&mut self, message: &Value, asked: Option<String>, seen: Option<&Seen>) {
         if let Some(seen) = seen.filter(|seen| !seen.bad && matches!(&seen.name[..], "write" | "edit" | "fetch")) {
             self.changed.extend(seen.args["path"].as_str().map(String::from));
@@ -228,7 +272,8 @@ impl Talk {
         if let Some(files) = seen.and_then(|seen| seen.args["changed"].as_array()) {
             self.changed.extend(files.iter().filter_map(|path| path.as_str()).map(String::from));
         }
-        self.entries.push(Entry { wire: message.to_string(), result: message["role"] == "tool", asked, tokens: weight(message) });
+        let (wire, tokens) = serialize(message);
+        self.entries.push(Entry { wire, result: message["role"] == "tool", asked, tokens });
     }
 
     pub fn push(&mut self, message: Value, asked: Option<String>, seen: Option<Seen>) {
@@ -257,7 +302,10 @@ impl Talk {
             let _ = file.write_all(format!("{line}\n").as_bytes());
         }
     }
+}
 
+#[cfg(any(not(feature = "blood"), test))]
+impl Reference<'_> {
     /// Where the last part begins that stays word for word and is not longer than so many tokens.
     pub fn cut(&self, keep: u64) -> usize {
         let (mut start, mut sum) = (self.entries.len(), 0);
@@ -272,7 +320,9 @@ impl Talk {
         }
         start
     }
+}
 
+impl Talk {
     /// What the user has said before that place, and the files that were changed.
     pub fn facts(&self, cut: usize) -> (Vec<String>, Vec<String>) {
         let asked = self.asked.iter().chain(self.entries[..cut].iter().filter_map(|entry| entry.asked.as_ref()));
@@ -288,7 +338,8 @@ impl Talk {
     fn folded(&mut self, text: &str, cut: usize) {
         self.entries.drain(..cut);
         let message = json!({ "role": "user", "content": text });
-        self.entries.insert(0, Entry { tokens: weight(&message), wire: message.to_string(), result: false, asked: None });
+        let (wire, tokens) = serialize(&message);
+        self.entries.insert(0, Entry { tokens, wire, result: false, asked: None });
         self.known = (0, 0);
     }
 

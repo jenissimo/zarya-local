@@ -6,6 +6,10 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "blood")]
+#[path = "blood_stream.rs"]
+mod blood_stream;
+
 pub enum Piece<'a> {
     Think(&'a str),
     Text(&'a str),
@@ -71,34 +75,116 @@ pub struct Reply {
 pub const THOUGHTS: &str = "thoughts";
 /// How one ends that only repeats itself.
 pub const LOOP: &str = "loop";
+
+// The idle clock observes changes, including a missing count becoming zero.
+// Keep optionality explicit in both implementations and across the C ABI.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Observation {
+    size: u64,
+    calls: u64,
+    prompt: u64,
+    completion: u64,
+    tokens: u64,
+    bytes: u64,
+    draft_tokens: u64,
+    has_prompt: bool,
+    has_completion: bool,
+    has_tokens: bool,
+    has_bytes: bool,
+    has_draft_tokens: bool,
+    finished: bool,
+}
+
+impl Observation {
+    fn new(reply: &Reply, args: usize, metrics: &Metrics, status: &Value) -> Self {
+        let tokens = status["tokens"].as_u64();
+        let bytes = status["bytes"].as_u64();
+        let draft_tokens = status["draft_tokens"].as_u64();
+        Self {
+            size: (reply.think.len() + reply.text.len() + args + reply.draft.len()) as u64,
+            calls: reply.calls.len() as u64,
+            prompt: metrics.prompt.unwrap_or_default(),
+            completion: metrics.completion.unwrap_or_default(),
+            tokens: tokens.unwrap_or_default(),
+            bytes: bytes.unwrap_or_default(),
+            draft_tokens: draft_tokens.unwrap_or_default(),
+            has_prompt: metrics.prompt.is_some(),
+            has_completion: metrics.completion.is_some(),
+            has_tokens: tokens.is_some(),
+            has_bytes: bytes.is_some(),
+            has_draft_tokens: draft_tokens.is_some(),
+            finished: !reply.finish.is_empty(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Default, PartialEq)]
+struct Stream {
+    previous: Observation,
+    tokens: u64,
+    look: u64,
+    context: u64,
+    seen: bool,
+    accepted: bool,
+    refresh: bool,
+    inspect: bool,
+    over_budget: bool,
+}
+
+trait Processor {
+    fn advance(s: &mut Stream, now: &Observation, tokens: u64, thinking: u64, budget: u64);
+    /// The byte offset before a repeated suffix, without UTF-8 alignment.
+    fn repetition(text: &[u8], backtrack: bool) -> Option<usize>;
+}
+
+#[cfg(any(test, not(feature = "blood")))]
+struct RustStream;
+
 /// So much of the end is looked at, each time after so many new bytes.
+#[cfg(any(test, not(feature = "blood")))]
 const WINDOW: usize = 16000;
-const STEP: usize = 2000;
+#[cfg(any(test, not(feature = "blood")))]
+const STEP: u64 = 2000;
 
 /// The pieces of 16 bytes that are in there. In 372 long thoughts, texts and calls the four that went round in circles had
 /// less than 9 different ones in 100 bytes, and everything else had more than 33, generated assembly too.
-fn grams(text: &[u8]) -> HashSet<&[u8]> {
-    text.windows(16).collect()
+#[cfg(any(test, not(feature = "blood")))]
+impl Processor for RustStream {
+    fn advance(s: &mut Stream, now: &Observation, tokens: u64, thinking: u64, budget: u64) {
+        if !s.seen { s.look = WINDOW as u64; }
+        s.accepted = tokens > s.tokens && tokens <= 1 << 30;
+        if s.accepted { s.tokens = tokens; }
+        s.refresh = s.accepted || !s.seen || s.previous != *now;
+        s.previous = *now;
+        s.seen = true;
+        s.context = if now.has_completion && now.has_prompt && now.prompt > 0 {
+            now.prompt.saturating_add(now.completion)
+        } else { 0 };
+        s.inspect = now.size >= s.look && !now.finished;
+        if s.inspect { s.look = now.size + STEP; }
+        s.over_budget = budget > 0 && thinking.saturating_mul(10) > budget.saturating_mul(34)
+            && now.calls == 0 && !now.finished;
+    }
+
+    fn repetition(text: &[u8], backtrack: bool) -> Option<usize> {
+        let mut start = text.len().checked_sub(WINDOW)?;
+        let known: HashSet<_> = text[start..].windows(16).collect();
+        if known.len() * 100 >= WINDOW * 15 { return None; }
+        while backtrack && start >= 500 && text[start - 500..start].windows(16).filter(|gram| known.contains(gram)).count() > 240 {
+            start -= 500;
+        }
+        Some(start)
+    }
 }
-fn circles(text: &str) -> bool {
-    text.len() >= WINDOW && grams(&text.as_bytes()[text.len() - WINDOW..]).len() * 100 < WINDOW * 15
-}
+
 /// The start of the letter at this byte.
 fn letter(text: &str, mut at: usize) -> usize {
     while !text.is_char_boundary(at) {
         at -= 1;
     }
     at
-}
-/// Where the circles begin.
-fn straight(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut start = bytes.len() - WINDOW;
-    let known = grams(&bytes[start..]);
-    while start >= 500 && bytes[start - 500..start].windows(16).filter(|gram| known.contains(gram)).count() > 240 {
-        start -= 500;
-    }
-    letter(text, start)
 }
 
 pub enum Trouble {
@@ -252,11 +338,19 @@ fn talk(address: &str, body: &str, thoughts: u64, control: &Control, piece: &mut
     read_stream(reader, thoughts, piece, reply, metrics, idle)
 }
 
-fn read_stream(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Piece), reply: &mut Reply, metrics: &mut Metrics, idle: Duration) -> Result<(), Trouble> {
-    let (mut line, mut look) = (String::new(), WINDOW);
+fn read_stream(reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Piece), reply: &mut Reply, metrics: &mut Metrics, idle: Duration) -> Result<(), Trouble> {
+    #[cfg(feature = "blood")]
+    type Engine = blood_stream::Blood;
+    #[cfg(not(feature = "blood"))]
+    type Engine = RustStream;
+    read_events::<Engine>(reader, thoughts, piece, reply, metrics, idle)
+}
+
+fn read_events<P: Processor>(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Piece), reply: &mut Reply, metrics: &mut Metrics, idle: Duration) -> Result<(), Trouble> {
+    let mut line = String::new();
+    let mut stream = Stream::default();
     let mut progress = Instant::now();
-    let mut previous = None;
-    let mut tokens = 0;
+    let mut args = reply.calls.iter().map(|call| call.args.len()).sum::<usize>();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -287,45 +381,40 @@ fn read_stream(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Pi
             let why = event["error"]["message"].as_str().map_or(event["error"].to_string(), String::from);
             return Err(if event["error"]["code"].as_u64().is_some_and(|code| code >= 500) { Trouble::Link(why) } else { Trouble::Unread(why) });
         }
-        take(&event, reply, piece)?;
-        // Telemetry is separate from message text, tool arguments and final usage.
-        // A repeated or decreasing counter cannot keep a stalled stream alive.
-        if let Some(n) = event["choices"][0]["delta"]["zarya_tokens"].as_u64()
-            .filter(|&n| n > tokens && n <= 1 << 30)
-        {
-            tokens = n;
-            piece(Piece::Tokens(n));
-            progress = Instant::now();
-        }
+        args += take(&event, reply, piece)?;
+        let delta = &event["choices"][0]["delta"];
+        let now = Observation::new(reply, args, metrics, &delta["tool_progress"]);
+        let tokens = delta["zarya_tokens"].as_u64().unwrap_or_default();
+        P::advance(&mut stream, &now, tokens, reply.think.len() as u64, thoughts);
+        if stream.accepted { piece(Piece::Tokens(stream.tokens)); }
+        if stream.refresh { progress = Instant::now(); }
         // Usage can arrive across several chunks. A completion count alone
         // must not replace the estimate of the whole prompt in Talk.
         if let Some(written) = metrics.completion {
             reply.written = written;
-            reply.context = metrics.prompt.filter(|&n| n > 0).map_or(0, |n| n.saturating_add(written));
+            reply.context = stream.context;
         }
-        let size = reply.think.len() + reply.text.len() + reply.calls.iter().map(|call| call.args.len()).sum::<usize>() + reply.draft.len();
-        let status = &event["choices"][0]["delta"]["tool_progress"];
-        let observed = (size, reply.calls.len(), reply.finish.is_empty(), metrics.prompt, metrics.completion,
-            status["tokens"].as_u64(), status["bytes"].as_u64(), status["draft_tokens"].as_u64());
-        if previous != Some(observed) {
-            previous = Some(observed);
-            progress = Instant::now();
-        }
-        if size >= look && reply.finish.is_empty() {
-            look = size + STEP;
-            let draft = Some(&reply.draft).filter(|draft| !draft.is_empty());
-            let now = draft.or(reply.calls.last().map(|call| &call.args)).or(Some(&reply.text).filter(|text| !text.trim().is_empty())).unwrap_or(&reply.think);
-            if circles(now) {
-                reply.looped = now[letter(now, now.len() - 200)..].into();
-                if reply.calls.is_empty() && reply.draft.is_empty() && reply.text.trim().is_empty() {
-                    reply.think.truncate(straight(&reply.think));
+        if stream.inspect {
+            let (source, thinking) = if !reply.draft.is_empty() {
+                (&reply.draft, false)
+            } else if let Some(call) = reply.calls.last() {
+                (&call.args, false)
+            } else if !reply.text.trim().is_empty() {
+                (&reply.text, false)
+            } else {
+                (&reply.think, true)
+            };
+            if let Some(start) = P::repetition(source.as_bytes(), thinking) {
+                reply.looped = source[letter(source, source.len() - 200)..].into();
+                if thinking {
+                    reply.think.truncate(letter(&reply.think, start));
                 }
                 reply.finish = LOOP.into();
                 return Ok(());
             }
         }
         // Even when total output counts are available, they include control and tool tokens.
-        if thoughts > 0 && reply.think.len() as u64 * 10 > thoughts * 34 && reply.text.trim().is_empty() && reply.calls.is_empty() && reply.draft.is_empty() && reply.finish.is_empty() {
+        if stream.over_budget && reply.draft.is_empty() && reply.text.trim().is_empty() {
             reply.finish = THOUGHTS.into();
             return Ok(());
         }
@@ -517,7 +606,9 @@ fn complete(reply: &Reply) -> Result<(), Trouble> {
     Ok(())
 }
 
-fn take(event: &Value, reply: &mut Reply, piece: &mut dyn FnMut(Piece)) -> Result<(), Trouble> {
+/// Return just the new argument bytes so progress never rescans older calls.
+fn take(event: &Value, reply: &mut Reply, piece: &mut dyn FnMut(Piece)) -> Result<usize, Trouble> {
+    let mut added = 0;
     let choice = &event["choices"][0];
     let delta = &choice["delta"];
     if !reply.finish.is_empty() && (!delta.is_null() && delta.as_object().is_none_or(|o| !o.is_empty()) || !choice["finish_reason"].is_null()) {
@@ -562,7 +653,9 @@ fn take(event: &Value, reply: &mut Reply, piece: &mut dyn FnMut(Piece)) -> Resul
             call.id = id.into();
         }
         call.name.push_str(part["function"]["name"].as_str().unwrap_or(""));
-        call.args.push_str(part["function"]["arguments"].as_str().unwrap_or(""));
+        let args = part["function"]["arguments"].as_str().unwrap_or("");
+        call.args.push_str(args);
+        added += args.len();
         piece(Piece::Call(Draft {
             name: tool_name(&call.name), index: at as u64, bytes: call.args.len() as u64, ..Draft::default()
         }));
@@ -570,7 +663,7 @@ fn take(event: &Value, reply: &mut Reply, piece: &mut dyn FnMut(Piece)) -> Resul
     if let Some(finish) = choice["finish_reason"].as_str() {
         reply.finish = finish.into();
     }
-    Ok(())
+    Ok(added)
 }
 
 /// The body of an HTTP/1.1 answer without the sizes of its chunks.

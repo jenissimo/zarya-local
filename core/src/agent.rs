@@ -8,7 +8,12 @@ use crate::talk::{Old, Seen, Talk};
 use crate::tools::{self, Done};
 use crate::wall::{self, Access};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+#[cfg(any(not(feature = "blood"), test))]
+use std::collections::HashMap;
+use std::collections::HashSet;
+#[cfg(feature = "blood")]
+#[path = "blood_agent.rs"]
+mod blood_agent;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
@@ -18,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A whole big file has to fit into one answer.
+#[cfg(any(not(feature = "blood"), test))]
 const ANSWER: u64 = 98304;
 /// So often in a row an answer that came to nothing is asked for once more.
 const TRIES: u32 = 3;
@@ -25,10 +31,12 @@ const TRIES: u32 = 3;
 const PATIENCE: Duration = Duration::from_secs(20);
 /// So many of the last turns have to be old ones before it is a circle, each of them made so many times. In a circle that was
 /// cut before that many turns are enough.
+#[cfg(any(not(feature = "blood"), test))]
 const ROUND: usize = 6;
 const OFTEN: usize = 3;
 /// The same calls are a circle too when something else comes of them each time, such as another address, but only after so many.
 /// In 76 real runs nothing but a circle came five times without another call between.
+#[cfg(any(not(feature = "blood"), test))]
 const ANYWAY: usize = 5;
 /// From so many times in the same circle on the memory is folded.
 const STUCK: usize = 3;
@@ -148,6 +156,13 @@ struct Trail {
 impl Trail {
     /// Where the circles begin, and whether the results are the same too.
     fn circle(&self) -> Option<(usize, bool)> {
+        #[cfg(feature = "blood")]
+        return blood_agent::circle(self);
+        #[cfg(not(feature = "blood"))]
+        self.rust_circle()
+    }
+    #[cfg(any(not(feature = "blood"), test))]
+    fn rust_circle(&self) -> Option<(usize, bool)> {
         let find = |key: fn(&Turn) -> u64, often: usize| {
             let mut times: HashMap<u64, usize> = HashMap::new();
             self.turns.iter().for_each(|turn| *times.entry(key(turn)).or_default() += 1);
@@ -168,6 +183,14 @@ impl Trail {
         const PERIOD: usize = 8;
         if self.recent.len() == PERIOD * OFTEN { self.recent.pop_front(); }
         self.recent.push_back((print, inspection));
+        #[cfg(feature = "blood")]
+        return blood_agent::stalled(self);
+        #[cfg(not(feature = "blood"))]
+        self.rust_stalled(inspection)
+    }
+    #[cfg(any(not(feature = "blood"), test))]
+    fn rust_stalled(&self, inspection: bool) -> bool {
+        const PERIOD: usize = 8;
         // Non-periodic loops mix known reads with searches in changing
         // order. Require several folds, six redundant inspections in ten
         // turns, and two redundant ones at the end. New ranges, changed
@@ -501,6 +524,14 @@ fn effective_context(requested: Option<u64>, server: u64) -> u64 {
 /// Leave space for the chat template and rounding in the prompt estimate.
 /// A positive request lets the server adjudicate a nearly full prompt.
 fn turn_budget(limit: u64, prompt: u64, thoughts: u64) -> (u64, u64) {
+    #[cfg(feature = "blood")]
+    return blood_agent::budget(limit, prompt, thoughts);
+    #[cfg(not(feature = "blood"))]
+    rust_budget(limit, prompt, thoughts)
+}
+
+#[cfg(any(not(feature = "blood"), test))]
+fn rust_budget(limit: u64, prompt: u64, thoughts: u64) -> (u64, u64) {
     let margin = (limit / 16).min(1024);
     let answer = limit.saturating_sub(prompt).saturating_sub(margin).clamp(1, ANSWER);
     // Zero disables the local reasoning cutoff. Preserve that explicit choice.

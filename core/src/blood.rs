@@ -41,7 +41,22 @@ unsafe extern "C" {
     fn zarya_sample(window: &mut Window, n: u64, at: i64);
     #[cfg(windows)]
     fn zarya_rate(window: &Window, now: i64) -> f64;
-    fn blood_last_trap_code() -> i32;
+}
+
+// Only library exports can return to Rust after a Blood trap. Native callbacks
+// into a Blood executable use its ordinary fatal trap handler instead.
+#[allow(unexpected_cfgs)]
+fn trap_code() -> i32 {
+    #[cfg(zarya_host)]
+    { 0 }
+    #[cfg(not(zarya_host))]
+    {
+        unsafe extern "C" {
+            fn blood_last_trap_code() -> i32;
+        }
+        // SAFETY: read the calling thread's record immediately after the call.
+        unsafe { blood_last_trap_code() }
+    }
 }
 
 /// Each row has a one-based line number and a half-open byte range within data.
@@ -50,16 +65,15 @@ pub fn literal_batch(data: &[u8], needle: &[u8], rows: &mut [[u64; 3]]) -> Resul
     // SAFETY: distinct caller-owned slices, borrowed only for this call. The
     // C ABI takes a count of u64 elements, not the number of rows or bytes.
     let count = unsafe { zarya_literal(data.as_ptr(), data.len(), needle.as_ptr(), needle.len(), words.as_mut_ptr(), words.len()) };
-    if unsafe { blood_last_trap_code() } != 0 || count > rows.len() as u64 {
+    if trap_code() != 0 || count > rows.len() as u64 {
         return Err("Blood literal search failed");
     }
     Ok(count as usize)
 }
 
 // A trap can look like a frame with no newly visible letters.
-fn check_trap() {
-    // SAFETY: this reads the current thread's record immediately after the call.
-    assert_eq!(unsafe { blood_last_trap_code() }, 0, "Blood runtime trap");
+pub(crate) fn check_trap() {
+    assert_eq!(trap_code(), 0, "Blood runtime trap");
 }
 
 #[derive(Default)]

@@ -7,7 +7,6 @@ const _: () = assert!(size_of::<Flags>() == 8 && align_of::<Flags>() == 1);
 
 unsafe extern "C" {
     fn zarya_arg(flags: &mut Flags, name: *const u8, len: usize, end: bool) -> u8;
-    fn blood_last_trap_code() -> i32;
 }
 
 pub(super) fn argument(flags: &mut Flags, name: Option<&str>) -> Arg {
@@ -15,8 +14,7 @@ pub(super) fn argument(flags: &mut Flags, name: Option<&str>) -> Arg {
     // SAFETY: Flags follows the generated header. Blood borrows the record
     // exclusively and reads the disjoint option bytes only during this call.
     let tag = unsafe { zarya_arg(flags, bytes.as_ptr(), bytes.len(), name.is_none()) };
-    // SAFETY: check the current thread's trap before interpreting even a zero.
-    assert_eq!(unsafe { blood_last_trap_code() }, 0, "Blood runtime trap");
+    crate::blood::check_trap();
     match tag {
         0 => Arg::Next,
         1 => Arg::Task,

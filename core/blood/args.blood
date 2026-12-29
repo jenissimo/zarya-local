@@ -22,6 +22,10 @@ pub enum Arg {
 
 @export("zarya_arg")
 pub fn argument(mut flags: Flags, name: [u8], end: bool) -> Arg {
+    argument_step(mut flags, name, end)
+}
+
+priv fn argument_step(mut flags: Flags, name: [u8], end: bool) -> Arg {
     if end {
         if flags.private_chat && (flags.last || flags.pick) { return .Conflict }
         return .Start

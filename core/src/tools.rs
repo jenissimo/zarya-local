@@ -13,6 +13,9 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "blood")]
 #[path = "blood_read.rs"]
 mod blood_read;
+#[cfg(feature = "blood")]
+#[path = "blood_edit.rs"]
+mod blood_edit;
 
 /// What one answer may hold.
 pub const LINES: usize = 2000;
@@ -410,10 +413,42 @@ pub fn listed(lines: impl Iterator<Item = String>, mut notices: Vec<String>) -> 
 }
 
 /// A piece of the file and what comes in its place.
-struct Swap {
+#[derive(Debug, PartialEq)]
+struct Swap<'a> {
     from: usize,
     to: usize,
-    new: String,
+    new: &'a str,
+}
+
+type Plan<'a> = Result<(Vec<Swap<'a>>, String), EditError>;
+
+#[derive(Debug, PartialEq)]
+enum EditError {
+    Empty(usize),
+    Missing(usize),
+    Ambiguous(usize, usize),
+    Overlap(usize, usize),
+    Unchanged,
+    #[cfg(feature = "blood")]
+    Invalid,
+}
+
+impl EditError {
+    fn message(self, name: &str, many: bool) -> String {
+        match self {
+            Self::Empty(i) if many => format!("edits[{i}].oldText must not be empty in {name}."),
+            Self::Empty(_) => format!("oldText must not be empty in {name}."),
+            Self::Missing(i) if many => format!("Could not find edits[{i}] in {name}. The oldText must match exactly including all whitespace and newlines."),
+            Self::Missing(_) => format!("Could not find the exact text in {name}. The old text must match exactly including all whitespace and newlines."),
+            Self::Ambiguous(i, found) if many => format!("Found {found} occurrences of edits[{i}] in {name}. Each oldText must be unique. Please provide more context to make it unique."),
+            Self::Ambiguous(_, found) => format!("Found {found} occurrences of the text in {name}. The text must be unique. Please provide more context to make it unique."),
+            Self::Overlap(i, j) => format!("edits[{i}] and edits[{j}] overlap in {name}. Merge them into one edit or target disjoint regions."),
+            Self::Unchanged if many => format!("No changes made to {name}. The replacements produced identical content."),
+            Self::Unchanged => format!("No changes made to {name}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."),
+            #[cfg(feature = "blood")]
+            Self::Invalid => format!("Could not edit file: {name}. Invalid replacement plan."),
+        }
+    }
 }
 
 fn edits(args: &Value) -> Vec<(String, String)> {
@@ -430,6 +465,7 @@ fn edits(args: &Value) -> Vec<(String, String)> {
 }
 
 /// Quotes, dashes and spaces that models mix up, and spaces at the end of a line. Keeps the number of lines.
+#[cfg(any(not(feature = "blood"), test))]
 fn plain(text: &str) -> String {
     let lines: Vec<String> = text
         .split('\n')
@@ -447,14 +483,6 @@ fn plain(text: &str) -> String {
         })
         .collect();
     lines.join("\n")
-}
-
-/// Bytes from the start of the line of `from` to the end of the line of `to`, without its line break.
-fn whole_lines(text: &str, from: usize, to: usize) -> (usize, usize) {
-    let start = text[..from].rfind('\n').map_or(0, |at| at + 1);
-    // An edit that ends with a line break does not touch the next line.
-    let last = if to > from && text[..to].ends_with('\n') { to - 1 } else { to };
-    (start, text[last..].find('\n').map_or(text.len(), |at| last + at))
 }
 
 fn conflict(name: &str) -> String {
@@ -631,76 +659,75 @@ fn edit(path: &Path, name: &str, args: &Value, check: BeforeReplace<'_>) -> Resu
         return Err(format!("Could not edit file: {name}. It is not UTF-8 text; change it with bash."));
     };
     let (mark, old) = raw.strip_prefix('\u{feff}').map_or(("", &raw[..]), |rest| ("\u{feff}", rest));
-    let text = old.replace("\r\n", "\n");
-    let many = edits.len() > 1;
-
-    let mut normalized = None;
-    let mut swaps: Vec<(usize, Swap)> = Vec::new();
-    for (i, (wanted, new)) in edits.iter().enumerate() {
-        if wanted.is_empty() {
-            return Err(if many { format!("edits[{i}].oldText must not be empty in {name}.") } else { format!("oldText must not be empty in {name}.") });
-        }
-        let fuzzy = !text.contains(wanted);
-        let (base, needle) = if fuzzy {
-            (normalized.get_or_insert_with(|| plain(&text)).as_str(), plain(wanted))
-        } else {
-            (text.as_str(), wanted.clone())
-        };
-        let Some(mut from) = base.find(&needle).filter(|_| !needle.is_empty()) else {
-            return Err(if many {
-                format!("Could not find edits[{i}] in {name}. The oldText must match exactly including all whitespace and newlines.")
-            } else {
-                format!("Could not find the exact text in {name}. The old text must match exactly including all whitespace and newlines.")
-            });
-        };
-        // Even overlapping occurrences ("aaa" in "aaaa") are ambiguous.
-        let next = from + needle.chars().next().unwrap().len_utf8();
-        let found = 1 + base[next..].matches(&needle).count();
-        if found > 1 {
-            return Err(if many {
-                format!("Found {found} occurrences of edits[{i}] in {name}. Each oldText must be unique. Please provide more context to make it unique.")
-            } else {
-                format!("Found {found} occurrences of the text in {name}. The text must be unique. Please provide more context to make it unique.")
-            });
-        }
-        let mut to = from + needle.len();
-        if fuzzy {
-            from = original_offset(&text, base, from, true);
-            to = original_offset(&text, base, to, false);
-        }
-        swaps.push((i, Swap { from, to, new: new.clone() }));
-    }
-    swaps.sort_by_key(|(_, swap)| swap.from);
-    if let Some(two) = swaps.windows(2).find(|two| two[0].1.to > two[1].1.from) {
-        return Err(format!("edits[{}] and edits[{}] overlap in {name}. Merge them into one edit or target disjoint regions.", two[0].0, two[1].0));
-    }
-    let swaps: Vec<Swap> = swaps.into_iter().map(|(_, swap)| swap).collect();
-    let mut new = String::with_capacity(text.len());
-    let mut at = 0;
-    for swap in &swaps {
-        new += &text[at..swap.from];
-        new += &swap.new;
-        at = swap.to;
-    }
-    new += &text[at..];
-    if new == text {
-        return Err(if many {
-            format!("No changes made to {name}. The replacements produced identical content.")
-        } else {
-            format!("No changes made to {name}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.")
-        });
-    }
-    let view = changes(&text, &swaps);
-    let whole = mark.to_string() + &if old.contains("\r\n") { spliced(old, &swaps) } else { new };
+    let normalized = old.contains("\r\n").then(|| old.replace("\r\n", "\n"));
+    let text = normalized.as_deref().unwrap_or(old);
+    #[cfg(feature = "blood")]
+    let plan = blood_edit::plan(old, text, &edits);
+    #[cfg(not(feature = "blood"))]
+    let plan = rust_edit(old, text, &edits);
+    let (swaps, mut whole) = plan.map_err(|e| e.message(name, edits.len() > 1))?;
+    let view = changes(text, &swaps);
+    if !mark.is_empty() { whole.insert_str(0, mark); }
     if let Some(verify) = check { verify(path)?; }
     publish(path, name, Some(raw.as_bytes()), whole.as_bytes())?;
     remember(path, fingerprint(whole.as_bytes()), whole.len() as u64, seen.is_some_and(|v| v.whole));
     Ok(Done { view: Some(view), ..Done::text(format!("Successfully replaced {} block(s) in {name}.", edits.len())) })
 }
 
+#[cfg(any(not(feature = "blood"), test))]
+fn rust_edit<'a>(old: &str, text: &str, edits: &'a [(String, String)]) -> Plan<'a> {
+    let mut normalized = None;
+    let mut swaps: Vec<(usize, Swap)> = Vec::new();
+    for (i, (wanted, new)) in edits.iter().enumerate() {
+        if wanted.is_empty() {
+            return Err(EditError::Empty(i));
+        }
+        let fuzzy = !text.contains(wanted);
+        let (base, needle) = if fuzzy {
+            (normalized.get_or_insert_with(|| plain(text)).as_str(), plain(wanted))
+        } else {
+            (text, wanted.clone())
+        };
+        let Some(mut from) = base.find(&needle).filter(|_| !needle.is_empty()) else {
+            return Err(EditError::Missing(i));
+        };
+        // Even overlapping occurrences ("aaa" in "aaaa") are ambiguous.
+        let next = from + needle.chars().next().unwrap().len_utf8();
+        let found = 1 + base[next..].matches(&needle).count();
+        if found > 1 {
+            return Err(EditError::Ambiguous(i, found));
+        }
+        let mut to = from + needle.len();
+        if fuzzy {
+            from = original_offset(text, base, from, true);
+            to = original_offset(text, base, to, false);
+        }
+        swaps.push((i, Swap { from, to, new }));
+    }
+    swaps.sort_by_key(|(_, swap)| swap.from);
+    if let Some(two) = swaps.windows(2).find(|two| two[0].1.to > two[1].1.from) {
+        return Err(EditError::Overlap(two[0].0, two[1].0));
+    }
+    let swaps: Vec<Swap> = swaps.into_iter().map(|(_, swap)| swap).collect();
+    let mut new = String::with_capacity(text.len());
+    let mut at = 0;
+    for swap in &swaps {
+        new += &text[at..swap.from];
+        new += swap.new;
+        at = swap.to;
+    }
+    new += &text[at..];
+    if new == text {
+        return Err(EditError::Unchanged);
+    }
+    let whole = if old.len() != text.len() { spliced(old, &swaps) } else { new };
+    Ok((swaps, whole))
+}
+
 /// Normalization changes byte widths, but preserves line and character numbers
 /// up to trailing whitespace. A match ending at a newline should leave those
 /// spaces intact. A match starting there should begin at the actual newline.
+#[cfg(any(not(feature = "blood"), test))]
 fn original_offset(text: &str, bare: &str, at: usize, start: bool) -> usize {
     let prefix = &bare[..at];
     let lines = prefix.matches('\n').count();
@@ -714,6 +741,7 @@ fn original_offset(text: &str, bare: &str, at: usize, start: bool) -> usize {
 }
 
 /// The same swaps in a file with Windows line ends. Untouched lines keep theirs, new ones get that of the place.
+#[cfg(any(not(feature = "blood"), test))]
 fn spliced(old: &str, swaps: &[Swap]) -> String {
     let returns: Vec<usize> = old.match_indices("\r\n").enumerate().map(|(n, (at, _))| at - n).collect();
     let real = |at: usize| at + returns.partition_point(|&r| r < at);
@@ -724,7 +752,7 @@ fn spliced(old: &str, swaps: &[Swap]) -> String {
         out += &old[at..from];
         let end = old[from..].find('\n').map(|n| from + n).or_else(|| old[..from].rfind('\n'));
         let windows = end.is_some_and(|n| n > 0 && old.as_bytes()[n - 1] == b'\r');
-        out += &if windows { swap.new.replace('\n', "\r\n") } else { swap.new.clone() };
+        if windows { out += &swap.new.replace('\n', "\r\n"); } else { out += swap.new; }
         at = real(swap.to);
     }
     out + &old[at..]
@@ -735,17 +763,26 @@ fn changes(text: &str, swaps: &[Swap]) -> String {
     const AROUND: usize = 2;
     let mut out: Vec<String> = Vec::new();
     let (mut shift, mut told) = (0isize, 0);
-    let width = (text.lines().count() + 1).to_string().len();
+    // Index the original once for the whole batch, including an empty final
+    // line. The display width follows str::lines(), which omits that line.
+    let starts: Vec<_> = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
+    let number = |at| starts.partition_point(|&start| start <= at) - 1;
+    let end_of = |n| starts.get(n + 1).map_or(text.len(), |&next| next - 1);
+    let line = |n| &text[starts[n]..end_of(n)];
+    // The last byte of a nonempty match identifies its last line, even for LF.
+    let last = |swap: &Swap| end_of(number(swap.to - 1));
+    let width = (starts.len() + usize::from(!text.is_empty() && !text.ends_with('\n'))).to_string().len();
     let mut i = 0;
     while i < swaps.len() {
         // Swaps in the same line belong together.
-        let (from, mut to) = whole_lines(text, swaps[i].from, swaps[i].to);
+        let first_line = number(swaps[i].from);
+        let (from, mut to) = (starts[first_line], last(&swaps[i]));
         let (mut fresh, mut at) = (String::new(), from);
         while let Some(swap) = swaps.get(i).filter(|swap| swap.from <= to) {
             fresh += &text[at..swap.from];
-            fresh += &swap.new;
+            fresh += swap.new;
             at = swap.to;
-            to = to.max(whole_lines(text, swap.from, swap.to).1);
+            to = to.max(last(swap));
             i += 1;
         }
         fresh += &text[at.min(to)..to];
@@ -754,26 +791,25 @@ fn changes(text: &str, swaps: &[Swap]) -> String {
         let new: Vec<&str> = if fresh.is_empty() && old != [""] { Vec::new() } else { fresh.split('\n').collect() };
         let same = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
         let tail = old[same..].iter().rev().zip(new[same..].iter().rev()).take_while(|(a, b)| a == b).count();
-        let first = text[..from].matches('\n').count() + same;
-        let lines: Vec<&str> = text.split('\n').collect();
+        let first = first_line + same;
         let (begin, end) = (first, first + old.len() - same - tail);
         if told > 0 && begin.saturating_sub(AROUND) > told {
             out.push(" …".into());
         }
         for n in begin.saturating_sub(AROUND).max(told)..begin {
-            out.push(format!("  {:>width$} {}", (n + 1) as isize + shift, lines[n]));
+            out.push(format!("  {:>width$} {}", (n + 1) as isize + shift, line(n)));
         }
-        for (n, line) in lines[begin..end].iter().enumerate() {
-            out.push(format!("- {:>width$} {line}", begin + n + 1));
+        for n in begin..end {
+            out.push(format!("- {:>width$} {}", n + 1, line(n)));
         }
         for (n, line) in new[same..new.len() - tail].iter().enumerate() {
             out.push(format!("+ {:>width$} {line}", (begin + n + 1) as isize + shift));
         }
         shift += new.len() as isize - old.len() as isize;
-        let next = swaps.get(i).map_or(usize::MAX, |swap| text[..swap.from].matches('\n').count());
-        told = (end + AROUND).min(lines.len()).min(next);
+        let next = swaps.get(i).map_or(usize::MAX, |swap| number(swap.from));
+        told = (end + AROUND).min(starts.len()).min(next);
         for n in end..told.max(end) {
-            out.push(format!("  {:>width$} {}", (n + 1) as isize + shift, lines[n]));
+            out.push(format!("  {:>width$} {}", (n + 1) as isize + shift, line(n)));
         }
         told = told.max(end);
     }

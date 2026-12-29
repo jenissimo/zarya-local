@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+// One snapshot per decoded SSE event. Missing values are distinct from zero,
+// including in progress-only events with no new text.
+@repr(C) @derive(Copy, Eq)
+pub struct Observation {
+    pub size: u64 = 0
+    pub calls: u64 = 0
+    pub prompt: u64 = 0
+    pub completion: u64 = 0
+    pub tokens: u64 = 0
+    pub bytes: u64 = 0
+    pub draft_tokens: u64 = 0
+    pub has_prompt: bool = false
+    pub has_completion: bool = false
+    pub has_tokens: bool = false
+    pub has_bytes: bool = false
+    pub has_draft_tokens: bool = false
+    pub finished: bool = false
+}
+
+@repr(C)
+pub struct Stream {
+    pub previous: Observation
+    pub tokens: u64 = 0
+    pub look: u64 = 0
+    pub context: u64 = 0
+    pub seen: bool = false
+    pub accepted: bool = false
+    pub refresh: bool = false
+    pub inspect: bool = false
+    pub over_budget: bool = false
+}
+
+priv const TAIL: u64 = 16000
+priv const INTERVAL_BYTES: u64 = 2000
+
+// Telemetry is not final usage. A stale or implausible cumulative counter
+// cannot keep an otherwise idle connection open.
+@export("zarya_stream")
+pub fn stream_event(mut s: Stream, now: Observation, tokens: u64, thinking: u64, budget: u64) {
+    if !s.seen { s.look = TAIL }
+    s.accepted = tokens > s.tokens && tokens <= 1073741824
+    if s.accepted { s.tokens = tokens }
+    s.refresh = s.accepted || !s.seen || s.previous != now
+    s.previous = now
+    s.seen = true
+    s.context = if now.has_completion && now.has_prompt && now.prompt > 0 {
+        now.prompt.saturating_add(now.completion)
+    } else { 0 }
+    s.inspect = !now.finished && now.size >= s.look
+    if s.inspect { s.look = now.size + INTERVAL_BYTES }
+    s.over_budget = !now.finished && now.calls == 0 && budget > 0
+        && thinking.saturating_mul(10) > budget.saturating_mul(34)
+}
+
+// A slot holds the window offset plus one. Compare both halves of every
+// candidate, so collisions affect probing only, never the repetition verdict.
+@inline(always) @overflow(wrap)
+priv fn gram_slot(table: [u16], tail: [u8], lo: u64, hi: u64) -> u64 {
+    let mixed = (lo ^ (hi * 0x9e3779b185ebca87u64)) * 0xc2b2ae3d27d4eb4fu64
+    let slot = mixed >> 51
+    while table[slot] != 0 {
+        let at = table[slot].to_u64() - 1
+        if std.bytes.load_u64_le(tail, at) == lo && std.bytes.load_u64_le(tail, at + 8) == hi {
+            break
+        }
+        slot = (slot + 1) & 8191
+    }
+    slot
+}
+
+// Return data.len() for ordinary output, otherwise the first repeated block.
+// Only pure reasoning is truncated, so text and tool calls need no backtrack.
+@export("zarya_repetition")
+pub fn repetition(data: [u8], backtrack: bool) -> u64 {
+    if data.len() < TAIL { return data.len() }
+    let start = data.len() - TAIL
+    let tail = data[start..]
+    let table: [u16; 8192] = [0; 8192]
+    let distinct = 0u64
+    for i in 0..TAIL - 15 {
+        let slot = gram_slot(table, tail, std.bytes.load_u64_le(tail, i), std.bytes.load_u64_le(tail, i + 8))
+        if table[slot] == 0 {
+            distinct += 1
+            // The rule is strictly fewer than 15 distinct grams per 100 bytes.
+            if distinct * 100 >= TAIL * 15 { return data.len() }
+            table[slot] = (i + 1).to_u16()
+        }
+    }
+    while backtrack && start >= 500 {
+        let hits = 0u64
+        for i in start - 500..start - 15 {
+            let slot = gram_slot(table, tail, std.bytes.load_u64_le(data, i), std.bytes.load_u64_le(data, i + 8))
+            if table[slot] != 0 {
+                hits += 1
+                if hits > 240 { break }
+            }
+        }
+        if hits <= 240 { break }
+        start -= 500
+    }
+    start
+}
+
+test "stream progress ignores stale telemetry and preserves missing usage" {
+    let s = Stream { previous: Observation {} }
+    let event = Observation { size: TAIL, completion: 7, has_completion: true }
+    stream_event(mut s, event, 8, 34, 10)
+    assert s.refresh && s.accepted && s.inspect && !s.over_budget && s.context == 0
+    stream_event(mut s, event, 7, 35, 10)
+    assert !s.refresh && !s.accepted && !s.inspect && s.over_budget
+    event.has_prompt = true
+    event.prompt = std.u64.MAX
+    stream_event(mut s, event, 0, 35, 10)
+    assert s.refresh && s.context == std.u64.MAX
+}
+
+test "repeated blocks can be counted backwards without deleting the prefix" {
+    let data: [u8; 17000] = [65; 17000]
+    for i in 0..500u64 { data[i] = 66 }
+    assert repetition(data, false) == 1000
+    assert repetition(data, true) == 500
+    assert repetition(data[0..15999], true) == 15999
+}

@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: Apache-2.0
+// One stream for a task and its subagents. Request numbers and the first
+// loading notice are shared, but a child cannot replace the final answer.
+@repr(C) @derive(Copy)
+pub struct Head {
+    pub requests: u64 = 0
+    pub events: bool = false
+    pub loading: bool = false
+    pub emit: bool = false
+    pub remember: bool = false
+    pub print_last: bool = false
+    pub code: i8 = -1
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum Message {
+    Hire, Inference, Answer, Call, Fold, Loading, Loaded, Note, Guard, Result, Restored, End,
+}
+
+@export("zarya_head")
+pub fn advance(mut h: Head, kind: Message, f: Fields) {
+    h.emit = h.events
+    h.remember = false
+    h.print_last = false
+    h.code = -1
+    match kind {
+        .Inference => { h.requests += 1 },
+        .Loading => {
+            h.emit = h.events && !h.loading
+            h.loading = true
+        },
+        .Answer => { h.remember = !h.events && !f.inner && !f.blank },
+        .End => {
+            h.print_last = !h.events && !f.trouble
+            h.code = if f.trouble { 1i8 } else { 0i8 }
+        },
+        _ => {},
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct Fields {
+    pub first: u64 = 0
+    pub second: u64 = 0
+    pub running: u32 = 0
+    pub exit: i32 = 0
+    pub has_running: bool = false
+    pub has_exit: bool = false
+    pub bad: bool = false
+    pub trouble: bool = false
+    pub inner: bool = false
+    pub blank: bool = false
+}
+
+// Emit fields in the order of serde_json's sorted object keys. The host
+// supplies the JSON bytes of dynamic tool arguments and floating-point times.
+priv fn mark_inner(mut line: std.bytes.Bytes, inner: bool) {
+    if inner { line.push_str("\"inner\":true,") }
+}
+
+// A short destination reports the required size without advancing Head again.
+@export("zarya_json")
+pub fn json_line(kind: Message, f: Fields, text: [u8], other: [u8], raw: [u8], mut out: [u8]) -> u64 {
+    let inner = f.inner
+    let line = std.bytes.Bytes.with_capacity(text.len() + other.len() + raw.len() + 128)
+    line.push_byte('{')
+    match kind {
+        .Hire => {
+            mark_inner(mut line, inner)
+            line.push_str("\"role\":")
+            std.json.push_str_bytes(mut line, text)
+            line.push_str(",\"type\":\"hire\"")
+        },
+        // Inference carries an open-ended object, including server metrics.
+        .Inference => return 0,
+        .Answer => {
+            line.push_str("\"context\":")
+            line.push_u64(f.first)
+            line.push_str(",\"finish\":")
+            std.json.push_str_bytes(mut line, other)
+            line.push_byte(',')
+            mark_inner(mut line, inner)
+            line.push_str("\"text\":")
+            std.json.push_str_bytes(mut line, text)
+            line.push_str(",\"type\":\"answer\",\"written\":")
+            line.push_u64(f.second)
+        },
+        .Call => {
+            line.push_str("\"args\":")
+            line.push_bytes(raw)
+            line.push_str(",\"id\":")
+            std.json.push_str_bytes(mut line, text)
+            line.push_byte(',')
+            mark_inner(mut line, inner)
+            line.push_str("\"name\":")
+            std.json.push_str_bytes(mut line, other)
+            line.push_str(",\"type\":\"call\"")
+        },
+        .Fold => {
+            line.push_str("\"after\":")
+            line.push_u64(f.second)
+            line.push_str(",\"before\":")
+            line.push_u64(f.first)
+            line.push_str(",\"fallback\":")
+            if text.len() == 0 { line.push_str("true,") } else { line.push_str("false,") }
+            mark_inner(mut line, inner)
+            line.push_str("\"notes\":")
+            std.json.push_str_bytes(mut line, text)
+            line.push_str(",\"type\":\"fold\"")
+        },
+        .Loading => {
+            mark_inner(mut line, inner)
+            line.push_str("\"model\":")
+            std.json.push_str_bytes(mut line, text)
+            line.push_str(",\"type\":\"loading\",\"usual\":")
+            line.push_bytes(raw)
+        },
+        .Loaded => {
+            mark_inner(mut line, inner)
+            line.push_str("\"seconds\":")
+            line.push_bytes(raw)
+            line.push_str(",\"type\":\"loaded\"")
+        },
+        .Note => {
+            mark_inner(mut line, inner)
+            line.push_str("\"text\":")
+            std.json.push_str_bytes(mut line, text)
+            line.push_str(",\"type\":\"note\"")
+        },
+        .Guard | .End => {
+            mark_inner(mut line, inner)
+            line.push_str("\"trouble\":")
+            if f.trouble { std.json.push_str_bytes(mut line, text) } else { line.push_str("null") }
+            if kind == .Guard { line.push_str(",\"type\":\"guard\"") } else { line.push_str(",\"type\":\"end\"") }
+        },
+        .Result => {
+            line.push_str("\"bad\":")
+            if f.bad { line.push_str("true") } else { line.push_str("false") }
+            line.push_str(",\"exit\":")
+            if f.has_exit { line.push_i64(f.exit.to_i64()) } else { line.push_str("null") }
+            line.push_byte(',')
+            mark_inner(mut line, inner)
+            line.push_str("\"running\":")
+            if f.has_running { line.push_u64(f.running.to_u64()) } else { line.push_str("null") }
+            line.push_str(",\"seconds\":")
+            line.push_bytes(raw)
+            line.push_str(",\"text\":")
+            std.json.push_str_bytes(mut line, text)
+            line.push_str(",\"type\":\"result\"")
+        },
+        .Restored => {
+            line.push_str("\"context\":")
+            line.push_u64(f.first)
+            line.push_byte(',')
+            mark_inner(mut line, inner)
+            line.push_str("\"type\":\"restored\"")
+        },
+    }
+    line.push_str("}\n")
+    if line.len() <= out.len() {
+        let _ = std.slice.copy_bytes(mut out, line.view_of())
+    }
+    line.len()
+}
+
+test "child messages share request numbers and cannot replace a plain answer" {
+    let h = Head {}
+    let child = Fields { inner: true }
+    let parent = Fields {}
+    advance(mut h, .Inference, child)
+    advance(mut h, .Inference, parent)
+    assert h.requests == 2 && !h.emit
+    advance(mut h, .Answer, parent)
+    assert h.remember
+    advance(mut h, .Answer, child)
+    assert !h.remember
+    advance(mut h, .End, parent)
+    assert h.print_last && h.code == 0
+}

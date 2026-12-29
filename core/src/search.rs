@@ -3,8 +3,22 @@ use crate::agent::Control;
 use crate::tools::{BYTES, Done, listed};
 use crate::wall::Access;
 use regex::bytes;
+#[cfg(not(feature = "blood"))]
 use regex::{Regex, RegexBuilder};
 use std::path::{Path, PathBuf};
+
+#[cfg(feature = "blood")]
+#[path = "blood_find.rs"]
+mod blood_find;
+#[cfg(feature = "blood")]
+use blood_find::{Matcher, compile};
+#[cfg(not(feature = "blood"))]
+type Matcher = Regex;
+
+#[cfg(not(feature = "blood"))]
+fn compile(pattern: &str, braces: bool, fold: bool) -> Result<Matcher, regex::Error> {
+    RegexBuilder::new(&glob(pattern, braces)).case_insensitive(fold).build()
+}
 
 /// Nobody looks for something in these without naming them.
 const NEVER: &[&str] = &[".git", "node_modules"];
@@ -13,6 +27,7 @@ const WIDE: usize = 500;
 const HUGE: u64 = 64 * 1024 * 1024;
 
 /// A glob as a regular expression for a path with forward slashes.
+#[cfg(any(not(feature = "blood"), test))]
 fn glob(pattern: &str, braces: bool) -> String {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::from("^");
@@ -64,7 +79,7 @@ fn glob(pattern: &str, braces: bool) -> String {
 
 /// Which files a pattern of the model means: with a slash the path, without one the name.
 struct Filter {
-    regex: Regex,
+    matcher: Matcher,
     path: bool,
     not: bool,
 }
@@ -75,18 +90,18 @@ impl Filter {
         let (not, pattern) = pattern.strip_prefix('!').map_or((false, &pattern[..]), |rest| (true, rest));
         let pattern = pattern.trim_start_matches("./").trim_start_matches('/');
         let any_case = smart && !pattern.chars().any(char::is_uppercase);
-        let regex = RegexBuilder::new(&glob(pattern, true)).case_insensitive(any_case).build().map_err(|e| format!("Invalid glob pattern {pattern}: {e}"))?;
-        Ok(Filter { regex, path: pattern.contains('/'), not })
+        let matcher = compile(pattern, true, any_case).map_err(|e| format!("Invalid glob pattern {pattern}: {e}"))?;
+        Ok(Filter { matcher, path: pattern.contains('/'), not })
     }
     fn takes(&self, path: &str) -> bool {
         let name = path.rsplit('/').next().unwrap_or(path);
-        self.regex.is_match(if self.path { path } else { name }) != self.not
+        self.matcher.is_match(if self.path { path } else { name }) != self.not
     }
 }
 
 /// One line of a .gitignore.
 struct Rule {
-    regex: Regex,
+    matcher: Matcher,
     path: bool,
     keep: bool,
     folder: bool,
@@ -110,8 +125,8 @@ fn rules(folder: &Path, skip: usize, prefix: &str, out: &mut Vec<Rule>, access: 
         let (folder, line) = line.strip_suffix('/').map_or((false, line), |rest| (true, rest));
         let path = line.contains('/');
         // A glob ends at the name, and "dir/**" means everything in it.
-        if let Ok(regex) = RegexBuilder::new(&glob(line.trim_start_matches('/'), false)).case_insensitive(cfg!(windows)).build() {
-            out.push(Rule { regex, path, keep, folder, skip, prefix: prefix.into() });
+        if let Ok(matcher) = compile(line.trim_start_matches('/'), false, cfg!(windows)) {
+            out.push(Rule { matcher, path, keep, folder, skip, prefix: prefix.into() });
         }
     }
 }
@@ -119,9 +134,9 @@ fn rules(folder: &Path, skip: usize, prefix: &str, out: &mut Vec<Rule>, access: 
 fn ignored(rules: &[Rule], path: &str, name: &str, folder: bool) -> bool {
     let last = rules.iter().rev().filter(|rule| folder || !rule.folder).find(|rule| {
         if !rule.path {
-            return rule.regex.is_match(name);
+            return rule.matcher.is_match(name);
         }
-        if rule.prefix.is_empty() { rule.regex.is_match(&path[rule.skip..]) } else { rule.regex.is_match(&format!("{}{path}", rule.prefix)) }
+        if rule.prefix.is_empty() { rule.matcher.is_match(&path[rule.skip..]) } else { rule.matcher.is_match(&format!("{}{path}", rule.prefix)) }
     });
     last.is_some_and(|rule| !rule.keep)
 }
@@ -518,6 +533,45 @@ mod tests {
             assert!(takes(pattern, yes), "{pattern} {yes}");
             assert!(!takes(pattern, no), "{pattern} {no}");
         }
+    }
+
+    #[test]
+    fn nested_find_honors_ignore_boundaries_and_cancellation() {
+        let root = std::env::temp_dir().join(format!("zarya-find-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        for (path, data) in [
+            (".gitignore", "src/**/generated.rs\r\n*.tmp\r\n"),
+            ("src/.gitignore", "!save.tmp\n/skip/\n"),
+            ("src/hidden/private.rs", "match"),
+            ("src/skip/file.rs", "match"),
+            ("src/deep/generated.rs", "match"),
+            ("src/deep/Заря.RS", "match"),
+            ("src/deep/save.tmp", "visible"),
+            ("src/deep/discard.tmp", "ignored"),
+            ("src/deep/.gitignore", "*.RS\n"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+        let src = root.join("src");
+        let mut access = Access::new(&root, &[], &[], None, false);
+        access.protect_store(&src.join("hidden")).unwrap();
+        // A private ignore file may neither remove a result nor be listed.
+        access.protect_store(&src.join("deep/.gitignore")).unwrap();
+        let control = Control::default();
+        let query = |pattern| find(&src, pattern, 50, &control, &access).map(|d| d.text);
+        assert_eq!(query("**/*.rs").unwrap(), "deep/Заря.RS");
+        assert_eq!(query("*.tmp").unwrap(), "deep/save.tmp");
+        assert_eq!(query("!.gitignore").unwrap(), "deep/\ndeep/save.tmp\ndeep/Заря.RS");
+        assert_eq!(query("**/.gitignore").unwrap(), ".gitignore");
+        let want = Want { pattern: "match", glob: Some("**/*.RS"), any_case: false, literal: true, context: 0, limit: 10 };
+        assert_eq!(grep(&src, &want, &control, &access).unwrap().text, "deep/Заря.RS:1: match");
+        control.stop();
+        assert_eq!(query("*").unwrap_err(), "Operation aborted");
+        assert!(grep(&src, &want, &control, &access).is_err_and(|e| e == "Operation aborted"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

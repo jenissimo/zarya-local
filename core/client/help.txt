@@ -1,0 +1,19 @@
+zarya                  open a chat in this folder
+  -c, --continue       go on with the last conversation
+  -r, --resume         choose one of the earlier conversations
+  --private            skip local chat history and isolate the managed server
+  --protect            keep bounded project iterations and verify changes
+  --trust-project      load instructions in this project for this session
+  --host-checkpoints   require host confirmation in an isolated Docker run
+  --iterations         list this project's local recovery points as JSON
+  --extract ID DIR     extract an iteration into a NEW allowed directory
+  --only PATH          select a relative file for --extract, can be repeated
+  --compare BEFORE AFTER   compare two iterations with the current files
+  --model NAME         which model, otherwise the one that is in memory
+  --effort HOW         how long it thinks
+  --stop               unload the model and free the card
+zarya -p "task"        do the task without a screen and print the answer, - reads it from stdin
+  --chat               just talk, without a project
+  --allow FOLDER       the agent can change files in this folder too, can be repeated
+  --json               print everything that happens, one event per line
+  --version            the version

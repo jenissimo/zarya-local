@@ -47,38 +47,21 @@ mod term;
 mod tools;
 mod wall;
 
+// Only the static host built by tools/blood_client.py exports these entry points.
+#[allow(unexpected_cfgs)]
+mod embedded {
+    #[cfg(zarya_host)]
+    include!("../host/abi.rs");
+}
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const HELP: &str = "zarya                  open a chat in this folder
-  -c, --continue       go on with the last conversation
-  -r, --resume         choose one of the earlier conversations
-  --private            skip local chat history and isolate the managed server
-  --protect            keep bounded project iterations and verify changes
-  --trust-project      load instructions in this project for this session
-  --host-checkpoints   require host confirmation in an isolated Docker run
-  --iterations         list this project's local recovery points as JSON
-  --extract ID DIR     extract an iteration into a NEW allowed directory
-  --only PATH          select a relative file for --extract, can be repeated
-  --compare BEFORE AFTER   compare two iterations with the current files
-  --model NAME         which model, otherwise the one that is in memory
-  --effort HOW         how long it thinks
-  --stop               unload the model and free the card
-zarya -p \"task\"        do the task without a screen and print the answer, - reads it from stdin
-  --chat               just talk, without a project
-  --allow FOLDER       the agent can change files in this folder too, can be repeated
-  --json               print everything that happens, one event per line
-  --version            the version";
+const HELP: &str = include_str!("../client/help.txt");
 
 fn main() {
-    let mut empty = None;
-    let code = start(&mut empty);
-    if let Some(dir) = empty {
-        // Only goes if the chat has left nothing in it, and the folder above only if there are no other chats.
-        let _ = std::fs::remove_dir(&dir).and_then(|_| std::fs::remove_dir(dir.parent().unwrap_or(&dir)));
-    }
-    std::process::exit(code);
+    std::process::exit(start());
 }
 
 /// The streaming client speaks plaintext HTTP. Keep host:port shorthand
@@ -114,7 +97,7 @@ fn endpoint_transport_and_port_are_explicit() {
 
 // The only state shared with Blood. Option values and filesystem access stay here.
 #[repr(C)]
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Flags {
     events: bool,
     chat: bool,
@@ -174,6 +157,13 @@ enum Early {
     Error(String),
 }
 
+fn allow(more: &mut Vec<PathBuf>, dir: Option<String>) -> Result<(), String> {
+    match dir.map(|dir| wall::real(Path::new(&dir))) {
+        Some(dir) if dir.is_dir() && !wall::never(&dir) => { more.push(dir); Ok(()) }
+        dir => Err(tr!("This folder cannot be opened for the agent: {}", dir.unwrap_or_default().display())),
+    }
+}
+
 fn parse_args(
     mut args: impl Iterator<Item = String>,
     mut wanted: Option<String>,
@@ -191,10 +181,7 @@ fn parse_args(
             Arg::Model => wanted = args.next(),
             Arg::Effort => effort = args.next(),
             Arg::Protect => safety.parse(arg.as_deref().unwrap(), &mut args).map_err(Early::Error)?,
-            Arg::Allow => match args.next().map(|dir| wall::real(Path::new(&dir))) {
-                Some(dir) if dir.is_dir() && !wall::never(&dir) => more.push(dir),
-                dir => return Err(Early::Error(tr!("This folder cannot be opened for the agent: {}", dir.unwrap_or_default().display()))),
-            },
+            Arg::Allow => allow(&mut more, args.next()).map_err(Early::Error)?,
             // The container is its own fence. Never grant a root on Windows.
             Arg::Anywhere if cfg!(unix) && arg.as_deref() == Some("--anywhere") => more.push("/".into()),
             Arg::Version => return Err(Early::Version),
@@ -254,7 +241,13 @@ mod cli_tests {
     }
 }
 
-fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
+struct Resources {
+    born: Instant,
+    looks: Vec<PathBuf>,
+    trouble: Vec<String>,
+}
+
+fn resources() -> Resources {
     let born = Instant::now();
     let looks: Vec<PathBuf> = std::env::var_os("ZARYA_LUA").map(|dirs| std::env::split_paths(&dirs).collect()).unwrap_or_else(|| {
         let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("lua")));
@@ -268,20 +261,41 @@ fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
         let own = state::home().join("lua");
         vec![ours, own]
     });
-    let mut trouble: Vec<String> = tr::open(looks.iter().filter_map(|dir| Some(dir.parent()?.to_path_buf())).collect()).into_iter().collect();
+    let trouble = tr::open(looks.iter().filter_map(|dir| Some(dir.parent()?.to_path_buf())).collect()).into_iter().collect();
+    Resources { born, looks, trouble }
+}
+
+fn start() -> i32 {
+    let loaded = resources();
     #[cfg(feature = "blood")]
     use blood_args::argument as decide;
     #[cfg(not(feature = "blood"))]
     use rust_arg as decide;
     let mut safety = protection::Options::default();
-    let Launch { flags, task, wanted, effort, mut more } = match parse_args(
+    let launch = match parse_args(
         std::env::args().skip(1), std::env::var("ZARYA_MODEL").ok(), std::env::var("ZARYA_EFFORT").ok(), &mut safety, decide,
     ) {
         Ok(launch) => launch,
-        Err(Early::Help(code)) => { println!("{}", tr::word(HELP)); return code; }
+        Err(Early::Help(code)) => { println!("{}", tr::word(HELP.trim_end())); return code; }
         Err(Early::Version) => { println!("zarya {}", env!("CARGO_PKG_VERSION")); return 0; }
         Err(Early::Error(reason)) => { eprintln!("{reason}"); return 1; }
     };
+    run(loaded, launch, safety)
+}
+
+fn run(loaded: Resources, launch: Launch, safety: protection::Options) -> i32 {
+    let mut empty = None;
+    let code = session(loaded, launch, safety, &mut empty);
+    if let Some(dir) = empty {
+        // Only goes if the chat has left nothing in it, and the folder above only if there are no other chats.
+        let _ = std::fs::remove_dir(&dir).and_then(|_| std::fs::remove_dir(dir.parent().unwrap_or(&dir)));
+    }
+    code
+}
+
+fn session(loaded: Resources, launch: Launch, safety: protection::Options, chat_folder: &mut Option<PathBuf>) -> i32 {
+    let Resources { born, looks, mut trouble } = loaded;
+    let Launch { flags, task, wanted, effort, mut more } = launch;
     let Flags { events, mut chat, last, pick, private_chat: private, unload, trust_project, .. } = flags;
     let secret = std::env::temp_dir().join(format!("zarya-private-{}", std::process::id()));
     if private {
@@ -428,7 +442,7 @@ fn start(chat_folder: &mut Option<PathBuf>) -> i32 {
     #[cfg(unix)]
     {
         let _ = (born, trouble, resume, pick, private);
-        println!("{}", tr::word(HELP));
+        println!("{}", tr::word(HELP.trim_end()));
         1
     }
 }

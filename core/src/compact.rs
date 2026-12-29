@@ -4,6 +4,7 @@ use std::io::Write;
 
 /// Measure the escaped content as it will appear on the wire. The caller
 /// budgets the envelope, including the call ID, separately.
+#[cfg(any(not(feature = "blood"), test))]
 fn bytes(text: &str) -> usize {
     serde_json::to_string(text).unwrap().len() - 2
 }
@@ -12,6 +13,32 @@ fn bytes(text: &str) -> usize {
 /// next offset neither skips data nor repeats the last completed line.
 /// An individual oversized line needs a byte range instead.
 pub fn bounded(text: &str, budget: usize, first_line: Option<usize>) -> Option<String> {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn zarya_bound(text: *const u8, len: usize, budget: u64, paged: bool, first: u64, out: *mut u8, cap: usize) -> u64;
+        }
+        // All candidates are at most the input length plus one short hint.
+        let mut out = Vec::<u8>::with_capacity(budget.min(text.len().saturating_add(96)));
+        // SAFETY: input is UTF-8, the output has its own allocation, and the
+        // export borrows both for this call only. A zero tag means unchanged.
+        let n = unsafe {
+            zarya_bound(text.as_ptr(), text.len(), budget as u64, first_line.is_some(),
+                        first_line.unwrap_or(0) as u64, out.as_mut_ptr(), out.capacity())
+        };
+        crate::blood::check_trap();
+        let size = usize::try_from(n.checked_sub(1)?).unwrap();
+        assert!(size <= out.capacity());
+        // SAFETY: the bound export wrote exactly this many bytes.
+        unsafe { out.set_len(size) };
+        Some(String::from_utf8(out).expect("Blood bounded a UTF-8 input"))
+    }
+    #[cfg(not(feature = "blood"))]
+    rust_bounded(text, budget, first_line)
+}
+
+#[cfg(any(not(feature = "blood"), test))]
+fn rust_bounded(text: &str, budget: usize, first_line: Option<usize>) -> Option<String> {
     if text.len() <= budget && bytes(text) <= budget {
         return None;
     }
@@ -173,6 +200,21 @@ fn excerpt(text: &str, mut out: String) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "blood")]
+    #[test]
+    fn bounded_matches_reference_bytes() {
+        for body in ["", "\n", "雪🧊\t\u{7f}\r\nabc", "\u{0}\u{b}\u{1f}\"\\", "alpha: text without a newline"] {
+            let text = body.repeat(91);
+            for first in [None, Some(1), Some(usize::MAX)] {
+                for budget in (0..190).chain([255, 512, 2000, usize::MAX]) {
+                    let got = bounded(&text, budget, first);
+                    assert_eq!(got, rust_bounded(&text, budget, first), "budget={budget} first={first:?}");
+                    assert!(got.as_deref().is_none_or(|s| bytes(s) <= budget));
+                }
+            }
+        }
+    }
 
     #[test]
     fn budgets_escaped_bytes_and_counts_only_complete_lines() {

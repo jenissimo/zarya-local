@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+// Compile the same path grammar for find, grep filters and .gitignore.
+// The offsets are into the original UTF-8 pattern, never the regex source.
+@repr(C) @derive(Copy)
+pub struct GlobPlan {
+    pub dirs: u64 = 0
+    pub star: u64 = 0
+    pub width: u8 = 0
+    pub simple: bool = false
+}
+
+// Rust regex::escape quotes this set of ASCII metacharacters. All bytes
+// of a multibyte scalar pass through unchanged.
+priv fn glob_literal(mut out: std.bytes.Bytes, c: u8) {
+    match c {
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}'
+        | '^' | '$' | '#' | '&' | '-' | '~' => out.push_byte('\\'),
+        _ => {},
+    }
+    out.push_byte(c)
+}
+
+// Negation is allowed only in the first position. Escape && in pairs
+// (not overlapping) so it cannot introduce regex class intersection.
+priv fn glob_class(mut out: std.bytes.Bytes, body: [u8]) {
+    out.push_byte('[')
+    let i = 0u64
+    if body[0] == '!' || body[0] == '^' {
+        out.push_byte('^')
+        i = 1
+    }
+    while i < body.len {
+        let c = body[i]
+        if c == '&' && i + 1 < body.len && body[i + 1] == '&' {
+            out.push_str("&\\&")
+            i += 2
+        } else {
+            if c == '\\' || c == '[' { out.push_byte('\\') }
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.push_byte(']')
+}
+
+// An optional **/ may follow literal directories. After it the simple
+// matcher accepts a single component. One other star run separates two
+// literals. Everything else is handled by the regex engine.
+@export("zarya_glob")
+pub fn compile_glob(pattern: [u8], braces: bool, mut plan: GlobPlan, mut dst: [u8]) -> u64 {
+    plan = GlobPlan { simple: true, star: pattern.len }
+    let out = std.bytes.Bytes.with_capacity(pattern.len + 8)
+    out.push_byte('^')
+    // Knowing the last delimiter avoids repeatedly rescanning malformed input.
+    let last_brace = std.bytes.rfind_byte(pattern, '}') ?? 0u64
+    let last_close = std.bytes.rfind_byte(pattern, ']') ?? 0u64
+    let open = 0u64
+    let i = 0u64
+    while i < pattern.len {
+        let c = pattern[i]
+        if c == '*' {
+            let pair = i + 1 < pattern.len && pattern[i + 1] == '*'
+            if pair && i + 2 < pattern.len && pattern[i + 2] == '/' && (i == 0 || pattern[i - 1] == '/') {
+                out.push_str("(?:.*/)?")
+                if plan.dirs != 0 || plan.width != 0 { plan.simple = false }
+                plan.dirs = i + 3
+                i += 3
+            } else {
+                if plan.width != 0 || (pair && plan.dirs != 0) { plan.simple = false }
+                plan.star = i
+                plan.width = if pair { 2u8 } else { 1u8 }
+                out.push_str(if pair { ".*" } else { "[^/]*" })
+                i += plan.width.to_u64()
+            }
+            continue
+        }
+        if c == '?' {
+            out.push_str("[^/]")
+            plan.simple = false
+        } else if c == '[' && i + 2 <= last_close {
+            let end = std.bytes.find_byte(pattern, i + 2, pattern.len, ']')
+            glob_class(mut out, pattern[i + 1..end])
+            plan.simple = false
+            i = end
+        } else if c == '{' && braces && i < last_brace {
+            open += 1
+            out.push_str("(?:")
+            plan.simple = false
+        } else if c == '}' && open > 0 {
+            open -= 1
+            out.push_byte(')')
+        } else if c == ',' && open > 0 {
+            out.push_byte('|')
+        } else if c == '\\' && i + 1 < pattern.len {
+            i += 1
+            glob_literal(mut out, pattern[i])
+            plan.simple = false
+        } else {
+            if c == '/' && plan.dirs != 0 { plan.simple = false }
+            glob_literal(mut out, c)
+        }
+        i += 1
+    }
+    out.push_byte('$')
+    if out.len() <= dst.len { let _ = std.slice.copy_bytes(mut dst, out.view_of()) }
+    out.len()
+}
+
+@inline
+priv fn glob_eq(a: [u8], b: [u8], fold: bool) -> bool {
+    if !fold { return std.bytes.eq(a, b) }
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        let x = a[i]
+        let y = b[i]
+        if x != y {
+            let low = x | 32u8
+            if low < 'a' || low > 'z' || low != (y | 32u8) { return false }
+        }
+    }
+    true
+}
+
+// A slash is special for *, a newline for ** (regex dot is not dot-all).
+// Folded comparisons receive only ASCII, preserving Unicode folding in regex.
+@export("zarya_glob_match")
+pub fn match_glob(plan: GlobPlan, pattern: [u8], text: [u8], fold: bool) -> bool {
+    if !plan.simple { return false }
+    let start = 0u64
+    if plan.dirs > 0 {
+        let prefix = plan.dirs - 3
+        if text.len < prefix || !glob_eq(pattern[0..prefix], text[0..prefix], fold) { return false }
+        start = prefix
+        if std.bytes.rfind_byte(text[prefix..], '/') is .Some(last) {
+            start += last + 1
+            if std.bytes.find_byte(text, prefix, start, '\n') < start { return false }
+        }
+    }
+    if plan.width == 0 { return glob_eq(pattern[plan.dirs..], text[start..], fold) }
+    let head = plan.star - plan.dirs
+    let tail = plan.star + plan.width.to_u64()
+    let size = pattern.len - tail
+    if text.len - start < head + size { return false }
+    let stop = text.len - size
+    if !glob_eq(pattern[tail..], text[stop..], fold) { return false }
+    if !glob_eq(pattern[plan.dirs..plan.star], text[start..start + head], fold) { return false }
+    let exclude: u8 = if plan.width == 1 { '/' } else { '\n' }
+    std.bytes.find_byte(text, start + head, stop, exclude) == stop
+}
+
+test "glob compilation and path matching" {
+    let plan = GlobPlan {}
+    let out: [u8; 48] = [0; 48]
+    let n = compile_glob("src/**/*.rs", true, mut plan, mut out)
+    assert out[0..n] == b"^src/(?:.*/)?[^/]*\\.rs$"
+    assert match_glob(plan, "src/**/*.rs", "src/lib.RS", true)
+    assert match_glob(plan, "src/**/*.rs", "src/foo/main.rs", false)
+    assert !match_glob(plan, "src/**/*.rs", "src/foo/main.jS", true)
+    let m = compile_glob("[!a&&b]?{rs,py}", true, mut plan, mut out)
+    assert out[0..m] == b"^[^a&\\&b][^/](?:rs|py)$"
+    assert !plan.simple
+}

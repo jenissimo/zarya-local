@@ -24,7 +24,6 @@ const _: () = assert!(size_of::<ReadWindow>() == 64 && align_of::<ReadWindow>() 
 
 unsafe extern "C" {
     fn zarya_read(w: &mut ReadWindow, data: *const u8, len: usize, out: *mut u8, cap: usize);
-    fn blood_last_trap_code() -> i32;
 }
 
 impl ReadWindow {
@@ -32,8 +31,7 @@ impl ReadWindow {
         // SAFETY: the header declares two pointer/size_t pairs. The slices
         // are disjoint and Blood borrows them only for this synchronous call.
         unsafe { zarya_read(self, data.as_ptr(), data.len(), out.as_mut_ptr(), out.len()) };
-        // SAFETY: read the current thread's trap record immediately.
-        assert_eq!(unsafe { blood_last_trap_code() }, 0, "Blood runtime trap");
+        crate::blood::check_trap();
     }
 }
 

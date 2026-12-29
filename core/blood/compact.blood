@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only the transient model copy is bounded. The caller keeps the original.
+priv fn wire_size(text: [u8]) -> u64 {
+    std.json.bytes_encoded_len(text) - 2
+}
+
+priv fn floor_boundary(text: [u8], end: u64) -> u64 {
+    let i = end
+    while i > 0 && i < text.len && (text[i] & 192u8) == 128u8 { i -= 1 }
+    i
+}
+
+priv fn page_or_edges(text: [u8], end: u64, paged: bool, first: u64, mut buf: std.bytes.Bytes) {
+    if paged {
+        if std.bytes.rfind_byte(text[0..end], '\n') is .Some(last) {
+            let page = text[0..last + 1]
+            buf.push_bytes(page)
+            buf.push_str("[Output shortened. Use offset=")
+            buf.push_u64(first.saturating_add(std.bytes.count_byte(page, '\n')))
+            buf.push_str(" to continue.]")
+            return
+        }
+    }
+    let right = text.len - end / 2
+    while right < text.len && (text[right] & 192u8) == 128u8 { right += 1 }
+    buf.push_bytes(text[0..floor_boundary(text, end / 2)])
+    buf.push_str("\n[Output shortened. ")
+    if paged {
+        buf.push_str("Line ")
+        buf.push_u64(first)
+        buf.push_str(" too long. Inspect byte ranges.")
+    } else {
+        buf.push_str("Use smaller ranges.")
+    }
+    buf.push_str("]\n")
+    buf.push_bytes(text[right..])
+}
+
+// Return 0 for an unchanged view, else 1 + the result length. Zero room
+// is a valid request and produces the empty string when input is nonempty.
+@export("zarya_bound")
+pub fn bound(text: [u8], budget: u64, paged: bool, first: u64, mut out: [u8]) -> u64 {
+    if text.len <= budget && wire_size(text) <= budget { return 0 }
+    let room = std.num.min(budget.saturating_sub(64), text.len)
+    let buf = std.bytes.Bytes.with_capacity(room + 96)
+    while room > 0 {
+        buf.clear()
+        page_or_edges(text, floor_boundary(text, room), paged, first, mut buf)
+        let size = wire_size(buf.view_of())
+        if size <= budget {
+            assert buf.len() <= out.len()
+            let _ = std.slice.copy_bytes(mut out, buf.view_of())
+            return 1 + buf.len()
+        }
+        room = std.num.min(room.saturating_mul(budget) / size, room - 1)
+    }
+    buf.clear()
+    if paged {
+        buf.push_str("[Read offset=")
+        buf.push_u64(first)
+        buf.push_str(" with limit.]")
+    } else {
+        buf.push_str("[Output shortened.]")
+    }
+    if buf.len() > budget {
+        buf.clear()
+        buf.push_bytes(b"..."[0..std.num.min(budget, 3)])
+    }
+    assert buf.len() <= out.len()
+    let _ = std.slice.copy_bytes(mut out, buf.view_of())
+    1 + buf.len()
+}
+
+test "bounding counts escaped bytes and distinguishes an empty result" {
+    let buf: [u8; 32] = [0; 32]
+    assert bound("word", 4, false, 0, mut buf) == 0
+    assert bound("word", 0, false, 0, mut buf) == 1
+    assert bound("a\nb", 3, true, 9, mut buf) == 4
+    assert buf[0..3] == b"..."
+}
