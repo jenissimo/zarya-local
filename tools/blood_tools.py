@@ -62,12 +62,15 @@ def build(source, prefix):
         raise FileExistsError(f'Refusing to replace existing {destination}')
 
     # Keep the staging directory on the installation volume for the final rename.
-    with tempfile.TemporaryDirectory(prefix='.blood-', dir=prefix) as tmp:
+    # Blood rejects a compiler cache inside a checkout, including a local
+    # installation under the Zarya tree. Only the atomic rename needs this volume.
+    with tempfile.TemporaryDirectory(prefix='.blood-', dir=prefix) as staging, \
+            tempfile.TemporaryDirectory(prefix='blood-build-') as tmp:
         root = Path(tmp)
-        workspace, stage = root/'src', root/'bin'
+        workspace, stage = root/'src', Path(staging)/'bin'
         snapshot(source, workspace)
         stage.mkdir()
-        (workspace/'LICENSE').rename(stage/'LICENSE')
+        (stage/'LICENSE').write_bytes((workspace/'LICENSE').read_bytes())
         env = {**os.environ, 'BLOOD_TOOLCHAIN': 'local', 'BLOOD_CACHE_DIR': str(root/'cache'),
                'TEMP': tmp, 'TMP': tmp, 'TMPDIR': tmp}
         env.setdefault('BLOOD_JOBS', '4')

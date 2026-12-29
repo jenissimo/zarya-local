@@ -51,6 +51,7 @@ class BloodTools(unittest.TestCase):
         self.assertIn('--release', args)
         self.assertTrue(kwargs['check'])
         self.assertEqual(kwargs['env']['BLOOD_TOOLCHAIN'], 'local')
+        self.assertFalse(Path(kwargs['env']['BLOOD_CACHE_DIR']).is_relative_to(self.prefix))
         path = args[args.index('-o') + 1]
         self.assertEqual(args[2], path.stem + '.main')
         path.write_bytes(args[2].encode())
