@@ -40,7 +40,8 @@ Package {
             "WSASocketW", "WSAGetLastError", "ioctlsocket", "connect", "select", "getsockopt",
             "setsockopt", "closesocket", "send", "recv", "zarya_win_connect", "zarya_win_send",
             "zarya_win_recv",
-            "zarya_literal_page"
+            "zarya_literal_page",
+            "zarya_secrets"
         ]
         windows: Link {
             lib_dirs: ["lib"]

@@ -10,6 +10,7 @@ The [standalone private chat](../standalone/README.md) builds without the Rust h
 | Model | Request formatting, Windows loopback connection and socket I/O, HTTP framing, SSE events, token timing, repetition limits, history budgets and summary selection | Other address resolution, socket ownership, timeouts, cancellation, message ownership and journal |
 | Tools | Read windows, literal grep, glob compilation and common masks, edit planning, result limits, command classification, log cleanup and test evidence | Directory traversal, full regular expressions, filesystem identity, atomic replacement, legacy code pages, local executable checks and shell |
 | Recovery | Manifest path rules, permission and evidence decisions, completion and reminder policy | OS grants, durable snapshots, version checks, incident state and recovery |
+| Protected profiles | Standard and relocated Windows credential stores, including absent files and private Zarya state | Discover absolute roots, preserve native-only Windows paths, canonicalize existing paths and enforce the resulting deny list |
 | Windows processes in the native client | PSEC policy and lifetime, argv quoting, tool and model environments, launch, grouping, wait, cancellation and release | Approved roots and executables, pipe and file ownership, process names, job scheduling and model lifecycle decisions |
 | Terminal | Editor and history transitions, chat layout and drawing, activity, timing, colours, cascade, ANSI frame encoding | Unicode widths, frame buffers, terminal handles, keyboard and mouse |
 
@@ -122,6 +123,6 @@ Pop-Location
 python -B tools/check_sources.py
 ~~~
 
-The feature tests compare the two implementations in one process on the same inputs. They cover partial and cancelled turns, retries, time windows, Unicode, history folding, malformed JSON, test evidence, interrupted writes, and workflow gates. A library trap is checked immediately on return. Fatal traps in the native executable or aborts in a release build terminate the process. Test-mode unwinding is handled at the callback boundary.
+The feature tests compare the two implementations in one process on the same inputs. They cover partial and cancelled turns, retries, time windows, Unicode, history folding, malformed JSON, test evidence, interrupted writes, and workflow gates. The Windows profile tests check every subset of 11 supported override variables. Ambiguous, verbatim or non-Unicode profiles still use the host's complete OS path implementation. A library trap is checked immediately on return. Fatal traps in the native executable or aborts in a release build terminate the process. Test-mode unwinding is handled at the callback boundary.
 
 See [performance measurements](MEASUREMENTS.md) for the paired client test and its limitations. The compiler and runtime are pre-alpha. The experimental client is built locally. Distribution on other machines and platforms has not been validated.

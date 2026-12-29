@@ -112,12 +112,33 @@ pub fn never(folder: &Path) -> bool {
 /// Include standard and relocated profiles. Keep even absent paths for the
 /// native tools: a credentials file may be created while the client is open.
 fn sensitive_paths(home: &Path) -> Vec<PathBuf> {
+    let configured = |key: &str| std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    let store = crate::state::home();
+    #[cfg(all(windows, feature = "blood"))]
+    let mut paths = blood_secrets::collect(home, &store, configured)
+        .unwrap_or_else(|| profile_paths(home, &store, configured));
+    #[cfg(not(all(windows, feature = "blood")))]
+    let mut paths = profile_paths(home, &store, configured);
+    paths.sort();
+    paths.dedup();
+    for path in &mut paths {
+        if path.exists() {
+            *path = real(path);
+        }
+    }
+    paths
+}
+
+#[cfg(all(windows, feature = "blood"))]
+#[path = "blood_secrets.rs"]
+mod blood_secrets;
+
+fn profile_paths(home: &Path, store: &Path, configured: impl Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
     let mut paths: Vec<_> = [
         ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".git-credentials", ".npmrc", ".netrc", "_netrc",
         ".pypirc", ".docker/config.json", ".cargo/credentials", ".cargo/credentials.toml", ".mozilla/firefox",
         ".local/share/keyrings", ".local/share/gh", ".local/share/gcloud",
     ].map(|name| home.join(name)).into();
-    let configured = |key| std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute());
     for config in [Some(home.join(".config")), configured("XDG_CONFIG_HOME")].into_iter().flatten() {
         paths.extend(["git/credentials", "gh", "gcloud", "glab-cli", "google-chrome", "chromium",
             "BraveSoftware/Brave-Browser", "microsoft-edge", "opera", "vivaldi", "mozilla/firefox"]
@@ -130,7 +151,7 @@ fn sensitive_paths(home: &Path) -> Vec<PathBuf> {
         paths.push(docker.join("config.json"));
     }
     paths.extend(["GH_CONFIG_DIR", "CLOUDSDK_CONFIG", "AWS_SHARED_CREDENTIALS_FILE",
-        "GOOGLE_APPLICATION_CREDENTIALS", "NPM_CONFIG_USERCONFIG", "NETRC"].into_iter().filter_map(configured));
+        "GOOGLE_APPLICATION_CREDENTIALS", "NPM_CONFIG_USERCONFIG", "NETRC"].into_iter().filter_map(&configured));
     #[cfg(windows)]
     {
         for roaming in [Some(home.join("AppData/Roaming")), configured("APPDATA")].into_iter().flatten() {
@@ -146,15 +167,8 @@ fn sensitive_paths(home: &Path) -> Vec<PathBuf> {
     paths.extend(["Library/Keychains", "Library/Accounts", "Library/Safari", "Library/Application Support/Google/Chrome",
         "Library/Application Support/Firefox/Profiles", "Library/Application Support/BraveSoftware/Brave-Browser",
         "Library/Application Support/Microsoft Edge", "Library/Application Support/Chromium"].map(|name| home.join(name)));
-    paths.push(crate::state::home().join("iterations"));
-    paths.push(crate::state::home().join("network"));
-    paths.sort();
-    paths.dedup();
-    for path in &mut paths {
-        if path.exists() {
-            *path = real(path);
-        }
-    }
+    paths.push(store.join("iterations"));
+    paths.push(store.join("network"));
     paths
 }
 

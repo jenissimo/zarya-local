@@ -50,6 +50,7 @@ core/blood/request.blood
 core/blood/risk.blood
 core/blood/screen.blood
 core/blood/search.blood
+core/blood/secrets.blood
 core/blood/spec.blood
 core/blood/sse.blood
 core/blood/stream.blood
@@ -122,6 +123,7 @@ core/src/blood_read.rs
 core/src/blood_request.rs
 core/src/blood_risk.rs
 core/src/blood_screen.rs
+core/src/blood_secrets.rs
 core/src/blood_socket.rs
 core/src/blood_spec.rs
 core/src/blood_sse.rs
