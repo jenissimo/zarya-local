@@ -19,14 +19,15 @@ EXTRA_FILES = (".gitattributes", "docs/MEDIA.md", "docs/MEMORY.md", "licenses/gg
                "tests/test_plan.py", "tools/summarize.py", "tools/check_media.py")
 FILES = tuple("""
 .gitignore LICENSE README.md THIRD_PARTY.md requirements.txt
-docs/BENCH.md docs/GGUF.md docs/PORTABLE.md docs/RESULTS.md
-licenses/QEngine.txt licenses/Strata-ggml.txt
-tests/test_bench.py tests/test_chat.py tests/test_gguf.py tests/test_hybrid.py
-tests/test_portable.py tests/test_release.py tests/test_session.py
+docs/ANE.md docs/BENCH.md docs/GGUF.md docs/METAL.md docs/PORTABLE.md docs/RESULTS.md
+licenses/QEngine.txt licenses/Strata-ggml.txt licenses/Sushi.txt
+tests/test_apple_vision.py tests/test_bench.py tests/test_chat.py tests/test_gguf.py tests/test_hybrid.py tests/test_metal.py
+tests/test_portable.py tests/test_release.py tests/test_session.py tests/test_tcq_draft.py tests/test_tcq_files.py
+tests/test_tcq_mapped.py tests/test_tcq_metal.py tests/test_tcq_simd.py
 tools/check_gguf.py tools/release.py
-ze/__init__.py ze/__main__.py ze/bench.py ze/gguf.py ze/glimmer.py ze/hybrid.py
-ze/measure.py ze/models.json ze/native.py ze/plan.py ze/portable.py ze/probe.py
-ze/server.py ze/session.py ze/vision.py
+ze/__init__.py ze/__main__.py ze/apple_split.py ze/apple_vision.py ze/bench.py ze/gguf.py ze/glimmer.py ze/hybrid.py
+ze/measure.py ze/metal.py ze/models.json ze/native.py ze/plan.py ze/portable.py ze/probe.py
+ze/server.py ze/session.py ze/tcq_draft.py ze/tcq_files.py ze/tcq_mapped.py ze/tcq_metal.py ze/tcq_simd.py ze/vision.py
 ze/catalog/draft.json ze/catalog/target.json
 ze/runtime/__init__.py ze/runtime/assets.py ze/runtime/models.py ze/runtime/probe.py
 """.split())
@@ -153,7 +154,8 @@ QE_NOTICE = "3c448d270a90b040745dcc8021bed31e9f73a0eff9f644caa88ad8af4a80d629"
 GSQ_NOTICE = "6c5d5eec104f91b58c81f39ba3abfb9f5708f436d65703ad78b779c61e379db1"
 PINS = {
     "licenses/ggml.txt": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
-    "THIRD_PARTY.md": "548066735b525d653a78f8cd75e032dd2cd7137697c1f340ba09f1079d8cf0e0",
+    "THIRD_PARTY.md": "905cee266a4c7e32e9b37c5ffe30e608770519856dbba234f1c8f29678d54ae5",
+    "licenses/Sushi.txt": "4372eb850b22f909ab491777efec032e12ec53c4787a1401aba697b9b6796556",
     "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
     "licenses/QEngine.txt": QE_NOTICE,
     "licenses/Strata-ggml.txt": GSQ_NOTICE,

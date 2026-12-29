@@ -6,7 +6,7 @@ Zarya is a terminal coding agent for a local model. It reads a project, edits fi
 
 **Source preview.** One checkout contains the Rust and LuaJIT client, the document reader and [Zarya Engine](engine/README.md). The 16 GiB NVIDIA and Apple Silicon profiles are experimental. The first exercise runs without weights or credentials.
 
-Start with `python zarya.py setup` to test the client without a GPU. On macOS use `python3` and install the Xcode Command Line Tools. Read the [unified setup guide](docs/UNIFIED.md) before downloading models or starting an agent in a trusted project.
+Start with `python zarya.py setup` to test the client without a GPU. On macOS use `python3` and install the Xcode Command Line Tools for the client. On Apple Silicon try `python3 zarya.py app --check` for an offline inventory before setup. Read the [unified setup guide](docs/UNIFIED.md) before downloading models or starting an agent in a trusted project.
 
 On Windows x64 with NVIDIA, try `python zarya.py app` after setup. The [first-run wizard](docs/WINDOWS.md) shows the proposed profile, asks where to work and requests permission to download missing files. The repository includes the source for a Rust launcher and a portable build with an embedded Python runtime. No prebuilt app is published yet.
 
@@ -30,9 +30,34 @@ The demo runs the installed client against a scripted loopback server. It writes
 
 ## Run Glimmer locally
 
-On Windows x64 with NVIDIA or on Apple Silicon, run `python zarya.py plan` from this checkout to inspect the selected model and available memory. The portable profiles for 16 GiB laptops need about 13.35 GiB of downloads on Windows or 10.25 GiB on Mac. Review [model sources and requirements](engine/docs/PORTABLE.md) first. Linux users can connect to an existing local server below.
+On Windows x64 with NVIDIA or on Apple Silicon, run `python zarya.py plan` from this checkout to inspect the selected model and available memory without loading weights. The 16 GiB profiles need about 13.35 GiB of downloads on Windows or 10.23 GiB on Mac. Review [model sources and requirements](engine/THIRD_PARTY.md) first. Linux users can connect to an existing local server below.
 
-If the plan fits, run `python zarya.py prepare --download` after setup. To build and provision in one step, use `python zarya.py setup --download`. From a trusted, disposable project, substitute the absolute path to your checkout and run
+**Apple Silicon.** Local inference requires macOS 26.2+ and native arm64 Python 3.11.1+. Choose either the default CPU profile below or [experimental TCQ2 with DFlash2 on Metal](docs/UNIFIED.md#tcq2-и-dflash2-на-metal). Each uses separate weights. The CPU profile uses MLX, mlx-kquant's ARM NEON kernels and Accelerate. It memory-maps IQ2_XS, uses a 4096-token window and runs without a draft model. Generation can be very slow if macOS has to keep reading evicted pages from disk.
+
+From the repository root, use the [local Python environment](docs/UNIFIED.md) to check the CPU profile and ask one question. The `ask` command works without building the Rust client. If weights are missing, add `--download` to `prepare` to fetch them at up to 8,000,000 bytes/s.
+
+~~~sh
+.venv/bin/python zarya.py app --check
+.venv/bin/python zarya.py prepare --backend cpu
+.venv/bin/python zarya.py ask "What is 2 + 3?"
+~~~
+
+For several requests, start a server with `.venv/bin/python zarya.py serve --direct-answer`. The flag prefills the `to=user` header for requests without tools. Requests with tools ignore it. For images, add `--vision` to `plan`, `prepare` and `serve` and use `ask "What is this?" --image photo.png` for a single question. This requires a separate Q8_0 projector (2,055,298,080 bytes).
+
+To try [hybrid inference](engine/docs/METAL.md), add `--gpu-layers N` to `plan`, `prepare` and `serve`. Choose 1 to 20 layers with IQ2_XS and a 4096-token window. Metal runs the first N of 52 decoder layers. The CPU handles the rest, including embeddings, output and image encoding. With weights ready, try a single question without a server using `.venv/bin/python zarya.py ask "What is 2 + 3?" --gpu-layers 4`.
+
+[LayerFit TCQ2](engine/docs/METAL.md) streams packed weights to Metal one layer at a time. The weights and tokenizer require a separate 7.53 GB download. Select `--backend tcq` for `plan`, `prepare`, `ask`, `serve` and `run`. Images use the same Q8_0 projector on the CPU. For text, `--backend tcq --tcq-mapped` gives Metal direct read-only access to all 52 layers. The aligned cache needs an additional 6.29 GB of disk space. Under tighter memory limits, try `--tcq-cache-layers 20` without `--tcq-mapped`.
+
+On macOS the Rust client needs a task after the separator. From a trusted project after setup, replace the checkout path and run
+
+~~~sh
+ROOT=/path/to/zarya-local
+"$ROOT/.venv/bin/python" "$ROOT/zarya.py" run --backend cpu -- --protect -p "List the test commands for this project."
+~~~
+
+All GPU modes on Mac are experimental, including full `--backend metal`. Short hybrid tests with 4, 12 and 20 GPU layers completed on an M1 Pro. An earlier GPU test with a draft model coincided with a kernel panic. Save your work before testing.
+
+**Windows with NVIDIA.** If the plan fits, run `python zarya.py prepare --download` after setup. To build and provision in one step, use `python zarya.py setup --download`. From a trusted, disposable project, substitute the absolute path to your checkout and run
 
 ~~~sh
 python /path/to/zarya-local/zarya.py run -- --protect -p "List the test commands for this project."

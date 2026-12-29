@@ -290,6 +290,12 @@ class Transport(unittest.TestCase):
         self.assertEqual(status,200)
         self.assertNotIn(b"tool_progress",raw)
         self.assertEqual(len(json.loads(raw)["choices"][0]["message"]["tool_calls"]),1)
+        backend.formatter = fmt
+        backend.token_backend = True
+        self.http.session = session.Session(backend, SimpleNamespace(backend="hybrid",context=128))
+        status, raw = self.request(body=json.dumps(dict(body,stream=True)), **{"X-Zarya-Progress":"1"})
+        self.assertEqual(status, 200)
+        self.assertIn(b'"tool_progress"', raw)
 
     def test_stream_failure_not_completed_or_reflected(self):
         def broken(_):
