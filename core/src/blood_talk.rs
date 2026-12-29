@@ -59,12 +59,17 @@ impl FoldPlan {
 }
 
 impl Talk {
+    fn current(&self) -> Context {
+        Context {
+            known: self.known.0, cached: self.known.1 != 0,
+            fresh: self.entries[self.known.1..].iter().map(|e| e.tokens).sum(),
+            ..Context::default()
+        }
+    }
+
     fn window(&self, tools: &str, mut w: Context, ids: &str) -> Context {
         w.system = self.system.len() as u64;
         w.tools = tools.len() as u64;
-        w.known = self.known.0;
-        w.cached = self.known.1 != 0;
-        w.fresh = self.entries[self.known.1..].iter().map(|e| e.tokens).sum();
         // SAFETY: The call borrows the record and the disjoint UTF-8 bytes.
         unsafe { zarya_window(&mut w, ids.as_ptr(), ids.len()) };
         crate::blood::check_trap();
@@ -74,7 +79,7 @@ impl Talk {
     pub fn tokens(&self) -> u64 { self.prompt_tokens("") }
 
     pub fn prompt_tokens(&self, tools: &str) -> u64 {
-        self.window(tools, Context::default(), "").prompt
+        self.window(tools, self.current(), "").prompt
     }
 
     pub fn reserve(&self, tools: &str, limit: u64, requested: u64) -> u64 {
@@ -82,7 +87,7 @@ impl Talk {
     }
 
     pub fn result_budget<'a>(&self, tools: &str, limit: u64, requested: u64, ids: impl Iterator<Item = &'a str>) -> usize {
-        let mut w = Context { limit, requested, ..Context::default() };
+        let mut w = Context { limit, requested, ..self.current() };
         let mut bytes = String::new();
         for id in ids { bytes.push_str(id); w.calls += 1; }
         self.window(tools, w, &bytes).budget as usize

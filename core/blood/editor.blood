@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: Apache-2.0
+// One byte per Unicode scalar. The host uses the same Unicode tables as
+// the screen to supply column widths and word/space properties on insertion.
+priv const CELL_WIDTH: u8 = 0x0f
+priv const CELL_SPACE: u8 = 0x10
+priv const CELL_WORD: u8 = 0x20
+priv const CELL_LF: u8 = 0x40
+priv const CELL_SLASH: u8 = 0x80
+
+@repr(C) @derive(Copy)
+pub struct EditorStep {
+    pub at: u64 = 0
+    pub history: u64 = 0
+    pub place: u64 = 0
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub added: u64 = 0
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub same: bool = false
+    pub gap: bool = false
+}
+
+@repr(C) @derive(Copy)
+pub struct EditorCursor {
+    pub row: u64 = 0
+    pub column: u64 = 0
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum EditorInput {
+    Type, Enter, Left, Right, Home, End, Up, Down, Back, Delete,
+    Replace, Prepend, Take, Word, Command,
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum EditorEffect { Stay, Splice, Recall, Restore, Remember, Clear, Select }
+
+@inline
+priv fn cell_width(cell: u8) -> u64 { (cell & CELL_WIDTH).to_u64() }
+
+// Each pair is a half-open range of scalar indexes. Report the full row
+// count even if the output slice ran out of room. A trailing LF starts a row.
+@export("zarya_editor_rows")
+pub fn editor_rows(cells: [u8], room: u64, mut rows: [u64]) -> u64 {
+    let start = 0u64
+    let used = 0u64
+    let n = 0u64
+    for i in 0u64..cells.len {
+        let newline = (cells[i] & CELL_LF) != 0
+        let width = cell_width(cells[i])
+        if newline || used + width > room {
+            if n + 2 <= rows.len {
+                rows[n] = start
+                rows[n + 1] = i
+            }
+            n += 2
+            start = i
+            used = 0
+            if newline { start += 1; continue }
+        }
+        used += width
+    }
+    if n + 2 <= rows.len {
+        rows[n] = start
+        rows[n + 1] = cells.len
+    }
+    n / 2 + 1
+}
+
+@export("zarya_editor_cursor")
+pub fn editor_cursor(cells: [u8], rows: [u64], at: u64, mut pos: EditorCursor) {
+    editor_locate(cells, rows, at, mut pos)
+}
+
+priv fn editor_locate(cells: [u8], rows: [u64], at: u64, mut pos: EditorCursor) {
+    let i = rows.len / 2 - 1
+    while i > 0 && rows[2 * i] > at { i -= 1 }
+    pos.row = i
+    pos.column = 0
+    for j in rows[2 * i]..at { pos.column += cell_width(cells[j]) }
+}
+
+priv fn editor_move(cells: [u8], at: u64, forward: bool, word: bool) -> u64 {
+    let i = at
+    if forward {
+        if !word { return std.num.min(i + 1, cells.len) }
+        while i < cells.len && (cells[i] & CELL_WORD) == 0 { i += 1 }
+        while i < cells.len && (cells[i] & CELL_WORD) != 0 { i += 1 }
+    } else {
+        if !word { return i.saturating_sub(1) }
+        while i > 0 && (cells[i - 1] & CELL_WORD) == 0 { i -= 1 }
+        while i > 0 && (cells[i - 1] & CELL_WORD) != 0 { i -= 1 }
+    }
+    i
+}
+
+// Vertical motion first tries to keep the same visual column. History is
+// entered only past the top row. Moving down past the newest entry restores
+// the saved draft, even if the recalled text was subsequently edited.
+priv fn editor_step_row(mut s: EditorStep, cells: [u8], rows: [u64], up: bool) -> EditorEffect {
+    let pos = EditorCursor {}
+    editor_locate(cells, rows, s.at, mut pos)
+    if (up && pos.row > 0) || (!up && pos.row + 1 < rows.len / 2) {
+        let next = if up { pos.row - 1 } else { pos.row + 1 }
+        s.at = rows[2 * next]
+        let used = 0u64
+        while s.at < rows[2 * next + 1] {
+            used += cell_width(cells[s.at])
+            if used > pos.column { break }
+            s.at += 1
+        }
+        return .Stay
+    }
+    if up {
+        if s.place == 0 { return .Stay }
+        s.place -= 1
+        return .Recall
+    }
+    if s.place == s.history { return .Stay }
+    s.place += 1
+    if s.place == s.history { .Restore } else { .Recall }
+}
+
+// The host owns the text buffers. The returned effect is the only mutation
+// to apply, and all positions including replacement ranges count scalars.
+@export("zarya_editor")
+pub fn editor(mut s: EditorStep, input: EditorInput, cells: [u8], rows: [u64]) -> EditorEffect {
+    match input {
+        .Command => {
+            let i = 0u64
+            while i < cells.len && (cells[i] & CELL_SPACE) != 0 { i += 1 }
+            if i == cells.len || (cells[i] & CELL_SLASH) == 0 { return .Stay }
+            s.from = i + 1
+            s.to = s.from
+            while s.to < cells.len && (cells[s.to] & CELL_SPACE) == 0 { s.to += 1 }
+            return .Select
+        },
+        .Word => {
+            s.from = s.at
+            s.to = s.at
+            while s.from > 0 && (cells[s.from - 1] & CELL_SPACE) == 0 { s.from -= 1 }
+            return .Select
+        },
+        .Take => {
+            s.at = 0
+            if !s.same {
+                for c in cells {
+                    if (c & CELL_SPACE) == 0 { return .Remember }
+                }
+            }
+            return .Clear
+        },
+        .Prepend => {
+            s.from = 0
+            s.to = 0
+            s.gap = cells.len > 0
+            s.at = cells.len + s.added + if s.gap { 2u64 } else { 0u64 }
+            return .Splice
+        },
+        .Replace => {
+            s.to = s.at
+            s.at = s.from + s.added
+            return .Splice
+        },
+        .Type | .Enter => {
+            if input == .Type && (s.ctrl || s.alt) { return .Stay }
+            s.from = s.at
+            s.to = s.at
+            s.at += 1
+            return .Splice
+        },
+        .Left | .Right => s.at = editor_move(cells, s.at, input == .Right, s.ctrl),
+        .Home => while s.at > 0 && (cells[s.at - 1] & CELL_LF) == 0 { s.at -= 1 },
+        .End => while s.at < cells.len && (cells[s.at] & CELL_LF) == 0 { s.at += 1 },
+        .Back | .Delete => {
+            let other = editor_move(cells, s.at, input == .Delete, s.ctrl)
+            s.from = std.num.min(s.at, other)
+            s.to = std.num.max(s.at, other)
+            s.at = s.from
+            return .Splice
+        },
+        .Up | .Down => return editor_step_row(mut s, cells, rows, input == .Up),
+    }
+    .Stay
+}
+
+test "editor wraps by display width before recalling an earlier message" {
+    let cells: [u8; 4] = [0x21, 0x22, 0x00, 0x21]
+    let rows: [u64; 6] = [0; 6]
+    assert editor_rows(cells, 2, mut rows) == 3
+    assert rows[0] == 0 && rows[1] == 1 && rows[2] == 1 && rows[3] == 3 && rows[4] == 3 && rows[5] == 4
+    let s = EditorStep { at: 4, history: 2, place: 2 }
+    assert editor(mut s, .Up, cells, rows) == .Stay && s.at == 1
+    assert editor(mut s, .Up, cells, rows) == .Stay && s.at == 0
+    assert editor(mut s, .Up, cells, rows) == .Recall && s.place == 1
+}
+
+test "leading spaces still allow command detection" {
+    let cells: [u8; 4] = [0x11, 0x81, 0x21, 0x11]
+    let s = EditorStep {}
+    assert editor(mut s, .Command, cells, []) == .Select
+    assert s.from == 2 && s.to == 3
+}

@@ -7,6 +7,9 @@ Package {
         "zarya_literal", "zarya_arg", "zarya_head", "zarya_json", "zarya_stream",
         "zarya_repetition", "zarya_bound", "zarya_glob", "zarya_glob_match",
         "zarya_window", "zarya_fold", "zarya_excerpt", "zarya_stalled", "zarya_circle", "zarya_budget",
-        "zarya_edit"
+        "zarya_edit",
+        "zarya_editor", "zarya_editor_rows", "zarya_editor_cursor",
+        "zarya_advance",
+        "zarya_spec"
     ] }
 }

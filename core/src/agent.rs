@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 /// A whole big file has to fit into one answer.
 #[cfg(any(not(feature = "blood"), test))]
 const ANSWER: u64 = 98304;
-/// So often in a row an answer that came to nothing is asked for once more.
-const TRIES: u32 = 3;
+#[path = "driver.rs"]
+mod driver;
 /// How long a change waits for the snapshot before it.
 const PATIENCE: Duration = Duration::from_secs(20);
 /// So many of the last turns have to be old ones before it is a circle, each of them made so many times. In a circle that was
@@ -871,189 +871,235 @@ impl Work {
     }
 
     fn task(&mut self) -> Result<bool, String> {
-        let (mut tries, mut trail) = (0, Trail::default());
+        use driver::{Action::*, Driver};
+        let mut trail = Trail::default();
         let mut compact = crate::compact::Compact::configured();
         let mut adaptive = AdaptiveEffort::active(&self.setup, self.hired).then(|| {
             let single = std::env::var("ZARYA_SINGLE_SOURCE").as_deref() == Ok("1")
                 && AdaptiveEffort::single_source(&self.setup.cwd);
             AdaptiveEffort { changes: false, level: if single { -1 } else { 0 } }
         });
+        let mut state = Driver::default();
+        let (mut action, mut reply, mut trouble) = (Infer, Reply::default(), None);
+        let (mut reserve, mut place) = (0, 0);
         loop {
-            self.ready()?;
-            if self.control.stopped() {
-                return Ok(true);
-            }
-            let limit = self.setup.model.limit;
-            let reserve = self.how.fold.as_ref().map_or(0, |fold| self.talk.reserve(&self.how.tools, limit, fold.reserve));
-            let prompt = self.talk.prompt_tokens(&self.how.tools);
-            if reserve > 0 && prompt > limit.saturating_sub(reserve) && self.talk.len() > 1 {
-                if self.fold(None) { trail.folded(); }
-                if self.control.stopped() {
-                    return Ok(true);
+            let mut yes = false;
+            match action {
+                Infer => {
+                    let Some(turn) = self.request_turn(&mut trail, adaptive.as_ref())? else { return Ok(true) };
+                    (reply, reserve) = turn;
+                    trouble = reply.trouble.take();
+                    state = Driver {
+                        tries: state.tries,
+                        stopped: self.over(),
+                        hurried: self.control.hurried(),
+                        link: matches!(trouble, Some(Trouble::Link(_))),
+                        unread: matches!(trouble, Some(Trouble::Unread(_))),
+                        refused: matches!(trouble, Some(Trouble::Refused(_))),
+                        patient: self.setup.patient && self.met,
+                        length: reply.finish == "length",
+                        looped: reply.finish == model::LOOP,
+                        proposal: reply.finish == "stop" && !reply.text.trim().is_empty(),
+                        calls: !reply.calls.is_empty(),
+                        ..Driver::default()
+                    };
                 }
-            }
-            // Thoughts that run into the end of the context would be lost, and the notes need room after them.
-            let mut thoughts = self.how.thoughts;
-            if let Some(fold) = self.how.fold.as_ref().filter(|_| reserve > 0 && thoughts > 0) {
-                thoughts = thoughts.min(limit.saturating_sub(self.talk.tokens() + fold.notes + 1000)).max(8000);
-            }
-            let (answer, thoughts) = turn_budget(limit, self.talk.prompt_tokens(&self.how.tools), thoughts);
-            if answer <= 1 {
-                return Err(tr!("The conversation cannot fit in this context. History was retained. Use a larger context or start a shorter task."));
-            }
-            (self.send)(Step::Turn);
-            let effort = adaptive.as_ref().map_or(self.setup.model.effort.as_str(), AdaptiveEffort::effort);
-            let body = self.body(&self.talk.wire(self.talk.len(), None), answer, "", effort, &self.how.tools);
-            let send = &self.send;
-            let attended = self.setup.attended;
-            let mut piece = |piece: Piece| {
-                send(match piece {
-                    Piece::Think(text) => Step::Think(text.into()),
-                    Piece::Text(text) => Step::Text(text.into()),
-                    Piece::Tokens(n) if attended => Step::Tokens(n, Instant::now()),
-                    Piece::Tokens(_) => return,
-                    Piece::Call(progress) => Step::Draft(progress),
-                })
-            };
-            self.control.open.store(true, Ordering::SeqCst);
-            let mut reply = self.infer("turn", &body, thoughts, &mut piece);
-            self.control.open.store(false, Ordering::SeqCst);
-            let (stopped, hurried) = (self.over(), self.control.hurried());
-            let trouble = reply.trouble.take();
-            if stopped || hurried || trouble.is_some() || reply.finish == "length" || reply.finish == model::LOOP {
-                // Half a call is no call, and it takes no room in the memory.
-                let kept = if reply.text.trim().is_empty() { 0 } else { (reply.think.len() + reply.text.len()) as u64 / 4 };
-                reply.context = reply.context.saturating_sub(reply.written.saturating_sub(kept));
-                reply.calls.clear();
-            }
-            if let Some(Trouble::Link(why)) = &trouble && !stopped && !hurried && tries < TRIES && self.pause(tries) {
-                // The same once more, as if nothing had been said.
-                tries += 1;
-                (self.send)(Step::Notice(tr!("{}, I ask again", why), false));
-                (self.send)(Step::Cut);
-                continue;
-            }
-            if let Some(Trouble::Link(why)) = &trouble && !stopped && !hurried && self.setup.patient && self.met && self.back(why) {
-                tries = 0;
-                (self.send)(Step::Cut);
-                continue;
-            }
-            let place = self.talk.len();
-            self.remember(&reply);
-            self.talk.counted(reply.context);
-            if stopped {
-                return Ok(true);
-            }
-            if hurried {
-                (self.send)(Step::Cut);
-                if !self.steered(if reply.text.trim().is_empty() { &reply.think } else { "" }) {
-                    // Taken back at the last moment.
-                    self.hear("Go on.".into(), None);
+                Probe => yes = self.pause(state.tries),
+                Reconnect => {
+                    let Some(Trouble::Link(why)) = &trouble else { unreachable!() };
+                    yes = self.back(why);
                 }
-                continue;
-            }
-            match trouble {
-                Some(Trouble::Unread(why)) if tries < TRIES => {
-                    tries += 1;
+                Retry => {
+                    if state.tries != 0 {
+                        let Some(Trouble::Link(why)) = &trouble else { unreachable!() };
+                        (self.send)(Step::Notice(tr!("{}, I ask again", why), false));
+                    }
+                    (self.send)(Step::Cut);
+                }
+                Record => {
+                    if state.discard {
+                        // Half a call is no call, and it takes no room in the memory.
+                        let kept = if reply.text.trim().is_empty() { 0 } else { (reply.think.len() + reply.text.len()) as u64 / 4 };
+                        reply.context = reply.context.saturating_sub(reply.written.saturating_sub(kept));
+                        reply.calls.clear();
+                    }
+                    place = self.talk.len();
+                    self.remember(&reply);
+                    self.talk.counted(reply.context);
+                }
+                Interrupt => {
+                    (self.send)(Step::Cut);
+                    if !self.steered(if reply.text.trim().is_empty() { &reply.think } else { "" }) {
+                        self.hear("Go on.".into(), None);
+                    }
+                }
+                Rewrite => {
+                    let Some(Trouble::Unread(why)) = &trouble else { unreachable!() };
                     (self.send)(Step::Notice(tr!("The server could not read a call of the agent, the agent writes it again"), false));
                     (self.send)(Step::Cut);
-                    self.unread(&why, &reply);
-                    continue;
+                    self.unread(why, &reply);
                 }
-                Some(Trouble::Unread(why) | Trouble::Link(why) | Trouble::Refused(why)) => return Err(why),
-                None => (tries, self.met, self.losses) = (0, true, 0),
-            }
-            (self.send)(Step::Reply { text: reply.text.clone(), finish: reply.finish.clone(), context: reply.context, written: reply.written });
-            if reply.calls.is_empty() {
-                self.answer = reply.text.clone();
-                if self.steered("") {
-                    continue;
+                Fail => {
+                    let Some(Trouble::Unread(why) | Trouble::Link(why) | Trouble::Refused(why)) = trouble else { unreachable!() };
+                    return Err(why);
                 }
-                if !self.hired && self.control.spec.lock().unwrap().intent() {
-                    if reply.finish != "stop" || reply.text.trim().is_empty() {
-                        return Err(tr!("Intent ended without a complete proposal. No changes approved."));
+                Publish => {
+                    (self.met, self.losses) = (true, 0);
+                    (self.send)(Step::Reply { text: reply.text.clone(), finish: reply.finish.clone(), context: reply.context, written: reply.written });
+                }
+                Tools => {
+                    // Independently reject an out-of-sequence or damaged host response.
+                    if state.discard || trouble.is_some() || reply.calls.is_empty() {
+                        return Err("Cannot run tools from an incomplete turn".into());
                     }
-                    if self.review_intent() {
-                        trail = Trail::default();
-                        continue;
+                    if self.run_calls(std::mem::take(&mut reply), reserve, place, &mut trail, &mut adaptive, compact.as_mut())? {
+                        return Ok(true);
                     }
+                }
+                Answer => {
+                    self.answer = reply.text.clone();
+                    yes = self.steered("");
+                    state.intent = !yes && !self.hired && self.control.spec.lock().unwrap().intent();
+                }
+                Incomplete => return Err(tr!("Intent ended without a complete proposal. No changes approved.")),
+                Review => {
+                    yes = self.review_intent();
+                    if yes { trail = Trail::default(); }
+                }
+                Decline => {
                     self.control.stop();
                     return Ok(true);
                 }
-                let running = self.shell.running();
-                self.account_jobs();
-                let gap = if !self.hired && let Some(safety) = self.setup.protection.as_mut() {
-                    safety.finish().unwrap_or_else(|reason| {
-                        (self.send)(Step::Notice(reason, true));
-                        None
-                    })
-                } else { None };
-                let truncated = reply.finish == "length";
-                match (self.ask(|answer| Step::Finish { reply, running, answer }), gap) {
-                    (Some(more), Some(reason)) => self.hear(format!("{more}\n{reason}"), None),
-                    (Some(more), None) => self.hear(more, None),
-                    (None, Some(reason)) => {
-                        (self.send)(Step::Notice(reason.clone(), true));
-                        self.hear(reason, None)
-                    }
-                    (None, None) if truncated && !self.control.stopped() => {
-                        return Err(tr!("The final answer was cut off by the token limit (max_tokens)."));
-                    }
-                    (None, None) => return Ok(self.control.stopped()),
+                Finish => {
+                    yes = self.finish_reply(std::mem::take(&mut reply));
+                    state.stopped = self.control.stopped();
                 }
-                continue;
+                Truncated => return Err(tr!("The final answer was cut off by the token limit (max_tokens).")),
+                Done => return Ok(false),
+                Stop => return Ok(true),
             }
-            let (mut pictures, mut turn) = (Vec::new(), DefaultHasher::new());
-            let mut asked = DefaultHasher::new();
-            reply.calls.iter().for_each(|call| (&call.name, &call.args).hash(&mut asked));
-            let what = reply.calls.iter().map(|call| format!("{} {}", call.name, call.args)).collect::<Vec<_>>().join(" + ").chars().take(300).collect();
-            let batch_checked = reply.calls.len() > 1;
-            let inspection = reply.calls.iter().all(|call| matches!(call.name.as_str(), "read" | "grep" | "find" | "ls"));
-            let budget = self.talk.result_budget(&self.how.tools, limit, reserve, reply.calls.iter().map(|call| call.id.as_str()));
-            let mut changed = false;
-            for (index, call) in reply.calls.into_iter().enumerate() {
-                let id = call.id.clone();
-                let (text, picture, seen) = if self.over() {
-                    ("Operation aborted".into(), None, None)
-                } else if self.control.hurried() {
-                    ("Not run: the user has said something first. Call it again if it is still needed.".into(), None, None)
-                } else {
-                    let made = self.call(call, compact.as_mut(), batch_checked.then_some(index + 1), budget);
-                    self.print.hash(&mut turn);
-                    made
-                };
-                if let (Some(adaptive), Some(seen)) = (&mut adaptive, &seen) {
-                    adaptive.observe(seen, &text, &self.setup.cwd);
-                }
-                changed |= seen.as_ref().is_some_and(|s| !s.bad && (matches!(s.name.as_str(), "write" | "edit" | "job")
-                    || s.name == "fetch" && s.args["path"].is_string()));
-                pictures.extend(picture.map(|url| json!({ "type": "image_url", "image_url": { "url": url } })));
-                self.talk.push(json!({ "role": "tool", "content": text, "tool_call_id": id }), None, seen);
-            }
-            self.deliver_notes();
-            if !pictures.is_empty() {
-                pictures.insert(0, json!({ "type": "text", "text": "Attached image(s) from tool result:" }));
-                self.talk.push(json!({ "role": "user", "content": pictures }), None, None);
-            }
-            if self.over() {
-                return Ok(true);
-            }
-            if changed || self.control.hurried() || !self.shell.running().is_empty() {
-                trail.recent.clear();
-                trail.folds = 0;
-            }
-            if !self.control.hurried() {
-                let print = turn.finish();
-                if trail.stalled(print, inspection) {
-                    return Err(tr!("Repeated tool calls returned identical results without progress. Stopped to preserve context. Try a narrower range or a different approach."));
-                }
-                trail.turns.push(Turn { print, call: asked.finish(), place, what });
-            }
-            if let Some((start, same)) = trail.circle() {
-                self.unwind(&mut trail, start, same);
-            }
-            if self.steered("") { trail = Trail::default(); }
+            action = state.advance(action, yes);
         }
+    }
+
+    fn request_turn(&mut self, trail: &mut Trail, adaptive: Option<&AdaptiveEffort>) -> Result<Option<(Reply, u64)>, String> {
+        self.ready()?;
+        if self.control.stopped() {
+            return Ok(None);
+        }
+        let limit = self.setup.model.limit;
+        let reserve = self.how.fold.as_ref().map_or(0, |fold| self.talk.reserve(&self.how.tools, limit, fold.reserve));
+        let prompt = self.talk.prompt_tokens(&self.how.tools);
+        if reserve > 0 && prompt > limit.saturating_sub(reserve) && self.talk.len() > 1 {
+            if self.fold(None) { trail.folded(); }
+            if self.control.stopped() {
+                return Ok(None);
+            }
+        }
+        // Thoughts that run into the end of the context would be lost, and the notes need room after them.
+        let mut thoughts = self.how.thoughts;
+        if let Some(fold) = self.how.fold.as_ref().filter(|_| reserve > 0 && thoughts > 0) {
+            thoughts = thoughts.min(limit.saturating_sub(self.talk.tokens() + fold.notes + 1000)).max(8000);
+        }
+        let (answer, thoughts) = turn_budget(limit, self.talk.prompt_tokens(&self.how.tools), thoughts);
+        if answer <= 1 {
+            return Err(tr!("The conversation cannot fit in this context. History was retained. Use a larger context or start a shorter task."));
+        }
+        (self.send)(Step::Turn);
+        let effort = adaptive.map_or(self.setup.model.effort.as_str(), AdaptiveEffort::effort);
+        let body = self.body(&self.talk.wire(self.talk.len(), None), answer, "", effort, &self.how.tools);
+        let send = &self.send;
+        let attended = self.setup.attended;
+        let mut piece = |piece: Piece| {
+            send(match piece {
+                Piece::Think(text) => Step::Think(text.into()),
+                Piece::Text(text) => Step::Text(text.into()),
+                Piece::Tokens(n) if attended => Step::Tokens(n, Instant::now()),
+                Piece::Tokens(_) => return,
+                Piece::Call(progress) => Step::Draft(progress),
+            })
+        };
+        self.control.open.store(true, Ordering::SeqCst);
+        let reply = self.infer("turn", &body, thoughts, &mut piece);
+        self.control.open.store(false, Ordering::SeqCst);
+        Ok(Some((reply, reserve)))
+    }
+
+    fn finish_reply(&mut self, reply: Reply) -> bool {
+        let running = self.shell.running();
+        self.account_jobs();
+        let gap = if !self.hired && let Some(safety) = self.setup.protection.as_mut() {
+            safety.finish().unwrap_or_else(|reason| {
+                (self.send)(Step::Notice(reason, true));
+                None
+            })
+        } else { None };
+        match (self.ask(|answer| Step::Finish { reply, running, answer }), gap) {
+            (Some(more), Some(reason)) => self.hear(format!("{more}\n{reason}"), None),
+            (Some(more), None) => self.hear(more, None),
+            (None, Some(reason)) => {
+                (self.send)(Step::Notice(reason.clone(), true));
+                self.hear(reason, None)
+            }
+            (None, None) => return false,
+        }
+        true
+    }
+
+    fn run_calls(&mut self, reply: Reply, reserve: u64, place: usize, trail: &mut Trail,
+                 adaptive: &mut Option<AdaptiveEffort>, mut compact: Option<&mut crate::compact::Compact>) -> Result<bool, String> {
+        let limit = self.setup.model.limit;
+        let (mut pictures, mut turn) = (Vec::new(), DefaultHasher::new());
+        let mut asked = DefaultHasher::new();
+        reply.calls.iter().for_each(|call| (&call.name, &call.args).hash(&mut asked));
+        let what = reply.calls.iter().map(|call| format!("{} {}", call.name, call.args)).collect::<Vec<_>>().join(" + ").chars().take(300).collect();
+        let batch_checked = reply.calls.len() > 1;
+        let inspection = reply.calls.iter().all(|call| matches!(call.name.as_str(), "read" | "grep" | "find" | "ls"));
+        let budget = self.talk.result_budget(&self.how.tools, limit, reserve, reply.calls.iter().map(|call| call.id.as_str()));
+        let mut changed = false;
+        for (index, call) in reply.calls.into_iter().enumerate() {
+            let id = call.id.clone();
+            let (text, picture, seen) = if self.over() {
+                ("Operation aborted".into(), None, None)
+            } else if self.control.hurried() {
+                ("Not run: the user has said something first. Call it again if it is still needed.".into(), None, None)
+            } else {
+                let made = self.call(call, compact.as_deref_mut(), batch_checked.then_some(index + 1), budget);
+                self.print.hash(&mut turn);
+                made
+            };
+            if let (Some(adaptive), Some(seen)) = (adaptive.as_mut(), &seen) {
+                adaptive.observe(seen, &text, &self.setup.cwd);
+            }
+            changed |= seen.as_ref().is_some_and(|s| !s.bad && (matches!(s.name.as_str(), "write" | "edit" | "job")
+                || s.name == "fetch" && s.args["path"].is_string()));
+            pictures.extend(picture.map(|url| json!({ "type": "image_url", "image_url": { "url": url } })));
+            self.talk.push(json!({ "role": "tool", "content": text, "tool_call_id": id }), None, seen);
+        }
+        self.deliver_notes();
+        if !pictures.is_empty() {
+            pictures.insert(0, json!({ "type": "text", "text": "Attached image(s) from tool result:" }));
+            self.talk.push(json!({ "role": "user", "content": pictures }), None, None);
+        }
+        if self.over() {
+            return Ok(true);
+        }
+        if changed || self.control.hurried() || !self.shell.running().is_empty() {
+            trail.recent.clear();
+            trail.folds = 0;
+        }
+        if !self.control.hurried() {
+            let print = turn.finish();
+            if trail.stalled(print, inspection) {
+                return Err(tr!("Repeated tool calls returned identical results without progress. Stopped to preserve context. Try a narrower range or a different approach."));
+            }
+            trail.turns.push(Turn { print, call: asked.finish(), place, what });
+        }
+        if let Some((start, same)) = trail.circle() {
+            self.unwind(trail, start, same);
+        }
+        if self.steered("") { *trail = Trail::default(); }
+        Ok(false)
     }
 
     /// Waits a little before the next try. False: nobody is there any more, so the model was stopped on purpose or has died.

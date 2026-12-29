@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: Apache-2.0
+// The host performs one effect at a time. Only the outcome and the metadata
+// below cross this boundary. An interrupted turn cannot dispatch a tool.
+@repr(u8) @derive(Copy, Eq)
+pub enum Action {
+    Infer, Probe, Reconnect, Retry, Record, Interrupt, Rewrite, Fail,
+    Publish, Tools, Answer, Incomplete, Review, Decline, Finish, Truncated,
+    Done, Stop,
+}
+
+@repr(C) @derive(Copy)
+pub struct Driver {
+    pub tries: u32 = 0
+    pub stopped: bool = false
+    pub hurried: bool = false
+    pub link: bool = false
+    pub unread: bool = false
+    pub refused: bool = false
+    pub patient: bool = false
+    pub length: bool = false
+    pub looped: bool = false
+    pub proposal: bool = false
+    pub calls: bool = false
+    pub intent: bool = false
+    pub discard: bool = false
+}
+
+priv const ATTEMPTS: u32 = 3
+
+@export("zarya_advance")
+pub fn drive(mut d: Driver, completed: Action, yes: bool) -> Action {
+    match completed {
+        .Infer => {
+            d.discard = d.stopped || d.hurried || d.link || d.unread || d.refused || d.length || d.looped
+            if !d.stopped && !d.hurried && d.link {
+                if d.tries < ATTEMPTS { return .Probe }
+                if d.patient { return .Reconnect }
+            }
+            return .Record
+        },
+        .Probe => {
+            if yes { d.tries += 1; return .Retry }
+            if d.patient { return .Reconnect }
+            return .Record
+        },
+        .Reconnect => {
+            if yes { d.tries = 0; return .Retry }
+            return .Record
+        },
+        .Retry | .Rewrite | .Interrupt | .Tools => return .Infer,
+        .Record => {
+            if d.stopped { return .Stop }
+            if d.hurried { return .Interrupt }
+            if d.unread && d.tries < ATTEMPTS { d.tries += 1; return .Rewrite }
+            if d.link || d.unread || d.refused { return .Fail }
+            d.tries = 0
+            return .Publish
+        },
+        .Publish => {
+            if d.calls && !d.discard { return .Tools }
+            return .Answer
+        },
+        .Answer => {
+            if yes { return .Infer }
+            if !d.intent { return .Finish }
+            if d.proposal { return .Review }
+            return .Incomplete
+        },
+        .Review => {
+            if yes { return .Infer }
+            return .Decline
+        },
+        .Finish => {
+            if yes { return .Infer }
+            if d.stopped { return .Stop }
+            if d.length { return .Truncated }
+            return .Done
+        },
+        .Fail | .Incomplete | .Decline | .Truncated | .Done | .Stop => return completed,
+    }
+}
+
+test "a broken link retries before recording and never dispatches a partial call" {
+    let d = Driver { link: true, calls: true, patient: true }
+    for _ in 0..3 {
+        assert drive(mut d, .Infer, false) == .Probe
+        assert d.discard
+        assert drive(mut d, .Probe, true) == .Retry
+        assert drive(mut d, .Retry, false) == .Infer
+    }
+    assert drive(mut d, .Infer, false) == .Reconnect
+    assert drive(mut d, .Reconnect, false) == .Record
+    assert drive(mut d, .Record, false) == .Fail
+}
+
+test "intent needs a complete answer and actual operator approval" {
+    let d = Driver { intent: true, calls: true, length: true }
+    assert drive(mut d, .Infer, false) == .Record
+    assert drive(mut d, .Record, false) == .Publish
+    assert drive(mut d, .Publish, false) == .Answer
+    assert drive(mut d, .Answer, false) == .Incomplete
+    d.proposal = true
+    assert drive(mut d, .Answer, false) == .Review
+    assert drive(mut d, .Review, false) == .Decline
+    assert drive(mut d, .Review, true) == .Infer
+}

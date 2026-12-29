@@ -1,9 +1,21 @@
 //! The field the user types into.
+#[cfg(feature = "blood")]
+#[path = "blood_editor.rs"]
+mod blood_editor;
+#[cfg(feature = "blood")]
+pub use blood_editor::Edit;
+#[cfg(not(feature = "blood"))]
+pub use RustEdit as Edit;
+
+// Keep the original editor as the reference only in tests and Rust builds.
+#[cfg(any(not(feature = "blood"), test))]
 use crate::screen::width;
+#[cfg(any(not(feature = "blood"), test))]
 use crate::term::{Code, Key};
 
+#[cfg(any(not(feature = "blood"), test))]
 #[derive(Default)]
-pub struct Edit {
+pub struct RustEdit {
     text: Vec<char>,
     at: usize,
     past: Vec<String>,
@@ -11,7 +23,8 @@ pub struct Edit {
     look: Option<(usize, Vec<char>)>,
 }
 
-impl Edit {
+#[cfg(any(not(feature = "blood"), test))]
+impl RustEdit {
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -170,4 +183,19 @@ impl Edit {
             _ => {}
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn commands_and_requeued_messages() {
+    let mut field = Edit::default();
+    field.put("\u{a0}\t/пример\t界");
+    assert_eq!(field.command().as_deref(), Some("пример"));
+    assert_eq!(field.word_here(), (10, "界".into()));
+    field.replace(10, "問");
+    field.put_first("сначала");
+    assert!(field.at_end());
+    assert_eq!(field.command(), None);
+    assert_eq!(field.take(), "сначала\n\n\u{a0}\t/пример\t問");
+    assert!(field.is_empty() && !field.looks_back());
 }

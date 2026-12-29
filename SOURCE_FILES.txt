@@ -29,13 +29,16 @@ core/blood/agent.blood
 core/blood/args.blood
 core/blood/compact.blood
 core/blood/decode.blood
+core/blood/driver.blood
 core/blood/edit.blood
+core/blood/editor.blood
 core/blood/find.blood
 core/blood/flow.blood
 core/blood/head.blood
 core/blood/package.blood
 core/blood/read.blood
 core/blood/search.blood
+core/blood/spec.blood
 core/blood/stream.blood
 core/blood/talk.blood
 core/build.rs
@@ -90,9 +93,11 @@ core/src/blood.rs
 core/src/blood_agent.rs
 core/src/blood_args.rs
 core/src/blood_edit.rs
+core/src/blood_editor.rs
 core/src/blood_find.rs
 core/src/blood_head.rs
 core/src/blood_read.rs
+core/src/blood_spec.rs
 core/src/blood_stream.rs
 core/src/blood_talk.rs
 core/src/cascade.rs
@@ -103,6 +108,7 @@ core/src/compact.rs
 core/src/core.lua
 core/src/diagnostics.rs
 core/src/direct.rs
+core/src/driver.rs
 core/src/edit.rs
 core/src/ext.rs
 core/src/flow.rs
@@ -133,6 +139,7 @@ core/src/term.rs
 core/src/tools.rs
 core/src/tr.rs
 core/src/wall.rs
+core/test/blood_speed.py
 core/test/blood_tools.py
 core/test/chart.lua
 core/test/chart.py
