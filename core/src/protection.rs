@@ -750,8 +750,11 @@ mod tests {
             COUNT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&dir).unwrap();
-        let root = wall::real(&dir).join("project");
-        let home = dir.join("journal");
+        // TMPDIR on macOS commonly starts at the /var symlink. Both
+        // fixtures must be under the physical path for the store checks.
+        let physical = wall::real(&dir);
+        let root = physical.join("project");
+        let home = physical.join("journal");
         fs::create_dir(&root).unwrap();
         fs::create_dir(&home).unwrap();
         fs::write(root.join("user.mi"), "keep").unwrap();

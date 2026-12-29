@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 import contextlib
 from dataclasses import replace
+from importlib import metadata
 import io
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 from types import SimpleNamespace
 import tempfile
@@ -17,6 +19,96 @@ import zarya as z
 
 
 class Unified(unittest.TestCase):
+    def test_mac_first_run_checks_empty_cache_without_downloading(self):
+        mac=z.plan.Device("Apple",16384,9000,unified=True)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(z.sys,"platform","darwin"), \
+                patch.object(z.plan,"detect",return_value=mac), patch.object(z.metal,"open_apple") as load, \
+                patch.object(z.metal,"prepare") as prepare, patch.object(z,"run_client") as client, \
+                patch.object(metadata,"version",side_effect=metadata.PackageNotFoundError), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            cache=Path(tmp)/"empty cache"
+            self.assertEqual(z.main(["app","--check","--prefix",tmp,"--cache",str(cache)]),0)
+            report=output.getvalue()
+            for item in ("Client missing", "engine/requirements.txt", "cpu / IQ2_XS", "prepare --download"):
+                self.assertIn(item,report)
+            self.assertEqual(shlex.split(report.splitlines()[-1])[-2:],["--cache",str(cache)])
+            self.assertFalse(cache.exists())
+            prepare.assert_not_called()
+            load.assert_not_called()
+            client.assert_not_called()
+
+    def test_mac_first_run_distinguishes_cached_and_truncated_files(self):
+        from ze import gguf
+        mac=z.plan.Device("Apple",16384,9000,unified=True)
+        spec=SimpleNamespace(filename="sample.gguf",size=4)
+        with tempfile.TemporaryDirectory() as tmp,patch.object(z.sys,"platform","darwin"), \
+                patch.object(z.plan,"detect",return_value=mac),patch.object(gguf,"profile",return_value=spec), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            path=Path(tmp)/"gguf"/spec.filename
+            path.parent.mkdir()
+            path.write_bytes(b"test")
+            opts=["app","--check","--cache",tmp]
+            self.assertEqual(z.main(opts),0)
+            self.assertNotIn("--download",output.getvalue())
+            path.write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError,"type or size"):
+                z.main(opts)
+            self.assertEqual(path.read_bytes(),b"bad")
+
+    def test_mac_first_run_reuses_the_tcq_plan_and_counts_local_files_separately(self):
+        from ze import tcq_files, tcq_mapped
+        mac=z.plan.Device("Apple",16384,12000,unified=True)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(z.sys,"platform","darwin"), \
+                patch.object(z.plan,"detect",return_value=mac),patch.object(z.plan,"check_apple_pressure"), \
+                patch.object(z.plan,"resident_available",return_value=12000), \
+                patch.object(z.metal,"open_apple") as load, patch.object(z.metal,"prepare") as prepare, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            opts=["app","--check","--backend","tcq","--cache",tmp,"--tcq-mapped","--tcq-mapped-layers","36",
+                  "--tcq-window","--draft","MLX4","--draft-block-size","8"]
+            self.assertEqual(z.main(opts),0)
+            report=output.getvalue()
+            self.assertIn("36 persistent layers",report)
+            self.assertIn("Verification block 8",report)
+            self.assertIn("including reserve",report)
+            self.assertIn(f"{sum(s.size for s in tcq_files.FILES)+tcq_files.DRAFT.size:,}",report)
+            self.assertIn(f"{tcq_mapped.PACK.size+tcq_mapped.DRAFT_PACK.size:,}",report)
+            self.assertEqual(list(Path(tmp).iterdir()),[])
+            with patch.object(z.plan,"resident_available",return_value=6000), \
+                    self.assertRaisesRegex(ValueError,"Mapped TCQ2 needs"):
+                z.main(opts)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                z.main([*opts,"--download"])
+            prepare.assert_not_called()
+            load.assert_not_called()
+
+    def test_mac_first_run_reports_blocked_hardware_probe(self):
+        with patch.object(z.sys,"platform","darwin"),patch.object(z.plan,"detect",side_effect=PermissionError), \
+                patch.object(z.metal,"prepare") as prepare,contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(ValueError,"sysctl"):
+            z.main(["app","--check"])
+        prepare.assert_not_called()
+
+    def test_mac_run_requires_task_before_loading_but_preserves_other_client_modes(self):
+        mac=z.plan.Device("Apple",16384,12000,unified=True)
+        with tempfile.TemporaryDirectory() as tmp,patch.object(z.plan,"detect",return_value=mac) as detect, \
+                patch.object(z.metal,"open_apple") as load,patch.object(z,"run_client",return_value=0) as client, \
+                contextlib.redirect_stdout(io.StringIO()), patch.object(z.sys,"platform","darwin"):
+            (Path(tmp)/z.PROGRAM).touch()
+            opts=["run","--prefix",tmp,"--backend","tcq","--download","--"]
+            for args in ([],["--chat"],["--protect"],["-p"]):
+                with self.subTest(args=args),self.assertRaisesRegex(ValueError,"-- --protect -p"):
+                    z.main([*opts,*args])
+            detect.assert_not_called()
+            load.assert_not_called()
+            load.return_value.__enter__.return_value.cfg=SimpleNamespace(vision=False,vector=False)
+            for args in (["--protect","-p","Task"],["--chat","-p","-"],["--iterations"]):
+                with self.subTest(args=args):
+                    self.assertEqual(z.main([*opts,*args]),0)
+                    self.assertEqual(client.call_args.args[2],args)
+            with patch.object(z.sys,"platform","win32"):
+                self.assertEqual(z.main(opts),0)
+                self.assertEqual(client.call_args.args[2],[])
+
     def test_ask_uses_cpu_and_never_runs_tools_or_a_server(self):
         mac=z.plan.Device("Apple",16384,6000,unified=True)
         with tempfile.TemporaryDirectory() as tmp, patch.object(z.plan,"detect",return_value=mac), \
@@ -90,7 +182,8 @@ class Unified(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output:
             (Path(tmp)/z.PROGRAM).touch()
             load.return_value.__enter__.return_value.cfg=SimpleNamespace(vision=True,vector=False)
-            self.assertEqual(z.main(["run","--prefix",tmp,"--gpu-layers","2","--vision","--direct-answer"]),0)
+            self.assertEqual(z.main(["run","--prefix",tmp,"--gpu-layers","2","--vision","--direct-answer",
+                                     "--","-p","Hi"]),0)
             cfg=load.call_args.args[0]
             self.assertEqual((cfg.backend,cfg.gpu_layers,cfg.direct_answer,cfg.vision),("hybrid",2,True,True))
             info=client.call_args.args[0].describe()
@@ -159,7 +252,7 @@ class Unified(unittest.TestCase):
                 (Path(tmp)/z.PROGRAM).touch()
                 load.return_value.__enter__.return_value.cfg=cfg
                 load.return_value.__enter__.return_value.cached_layers=0
-                self.assertEqual(z.main(["run","--prefix",tmp,"--backend","tcq"]),0)
+                self.assertEqual(z.main(["run","--prefix",tmp,"--backend","tcq","--","-p","Hi"]),0)
                 info=client.call_args.args[0].describe()
                 self.assertEqual((info["backend"],info["target"]),("tcq","TCQ2"))
                 self.assertEqual((info["streamed_gpu_layers"],info["layers_per_group"]),(52,1))
@@ -283,7 +376,7 @@ class Unified(unittest.TestCase):
                 self.assertNotIn("mapped_bytes",stats)
             with tempfile.TemporaryDirectory() as tmp, patch.object(z,"run_client",return_value=0):
                 (Path(tmp)/z.PROGRAM).touch()
-                self.assertEqual(z.main(["run","--prefix",tmp,*opts]),0)
+                self.assertEqual(z.main(["run","--prefix",tmp,*opts,"--","-p","Hi"]),0)
                 self.assertTrue(getattr(load.call_args.args[0],flag))
                 self.assertIn(f"tcq ({mode}, experimental)",output.getvalue())
             self.assertEqual(admission.call_count,4)
@@ -396,7 +489,8 @@ class Unified(unittest.TestCase):
                         ["bench","--prefix",tmp,"--out",str(Path(tmp)/"result.json")]):
                 for option in ("--tcq-resident","--tcq-mapped"):
                     with self.subTest(cmd=cmd,option=option), self.assertRaisesRegex(ValueError,"insufficient memory"):
-                        z.main([*cmd,"--backend","tcq",option])
+                        args=["--","-p","Hi"] if cmd[0]=="run" else []
+                        z.main([*cmd,"--backend","tcq",option,*args])
             prepare.assert_not_called()
             load.assert_not_called()
 
