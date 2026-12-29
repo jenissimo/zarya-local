@@ -59,7 +59,7 @@ def build(args):
                 if source.name != 'package.blood':
                     shutil.copyfile(source, stage / source.name)
         shutil.copyfile(CORE / 'client/package.blood', stage / 'package.blood')
-        for name in ('command.blood', 'spawn.blood', 'sandbox.blood', 'trusted.blood', 'jobs.blood'):
+        for name in ('command.blood', 'spawn.blood', 'sandbox.blood', 'trusted.blood', 'jobs.blood', 'loopback.blood'):
             shutil.copyfile(CORE / 'windows' / name, stage / name)
         version = tomllib.loads((CORE / 'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
         help_text = (CORE / 'client/help.txt').read_text(encoding='utf-8').rstrip('\n')

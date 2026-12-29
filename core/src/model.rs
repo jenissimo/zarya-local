@@ -3,7 +3,9 @@ use crate::agent::Control;
 use serde_json::{Value, json};
 #[cfg(any(test, not(feature = "blood")))]
 use std::collections::HashSet;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read};
+#[cfg(any(test, not(zarya_host)))]
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -11,7 +13,16 @@ use std::time::{Duration, Instant};
 #[path = "blood_http.rs"]
 mod blood_http;
 #[cfg(feature = "blood")]
-use blood_http::{Body, response, write_head};
+use blood_http::{Body, response};
+#[cfg(all(feature = "blood", not(zarya_host)))]
+use blood_http::write_head;
+#[cfg(zarya_host)]
+#[path = "blood_socket.rs"]
+mod blood_socket;
+#[cfg(zarya_host)]
+use blood_socket::Incoming;
+#[cfg(not(zarya_host))]
+type Incoming = TcpStream;
 #[cfg(not(feature = "blood"))]
 use self::{RustBody as Body, rust_response as response, rust_write_head as write_head};
 #[cfg(feature = "blood")]
@@ -300,6 +311,8 @@ pub fn ask(address: &str, body: &str, thoughts: u64, control: &Control, piece: &
 
 /// Windows knocks at a closed port for two seconds, and the first address of `localhost` is mostly a closed one.
 fn connect(host: &str) -> io::Result<TcpStream> {
+    #[cfg(zarya_host)]
+    if let Some(result) = blood_socket::loopback(host) { return result; }
     let mut places: Vec<SocketAddr> = host.to_socket_addrs()?.collect();
     places.sort_by_key(SocketAddr::is_ipv6);
     let mut trouble = io::ErrorKind::NotFound.into();
@@ -325,7 +338,7 @@ pub fn call(host: &str, route: &str, body: Option<&str>, time: Duration) -> Opti
     Some(if status == 503 && body.is_none() { serde_json::json!({ "loaded": false }) } else { said })
 }
 
-type Answer = BufReader<Body<BufReader<TcpStream>>>;
+type Answer = BufReader<Body<BufReader<Incoming>>>;
 
 /// Allow a cold prefill. Bound silence, not the total duration of a long answer.
 fn idle_limit() -> Duration {
@@ -445,9 +458,16 @@ fn read_events<P: Processor>(mut reader: impl BufRead, thoughts: u64, piece: &mu
 }
 
 /// Returns the status and what follows the head.
-fn send(mut stream: TcpStream, host: &str, route: &str, body: Option<&str>) -> io::Result<(u32, Answer)> {
-    write_head(&mut stream, host, route, body)?;
-    stream.write_all(body.unwrap_or_default().as_bytes())?;
+fn send(stream: TcpStream, host: &str, route: &str, body: Option<&str>) -> io::Result<(u32, Answer)> {
+    #[cfg(zarya_host)]
+    let stream = Incoming::send(stream, host, route, body)?;
+    #[cfg(not(zarya_host))]
+    let stream = {
+        let mut stream = stream;
+        write_head(&mut stream, host, route, body)?;
+        stream.write_all(body.unwrap_or_default().as_bytes())?;
+        stream
+    };
     let (status, body) = response(BufReader::new(stream))?;
     Ok((status, BufReader::new(body)))
 }

@@ -36,7 +36,10 @@ Package {
             "LoadLibraryExW", "GetProcAddress", "FreeLibrary", "zarya_win_sandbox_open", "zarya_win_sandbox_close",
             "GetProcessId", "WaitForSingleObject", "GetExitCodeProcess", "QueryInformationJobObject",
             "TerminateJobObject", "zarya_win_id", "zarya_win_wait", "zarya_win_active",
-            "zarya_win_left", "zarya_win_kill", "zarya_win_release"
+            "zarya_win_left", "zarya_win_kill", "zarya_win_release",
+            "WSASocketW", "WSAGetLastError", "ioctlsocket", "connect", "WSAPoll", "getsockopt",
+            "setsockopt", "closesocket", "send", "recv", "zarya_win_connect", "zarya_win_send",
+            "zarya_win_recv"
         ]
         windows: Link {
             lib_dirs: ["lib"]

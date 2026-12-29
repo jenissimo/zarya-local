@@ -1431,6 +1431,8 @@ impl Work {
             });
             let caption = if kind == "network" {
                 tr!("Sandbox · external network restricted. Check the address and DNS too.")
+            } else if kind == "loader" {
+                tr!("Windows · possible DLL initialization failure (0xC0000142). Check for changes before retrying.")
             } else {
                 tr!("Sandbox · access error. Policy, file permissions or a lock may be involved.")
             };

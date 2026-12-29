@@ -121,6 +121,7 @@ core/src/blood_read.rs
 core/src/blood_request.rs
 core/src/blood_risk.rs
 core/src/blood_screen.rs
+core/src/blood_socket.rs
 core/src/blood_spec.rs
 core/src/blood_sse.rs
 core/src/blood_stream.rs
@@ -184,6 +185,7 @@ core/test/guard.lua
 core/test/juice.lua
 core/test/juice.py
 core/test/keeper.lua
+core/test/loopback.py
 core/test/managed_probe.py
 core/test/network.py
 core/test/orbit.lua
@@ -204,6 +206,7 @@ core/test/verification.py
 core/test/windows_host.py
 core/windows/command.blood
 core/windows/jobs.blood
+core/windows/loopback.blood
 core/windows/policy.rs
 core/windows/sandbox.blood
 core/windows/spawn.blood

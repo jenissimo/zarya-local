@@ -5,6 +5,9 @@ use std::io::ErrorKind;
 use std::sync::LazyLock;
 
 pub(super) type Hint = (&'static str, &'static str);
+const LOADER: Hint = ("loader", "Windows status 0xC0000142 with no output can mean DLL initialization failed. \
+    This has occurred intermittently under PSEC. The exit code alone cannot prove whether the program ran. \
+    Check for partial work before repeating anything. Retry only an operation known to be safe to repeat.");
 const START: Hint = ("permission", "A permission error occurred during launch in the Windows PSEC sandbox. \
     The tool did not run. Check executable access and policy before diagnosing the tool.");
 const PERMISSION: Hint = ("permission", "The Windows PSEC sandbox was active. Output suggests a permission error. \
@@ -35,6 +38,7 @@ pub(super) fn finished(walled: bool, command: &str, code: i32, text: &str) -> Op
     if !walled || code == 0 && !reports_failure(command, text) {
         return None;
     }
+    if code == super::STILLBORN && text.is_empty() { return Some(LOADER); }
     static DENIED: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r"(?i)\b(?:errno\s*[:=]?\s*13|(?:winerror|os error|windows error)\s*[:=]?\s*5|eacces|eperm|permission denied|operation not permitted|access (?:to the path .+ )?is denied|unauthorizedaccessexception|error_access_denied|отказано в доступе|доступ запрещ[её]н)\b"
     ).unwrap());
@@ -64,6 +68,16 @@ pub(super) fn finished(walled: bool, command: &str, code: i32, text: &str) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_loader_status_is_advisory_only_for_an_empty_failed_result() {
+        let status = super::super::STILLBORN;
+        assert_eq!(finished(true, "tool", status, ""), Some(LOADER));
+        assert_eq!(finished(false, "tool", status, ""), None);
+        assert_eq!(finished(true, "tool", status, "files changed"), None);
+        assert_eq!(finished(true, "tool", 1, "0xC0000142"), None);
+        assert_eq!(finished(true, "tool", 1, ""), None);
+    }
 
     #[test]
     fn only_active_wall_and_failed_operations() {

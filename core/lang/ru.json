@@ -22,6 +22,7 @@
  "≈{} left": "осталось ≈{}",
  "Sandbox · external network restricted. Check the address and DNS too.": "Песочница · внешняя сеть ограничена. Проверь также адрес и DNS.",
  "Sandbox · access error. Policy, file permissions or a lock may be involved.": "Песочница · ошибка доступа. Возможны ограничения среды, прав или блокировка файла.",
+ "Windows · possible DLL initialization failure (0xC0000142). Check for changes before retrying.": "Windows · возможный сбой инициализации DLL (0xC0000142). Перед повтором проверьте, что успело измениться.",
  "Allow HTTPS downloads from {}?": "Разрешить загрузку по HTTPS с {}?",
  "Reason from agent: {}": "Агент поясняет — {}",
  "Save new file: {}": "Новый файл — {}",

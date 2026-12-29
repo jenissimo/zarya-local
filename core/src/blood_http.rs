@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Carry out the I/O requested by Blood's HTTP response state machine.
-//! The socket, its options and the buffered payload stay in Rust.
+//! The native client passes the header directly to its Blood socket writer.
 use crate::blood::check_trap;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read};
+#[cfg(any(test, not(zarya_host)))]
+use std::io::Write;
 
 #[repr(C)]
 #[derive(Default)]
@@ -29,8 +31,15 @@ unsafe extern "C" {
     fn zarya_http_response(state: &mut Response, line: *const u8, len: usize, count: u64);
 }
 
+#[cfg(any(test, not(zarya_host)))]
 pub(super) fn write_head(
     writer: &mut impl Write, host: &str, route: &str, body: Option<&str>,
+) -> io::Result<()> {
+    with_head(host, route, body, |head| writer.write_all(head))
+}
+
+pub(super) fn with_head(
+    host: &str, route: &str, body: Option<&str>, send: impl FnOnce(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     let format = |dst: &mut [u8]| {
         // SAFETY: the output is disjoint from the two immutable strings.
@@ -45,10 +54,10 @@ pub(super) fn write_head(
     };
     let mut short = [0; 512];
     let n = format(&mut short);
-    if n <= short.len() { return writer.write_all(&short[..n]); }
+    if n <= short.len() { return send(&short[..n]); }
     let mut long = vec![0; n];
     assert_eq!(format(&mut long), n, "inconsistent Blood header length");
-    writer.write_all(&long)
+    send(&long)
 }
 
 impl Response {
