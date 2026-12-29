@@ -250,6 +250,10 @@ impl Ext {
         self.call("key", (name, ch)).unwrap_or(false)
     }
 
+    pub fn dismiss(&self) {
+        self.call::<()>("dismiss", ());
+    }
+
     pub fn title(&self) -> Option<String> {
         self.call("title", ()).flatten()
     }

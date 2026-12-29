@@ -27,6 +27,7 @@ local function connect()
       int zv_pull(void *, short *, unsigned frames);
       void zv_scene(void *, int scene, int track, int mixtape);
       unsigned zv_now(void *);
+      unsigned zv_levels(void *);
       unsigned zv_styles(void);
       unsigned zv_device_query(void);
       unsigned zv_underruns(void *);
@@ -36,6 +37,9 @@ local function connect()
     local lib = ffi.load(dir .. "\\vibe.dll")
     assert(lib.zv_abi() == 2 and lib.zv_styles() == #STYLES, "incompatible Vibe library")
     s.lib = lib
+    -- Older ABI 2 builds play normally but do not expose a meter.
+    local ok, levels = pcall(function() return lib.zv_levels end)
+    if ok then s.levels = levels end
   end
   local lib = s.lib
   s.offline = os.getenv("ZARYA_VIBE_OFFLINE") == "1"
@@ -137,6 +141,13 @@ zarya.command("vibe", "Classic music  night | press | 0-100 | status | off", fun
   return control(args, false)
 end, true)
 
+-- Orbit requests a snapshot. No device access, composition or rendering here.
+zarya.on("orbit_radio", function(meter)
+  if not s.h or not s.levels or not allowed() or s.code ~= 0 then return end
+  local now = tonumber(s.lib.zv_now(s.h))
+  meter.style = s.auto and now ~= 0 and STYLES[now % 32 + 3] or s.style
+  meter.levels = s.volume > 0 and tonumber(s.levels(s.h)) or 0
+end)
 zarya.on("task", begin)
 zarya.on("vibe_pulse", function()
   if not s.h or s.phase == 0 or s.phase == 4 then return end

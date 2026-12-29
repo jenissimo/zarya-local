@@ -122,7 +122,14 @@ static void start(Voice *v,int style) {
     CHECK(zv_set(v,style,75,1,60)==0);
     CHECK(WaitForSingleObject(device.ready,2000)==WAIT_OBJECT_0);
     CHECK(device.writes==QUEUE);
-    for (unsigned i=0;i<24;i++) CHECK(next());
+    /* All five blocks were rendered, but the device has played none yet. */
+    CHECK(zv_levels(v)==0);
+    unsigned heard=0;
+    for (unsigned i=0;i<24;i++) {
+        CHECK(next());
+        heard|=zv_levels(v);
+    }
+    CHECK(heard!=0);
     CHECK(device.ringing>=20 && device.stereo);
 }
 
@@ -135,7 +142,28 @@ static void tail(unsigned blocks,unsigned quiet) {
     CHECK(device.ringing>heard && device.silent>=quiet);
 }
 
+static void test_meter(void) {
+    Meter meter={0};
+    short pcm[FRAMES*2]={0};
+    CHECK(spectrum(&meter,pcm,FRAMES)==0 && zv_levels(NULL)==0);
+    /* Opposite polarities must not cancel. */
+    for (unsigned i=0;i<FRAMES;i++) {
+        pcm[2*i]=(short)(600.f*sinf(6.2831853f*50.f*i/RATE));
+        pcm[2*i+1]=(short)-pcm[2*i];
+    }
+    unsigned low=(unsigned)spectrum(&meter,pcm,FRAMES);
+    memset(&meter,0,sizeof(meter));
+    for (unsigned i=0;i<FRAMES;i++) {
+        pcm[2*i]=(short)(600.f*sinf(6.2831853f*10000.f*i/RATE));
+        pcm[2*i+1]=(short)-pcm[2*i];
+    }
+    unsigned high=(unsigned)spectrum(&meter,pcm,FRAMES);
+    CHECK((low&15)>8 && (low>>28)<=2);
+    CHECK((high>>28)>8 && (high&15)<=2);
+}
+
 int main(void) {
+    test_meter();
     _Static_assert(QUEUE==BUFFERS,"mock and player must use the same queue depth");
     device.ready=CreateEventW(NULL,FALSE,FALSE,NULL);
     device.closed=CreateEventW(NULL,FALSE,FALSE,NULL);
@@ -153,6 +181,7 @@ int main(void) {
     CHECK(zv_underruns(v)==2);
     CHECK(zv_set(v,0,0,0,60)==0);
     tail(25,5);
+    CHECK(!zv_levels(v));
     start(v,1);
     CHECK(zv_set(v,1,0,4,60)==0);
     tail(250,80);

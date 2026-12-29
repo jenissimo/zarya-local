@@ -107,6 +107,7 @@ core/test/juice.lua
 core/test/juice.py
 core/test/keeper.lua
 core/test/network.py
+core/test/orbit.py
 core/test/private_switch.py
 core/test/protection.py
 core/test/protection_jobs.py

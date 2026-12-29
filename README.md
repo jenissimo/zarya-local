@@ -50,7 +50,9 @@ Open `/theme` to preview 17 palettes. Use the arrow keys to browse, Enter to sav
 
 The rest of the screen answers too. Typed letters glow and get hotter with speed, a sent message flies off, a bar of light follows the choice in menus, errors shake their card, `/new` melts the old conversation, and a long task ends with fireworks. Effects never cover text, and the input field and questions never move. `/fx juice soft` keeps only the light, `/fx juice off` turns this part off.
 
-On Windows the optional [radio](plugins/radio/README.md) composes music for the same states in 16 live styles. It is built and installed separately.
+On Windows press **F8** to open or close `/orbit` without sending your draft. Questions and permission requests pause Orbit and take keyboard focus. Arrow keys select an option and Enter confirms it. Orbit resumes after an answer. Esc cancels the question and returns to the conversation.
+
+The optional Windows [radio](plugins/radio/README.md) composes music for the same states in 16 live styles. When `/radio` is playing, Orbit displays eight frequency bands from the audio stream. In `/fx full` the music also lights up the planet's rim. Build and install the radio plugin separately.
 
 ### Charts
 

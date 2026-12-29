@@ -22,6 +22,7 @@ pub enum Code {
     End,
     PageUp,
     PageDown,
+    F8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -237,6 +238,7 @@ fn read_key(key: &KEY_EVENT_RECORD, high: &mut Option<u16>) -> Option<Key> {
         0x23 => Code::End,
         0x21 => Code::PageUp,
         0x22 => Code::PageDown,
+        0x77 => Code::F8,
         // Ctrl+Insert has no Unicode payload. Keep its physical key code
         // so the application can distinguish copy from quit.
         0x43 | 0x2d if ctrl && !alt => Code::Char('c'),
@@ -271,6 +273,12 @@ mod tests {
         event.uChar.UnicodeChar = unit;
         event.dwControlKeyState = flags;
         read_key(&event, &mut None).unwrap()
+    }
+
+    #[test]
+    fn orbit_shortcut_has_no_unicode_payload() {
+        assert_eq!(decode(0x77, 0, 0).code, Code::F8);
+        assert_eq!(decode(0, 'w' as u16, 0).code, Code::Char('w'));
     }
 
     #[test]

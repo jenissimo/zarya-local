@@ -374,6 +374,9 @@ local function api(module)
   --- returns true as long as it goes on. `key(name, char)` returns true if the key was for the picture, any other one closes it.
   --- `w` and `h` up to 1 are a share of the screen. A quiet one leaves the keyboard to the field.
   function z.show(show)
+    -- A transient banner (e.g. after folder access) must not replace the
+    -- interactive screen that was suspended for the question.
+    if show.quiet and stage and not stage.show.quiet then return end
     stage = { show = show, module = module }
     z.animate(100)
   end
@@ -472,6 +475,9 @@ local function finish()
   -- One more frame shows what lies below.
   core.awake, core.rest = math.max(core.awake, core.now + 100), 1
   if over.show.done then guard(over.module, over.show.done) end
+end
+function core.dismiss()
+  if stage then finish() end
 end
 --- Draws the picture. Returns whether the keyboard is its own.
 function core.show(cells, w, h)

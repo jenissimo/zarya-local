@@ -89,6 +89,65 @@ assert(not probe.h)
 app.active = true
 assert(radio("on", "Radio techno") == "Radio techno 12%  offline")
 assert(probe.phase == 1 and pull() ~= silence)
+-- Query the actual DLL and draw the actual Orbit panel. Offline pulls advance
+-- the player here, never in production UI code.
+do
+  local function meter()
+    local m = {}
+    emit("orbit_radio",m)
+    return m.levels
+  end
+  local before = assert(meter())
+  local moved = false
+  for n = 1, 8 do
+    pull()
+    local level = assert(meter())
+    if level ~= 0 and level ~= before then moved = true end
+  end
+  assert(moved)
+  local folder = arg[2]:match("^(.*)[/\\]src[/\\]core.lua$") .. "/lua"
+  core.tr = function(text) return text end
+  for _,name in ipairs({"look.lua","orbit.lua"}) do
+    local f = assert(io.open(folder .. "/" .. name,"rb"))
+    local why = core.load(name,f:read("*a"),1,folder)
+    f:close()
+    assert(not why,why)
+  end
+  app.phase, app.fx, app.rate, app.turn = "think", "full", 0, 1
+  app.model, app.effort, app.elapsed, app.limit, app.context = "Muse", "xhigh", 0, 1024, 0
+  local function frame(w,h)
+    core.now = core.now + 1000
+    local cells = ffi.new("zarya_cell[?]", w*h)
+    local active = core.show(cells,w,h)
+    assert(active,core.report())
+    local text,bars = {},0
+    for i=0,w*h-1 do
+      local ch = cells[i].ch
+      text[i+1] = ch < 128 and string.char(ch) or " "
+      if ch > 0x2581 and ch <= 0x2588 then bars = bars + 1 end
+    end
+    return table.concat(text),bars
+  end
+  assert(core.run("orbit",""))
+  local title, bars = frame(120,38)
+  assert(title:find("03 radio") and title:find("techno") and bars > 0)
+  assert(frame(40,26):find("03 radio"))
+  app.fx = "calm"
+  local _, mini = frame(40,14)
+  assert(mini > 0)
+  radio("0", "Radio techno 0%")
+  assert(meter()==0)
+  radio("12", "Radio techno 12%")
+  app.private = true
+  assert(not meter() and not frame(120,38):find("03 radio"))
+  app.private = false
+  assert(frame(120,38):find("03 radio"))
+  core.drop("orbit.lua")
+  core.drop("look.lua")
+  core.key("esc")
+  app.phase = nil
+  print("Orbit PCM response, compact view, mute and privacy OK")
+end
 -- The composer reports what it plays, and follows the phase of the client.
 assert(radio("status", "Radio techno 12%"):match("%d+ BPM [A-G]#?m?  %a+"))
 for phase, scene in pairs({ wait=0, think=1, write=2, act=4, ask=5, fold=6 }) do
@@ -116,6 +175,9 @@ reload()
 radio("status", "Radio techno 12%")
 run("off", "Vibe off")
 assert(not probe.h)
+local gone = {}
+emit("orbit_radio", gone)
+assert(not gone.style and not gone.levels)
 run("night", "Vibe night 12%")
 radio("20", "Radio night 20%")
 radio("off", "Radio off")

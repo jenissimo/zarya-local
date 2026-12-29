@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <avrt.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,12 +17,45 @@
 #define API __declspec(dllexport)
 enum { RATE=48000, FRAMES=960, BUFFERS=5, BLOCK_MS=1000*FRAMES/RATE };
 enum { CLASSIC=2, MIXED=240 };
+/* Eight octave bands of the rendered stereo PCM, four bits each. The UI
+   reads one atomic word. It never touches the ring buffers or clocks audio. */
+typedef struct { float first[2][7],second[2][7]; } Meter;
+static LONG spectrum(Meter *m,const short *pcm,unsigned frames) {
+    /* Two-pole low-pass differences, crossovers 85 Hz through 5.44 kHz. */
+    static const float alpha[]={.011065f,.022008f,.043529f,.085165f,.163073f,.299563f,.509388f};
+    float power[8]={0};
+    if (!frames) return 0;
+    for (unsigned n=0;n<frames;n++) for (unsigned ch=0;ch<2;ch++) {
+        float sample=pcm[2*n+ch],previous=0;
+        for (unsigned i=0;i<7;i++) {
+            float a=m->first[ch][i],b=m->second[ch][i];
+            a+=(sample-a)*alpha[i];
+            b+=(a-b)*alpha[i];
+            m->first[ch][i]=a;
+            m->second[ch][i]=b;
+            float band=b-previous;
+            power[i]+=band*band;
+            previous=b;
+        }
+        power[7]+=(sample-previous)*(sample-previous);
+    }
+    unsigned word=0;
+    for (unsigned i=0;i<8;i++) {
+        float mean=power[i]/(2.f*frames);
+        /* Log scale with a gentle high-frequency lift. Ignore dither. */
+        int height=mean>16.f ? (int)(log2f(mean)-5.f+.4f*i) : 0;
+        if (height>0) word|=(unsigned)(height>15 ? 15 : height)<<(4*i);
+    }
+    return (LONG)word;
+}
 typedef struct {
     void *score,*engine;
     const void *bank;
     HMODULE pin;
     HANDLE quit, wake, start;
     volatile LONG params, scene, now, error, heartbeat, underruns;
+    volatile LONG levels;
+    Meter meter;
     LONG previous, seen;
     float gain;
     unsigned noise;
@@ -131,6 +165,8 @@ static MMRESULT play(Voice *v) {
     WAVEHDR *last=NULL;
     DWORD submitted=0;
     int prev_phase=-1;
+    LONG pending[BUFFERS]={0};
+    memset(&v->meter,0,sizeof(v->meter));
     for (;prepared<BUFFERS;prepared++) {
         WAVEHDR *h=v->headers+prepared;
         memset(h,0,sizeof(*h));
@@ -155,6 +191,8 @@ static MMRESULT play(Voice *v) {
             }
             continue;
         }
+        /* Publish on completion, not when rendering up to 100 ms ahead. */
+        InterlockedExchange(&v->levels,pending[next]);
         LONG word=live_word(v);
         int p=phase(word);
         if (prev_phase!=p) {prev_phase=p; tail=0;}
@@ -163,6 +201,7 @@ static MMRESULT play(Voice *v) {
             tail+=FRAMES;
         }
         render(v,v->pcm[next],FRAMES,word);
+        pending[next]=spectrum(&v->meter,v->pcm[next],FRAMES);
         /* FIFO: if even the newest submitted block has returned, no
            queued audio remains. One observation per drain, not per slot. */
         if (last && !(last->dwFlags & WHDR_INQUEUE)) InterlockedIncrement(&v->underruns);
@@ -173,6 +212,7 @@ static MMRESULT play(Voice *v) {
         next=(next+1)%BUFFERS;
     }
 done:
+    InterlockedExchange(&v->levels,0);
     waveOutReset(audio);
     for (unsigned i=0;i<prepared;i++)
         waveOutUnprepareHeader(audio,v->headers+i,sizeof(WAVEHDR));
@@ -218,6 +258,7 @@ API unsigned zv_abi(void) { return 2; }
 API unsigned zv_styles(void) { return CLASSIC+ENGINE_STYLES; }
 /* What the live engine plays, see engine_now. */
 API unsigned zv_now(Voice *v) { return v ? (unsigned)InterlockedCompareExchange(&v->now,0,0) : 0; }
+API unsigned zv_levels(Voice *v) { return v ? (unsigned)InterlockedCompareExchange(&v->levels,0,0) : 0; }
 API unsigned zv_underruns(Voice *v) {
     return v ? (unsigned)InterlockedCompareExchange(&v->underruns,0,0) : 0;
 }
@@ -264,6 +305,7 @@ API void zv_scene(Voice *v,int scene,int track,int mixtape) {
 API int zv_pull(Voice *v,short *out,unsigned frames) {
     if (!v || !v->offline || !out || frames>RATE*10) return 0;
     render(v,out,frames,current(v));
+    InterlockedExchange(&v->levels,spectrum(&v->meter,out,frames));
     return 1;
 }
 API void zv_close(Voice *v) {

@@ -34,7 +34,7 @@ const FRAME: Duration = Duration::from_millis(16);
 /// The field never takes more of the screen than this many rows.
 const FIELD: usize = 10;
 
-/// A key that comes sooner after a question, or after the key before it, belongs to what was being typed.
+/// Keep keys already in flight from accepting a new question or permission.
 const PAUSE: Duration = Duration::from_millis(500);
 
 /// What we can do ourselves. The rest comes from the extensions.
@@ -674,6 +674,11 @@ impl App {
     }
 
     fn key(&mut self, key: Key) {
+        // The last key in a pasted burst has more=false. Record its prefix
+        // even if a global shortcut below consumes it before the editor.
+        if self.question.is_some() && (key.more || key.code == Code::F8) {
+            self.typed = key.came;
+        }
         // Global shortcuts stay available over the reader and extension panels.
         if key.ctrl && !key.alt && (key.vk == b'C' as u16 || key.vk == 0x2d) {
             if self.copy_selection() { return; }
@@ -692,10 +697,14 @@ impl App {
             return;
         }
         if key.code == Code::Esc && self.question.is_some() {
+            self.ext.dismiss();
             if self.running {
                 self.agent.stop();
             }
             return self.reply(None);
+        }
+        if key.code == Code::F8 && (self.question.is_some() || self.reads() || key.ctrl || key.alt || key.shift) {
+            return;
         }
         let name = match key.code {
             _ if key.ctrl || key.alt => "other",
@@ -709,26 +718,42 @@ impl App {
             Code::Down => "down",
             _ => "rest",
         };
-        if self.ext.key(name, &if let Code::Char(ch) = key.code { ch.to_string() } else { String::new() }) {
+        // A question owns both the display and input, even if a key and the
+        // question arrive before a single frame has been drawn.
+        if self.question.is_none() && self.ext.key(name, &if let Code::Char(ch) = key.code { ch.to_string() } else { String::new() }) {
             self.says();
+            return;
+        }
+        if key.code == Code::F8 {
+            // Bypass the editor and submit path. Keep drafts and queued work.
+            let _ = self.ext.run("orbit", "");
             return;
         }
         if self.reads() {
             return self.page_key(key);
         }
         let room = self.screen.w.saturating_sub(4).max(1);
-        let pause = std::mem::replace(&mut self.typed, Instant::now()).elapsed() > PAUSE;
+        let pause = key.came.saturating_duration_since(self.typed) >= PAUSE;
+        // A standalone arrow selects an option. It is not the start of a
+        // paste and must not disarm Enter for another half second.
+        if self.question.is_none() || key.more || !matches!(key.code, Code::Up | Code::Down) {
+            self.typed = key.came;
+        }
         if !std::mem::replace(&mut self.warm, true) {
             self.snaps.warm(self.access.open());
         }
         if let Some(question) = &mut self.question {
             let early = !pause || key.came.saturating_duration_since(question.asked) < PAUSE;
+            // A new written answer can begin as soon as the prompt is on
+            // screen. A partially typed draft keeps the typing guard.
+            let fresh_text = question.free && question.shown.is_some() && key.came >= question.asked
+                && question.draft.is_empty() && matches!(key.code, Code::Char(ch) if !ch.is_ascii_digit() || key.more);
             match key.code {
                 // A resize and a key can arrive in the same frame, in either
                 // order. Require the displayed size and the live console to agree.
                 _ if !question.free && (question.shown != Some((self.screen.w, self.screen.h))
                     || question.shown != Some(term::size()) || key.ctrl || key.alt || key.more) => return,
-                Code::Char(ch @ '1'..='9') if self.edit.is_empty() && !early && ch as usize - '1' as usize != question.options.len() => {
+                Code::Char(ch @ '1'..='9') if self.edit.is_empty() && !early && !key.more && ch as usize - '1' as usize != question.options.len() => {
                     if let Some(option) = question.options.get(ch as usize - '1' as usize).cloned() {
                         self.reply(Some(option));
                     }
@@ -739,11 +764,11 @@ impl App {
                     question.at = Some(question.at.map_or(if key.code == Code::Up { n - 1 } else { 0 }, |at| (at + if key.code == Code::Up { n - 1 } else { 1 }) % n));
                     return;
                 }
-                Code::Enter if self.edit.is_empty() && !early && question.at.is_some() => {
+                Code::Enter if !key.more && self.edit.is_empty() && !early && question.at.is_some() => {
                     let option = question.at.and_then(|at| question.options.get(at)).cloned();
                     return self.reply(option);
                 }
-                Code::Enter if question.free && !self.edit.is_empty() => {
+                Code::Enter if !key.more && question.free && !self.edit.is_empty() => {
                     let text = self.edit.take();
                     if matches!(text.trim(), "/private" | "/incognito") {
                         return self.note(tr!("Commands wait for the end of the answer, Esc stops it"), false);
@@ -751,7 +776,8 @@ impl App {
                     return self.reply(Some(text.trim().into()));
                 }
                 Code::PageUp | Code::PageDown => {}
-                _ if question.free && !(early && self.edit.is_empty()) => return self.edit.key(key, room),
+                _ if question.free && (!early || !self.edit.is_empty() || fresh_text) => return self.edit.key(key, room),
+                _ if !question.free => return,
                 Code::Char(_) | Code::Enter if early => return question.draft.key(key, room),
                 _ => return,
             }
@@ -1693,6 +1719,10 @@ impl App {
             (Some(question), _) => {
                 let rows = question.rows(w, theme);
                 if question.free {
+                    if question.shown.is_none() {
+                        question.shown = Some((w, h));
+                        question.asked = Instant::now();
+                    }
                     rows
                 } else if w < 12 || rows.len() > low {
                     question.shown = None;
@@ -1826,13 +1856,12 @@ impl App {
     fn put_out(&mut self, bare: bool) {
         let reading = self.reads();
         let (screen, ext) = (&mut self.screen, &self.ext);
-        screen.bare = ext.show(screen);
+        // Suspend the show without calling its frame or key handler. A
+        // normal answer resumes it, while Esc leaves the stopped task visible.
+        screen.bare = self.question.is_none() && ext.show(screen);
         if !screen.bare {
             let h = screen.h;
             screen.over(|screen| ext.draw("screen", screen, 0, h, h));
-        }
-        if screen.bare && let Some(question) = self.question.as_mut().filter(|q| !q.free) {
-            question.shown = None;
         }
         if screen.bare && let Some((.., at)) = &mut self.notice {
             // Nobody can read it yet.

@@ -106,6 +106,7 @@ impl App {
             Code::End => reader::Code::End,
             Code::PageUp => reader::Code::PageUp,
             Code::PageDown => reader::Code::PageDown,
+            Code::F8 => return,
         };
         let orders = self.desk.reader.borrow_mut().key(reader::Key { code, ctrl: key.ctrl, alt: key.alt, shift: key.shift, more: key.more, vk: key.vk });
         self.carry_out(orders);

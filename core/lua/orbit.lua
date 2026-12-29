@@ -128,6 +128,26 @@ local function plan(w, h)
   return s
 end
 
+-- The optional radio reports the last played block as eight octave bands,
+-- low to high. A reload, a missing plugin or a private session has no signal.
+local meter, bands = {}, {}
+local AURORA = { VIOLET, ICE, MINT, CREAM }
+local function listen(t, app)
+  meter.style, meter.levels, meter.glow = nil, nil, false
+  if not app.private then zarya.signal("orbit_radio", meter) end
+  if not meter.style then meter.at = nil; return end
+  local dt = meter.at and t >= meter.at and t - meter.at or 1000
+  meter.at = t
+  local attack, release = 1 - math.exp(-dt / 24), 1 - math.exp(-dt / 155)
+  local word = meter.levels
+  for i = 1, 8 do
+    local next, old = word % 16 / 15, bands[i] or 0
+    bands[i] = old + (next - old) * (next > old and attack or release)
+    word = floor(word / 16)
+  end
+  meter.glow = app.fx == "full" and meter.levels > 0
+end
+
 local seen = {}
 local function planet(c, x0, y0, w, h, t, heat, light)
   local s = plan(w, h)
@@ -142,7 +162,7 @@ local function planet(c, x0, y0, w, h, t, heat, light)
     for x = 0, w - 1 do
       local i = y * w + x
       local dx, dy, z = s.x[i], s.y[i], s.z[i]
-      local b, city = 0, false
+      local b, city, aurora = 0, false, 0
       if z >= 0 then
         local v, l = s.v[i], dx * lx + dy * ly + z * lz
         if v < rows then
@@ -161,6 +181,15 @@ local function planet(c, x0, y0, w, h, t, heat, light)
         if d < 1.4 then
           local k = (1.4 - d) / 0.4
           b = k * k * (clamp((dx * lx + dy * ly) / d * 0.8 + 0.12) * 0.62 + behind * 0.24)
+          -- Bass lights up the limb. The spectrum shapes a second, cooler
+          -- band over the dark side. Artistically independent of token heat.
+          if meter.glow then
+            local p = min(6.9999, max(0, (dx / d + 1) * 3.5))
+            local band = floor(p) + 1
+            local level = bands[band] + (bands[band + 1] - bands[band]) * (p - floor(p))
+            aurora = level * clamp(1 - abs(d - 1.01 - 0.27 * level) * 11) * clamp(1 - b * 1.7)
+            b = b + aurora * 0.74 + k ^ 5 * bands[1] * 0.48
+          end
         end
         if behind > 0 then
           local far = (dx - sx) ^ 2 + (dy - sy) ^ 2
@@ -174,7 +203,9 @@ local function planet(c, x0, y0, w, h, t, heat, light)
       local sign = min(10, floor(b * 10) + 1)
       if sign > 1 then
         seen[sign] = seen[sign] + 1
-        c:over(x0 + x, y0 + y, city and (b > 0.75 and 42 or 43) or SIGNS[sign], city and mix(AMBER, CREAM, b - 0.3) or ramp(GLOW, b), b > 0.78)
+        local color = city and mix(AMBER, CREAM, b - 0.3) or ramp(GLOW, b)
+        if aurora > 0 then color = mix(color, ramp(AURORA, b), aurora * 1.5) end
+        c:over(x0 + x, y0 + y, city and (b > 0.75 and 42 or 43) or SIGNS[sign], color, b > 0.78)
       elseif z < -1.04 and hash(i, 7) > 0.986 then
         local power = (0.35 + 0.65 * hash(i, 8)) * (0.6 + 0.4 * sin(t * 0.002 + i)) * light
         c:over(x0 + x, y0 + y, hash(i, 9) > 0.85 and 43 or 46, mix(INK, CREAM, power))
@@ -221,9 +252,31 @@ local function agent(c, x, y, w, h, app)
   c:reveal(x + w - 8, y + 7, ("%4.1f%%"):format(part * 100), 1, 0, SOFT)
 end
 
+local function spectrum(c, x, y, w, h)
+  share.panel(c, x, y, w, h, "03 radio", meter.style)
+  local step, bars = floor((w - 3) / 8), h - 3
+  local from = x + floor((w - step * 8 + 1) / 2)
+  for i = 1, 8 do
+    local level = floor(bands[i] * bars * 8 + 0.5)
+    for n = 0, bars - 1 do
+      local part = min(8, level - n * 8)
+      local color = part > 0 and ramp(GLOW, 0.25 + (n + 1) * 0.72 / bars) or EDGE
+      if part > 0 or n == 0 then
+        for k = 0, step - 2 do
+          c:over(from + (i - 1) * step + k, y + h - 3 - n, BARS[max(1, part)], color)
+        end
+      end
+    end
+  end
+  c:reveal(from, y + h - 2, "60", 1, 0, SOFT)
+  c:reveal(from + 4 * step - 1, y + h - 2, "1k", 1, 0, SOFT)
+  c:reveal(from + 8 * step - 5, y + h - 2, "8kHz", 1, 0, SOFT)
+end
+
 --- How much of the window every sign of the ramp takes.
 local tall = {}
 local function scale(c, x, y, w, h)
+  if meter.style then return spectrum(c, x, y, w, h) end
   share.panel(c, x, y, w, h, "03 " .. tr "ramp", "ascii")
   local step, most = max(2, floor((w - 6) / 9)), 1
   local from, bars = x + floor((w - step * 9 + 1) / 2), h - 3
@@ -274,12 +327,11 @@ local function stream(c, x, y, w, h)
   end
 end
 
-zarya.command("orbit", "the dawn from orbit and the instruments of the agent, over the screen while it works", function()
+zarya.command("orbit", "F8 · the dawn from orbit and the instruments of the agent, over the screen while it works", function()
   local heat, frames, began = 0, {}, nil
   zarya.show { frame = function(c, t, app)
     local W, H = c.w, c.h
-    -- A question must not wait behind it.
-    if app.phase == "ask" or W < 40 or H < 14 then return false end
+    if W < 40 or H < 14 then return false end
     survey(rows == 0 and 2 or 6)
     if not began then began, speed.before = t, app.written end
     while frames[1] and frames[1] < t - 1000 do table.remove(frames, 1) end
@@ -299,10 +351,17 @@ zarya.command("orbit", "the dawn from orbit and the instruments of the agent, ov
     c:reveal(x + 2, 1, cut(app.model .. " · " .. app.effort, W - x - 14), 1, 0, FAINT)
     c:reveal(W - #time - 1, 1, time, 1, 0, SOFT)
 
+    listen(t, app)
     local function window(w, h)
       share.panel(c, 0, 2, w, h, "01 " .. tr "viewport", w - 2 .. "×" .. h - 2)
       planet(c, 1, 3, w - 2, h - 2, t, heat, clamp(t / 900))
-      c:reveal(2, h, cut(tr("night lights {}%", floor(heat * 100 + 0.5)) .. "   " .. tr("satellites {}", #log.fleet + 1), w - 4), 1, 0, FAINT)
+      local mini = meter.style and H < 26
+      c:reveal(2, h, cut(tr("night lights {}%", floor(heat * 100 + 0.5)) .. "   " .. tr("satellites {}", #log.fleet + 1), w - (mini and 14 or 4)), 1, 0, FAINT)
+      if mini then
+        for i = 1, 8 do
+          c:over(w - 11 + i, h, BARS[max(1, floor(bands[i] * 8 + 0.5))], ramp(GLOW, bands[i]))
+        end
+      end
     end
     if W >= 118 and H >= 32 then
       local side = min(48, floor(W * 0.36))
@@ -330,7 +389,7 @@ zarya.command("orbit", "the dawn from orbit and the instruments of the agent, ov
     local label = app.loading and tr "LOADING THE MODEL" or phase and tr(phase[1]) or tr "WAITING FOR A TASK"
     x = c:reveal(0, H - 1, " " .. label .. " ", 1, 0, INK, true, app.phase == "fail" and ALERT or CREAM)
     if phase then x = c:reveal(x + 1, H - 1, clock(app.elapsed), 1, 0, SOFT) end
-    local way = tr "any key takes you back"
+    local way = "F8 · " .. tr "any key takes you back"
     if W - len(way) - 1 > x + 2 then c:reveal(W - len(way) - 1, H - 1, way, 1, 0, FAINT) end
     return true
   end }
