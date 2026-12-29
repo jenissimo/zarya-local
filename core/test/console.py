@@ -101,7 +101,12 @@ class Zarya:
         block = C.create_unicode_buffer("".join("%s=%s\0" % x for x in whole.items()) + "\0")
         self.began = time.perf_counter()
         assert k.CreateProcessW(None, C.create_unicode_buffer(subprocess.list2cmdline([str(EXE), *args])), None, None, False, 0x80400, block, str(cwd or CORE), C.byref(si), C.byref(self.pi)), C.get_last_error()
-        threading.Thread(target=self.read, daemon=True).start()
+        # ConPTY owns its copies. Keeping the creator's write handle open
+        # would prevent the output reader from ever receiving EOF.
+        k.CloseHandle(ir)
+        k.CloseHandle(ow)
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
 
     def read(self):
         dec = codecs.getincrementaldecoder("utf-8")("replace"); buf = C.create_string_buffer(65536); n = W.DWORD()

@@ -21,6 +21,29 @@ priv fn read_task() -> Option<str> needs { std.sys.Stdio } {
     .Some(input.into_str() ?? return .None)
 }
 
+// Pasted Windows input can carry a BOM or invisible spacing at either
+// edge. Normalize only for command dispatch. Never rewrite ordinary input.
+priv fn command_edge(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || c == 0xfeff || c == 0x061c || (c >= 0x200b && c <= 0x200f)
+        || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x2069)
+}
+
+priv fn dialog_trim(text: str) -> str {
+    let lo = 0u64
+    let hi = text.len()
+    while lo < hi {
+        let d = std.text.decode_char(text, lo)
+        if !command_edge(d.c) { break }
+        lo += d.len
+    }
+    while hi > lo {
+        let start = text.floor_char_boundary(hi - 1)
+        if !command_edge(std.text.decode_char(text, start).c) { break }
+        hi = start
+    }
+    text[lo..hi].clone()
+}
+
 // Render controls as visible Unicode escapes, including 8-bit CSI/OSC and
 // bidi overrides. Only LF may move the terminal cursor. CRLF becomes LF.
 priv fn console_line(text: str) -> std.bytes.Bytes {

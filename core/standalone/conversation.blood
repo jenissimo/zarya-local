@@ -14,15 +14,15 @@ priv fn chat_row(role: str, content: str) -> str {
     data.into_str() ?? ""
 }
 
-priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task: Option<str>) -> u8
+priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task: Option<str>,
+                 mut reader: std.io.StdinLineReader, nested: bool, mut back: bool) -> u8
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost }
 {
     let system = chat_row("system", config.system)
     let history: Vec<str> = [system.clone()]
-    let reader = chat_reader()
     let bytes = system.len()
     if !say("Private chat keeps no local history. The local server controls its cache and logs.", true) { return 1 }
-    if task is .None && !say("ZARYA   /clear   /exit", true) { return 1 }
+    if task is .None && !say(if nested { "ZARYA PRIVATE   /clear   /back   /exit" } else { "ZARYA   /clear   /exit" }, true) { return 1 }
     loop {
         let question = ""
         if task is .Some(once) {
@@ -30,8 +30,10 @@ priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task:
         } else {
             let line = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
             question = line ?? return 0
-            if question == "/exit" || question == "/quit" { return 0 }
-            if question == "/clear" {
+            let cmd = std.text.ascii_lower_str(dialog_trim(question))
+            if cmd == "/exit" || cmd == "/quit" { return 0 }
+            if nested && cmd == "/back" { back = true; return 0 }
+            if cmd == "/clear" {
                 history.clear()
                 history.push(system.clone())
                 bytes = system.len()
@@ -97,6 +99,8 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     let writable: Vec<str> = []
     let ephemeral = chat_only || (std.sys.Env.var("ZARYA_NO_SESSION") ?? "") == "1"
     let resume = ""
+    let picked = false
+    let interactive = false
     let task: Option<str> = .None
     let model = std.sys.Env.var("ZARYA_MODEL") ?? "muse-sm86"
     let effort = std.sys.Env.var("ZARYA_EFFORT") ?? "xhigh"
@@ -106,6 +110,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         i += 1
         if !chat_only && arg == "--read-only" { read_only = true; continue }
         if !chat_only && arg == "--no-session" { ephemeral = true; continue }
+        if !chat_only && arg == "--interactive" { interactive = true; continue }
         if !chat_only && arg == "--sandbox" { sandbox = true; continue }
         if !chat_only && arg == "--protect" { protect = true; continue }
         if !chat_only && arg == "--allow-write" {
@@ -124,10 +129,13 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
                     fail Exit { code: fail_chat(help) }
                 }
                 if arg == "-r" || arg == "--resume" {
-                    if resume != "" { fail Exit { code: fail_chat(help) } }
-                    resume = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
-                    if resume == "" || resume.starts_with("-") { fail Exit { code: fail_chat(help) } }
-                    i += 1
+                    if picked { fail Exit { code: fail_chat(help) } }
+                    picked = true
+                    if i < args.len() && !args[i].starts_with("-") {
+                        resume = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
+                        if resume == "" { fail Exit { code: fail_chat(help) } }
+                        i += 1
+                    }
                 }
             },
             .Task => {
@@ -153,7 +161,15 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     if !read_only && !flags.private_chat && !flags.chat && (std.sys.Env.var("ZARYA_PROTECT") ?? "") == "1" {
         protect = true
     }
-    if !flags.chat && !flags.private_chat && task is .None { fail Exit { code: fail_chat(help) } }
+    if (flags.events && task is .None) || (flags.pick && resume == "" && task is .Some(_)) {
+        fail Exit { code: fail_chat(help) }
+    }
+    // Never interpret a redirected file as a stream of project tasks by
+    // accident. Automation must choose one prompt or explicit line mode.
+    if interactive && (task is .Some(_) || flags.private_chat || flags.chat) { fail Exit { code: fail_chat(help) } }
+    if !interactive && !flags.private_chat && !flags.chat && task is .None && !std.sys.Stdio.is_tty(0) {
+        fail Exit { code: fail_chat("For redirected input use -p - or --interactive.") }
+    }
     let raw = std.sys.Env.var("ZARYA_URL") ?? fail Exit { code: fail_chat(help) }
     let address = std.text.strip_prefix(raw, "http://") ?? raw.clone()
     if chat_endpoint(address) is .None {
@@ -173,5 +189,7 @@ priv fn private_session(settings: Options) -> u8
 {
     let config = chat_config(PROMPT_SOURCE, settings.model, settings.effort, 98304)
         ?? return fail_chat("Invalid Lua prompt or model settings.")
-    converse(settings.address, settings.model, config, settings.limit, settings.task)
+    let reader = chat_reader()
+    let back = false
+    converse(settings.address, settings.model, config, settings.limit, settings.task, mut reader, false, mut back)
 }

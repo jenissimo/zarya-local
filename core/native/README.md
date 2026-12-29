@@ -1,6 +1,6 @@
 # Native project tools on Windows x64
 
-This development build runs a single project task using Blood and static LuaJIT. It needs a running local model server. The [private chat build](../standalone/README.md) excludes the project modules entirely. Both share their argument parser, prompt loader, console, loopback HTTP client and model protocol with this build.
+This development build runs a project conversation or a single task using Blood and static LuaJIT. It needs a running local model server. The [private chat build](../standalone/README.md) excludes the project modules entirely. Both share their argument parser, prompt loader, console, loopback HTTP client and model protocol.
 
 **Project mode can now change files.** Start with `--read-only -p` to inspect an unfamiliar project. Use an isolated copy or a version-controlled project for edits. Add `--protect` to save recoverable project snapshots.
 
@@ -11,6 +11,8 @@ Use the [same compiler and static LuaJIT library](../standalone/README.md#build-
 ~~~powershell
 python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit C:\path\to\static\lua51.lib --prefix out/native --test
 python -B core/test/native_agent.py out/native/zarya.exe
+python -B core/test/native_console.py out/native/zarya.exe
+python -B core/test/native_terminal.py out/native/zarya.exe
 python -B core/test/native_changes.py out/native/zarya.exe
 python -B core/test/native_events.py out/native/zarya.exe
 $env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
@@ -31,6 +33,7 @@ Run in the project directory. Set ZARYA_CONTEXT to the context size of your serv
 
 ~~~powershell
 $env:ZARYA_URL = 'http://127.0.0.1:18089/v1'
+out/native/zarya.exe --read-only
 out/native/zarya.exe --read-only -p 'Find the project entry point and explain how it handles input.'
 out/native/zarya.exe --json --read-only -p 'Inspect the build instructions.'
 out/native/zarya.exe --sandbox -p 'Check the text fixtures using Git Bash.'
@@ -40,6 +43,21 @@ out/native/zarya.exe --private
 ~~~
 
 The default model is muse-sm86 at xhigh effort. Paths must be relative to the working directory on a supported local drive. The client rejects broad system, profile and state roots. No guide, startup script or plug-in is read automatically. By default only the final answer goes to stdout. The server receives the prompt, selected file contents, tool outputs and prior assistant turns, and can retain them. Use only a trusted loopback server.
+
+## Interactive console
+
+In a terminal, start without `-p` and enter one question per line. Answers go to stdout. Menus and status lines go to stderr. Each project question starts a new task with fresh read coverage and verification. The model receives earlier conversation turns. Use `-p` for a single task and for automation with `--json`. With redirected stdin, project mode requires `-p -` for one UTF-8 prompt or `--interactive` to explicitly interpret lines as commands and turns.
+
+| Command | Action |
+| --- | --- |
+| `/resume` or start with `-r` | Choose one of the nine most recent other sessions. Enter 0 to cancel. |
+| `/resume NAME` | Continue a named session. A rejected selection preserves the current conversation. |
+| `/new` or `/clear` | Start fresh. Previously saved conversations stay on disk. |
+| `/private` or `/incognito` | Start a separate conversation in memory with no project tools or local log. |
+| `/back` | Leave the nested private chat and return to the same project conversation. |
+| `/quit` or `/exit` | Exit the client. |
+
+In project mode, start a literal slash with `//`. The private chat has its own history. Inside it, `/clear` forgets that history. Private turns are never appended to the project log or sent back with a project request. Your terminal and the local model server may retain content.
 
 ## Project conversations
 
@@ -52,7 +70,7 @@ out/native/zarya.exe --resume '2026-12-30 08-10-02.jsonl' -p 'Continue the revie
 out/native/zarya.exe --read-only --no-session -p 'Inspect the tests in memory only.'
 ~~~
 
-`--sessions` works offline and returns names and first-question previews in descending modification order. The preview stops at a UTF-8 boundary within 512 bytes. `--continue` (`-c`) opens the newest listed session. `--resume` (`-r`) takes an exact filename from that list. The project directory must match the recorded header. A busy writer, a damaged record or a missing selection stops the request. An interrupted tool batch receives an aborted result for each pending call. Resuming does not execute saved calls or restore file permissions and read coverage. Use a fresh read before overwriting a file.
+`--sessions` works offline and returns names and first-question previews in descending modification order. The preview stops at a UTF-8 boundary within 512 bytes. `--continue` (`-c`) opens the newest listed session. `--resume NAME` (`-r NAME`) takes an exact filename from that list. The project directory must match the recorded header. A busy writer, a damaged record or a missing selection stops the request. An interrupted tool batch receives an aborted result for each pending call. Resuming does not execute saved calls or restore file permissions and read coverage. Use a fresh read before overwriting a file.
 
 Use `--no-session` or `ZARYA_NO_SESSION=1` for tasks that must leave no conversation log. The tool-free private chat modes and scoped workers with `--allow-write` always omit the log. All these modes reject continuation. Project snapshots and their audit records are independent and remain enabled when using `--protect`. The session log is limited to 32 MiB and 65,536 lines. The active request must still fit the configured model context. Large projects may need a fresh session.
 

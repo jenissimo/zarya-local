@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: Apache-2.0
+// Keep the transcript and its file handle for the lifetime of a conversation.
+// Tool permissions, read coverage, test evidence and recovery are per task.
+priv fn dialog_open(system: str, latest: bool, choice: str, mut history: Vec<str>, mut log: SessionLog,
+                    mut pins: Vec<u64>, mut aborted: Vec<str>) -> str
+    needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
+{
+    let next = SessionLog {}
+    let handles: Vec<u64> = []
+    let past: Vec<str> = []
+    let pending: Vec<str> = []
+    if latest || choice != "" {
+        if choice != "" && choice == log.name { return "This conversation is already active." }
+        let issue = session_prepare(latest, choice, mut next, mut handles, mut past, mut pending)
+        if issue != "" { project_release(handles); return issue }
+    }
+    // Switch only after validating the entire candidate. A rejected choice
+    // leaves the previous history, pending calls and writer lock untouched.
+    project_release(pins)
+    pins = move handles
+    log = move next
+    aborted = move pending
+    history.clear()
+    history.push(chat_row("system", system))
+    for i in 0..past.len() { history.push(std.mem.replace(mut past[i], "")) }
+    for id in aborted { history.push(result_row(id, "Operation aborted")) }
+    ""
+}
+
+priv fn dialog_title(text: str) -> str {
+    let end = 0u64
+    for _ in 0..70 {
+        if end >= text.len() || text.byte(end) == 10 || text.byte(end) == 13 { break }
+        end += std.text.decode_char(text, end).len
+    }
+    let title = text[..end].clone().replace("\t", " ")
+    if end < text.len() { title.push("…") }
+    title
+}
+
+priv fn dialog_pick(current: str, mut reader: std.io.StdinLineReader) -> Option<str>
+    needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost, std.sys.Stdio }
+{
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let log = SessionLog {}
+    let ready = session_home(mut log, false, mut pins)
+    if ready == .Failed { return .None }
+    let names: Vec<str> = []
+    if ready == .Present {
+        let items = session_list(log.dir, log.folder) ?? return .None
+        for i in 0..items.len() {
+            let entry = items[i]
+            if entry.name == current { continue }
+            names.push(entry.name.clone())
+            let n = names.len()
+            let title = dialog_title(entry.asked)
+            let name = entry.name
+            if !say("  $n  $name  $title", true) { return .None }
+            if n == 9 { break }
+        }
+    }
+    if names.len() == 0 {
+        if !say("No other saved conversations in this project.", true) { return .None }
+        return .Some("")
+    }
+    if !say("Resume a conversation by number. Enter 0 to cancel.", true) { return .None }
+    loop {
+        let line = read_prompt(mut reader) catch { ChatInputError { .. } => return .None }
+        let input = dialog_trim(line ?? return .Some(""))
+        if input == "" || input == "0" { return .Some("") }
+        let number = std.num.parse_u64(input) ?? 0
+        if number > 0 && number <= names.len() {
+            return .Some(names[number - 1].clone())
+        }
+        if !say("Choose a listed number or 0 to cancel.", true) { return .None }
+    }
+}
+
+priv fn dialog_banner(settings: Options) -> bool needs { std.sys.Stdio } {
+    let access = if settings.read_only { "read only" } else if settings.writable.len() > 0 { "assigned files" }
+        else { "project edits" }
+    let saved = if settings.save { "local history" } else { "in memory" }
+    let extra = if settings.protect { "  /  recovery on" } else { "" }
+    let commands = if settings.save { "/resume   " } else { "" }
+    say("ZARYA   $access  /  $saved$extra\n$commands/new   /private   /exit", true)
+}
+
+// The model controls the tool name and arguments. Do not print paths, URLs,
+// commands, reasoning or arbitrary server-provided names as status lines.
+priv fn dialog_tool(name: str, index: u64, finished: bool, bad: bool, elapsed: u64) -> bool
+    needs { std.sys.Stdio }
+{
+    let label = match name {
+        "ls" | "read" | "grep" | "find" | "edit" | "write" | "bash" => name.clone(),
+        _ => "unknown",
+    }
+    if !finished { return say("  [$index] $label ...", true) }
+    let result = if bad { "failed" } else { "done" }
+    let ms = elapsed / 1000000
+    say("  [$index] $label  $result  $ms ms", true)
+}
+
+// Show only visible text when switching conversations. Never print the raw model
+// row, tool arguments, a result or a reasoning field as a conversation preview.
+priv fn dialog_preview(rows: [str]) -> bool needs { std.sys.Stdio, SseHost } {
+    let doc = std.json.Doc.new()
+    let i = rows.len
+    while i > 1 {
+        i -= 1
+        if decode(mut doc, rows[i], detached_sink()) != .Ok { return false }
+        let row = doc.root()
+        if (row.get("role") ?? continue).as_str() != .Some("assistant") { continue }
+        if row.get("tool_calls") is .Some(_) { continue }
+        let text = (row.get("content") ?? continue).as_str() ?? continue
+        if text.len() <= 2048 { return say(text, true) }
+        let start = text.floor_char_boundary(text.len() - 2048)
+        let tail = text[start..].clone()
+        return say("…$tail", true)
+    }
+    true
+}
+
+priv fn run_project(settings: Options, config: ChatConfig) -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua }
+{
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let log = SessionLog {}
+    let history: Vec<str> = []
+    let pending: Vec<str> = []
+    let reader = chat_reader()
+    let initial = settings.resume.clone()
+    if settings.flags.pick && initial == "" {
+        initial = dialog_pick("", mut reader) ?? return fail_chat("Cannot load the project session list.")
+    }
+    let issue = dialog_open(config.system, settings.flags.last, initial, mut history, mut log, mut pins, mut pending)
+    if issue != "" {
+        let head = Head { events: settings.flags.events }
+        return project_end(mut head, issue)
+    }
+    if settings.task is .Some(task) {
+        return project_task(settings, config, task, mut history, mut log, mut pins, pending.view_linear())
+    }
+    if !dialog_banner(settings) || !dialog_preview(history.view_linear()) { return 1 }
+    loop {
+        let line = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
+        let question = line ?? return 0
+        if blank(question) { continue }
+        let input = dialog_trim(question)
+        let cmd = if input.starts_with("/") { std.text.ascii_lower_str(input) } else { "" }
+        if cmd == "/exit" || cmd == "/quit" { return 0 }
+        if cmd == "/private" || cmd == "/incognito" {
+            // A nested prompt must consume the same buffered reader. Starting
+            // another stdin reader can lose /back or send private lines later.
+            let chat = chat_config(PROMPT_SOURCE, settings.model, settings.effort, 98304)
+                ?? return fail_chat("Invalid private prompt or model settings.")
+            let back = false
+            let result = converse(settings.address, settings.model, chat, settings.limit, .None,
+                                  mut reader, true, mut back)
+            if result != 0 || !back { return result }
+            if !dialog_banner(settings) { return 1 }
+            continue
+        }
+        if cmd == "/new" || cmd == "/clear" || cmd == "/resume" || cmd.starts_with("/resume ") {
+            let name = ""
+            if cmd.starts_with("/resume") {
+                if !settings.save {
+                    if !say("This mode has no saved conversations.", true) { return 1 }
+                    continue
+                }
+                if cmd == "/resume" {
+                    name = dialog_pick(log.name, mut reader) ?? return fail_chat("Cannot load the project session list.")
+                    if name == "" { continue }
+                } else { name = dialog_trim(input[8..].clone()) }
+            }
+            let failure = dialog_open(config.system, false, name, mut history, mut log, mut pins, mut pending)
+            if failure != "" {
+                if !say(failure, true) { return 1 }
+            } else if !dialog_banner(settings) || !dialog_preview(history.view_linear()) { return 1 }
+            continue
+        }
+        if cmd.starts_with("/") && !cmd.starts_with("//") {
+            if !say("Unknown command. Use // to send a literal slash.", true) { return 1 }
+            continue
+        }
+        if cmd.starts_with("//") { question = input[1..].clone() }
+        if !dialog_room(settings, history.view_linear(), question) {
+            if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
+            continue
+        }
+        let status = project_task(settings, config, question, mut history, mut log, mut pins, pending.view_linear())
+        if status != 0 { return status }
+        pending.clear()
+    }
+}

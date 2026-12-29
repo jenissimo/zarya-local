@@ -85,22 +85,17 @@ priv fn result_row(id: str, content: str) -> str {
     data.into_str() ?? ""
 }
 
-priv fn run_project(settings: Options, config: ChatConfig, task: str) -> u8
+priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
+                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str]) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock }
 {
     let head = Head { events: settings.flags.events }
     let pins: Vec<u64> = []
     defer project_release(pins)
-    let log = SessionLog {}
-    let past: Vec<str> = []
-    let aborted: Vec<str> = []
-    let issue = session_prepare(settings, mut log, mut pins, mut past, mut aborted)
-    if issue != "" { return project_end(mut head, issue) }
-    let history: Vec<str> = [chat_row("system", config.system)]
-    for i in 0..past.len() { history.push(std.mem.replace(mut past[i], "")) }
-    past.clear()
-    for id in aborted { history.push(result_row(id, "Operation aborted")) }
+    if settings.save && log.dir == "" && session_home(mut log, true, mut session_pins) != .Present {
+        return project_end(mut head, "Cannot open the project session directory.")
+    }
     history.push(chat_row("user", task))
     let state = Recovery {}
     if settings.protect {
@@ -114,7 +109,7 @@ priv fn run_project(settings: Options, config: ChatConfig, task: str) -> u8
     }
     let answer = FinalAnswer {}
     let error = project_loop(settings, config, task, mut head, mut state, mut answer, mut history,
-                             mut log, mut pins, aborted.view_linear())
+                             mut log, mut session_pins, aborted)
     if !recovery_finish(mut state, false) {
         return project_end(mut head, "Cannot save the final recovery point. Check the project before proceeding.")
     }
@@ -135,19 +130,34 @@ priv struct FinalAnswer {
     finish: str = ""
 }
 
+priv fn project_schema(settings: Options) -> str {
+    if settings.read_only { INSPECT_SCHEMA } else if settings.sandbox { SANDBOX_SCHEMA } else { AGENT_SCHEMA }
+}
+
+// Keep the current dialog alive if a pasted question cannot fit. Do this
+// before appending the user row or reserving a project recovery point.
+priv fn dialog_room(settings: Options, history: [str], question: str) -> bool {
+    let bytes = project_schema(settings).len() + chat_row("user", question).len()
+    for row in history { bytes += row.len() }
+    let turn = Budget {}
+    answer_budget(settings.limit, bytes / 3 + 8 * (history.len + 1), 48000, mut turn)
+    bytes <= CHAT_INPUT_LIMIT && turn.answer > 1
+}
+
 priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head: Head, mut state: Recovery,
                      mut answer: FinalAnswer, mut history: Vec<str>, mut log: SessionLog, mut pins: Vec<u64>,
                      aborted: [str]) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock }
 {
-    let schema = if settings.read_only { INSPECT_SCHEMA } else if settings.sandbox { SANDBOX_SCHEMA } else { AGENT_SCHEMA }
+    let schema = project_schema(settings)
     let bytes = schema.len()
     for row in history { bytes += row.len() }
     let first = true
     let versions = Versions {}
     let trail: Vec<u64> = []
     let calls = 0u64
+    let interactive = settings.task is .None
     loop {
         let turn = Budget {}
         answer_budget(settings.limit, bytes / 3 + 8 * history.len(), 48000, mut turn)
@@ -164,9 +174,14 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         stream.allow_tools = true
         stream.events = head.events
         if !settings.read_only { stream.argument_limit = CHANGE_ARGS }
+        if interactive && !say("  Thinking ...", true) { return "Cannot write the task status." }
         let start = if head.events { std.sys.Clock.now() } else { 0u64 }
         let received = post_chat(settings.address, body.view_of(), mut stream)
         let complete = received && finish_stream(mut stream)
+        if interactive && complete && stream.answer.now.has_completion {
+            let tokens = stream.answer.now.completion
+            if !say("  $tokens tokens", true) { return "Cannot write the task status." }
+        }
         if head.events {
             let reason = if complete { "" } else if stream.status == .Link { "link" }
                 else if !received && stream.status == .More { "link" } else { "unread" }
@@ -178,7 +193,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         let fields = Fields { first: stream.answer.stream.context, second: stream.answer.stream.previous.completion }
         if stream.answer.calls.len() == 0 {
             let empty: Vec<ProjectCall> = []
-            let saved = if settings.save { assistant_row(stream.answer, empty) } else { "" }
+            let saved = if settings.save || settings.task is .None { assistant_row(stream.answer, empty) } else { "" }
             let text = chat_reply(mut stream) ?? return "Expected a final response."
             if settings.protect && settings.sandbox && !state.reminded && state.suites.len() > 0 {
                 if !recovery_finish(mut state, true) {
@@ -203,6 +218,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 }
             }
             if !session_message(mut log, saved) { return SESSION_ERROR }
+            if settings.task is .None { history.push(move saved) }
             answer = FinalAnswer { text, fields, finish: stream.answer.finish.clone() }
             return ""
         }
@@ -219,7 +235,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         for i in 0..batch.len() {
             let c = batch[i]
             if head.events && !event_line(mut head, .Call, Fields {}, c.id, c.name, event_arguments(c)) { return "Cannot write the task output." }
-            let began = if head.events || settings.save { std.sys.Clock.now() } else { 0u64 }
+            let index = calls - batch.len() + i + 1
+            if interactive && !dialog_tool(c.name, index, false, false, 0) { return "Cannot write the task status." }
+            let began = if interactive || head.events || settings.save { std.sys.Clock.now() } else { 0u64 }
             let status = Fields { bad: true }
             let stop = false
             let tracked = settings.protect && c.error == "" && (c.name == "edit" || c.name == "write" || c.name == "bash")
@@ -253,9 +271,13 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 result.push(note)
             }
             let reply = result_row(c.id, result)
-            if head.events || settings.save {
-                let seconds = event_seconds(began, std.sys.Clock.now())
+            if interactive || head.events || settings.save {
+                let end = std.sys.Clock.now()
+                let seconds = event_seconds(began, end)
                 if !session_result(mut log, reply, c, status.bad, seconds) { return SESSION_ERROR }
+                if interactive && !dialog_tool(c.name, index, true, status.bad, end.saturating_sub(began)) {
+                    return "Cannot write the task status."
+                }
                 if head.events && !event_line(mut head, .Result, status, result, "", seconds) { return "Cannot write the task output." }
             }
             if stop { return "Cannot confirm that all sandbox processes stopped." }

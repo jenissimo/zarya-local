@@ -7,6 +7,7 @@ priv const SESSION_ERROR: str = "Cannot record this session. Check the project a
 priv struct SessionLog {
     dir: str = ""
     folder: str = ""
+    name: str = ""
     handle: u64 = 0
     path: Vec<u16> = []
     size: u64 = 0
@@ -90,23 +91,19 @@ priv fn session_acquire(mut log: SessionLog, name: str, create: bool, mut pins: 
     let meta = store_metadata(h, path, false) ?? return false
     if meta.readonly || meta.size > SESSION_LIMIT || (meta.size == 0) != create { return false }
     log.handle = h
+    log.name = name.clone()
     log.size = meta.size
     log.path = move path
     true
 }
 
-priv fn session_prepare(settings: Options, mut log: SessionLog, mut pins: Vec<u64>,
+priv fn session_prepare(latest: bool, selected: str, mut log: SessionLog, mut pins: Vec<u64>,
                         mut past: Vec<str>, mut aborted: Vec<str>) -> str
     needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
 {
-    if !settings.save { return "" }
-    let opening = settings.flags.last || settings.flags.pick
-    if session_home(mut log, !opening, mut pins) != .Present {
-        return if opening { "Cannot find the session directory for this project." } else { "Cannot open the project session directory." }
-    }
-    if !opening { return "" }
-    let name = settings.resume.clone()
-    if settings.flags.last {
+    if session_home(mut log, false, mut pins) != .Present { return "Cannot find the session directory for this project." }
+    let name = selected.clone()
+    if latest {
         let items = session_list(log.dir, log.folder) ?? return "Cannot list project sessions."
         if items.len() == 0 { return "No project session to continue." }
         name = items[0].name.clone()
