@@ -4,7 +4,7 @@
 -- Many changes to the code without a run of the project's checks get a word too.
 -- Also tells the model how long a slow command took. Not how long it works itself: models take that for a reason to stop early.
 
-zarya.rule("Deliver working results early. Protect existing data first. If your work or the behavior you implement can overwrite, remove or partially update stored data, "
+zarya.rule("Deliver working results early. Consider both your own actions and what the finished product will do to a user's existing data. An empty workspace says nothing about future inputs. If either can overwrite, remove or partially update stored data, "
   .. "state what must survive in preserve on the first change or Intent review and on each shell command that changes the implementation. Identify the commit point. Keep the old state recoverable until success and respect concurrent changes. "
   .. "On disposable data only, force a realistic failure after work starts but before commit. Assert the fault occurred, reopen and compare with the known prior state, then retry. "
   .. "Set preservation_check on the bash call running this test, describing the fault and assertion. Respect limits on testing and report any unverified risk.")
@@ -512,9 +512,15 @@ zarya.on("result", function(r)
   end
 
   local p = s.preservation
-  if p.required and not p.hinted and not r.bad and not zarya.app.drafting and (r.name == "edit" or r.name == "write") then
+  -- A proposal may have assessed only the workspace. Reconsider the actual
+  -- implementation once. This adds no turn or mandatory test for pure work.
+  if not p.hinted and not r.bad and not zarya.app.drafting and (r.name == "edit" or r.name == "write") then
     p.hinted = true
-    notes[#notes+1] = "[zarya: If the requested behavior could lose stored data, include a repeatable failure test in your checks. On disposable state, interrupt after partial progress, confirm the fault, reopen and compare with the original, then retry. Set preservation_check on the bash test invocation. Skip if inapplicable or prohibited.]"
+    if p.required then
+      notes[#notes+1] = "[zarya: Include a repeatable failure test if allowed. Interrupt the real update on disposable state after partial progress, confirm the fault, reopen and compare with the original, then retry. Set preservation_check on the bash test invocation.]"
+    elseif zarya.app.attended and not s.helper then
+      notes[#notes+1] = "[zarya: Reassess the implementation in use. Could it change existing persistent state, even if this project began empty? If so, declare preserve on your next change. Trace what survives interruption between the first side effect and commit. Force that failure on disposable data if allowed, verify the original state and retry. Tag the test run with preservation_check. Otherwise continue normally.]"
+    end
   end
   -- A command that goes on in the background has its time in its own note.
   if not stable_output and r.name == "bash" and r.seconds >= SLOW and not r.running then

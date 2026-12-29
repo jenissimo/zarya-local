@@ -16,7 +16,7 @@ if not zarya.app.chat then
   zarya.tool {
     name = "start_intent", about = "Review a short proposal before acting",
     description = "Start the default Intent review before implementation.",
-    args = { { "preserve", "string", "What stored data must survive failure or conflict in the requested behavior? Use exactly none if no existing data is at risk." } },
+    args = { { "preserve", "string", "Consider the finished feature in use, even in an empty project. Which persistent state could it change and what must survive failure or conflict? Use exactly none only if it cannot modify existing data." } },
     rules = {
       "Default for a new project task: call start_intent once before changing anything, running commands, downloading files or delegating. "
       .. "You may first inspect with ls, find, grep or read. For information alone, answer directly. "

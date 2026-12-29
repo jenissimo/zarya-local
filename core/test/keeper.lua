@@ -304,6 +304,22 @@ test("an ordinary passing suite cannot stand in for a declared preservation chec
     assert(not stop())
   end
 end)
+test("review the implemented behavior once even after an initial no-risk assessment", function()
+  zarya.app.attended = true
+  tool("start_intent", {preserve="none"})
+  assert(has(tool("write", {path="feature"}), "Reassess the implementation"))
+  assert(not has(tool("edit", {path="feature", preserve=invariant}), "Reassess"))
+  shell("make check", green, false, nil, 0)
+  needs_probe()
+  check_state()
+  assert(not stop())
+  start()
+  tool("start_intent", {preserve="none"})
+  tool("write", {path="pure"})
+  shell("make check", green, false, nil, 0)
+  assert(not stop())
+  zarya.app.attended = false
+end)
 test("blank metadata and normal work do not create a preservation obligation", function()
   tool("start_intent", {preserve="none"})
   write()

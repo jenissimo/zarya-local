@@ -14,7 +14,7 @@ The client tracks repeated call and result pairs across compaction. Changing the
 
 When an operation could lose existing data, the agent should identify the point where a change becomes visible and describe what must remain recoverable if it fails. The Intent proposal or spec should expose that decision for review. Build and headless tasks use the same testing rule.
 
-1. In the default workflow, `start_intent` asks the agent to state the invariant in `preserve`. Use `none` if no stored data is at risk. Other workflows can declare it on `write`, `edit`, or a modifying `bash` call. Repeat it on shell commands that change the implementation.
+1. In the default workflow, `start_intent` asks the agent to state the invariant in `preserve`. Consider the finished feature running on existing data, even when starting in an empty directory. Use `none` if no stored data is at risk. In interactive work the first successful edit prompts a second look. Declare newly discovered risks on `write`, `edit`, or a modifying `bash` call. Repeat the invariant on shell commands that change the implementation.
 2. Create disposable state with known contents. Interrupt the real operation after work begins and before commit. Assert that the failure occurred, reopen the stored data, compare it with the expected state and retry. Do this only within the user's permissions.
 3. Set `preservation_check` on the test command to describe the fault and expected result. One command may cover the full suite. Run it directly so the exit status is visible.
 
