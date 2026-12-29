@@ -10,6 +10,35 @@ priv struct ChatStream {
     allow_tools: bool = false
     argument_limit: u64 = 65536
     status: SseStatus = .More
+    events: bool = false
+    first_delta: Option<u64> = .None
+    timings: Vec<ChatTiming> = []
+}
+
+priv struct ChatTiming {
+    key: str
+    json: str
+}
+
+// Never forward complete server objects, prompts, token arrays or arbitrary
+// strings. Keep a bounded map of the most recent scalar value for each key.
+priv fn collect_timings(mut stream: ChatStream, values: std.json.DocNode) {
+    if !values.is_object() { return }
+    let fields = values.fields()
+    while fields.next(values) is .Some(field) {
+        let key = std.bytes.to_str(field.key()) ?? continue
+        let v = field.value
+        if key.len() > 128 || v.raw_bytes().len() > 256 { continue }
+        if !v.is_number() && v.as_bool() is .None && !(key == "mode" && v.is_str()) { continue }
+        let json = std.bytes.to_str(v.raw_bytes()) ?? continue
+        let at = stream.timings.len()
+        for i in 0..stream.timings.len() {
+            if stream.timings[i].key == key { at = i; break }
+        }
+        let record = ChatTiming { key, json }
+        if at < stream.timings.len() { stream.timings[at] = move record }
+        else if at < 128 { stream.timings.push(move record) }
+    }
 }
 
 priv fn chat_stream(thoughts: u64) -> ChatStream {
@@ -36,6 +65,7 @@ priv fn chat_event(mut stream: ChatStream, line: [u8]) -> bool needs { SseHost }
     let status = sse_line(mut stream.answer, sink, mut doc, missing.root(), thoughts, line[..end])
     stream.status = status
     if status != .More && status != .Ok { return false }
+    if stream.events && doc.root().get("timings") is .Some(values) { collect_timings(mut stream, values) }
     if stream.allow_tools {
         let finish = stream.answer.finish
         return (finish == "" || finish == "stop" || finish == "tool_calls") && stream.answer.calls.len() <= 32

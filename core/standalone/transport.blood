@@ -235,6 +235,10 @@ priv fn chat_exchange(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64, mut s
                 while at < n && !frame.complete {
                     let data = chat_part(mut frame, mut line, part.view_of(), mut at) ?? return false
                     if data.len() > 0 && !chat_chunk(mut stream, data) { return false }
+                    if stream.events && stream.first_delta is .None &&
+                       (stream.answer.now.size != 0 || stream.answer.calls.len() != 0) {
+                        stream.first_delta = .Some(std.sys.Clock.now())
+                    }
                     // Require HTTP completion even after a valid [DONE].
                     // A stalled peer cannot hold the terminal for ten minutes.
                     if stream.status == .Ok {

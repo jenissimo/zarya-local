@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+// One line per public event. The shared encoder supplies the newline. Pass
+// its content through the terminal filter once to quote C1 and bidi controls.
+priv fn event_line(mut head: Head, kind: Message, fields: Fields, text: [u8], other: [u8], raw: [u8]) -> bool
+    needs { std.sys.Stdio }
+{
+    advance(mut head, kind, fields)
+    if !head.emit { return true }
+    let size = text.len() + other.len() + raw.len() + 192
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.resize(size, 0)
+        let out = buf.slice_mut(0, size)
+        let n = json_line(kind, fields, text, other, raw, mut out)
+        if n > size { size = n; continue }
+        if n == 0 || buf.view_of()[n - 1] != 10 { return false }
+        let line = std.bytes.to_str(buf.view_of()[..n - 1]) ?? return false
+        return say(line, false)
+    }
+}
+
+priv fn project_end(mut head: Head, error: str) -> u8 needs { std.sys.Stdio } {
+    if !event_line(mut head, .End, Fields { trouble: error != "" }, error, "", "") { return 1 }
+    if error != "" { return fail_chat(error) }
+    0
+}
+
+// Called only on arguments already decoded as one complete JSON object.
+// Literal TAB, CR and LF are forbidden inside strings, so all of these
+// bytes are insignificant whitespace. Escaped characters are left intact.
+priv fn event_arguments(call: ProjectCall) -> str {
+    if !call.valid { return "null" }
+    let data = std.bytes.Bytes.new()
+    for i in 0..call.args.len() {
+        let b = call.args.byte(i)
+        if b != 9 && b != 10 && b != 13 { data.push_byte(b) }
+    }
+    data.into_str() ?? "null"
+}
+
+priv fn event_seconds(start: u64, finish: u64) -> str {
+    let ns = finish.saturating_sub(start)
+    let frac = 1000000000 + ns % 1000000000
+    let out = std.bytes.Bytes.new()
+    out.push_u64(ns / 1000000000)
+    out.push_byte('.')
+    out.push_str_range("$frac", 1, 9)
+    out.into_str() ?? "0"
+}
+
+priv fn event_count(mut buf: std.bytes.Bytes, known: bool, value: u64) {
+    if known { buf.push_u64(value) } else { buf.push_str("null") }
+}
+
+priv fn event_value(mut buf: std.bytes.Bytes, value: str) {
+    if value == "" { buf.push_str("null") } else { std.json.push_str_bytes(mut buf, value) }
+}
+
+priv fn cached_input(stream: ChatStream) -> Option<u64> {
+    if stream.answer.has_cached { return .Some(stream.answer.cached) }
+    for key in ["cached_tokens", "cache_n"] {
+        for i in 0..stream.timings.len() {
+            let entry = stream.timings[i]
+            if entry.key == key {
+                let count = std.num.parse_u64(entry.json) ?? continue
+                return .Some(count)
+            }
+        }
+    }
+    .None
+}
+
+priv fn inference_event(mut head: Head, stream: ChatStream, start: u64, finish: u64, error: str) -> bool
+    needs { std.sys.Stdio }
+{
+    advance(mut head, .Inference, Fields {})
+    if !head.emit { return true }
+    let a = stream.answer
+    let cache = cached_input(stream)
+    let cached = cache ?? 0
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"type\":\"inference\",\"kind\":\"turn\",\"request\":")
+    line.push_u64(head.requests)
+    line.push_str(",\"id\":")
+    event_value(mut line, a.id)
+    line.push_str(",\"wall_s\":")
+    line.push_str(event_seconds(start, finish))
+    line.push_str(",\"first_delta_s\":")
+    if stream.first_delta is .Some(t) { line.push_str(event_seconds(start, t)) }
+    else { line.push_str("null") }
+    line.push_str(",\"finish\":")
+    event_value(mut line, a.finish)
+    line.push_str(",\"error\":")
+    event_value(mut line, error)
+    line.push_str(",\"prompt_tokens\":")
+    event_count(mut line, a.now.has_prompt, a.now.prompt)
+    line.push_str(",\"completion_tokens\":")
+    event_count(mut line, a.now.has_completion, a.now.completion)
+    line.push_str(",\"cached_tokens\":")
+    event_count(mut line, cache is .Some(_), cached)
+    line.push_str(",\"new_input\":")
+    event_count(mut line, a.now.has_prompt && cache is .Some(_) && cached <= a.now.prompt,
+                a.now.prompt.saturating_sub(cached))
+    line.push_str(",\"timings\":")
+    if stream.timings.len() == 0 { line.push_str("null") }
+    else {
+        line.push_byte('{')
+        for i in 0..stream.timings.len() {
+            if i > 0 { line.push_byte(',') }
+            let entry = stream.timings[i]
+            std.json.push_str_bytes(mut line, entry.key)
+            line.push_byte(':')
+            line.push_str(entry.json)
+        }
+        line.push_byte('}')
+    }
+    line.push_byte('}')
+    say(line.into_str() ?? return false, false)
+}
+
+test "duration fields use decimal seconds with integer precision" {
+    assert event_seconds(7, 5) == "0.000000000"
+    assert event_seconds(1, 1000000002) == "1.000000001"
+}

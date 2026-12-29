@@ -12,6 +12,7 @@ Use the [same compiler and static LuaJIT library](../standalone/README.md#build-
 python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit C:\path\to\static\lua51.lib --prefix out/native --test
 python -B core/test/native_agent.py out/native/zarya.exe
 python -B core/test/native_changes.py out/native/zarya.exe
+python -B core/test/native_events.py out/native/zarya.exe
 ~~~
 
 The integration tests use a temporary Windows project, real junctions and hard links, and a scripted local model. They exercise fragmented SSE, multiple calls, history, output, loop detection, path restrictions, competing file changes, alternate streams and private chat without loading weights.
@@ -23,11 +24,20 @@ Run in the project directory. Set ZARYA_CONTEXT to the context size of your serv
 ~~~powershell
 $env:ZARYA_URL = 'http://127.0.0.1:18089/v1'
 out/native/zarya.exe --read-only -p 'Find the project entry point and explain how it handles input.'
+out/native/zarya.exe --json --read-only -p 'Inspect the build instructions.'
 out/native/zarya.exe -p 'Create an example under examples and read it back.'
 out/native/zarya.exe --private
 ~~~
 
-The default model is muse-sm86 at xhigh effort. Paths must be relative to the working directory on a supported local drive. The client rejects broad system, profile and state roots. No guide, startup script or plug-in is read automatically. Only the final answer goes to stdout. The client keeps its history in memory. The server receives the prompt, selected file contents, tool outputs and prior assistant turns, and can retain them. Use only a trusted loopback server.
+The default model is muse-sm86 at xhigh effort. Paths must be relative to the working directory on a supported local drive. The client rejects broad system, profile and state roots. No guide, startup script or plug-in is read automatically. By default only the final answer goes to stdout. The client keeps its history in memory. The server receives the prompt, selected file contents, tool outputs and prior assistant turns, and can retain them. Use only a trusted loopback server.
+
+## Project events
+
+With `--json`, each stdout line contains one UTF-8 JSON object. A turn emits `inference` followed by `answer` and any `call` and `result` pairs in order. The last `end` has a null `trouble` on success. Errors during a task also end the stream with a diagnostic and a nonzero exit code. Startup failures can produce only stderr. Treat a missing end or failed exit as an incomplete task. A failed tool can be retried in a later turn. Invalid JSON arguments are represented by null.
+
+**Tool arguments and results can contain project data.** Only send stdout to a trusted reader. The client omits private reasoning and raw stream fragments. Timing fields accept numbers, booleans and the mode string, with at most 128 names of up to 128 bytes and values up to 256 bytes. Unknown usage counts are null. The private chat modes reject `--json` in this build.
+
+## Project tools
 
 | Tool | Supported behavior |
 | --- | --- |

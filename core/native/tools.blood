@@ -231,7 +231,7 @@ priv fn tool_arguments(name: str, args: std.json.DocNode, mut input: ToolInput) 
     ""
 }
 
-priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput, mut versions: Versions)
+priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput, mut versions: Versions, mut ok: bool)
     -> str needs { ProjectFs } fails { ProjectLimit }
 {
     if name == "read" {
@@ -241,29 +241,33 @@ priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput, mut vers
         if coverage.valid && !remember_file(mut versions, input.path, file.view_of(), coverage.whole) {
             return "error: cannot establish the file version"
         }
+        ok = coverage.valid
         return result
     }
     let out = ToolResults { text: std.bytes.Bytes.new(), limit: input.limit }
     if tool_walk(project, name, input.path, input.pattern, input.mask, input.plan, mut out)? is .Some(error) { return error.clone() }
     if out.count == 0 {
         if out.skipped || out.truncated { return "error: search incomplete, narrow the path or glob" }
+        ok = true
         return match name { "ls" => "(empty directory)", "find" => "No files found matching pattern", _ => "No matches found" }
     }
     if out.truncated { out.text.push_str("\n\n[Result or search limit reached. Narrow the path or pattern.]") }
     if out.skipped { out.text.push_str("\n\n[Some entries were oversized, inaccessible or not UTF-8.]") }
-    out.text.to_str() ?? "error: invalid UTF-8 in results"
+    let text = out.text.to_str() ?? return "error: invalid UTF-8 in results"
+    ok = true
+    text
 }
 
-priv fn project_tool(call: ProjectCall, read_only: bool, mut versions: Versions)
+priv fn project_tool(call: ProjectCall, read_only: bool, mut versions: Versions, mut ok: bool)
     -> str needs { ProjectFs, ProjectWrite, std.sys.Env }
 {
     let change = call.name == "write" || call.name == "edit"
     if change && read_only { return "error: read-only project access" }
     let project = project_root() ?? return "error: project access is unavailable"
     if change {
-        return change_file(project, call.change, mut versions) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
+        return change_file(project, call.change, mut versions, mut ok) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
     }
-    tool_execute(project, call.name, call.input, mut versions) catch { ProjectLimit {} => "error: project file or directory exceeds the inspection limit" }
+    tool_execute(project, call.name, call.input, mut versions, mut ok) catch { ProjectLimit {} => "error: project file or directory exceeds the inspection limit" }
 }
 
 test "read pages preserve UTF-8 and report the next one-based offset" {

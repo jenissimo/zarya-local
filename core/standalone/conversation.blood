@@ -97,7 +97,8 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         if !chat_only && arg == "--read-only" { read_only = true; continue }
         match argument_step(mut flags, arg, false) {
             .Next => {
-                if flags.events || flags.last || flags.pick || flags.trust_project || flags.unload {
+                if (flags.events && (chat_only || flags.chat || flags.private_chat)) ||
+                   flags.last || flags.pick || flags.trust_project || flags.unload {
                     fail Exit { code: fail_chat(help) }
                 }
             },

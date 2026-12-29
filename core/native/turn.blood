@@ -83,39 +83,60 @@ priv fn run_project(settings: Options, config: ChatConfig, task: str) -> u8
     let versions = Versions {}
     let trail: Vec<u64> = []
     let calls = 0u64
+    let head = Head { events: settings.flags.events }
     loop {
         let turn = Budget {}
         answer_budget(settings.limit, bytes / 3 + 8 * history.len(), 48000, mut turn)
-        if bytes > CHAT_INPUT_LIMIT || turn.answer <= 1 { return fail_chat("Project task exceeds the configured context.") }
+        if bytes > CHAT_INPUT_LIMIT || turn.answer <= 1 { return project_end(mut head, "Project task exceeds the configured context.") }
         let body = request_json(history.view_linear(), RequestOptions {
             model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
             effort: config.effort.clone(), tools: schema.clone(),
         })
         let stream = chat_stream(turn.thoughts)
         stream.allow_tools = true
+        stream.events = head.events
         if !settings.read_only { stream.argument_limit = CHANGE_ARGS }
-        if !post_chat(settings.address, body.view_of(), mut stream) || !finish_stream(mut stream) {
-            return fail_chat("Local model request failed or returned an incomplete response.")
+        let start = if head.events { std.sys.Clock.now() } else { 0u64 }
+        let received = post_chat(settings.address, body.view_of(), mut stream)
+        let complete = received && finish_stream(mut stream)
+        if head.events {
+            let reason = if complete { "" } else if stream.status == .Link { "link" }
+                else if !received && stream.status == .More { "link" } else { "unread" }
+            if !inference_event(mut head, stream, start, std.sys.Clock.now(), reason) { return 1 }
         }
+        if !complete {
+            return project_end(mut head, "Local model request failed or returned an incomplete response.")
+        }
+        let fields = Fields { first: stream.answer.stream.context, second: stream.answer.stream.previous.completion }
         if stream.answer.calls.len() == 0 {
-            let text = chat_reply(mut stream) ?? return fail_chat("Expected a final response.")
-            return if say(text, false) { 0 } else { 1 }
+            let text = chat_reply(mut stream) ?? return project_end(mut head, "Expected a final response.")
+            if !head.events { return if say(text, false) { 0 } else { 1 } }
+            if !event_line(mut head, .Answer, fields, text, stream.answer.finish, "") { return 1 }
+            return project_end(mut head, "")
         }
-        let batch = instructions(stream.answer, settings.read_only) ?? return fail_chat("Invalid tool call batch.")
+        let batch = instructions(stream.answer, settings.read_only) ?? return project_end(mut head, "Invalid tool call batch.")
         calls += batch.len()
-        if calls > 128 { return fail_chat("Project tool call limit reached.") }
+        if calls > 128 { return project_end(mut head, "Project tool call limit reached.") }
+        if head.events && !event_line(mut head, .Answer, fields, stream.answer.text.view_of(), stream.answer.finish, "") { return 1 }
         let row = assistant_row(stream.answer, batch.view_linear())
         bytes += row.len()
         history.push(move row)
         versions.turn += 1
         for i in 0..batch.len() {
             let c = batch[i]
-            let result = if c.error == "" { project_tool(c, settings.read_only, mut versions) } else { c.error.clone() }
+            if head.events && !event_line(mut head, .Call, Fields {}, c.id, c.name, event_arguments(c)) { return 1 }
+            let began = if head.events { std.sys.Clock.now() } else { 0u64 }
+            let ok = false
+            let result = if c.error == "" { project_tool(c, settings.read_only, mut versions, mut ok) } else { c.error.clone() }
+            if head.events {
+                let seconds = event_seconds(began, std.sys.Clock.now())
+                if !event_line(mut head, .Result, Fields { bad: !ok }, result, "", seconds) { return 1 }
+            }
             let reply = result_row(c.id, result)
             bytes += reply.len()
             history.push(move reply)
             // IDs change on every retry. A committed change breaks a cycle.
-            if (c.name == "edit" || c.name == "write") && !result.starts_with("error: ") {
+            if (c.name == "edit" || c.name == "write") && ok {
                 trail.clear()
                 continue
             }
@@ -124,7 +145,7 @@ priv fn run_project(settings: Options, config: ChatConfig, task: str) -> u8
             let key = "$name\x00$args\x00$result"
             trail.push(key.hash())
             trail.push(1)
-            if stalled(trail.view_linear(), 0) { return fail_chat("Repeated tool results. Stopped project task.") }
+            if stalled(trail.view_linear(), 0) { return project_end(mut head, "Repeated tool results. Stopped project task.") }
         }
     }
 }

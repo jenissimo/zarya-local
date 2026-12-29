@@ -94,6 +94,7 @@ core/lua/themes.lua
 core/lua/tools.lua
 core/native/README.md
 core/native/changes.blood
+core/native/events.blood
 core/native/files.blood
 core/native/main.blood
 core/native/package.blood
@@ -211,6 +212,7 @@ core/test/managed_probe.py
 core/test/model_meter.py
 core/test/native_agent.py
 core/test/native_changes.py
+core/test/native_events.py
 core/test/network.py
 core/test/orbit.lua
 core/test/orbit.py

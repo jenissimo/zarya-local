@@ -14,7 +14,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / 'core'
 MODULES = 'agent args http request sse stream'.split()
-PROJECT = 'edit entries find read search secrets'.split()
+PROJECT = 'edit entries find head read search secrets'.split()
 
 
 def literal(value):

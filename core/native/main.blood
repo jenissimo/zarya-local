@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const AGENT_HELP: str = "zarya [-m model] [--effort level] [--read-only] -p -|text\nRun a task with project file access. By default the model may write and edit project files.\nUse --read-only for inspection or --private for tool-free chat.\nSet ZARYA_URL to a loopback HTTP server. Use -p - for UTF-8 stdin."
+priv const AGENT_HELP: str = "zarya [-m model] [--effort level] [--read-only] [--json] -p -|text\nRun a task with project file access. By default the model may write and edit project files.\nUse --read-only for inspection or --private for tool-free chat.\n--json includes tool arguments and results. Only use it with trusted consumers.\nSet ZARYA_URL to a loopback HTTP server. Use -p - for UTF-8 stdin."
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
