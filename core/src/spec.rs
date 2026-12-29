@@ -4,8 +4,10 @@ use crate::{iterations, tools, wall};
 use serde_json::Value;
 use std::path::Path;
 
+pub const MODES: [&str; 4] = ["direct", "spec", "interview", "intent"];
+
 pub fn choices() -> Vec<String> {
-    vec![tr!("Build now"), tr!("Write a spec"), tr!("Interview, then write a spec")]
+    vec![tr!("Build now"), tr!("Write a spec"), tr!("Interview, then write a spec"), tr!("Intent · review choices and an example")]
 }
 
 #[derive(Default, PartialEq)]
@@ -15,6 +17,7 @@ enum Mode {
     /// A direct choice in the UI, or an acceptance, precedes Order::Task.
     NextDirect,
     Direct,
+    Intent,
     Spec,
     Interview,
 }
@@ -35,6 +38,34 @@ const REVIEW: &str = "Read all of SPEC.md again after the last change. Keep it c
 const BLOCKED: &str = "The user is reviewing a specification. Only inspect files and write or edit SPEC.md at the project root. Implementation must wait for acceptance in the reader.";
 
 impl Draft {
+    pub fn start_intent(&mut self) {
+        *self = Self { mode: Mode::Intent, ..Self::default() };
+    }
+
+    pub fn intent(&self) -> bool {
+        self.mode == Mode::Intent
+    }
+
+    // Intent continues within the current task. Never carry approval over
+    // to the next order, even when the current implementation is interrupted.
+    pub fn approve_intent(&mut self) -> bool {
+        if !self.intent() { return false; }
+        self.mode = Mode::Direct;
+        true
+    }
+
+    pub fn end_intent(&mut self) {
+        if self.intent() { self.cancel(); }
+    }
+
+    // Check both the exposed Lua tool and any native actions it requests.
+    pub fn inspect_only(&self, name: &str) -> Result<(), String> {
+        if self.intent() && !matches!(name, "read" | "ls" | "find" | "grep") {
+            return Err("Intent review is pending. Use only ls, find, grep or read. End your turn with choices and one concrete example for the user to review.".into());
+        }
+        Ok(())
+    }
+
     pub fn start(&mut self, interview: bool) {
         *self = Self { mode: if interview { Mode::Interview } else { Mode::Spec }, ..Self::default() };
     }
@@ -101,6 +132,7 @@ impl Draft {
     /// Recheck the actual destination just before replacement. The project
     /// access policy and the file tool's stale-read checks still apply.
     pub fn target(&self, root: &Path, path: &Path) -> Result<(), String> {
+        self.inspect_only("write")?;
         if !self.active() { return Ok(()); }
         if path != root.join("SPEC.md") {
             return Err(BLOCKED.into());
@@ -114,6 +146,7 @@ impl Draft {
 
     /// Gate native actions, including those requested by a Lua wrapper.
     pub fn permit(&mut self, name: &str, args: &Value, root: &Path, temp: &Path) -> Result<(), String> {
+        if self.intent() { return self.inspect_only(name); }
         if !self.active() {
             if name == "workflow" && self.mode != Mode::Open {
                 return Err("The workflow is already decided or work has begun. Continue implementing without asking for a mode again.".into());
@@ -192,6 +225,32 @@ mod tests {
             std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
         fs::create_dir(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn intent_is_read_only_until_the_current_task_is_approved() {
+        let root = Path::new(".");
+        let mut d = Draft::default();
+        d.start_intent();
+        d.task();
+        for name in ["ls", "find", "grep", "read"] {
+            d.permit(name, &json!({}), root, root).unwrap();
+        }
+        for name in ["ask", "workflow", "write", "edit", "agent", "bash", "job", "fetch", "show_document", "other"] {
+            assert!(d.permit(name, &json!({}), root, root).is_err());
+        }
+        assert!(d.target(root, &root.join("SPEC.md")).is_err());
+        assert!(!d.approve(root));
+        assert!(d.approve_intent());
+        assert!(!d.approve_intent());
+        d.permit("write", &json!({}), root, root).unwrap();
+        assert!(d.permit("workflow", &json!({}), root, root).is_err());
+        d.task();
+        d.permit("workflow", &json!({}), root, root).unwrap();
+        d.start_intent();
+        d.end_intent();
+        assert!(!d.approve_intent());
+        d.permit("workflow", &json!({}), root, root).unwrap();
     }
 
     #[test]

@@ -523,6 +523,7 @@ impl Work {
                     if let Some(safety) = self.setup.protection.as_mut()
                         && let Err(reason) = self.shell.ready().and_then(|_| safety.start()).and_then(|_| safety.boundary(self.shell.walled()))
                     {
+                        self.control.spec.lock().unwrap().end_intent();
                         (self.send)(Step::End(Err(format!("Cannot start project protection: {reason}"))));
                         continue;
                     }
@@ -534,6 +535,7 @@ impl Work {
                     };
                     self.hear(text, Some(asked));
                     let end = self.task();
+                    self.control.spec.lock().unwrap().end_intent();
                     self.network.reset_task();
                     if let Some(safety) = self.setup.protection.as_mut() {
                         safety.seal();
@@ -809,6 +811,34 @@ impl Work {
         self.control.stopped() || self.hired && self.control.hurried() && self.control.waiting.lock().unwrap().iter().any(|word| word.main)
     }
 
+    // A model message, a tool result or typed feedback cannot grant approval.
+    // Only the operator's selection in the non-editable menu can do that.
+    fn review_intent(&mut self) -> bool {
+        let approve = tr!("Approve and build");
+        let revise = tr!("Revise before building");
+        let selected = self.ask(|answer| Step::Ask {
+            text: tr!("Intent · proceed with this proposal?"),
+            options: vec![approve.clone(), revise.clone()], free: false, answer,
+        });
+        if self.over() { return false; }
+        if selected.as_ref() == Some(&approve) && self.control.spec.lock().unwrap().approve_intent() {
+            (self.send)(Step::Steered(approve.clone()));
+            self.hear("The user approved the latest Intent proposal. Implement and verify it now, keeping all original requirements and corrections. Skip further workflow menus.".into(), Some(approve));
+            return true;
+        }
+        if selected.as_ref() == Some(&revise)
+            && let Some(changes) = self.ask(|answer| Step::Ask {
+                text: tr!("What should change in the proposal?"), options: vec![], free: true, answer,
+            })
+            && !changes.trim().is_empty() && !self.over()
+        {
+            (self.send)(Step::Steered(changes.clone()));
+            self.hear(format!("User feedback on Intent:\n{changes}\n\nStill in read-only Intent review. Return the complete revised proposal with an example and end the turn. Wait for approval."), Some(changes));
+            return true;
+        }
+        false
+    }
+
     fn task(&mut self) -> Result<bool, String> {
         let (mut tries, mut trail) = (0, Trail::default());
         let mut compact = crate::compact::Compact::configured();
@@ -907,6 +937,17 @@ impl Work {
                 self.answer = reply.text.clone();
                 if self.steered("") {
                     continue;
+                }
+                if !self.hired && self.control.spec.lock().unwrap().intent() {
+                    if reply.finish != "stop" || reply.text.trim().is_empty() {
+                        return Err(tr!("Intent ended without a complete proposal. No changes approved."));
+                    }
+                    if self.review_intent() {
+                        trail = Trail::default();
+                        continue;
+                    }
+                    self.control.stop();
+                    return Ok(true);
                 }
                 let running = self.shell.running();
                 self.account_jobs();
@@ -1162,6 +1203,7 @@ impl Work {
 
     /// The extensions decide what a tool does. The work itself is done here, so that the screen never waits for it.
     fn act(&mut self, name: &str, args: &Value, batch_result: Option<usize>) -> Result<Done, String> {
+        self.control.spec.lock().unwrap().inspect_only(name)?;
         let mut next = self.next(|answer| Step::Act { name: name.into(), args: args.clone(), answer })?;
         loop {
             let (tool, own) = match next {
@@ -1348,10 +1390,13 @@ impl Work {
                 self.control.stop();
                 return Err("No workflow selected. Stop here.".into());
             };
-            if i > 0 {
+            let mode = crate::spec::MODES[i];
+            if mode == "intent" {
+                self.control.spec.lock().unwrap().start_intent();
+            } else if i > 0 {
                 self.control.spec.lock().unwrap().selected(i == 2);
             }
-            return Ok(Done::text(["direct", "spec", "interview"][i]));
+            return Ok(Done::text(mode));
         }
         // Only the operator may allow an ambiguous command, once and before
         // capturing its recovery point. A refusal cannot override a denial.

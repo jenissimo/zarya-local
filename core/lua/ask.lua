@@ -6,7 +6,7 @@ for _, prompt in ipairs(zarya.texts("prompts")) do
   if prompt.name == "spec" then
     zarya.tool {
       name = "choose_workflow", about = "Let the user choose how to start a substantial new project",
-      description = "Show the user three ways to start: build now, draft an autonomous specification, or interview before drafting. Only the user can choose. No arguments.",
+      description = "Let the user choose immediate implementation, a specification, an interview before drafting, or a short Intent review. No arguments.",
       rules = {
         "For a substantial new build with several open product decisions and no specification, call choose_workflow once, before any changes. "
         .. "Skip it for small tasks, repairs, existing specs, follow-ups, explicit instructions about how to proceed, and work already approved. "
@@ -18,6 +18,15 @@ for _, prompt in ipairs(zarya.texts("prompts")) do
         if picked.bad then return picked end
         if picked.text == "direct" then
           return { view = zarya.tr "Build now", text = "The user chose immediate implementation. Build and verify the requested change now. Skip the specification and the interview." }
+        end
+        if picked.text == "intent" then
+          for _, brief in ipairs(zarya.texts("prompts")) do
+            if brief.name == "intent" then
+              local text = brief.text:gsub("%$@", "Use the original request in this conversation, including all constraints.")
+              return { view = zarya.tr "Intent · review choices and an example", text = text }
+            end
+          end
+          return { bad = true, text = "Intent review. Give the key decisions and an example in chat and stop for approval." }
         end
         local interview = picked.text == "interview"
         local mode = interview and "Interview" or "Autonomous"

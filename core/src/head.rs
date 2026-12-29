@@ -10,6 +10,12 @@ use std::sync::mpsc::channel;
 
 /// Prints the last answer, or with `events` everything that happens, one JSON object in a line. The task can go on from an earlier conversation.
 pub fn run(setup: Setup, ext: Ext, task: String, events: bool, resume: Option<PathBuf>) -> i32 {
+    // A prompt expansion alone cannot enforce a review. Never run this
+    // command unattended, even if a local prompt has the same name.
+    if task.split_whitespace().next() == Some("/intent") {
+        eprintln!("{}", tr!("/intent requires an interactive terminal. Open Zarya without -p."));
+        return 2;
+    }
     let (send, receive) = channel();
     let agent = Agent::start(setup, move |step| {
         let _ = send.send(step);

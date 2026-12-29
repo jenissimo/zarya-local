@@ -18,6 +18,21 @@ def bash(command):
 
 
 class Verification(unittest.TestCase):
+    def test_intent_needs_an_operator_before_any_completion(self):
+        url, requests = serve(lambda *_: [write("early.txt", "should not run")])
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root) / "project"
+            work.mkdir()
+            env = {k:v for k,v in os.environ.items() if not k.startswith("ZARYA_") or k == "ZARYA_BASH"}
+            env.update(ZARYA_URL=url, ZARYA_LANG="en", ZARYA_LUA=str(CORE/"lua"), ZARYA_HOME=str(Path(root)/"home"))
+            for task in ("/intent Make a list", "-"):
+                proc = subprocess.run([str(EXE), "--json", "-p", task], input=b"  /intent\nMake a list",
+                                      cwd=work, env=env, capture_output=True, timeout=10)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(b"/intent requires an interactive terminal", proc.stderr)
+            self.assertFalse(requests)
+            self.assertFalse((work / "early.txt").exists())
+
     def test_short_context_caps_the_actual_request(self):
         def respond(i, body):
             if i == 1:

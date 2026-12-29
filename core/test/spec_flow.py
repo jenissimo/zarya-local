@@ -10,7 +10,9 @@ from unittest.mock import patch
 import console
 
 
-MENU = ("How should we start?", "Build now", "Write a spec", "Interview, then write a spec")
+MENU = ("How should we start?", "Build now", "Write a spec", "Interview, then write a spec", "Intent · review choices")
+INTENT = ("Intent · proceed with this proposal?", "Approve and build", "Revise before building")
+PROPOSAL = ("content", "Newest first. Example: June before May.")
 QUESTION = ("tool", "ask_user", {
     "question": "How should the list be sorted?",
     "options": [{"label": "Newest first", "about": "Show recent items first."},
@@ -89,6 +91,74 @@ class SpecFlow(unittest.TestCase):
         self.assertEqual(self.product.read_text(), "built")
         self.assertFalse(self.spec.exists())
         self.assertEqual(len(self.requests), 2)
+
+    def test_intent_revises_then_approves_in_the_same_task(self):
+        self.launch(BUILD, WRITE, PROPOSAL, BUILD, ("content", "Alphabetical. Example: A before Z."), BUILD, DONE)
+        self.app.key("/start Create a reading list.\r")
+        self.see(*MENU)
+        self.quiet_key("4")
+        self.see(*INTENT, PROPOSAL[1])
+        self.quiet_key("\r")
+        self.assertFalse(self.app.until(lambda s: INTENT[0] not in s, .35))
+        self.assertFalse(self.product.exists() or self.spec.exists())
+        self.assertEqual(len(self.requests), 3)
+        self.quiet_key("2")
+        self.see("What should change", "Type your changes")
+        self.quiet_key("2 changes: sort by title, ignore case.\r")
+        self.see(*INTENT, "A before Z")
+        self.assertIn("2 changes: sort by title", self.requests[3]["messages"][-1]["content"])
+        self.assertFalse(self.product.exists() or self.spec.exists())
+        self.assertEqual(len(self.requests), 5)
+        self.quiet_key("1")
+        self.see("DONE", DONE[1])
+        self.assertIn("approved the latest Intent", self.requests[5]["messages"][-1]["content"])
+        self.assertEqual(self.product.read_text(), "built")
+        self.assertFalse(self.spec.exists())
+
+    def test_intent_model_choice_escape_keeps_project_clean(self):
+        self.launch(("tool", "choose_workflow", {}), QUESTION, PROPOSAL, BUILD, DONE)
+        self.app.key("Make a reading list application.\r")
+        self.see(*MENU)
+        self.quiet_key("4")
+        self.see(*INTENT, PROPOSAL[1])
+        self.assertIn("Intent review", self.requests[1]["messages"][-1]["content"])
+        self.app.key("\x1b")
+        self.assertTrue(self.app.until(lambda s: INTENT[0] not in s))
+        self.assertEqual(len(self.requests), 3)
+        self.assertFalse(self.product.exists() or self.spec.exists())
+        self.quiet_key("New task: write product.txt.\r")
+        self.see("DONE", DONE[1])
+        self.assertEqual(self.product.read_text(), "built")
+
+    def test_intent_shortcut_cannot_approve_truncated_proposal(self):
+        self.launch([PROPOSAL, ("finish", "length")], BUILD)
+        self.app.key("/intent Create a reading list.\r")
+        self.see("No changes approved")
+        self.assertIn("Intent review", self.requests[0]["messages"][-1]["content"])
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.product.exists() or self.spec.exists())
+
+    def test_intent_feedback_escape_never_grants_approval(self):
+        self.launch(PROPOSAL, BUILD, DONE)
+        self.app.key("/intent Create a reading list.\r")
+        self.see(*INTENT)
+        self.quiet_key("2")
+        self.see("Type your changes")
+        self.quiet_key("Approve and build")
+        self.app.key("\x1b")
+        self.assertTrue(self.app.until(lambda s: "Type your changes" not in s and "WAITING FOR YOU" not in s))
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.product.exists() or self.spec.exists())
+
+    def test_intent_cannot_be_reset_mid_turn_with_indented_new(self):
+        self.launch([("reasoning_content", "Inspecting the choices"), 1.5, BUILD], PROPOSAL)
+        self.app.key("/intent Make a list.\r")
+        self.see("Inspecting the choices")
+        self.app.key("  /new\r")
+        self.see("Commands wait for the end")
+        self.see(*INTENT, PROPOSAL[1])
+        self.assertFalse(self.product.exists())
+        self.app.key("\x1b")
 
     def test_model_can_offer_but_only_operator_selects(self):
         self.launch(("tool", "choose_workflow", {}), BUILD, DONE)

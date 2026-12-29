@@ -56,6 +56,7 @@ core/lua/tools.lua
 core/prompts/check.md
 core/prompts/implement-and-review.md
 core/prompts/implement.md
+core/prompts/intent.md
 core/prompts/plan.md
 core/prompts/scout-and-plan.md
 core/prompts/spec-review.md

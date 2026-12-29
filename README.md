@@ -104,13 +104,16 @@ Only anonymous GET requests are supported. Keep secrets out of URLs. With no pat
 
 ## Starting a project in the Windows terminal
 
-For a substantial new build with open decisions, the model is prompted to offer three choices. It can skip the menu for small fixes. Use `/start <task>` to guarantee a choice before the first model request. Number keys select a mode. Nothing is selected by default.
+For a substantial new build with open decisions, the model is prompted to offer four choices. It can skip the menu for small fixes. Use `/start <task>` to guarantee a choice before the first model request. Number keys select a mode. Nothing is selected by default.
 
 | Choice | What happens |
 | --- | --- |
 | Build now | Go straight to implementation and verification. |
 | Write a spec | The agent resolves open questions and drafts `SPEC.md`. Shortcut `/spec <task>`. |
 | Interview, then write a spec | The agent inspects the project and asks one to four questions before drafting. Pick an option or type your own answer. Shortcut `/interview <task>`. |
+| Intent | Review a short proposal, key choices and an example in chat. Shortcut `/intent <task>`. |
+
+In Intent, the agent can only list, find, search and read files. Press **1** to approve and build, **2** to give feedback and review the revised proposal, or **Esc** to stop. Each revision needs a new decision. No separate document is created. Normal conversation history still applies. Headless `-p` rejects `/intent` because approval requires a person at the terminal.
 
 For small changes, both draft modes aim for about one screen. This is a guideline. Explicit requirements, risks and interactions between features take priority. Ask for a detailed spec when you need one.
 

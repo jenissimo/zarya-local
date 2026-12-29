@@ -21,11 +21,10 @@ impl Edit {
 
     /// The name of the command in the field.
     pub fn command(&self) -> Option<String> {
-        self.starts_with('/').then(|| self.text[1..].iter().take_while(|ch| !ch.is_whitespace()).collect())
-    }
-
-    pub fn starts_with(&self, ch: char) -> bool {
-        self.text.first() == Some(&ch)
+        // submit() trims the field before dispatch. Match the same command
+        // here so leading whitespace cannot skip the running-task guard.
+        let mut chars = self.text.iter().skip_while(|ch| ch.is_whitespace());
+        (chars.next() == Some(&'/')).then(|| chars.take_while(|ch| !ch.is_whitespace()).collect())
     }
 
     /// Gives back what was sent too late, before whatever is in the field by now.

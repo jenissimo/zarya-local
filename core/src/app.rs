@@ -547,6 +547,9 @@ impl App {
         match event {
             Event::Workflow(idea, mode) => self.workflow(&idea, mode),
             Event::Open(path) => {
+                if self.running {
+                    return self.note(tr!("Commands wait for the end of the answer, Esc stops it"), false);
+                }
                 self.cancel_draft();
                 self.session = Some(path.clone());
                 self.agent.order(Order::Open(path));
@@ -756,13 +759,13 @@ impl App {
                 // order. Require the displayed size and the live console to agree.
                 _ if !question.free && (question.shown != Some((self.screen.w, self.screen.h))
                     || question.shown != Some(term::size()) || key.ctrl || key.alt || key.more) => return,
-                Code::Char(ch @ '1'..='9') if self.edit.is_empty() && !early && !key.more && ch as usize - '1' as usize != question.options.len() => {
+                Code::Char(ch @ '1'..='9') if !question.options.is_empty() && self.edit.is_empty() && !early && !key.more && ch as usize - '1' as usize != question.options.len() => {
                     if let Some(option) = question.options.get(ch as usize - '1' as usize).cloned() {
                         self.reply(Some(option));
                     }
                     return;
                 }
-                Code::Up | Code::Down if self.edit.is_empty() => {
+                Code::Up | Code::Down if self.edit.is_empty() && !question.options.is_empty() => {
                     let n = question.options.len().max(1);
                     question.at = Some(question.at.map_or(if key.code == Code::Up { n - 1 } else { 0 }, |at| (at + if key.code == Code::Up { n - 1 } else { 1 }) % n));
                     return;
@@ -1147,7 +1150,7 @@ impl App {
         }
         match mode {
             "start" => {
-                let events = ["direct", "spec", "interview"].map(|mode| Event::Workflow(idea.into(), mode));
+                let events = crate::spec::MODES.map(|mode| Event::Workflow(idea.into(), mode));
                 self.choose(&tr!("How should we start?"), crate::spec::choices(), events.into());
             }
             "direct" => {
@@ -1155,16 +1158,20 @@ impl App {
                 self.begin(format!("The user selected immediate implementation. Build and verify this task directly.\n\n{idea}"), format!("/start {idea}"));
             }
             _ => {
-                // Use the same prompt (including a user's own override) for both modes.
-                let (found, notice) = self.ext.run("spec", idea);
+                let name = if mode == "intent" { "intent" } else { "spec" };
+                let (found, notice) = self.ext.run(name, idea);
                 if let Some(message) = notice {
                     return self.note(message, false);
                 }
                 if found && let Some((prompt, _)) = self.ext.sent() {
-                    self.agent.control().spec.lock().unwrap().start(mode == "interview");
+                    if mode == "intent" {
+                        self.agent.control().spec.lock().unwrap().start_intent();
+                    } else {
+                        self.agent.control().spec.lock().unwrap().start(mode == "interview");
+                    }
                     self.begin(prompt, format!("/{mode} {idea}"));
                 } else {
-                    self.note(tr!("The /spec prompt is unavailable."), true);
+                    self.note(tr!("The /{} prompt is unavailable.", name), true);
                 }
             }
         }
@@ -1229,7 +1236,7 @@ impl App {
                     }
                     self.agent.order(Order::Network(args.trim().into()));
                 }
-                "start" | "spec" | "interview" => self.workflow(args.trim(), name),
+                "start" | "spec" | "interview" | "intent" => self.workflow(args.trim(), name),
                 "cancel-spec" => {
                     if self.drafting() && !self.running {
                         self.cancel_draft();
@@ -1398,7 +1405,8 @@ impl App {
                 let draft = std::mem::take(&mut self.edit);
                 self.menu = None;
                 // Without words of an own it is about a permission or a list: nothing is chosen before the user has looked.
-                self.question = Some(Question { text, options, at: free.then_some(0), free, shown: None, asked: Instant::now(), answer, draft, phase });
+                let at = (free && !options.is_empty()).then_some(0);
+                self.question = Some(Question { text, options, at, free, shown: None, asked: Instant::now(), answer, draft, phase });
             }
             Step::Opened { folder, always } => {
                 if always {
@@ -1840,6 +1848,7 @@ impl App {
                     _ if active && self.task => tr!("say something to the agent"),
                     _ => tr!("describe the task"),
                 },
+                Some(question) if question.free && question.options.is_empty() => tr!("Type your changes, Enter to send, Esc to cancel"),
                 Some(question) if question.free => tr!("↑↓ Enter or 1–{} to choose, or write your own answer, Esc to cancel", question.options.len()),
                 Some(question) if question.shown.is_none() => tr!("Esc to cancel"),
                 Some(question) => tr!("↑↓ Enter or 1–{} to choose, Esc to cancel", question.options.len()),
