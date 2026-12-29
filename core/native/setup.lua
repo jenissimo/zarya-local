@@ -14,7 +14,11 @@ local api = {
 }
 setfenv(configure, { zarya = api, ipairs = ipairs, table = { concat = table.concat } })
 configure()
-api.rule("Use relative paths inside the project. You have no shell, external network or permission prompts.")
+if sandbox then
+  api.rule("Use relative paths inside the project. Run checks with bash. Commands have read-only access to selected project files in a Windows sandbox. No external network or permission prompts. Use edit and write to change files. If a check is blocked, report the limit and do not try to bypass it.")
+else
+  api.rule("Use relative paths inside the project. You have no shell, external network or permission prompts.")
+end
 local identity = "You are Zarya, a coding assistant."
 if read_only then
   identity = "You are Zarya, a read-only coding assistant."

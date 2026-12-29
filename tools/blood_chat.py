@@ -14,7 +14,8 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / 'core'
 MODULES = 'agent args http request sse stream'.split()
-PROJECT = 'edit entries find head read search secrets'.split()
+PROJECT = 'edit entries find head output read risk search secrets'.split()
+WINDOWS = 'command jobs sandbox spawn trusted'.split()
 
 
 def literal(value):
@@ -22,12 +23,14 @@ def literal(value):
     return json.dumps(value, ensure_ascii=False).replace('$', '$$')
 
 
-def agent_constants(read_only):
+def agent_constants(read_only, sandbox=False):
     native = CORE / 'native'
     specs = json.loads((native / 'tools.json').read_text(encoding='utf-8'))
     allowed = ['read', 'ls', 'find', 'grep']
     if not read_only:
         allowed += ['edit', 'write']
+    if sandbox:
+        allowed.append('bash')
     schema, descriptions = [], []
     for name in allowed:
         tool = specs[name]
@@ -36,10 +39,10 @@ def agent_constants(read_only):
         fn = dict(name=name, description=tool['about'], parameters=params)
         schema.append(dict(type='function', function=fn))
         descriptions.append('{ name = %s, about = %s }' % (json.dumps(name), json.dumps(tool['about'], ensure_ascii=False)))
-    adapter = ('local read_only = ' + json.dumps(read_only) + '\nlocal tools = {'
+    adapter = ('local read_only = ' + json.dumps(read_only) + '\nlocal sandbox = ' + json.dumps(sandbox) + '\nlocal tools = {'
                + ','.join(descriptions) + '}\n' + (native / 'setup.lua').read_text(encoding='utf-8'))
     wire = json.dumps(schema, ensure_ascii=False, separators=(',', ':'))
-    label = 'INSPECT' if read_only else 'AGENT'
+    label = 'SANDBOX' if sandbox else 'INSPECT' if read_only else 'AGENT'
     return (f'priv const {label}_PROMPT: str = {literal(adapter)}\n'
             f'priv const {label}_SCHEMA: str = {literal(wire)}\n')
 
@@ -47,11 +50,11 @@ def agent_constants(read_only):
 def stage_sources(stage, library, agent=False):
     (stage / 'lib').mkdir()
     shutil.copy2(library, stage / 'lib' / 'luajit.lib')
-    for name in MODULES + (PROJECT if agent else []):
-        module = CORE / 'blood' / (name + '.blood')
+    for name in MODULES + (PROJECT + WINDOWS if agent else []):
+        module = CORE / ('windows' if name in WINDOWS else 'blood') / (name + '.blood')
         # An exported C entry point may not be called from a function that
         # requires services. The native agent calls these modules directly.
-        if agent:
+        if agent and name not in WINDOWS and name != 'risk':
             src = re.sub(r'(?m)^@export\("zarya_\w+"\)\n', '', module.read_text(encoding='utf-8'))
             (stage / module.name).write_text(src, encoding='utf-8')
         else:
@@ -68,7 +71,8 @@ def stage_sources(stage, library, agent=False):
     (stage / 'info.blood').write_text(
         f'priv const VERSION: str = {literal(version)}\n'
         f'priv const PROMPT_SOURCE: str = {literal(prompt)}\n'
-        + (agent_constants(True) + agent_constants(False) if agent else ''), encoding='utf-8')
+        + (agent_constants(True) + agent_constants(False) + agent_constants(False, True)
+           if agent else ''), encoding='utf-8')
 
 
 def check_imports(exe):

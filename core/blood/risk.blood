@@ -267,6 +267,8 @@ priv extern service LocalMode {
 priv struct ModeCheck { context: u64, callback: u64 }
 
 priv fn local_mode(words: [str], host: ModeCheck) -> bool needs { LocalMode } {
+    // Standalone clients without an existing-file exception have no callback.
+    if host.callback == 0 { return false }
     if words.len() < 3 || words.len() > 6 || words[0] != "chmod" { return false }
     if words[1] != "+x" && words[1] != "u+x" { return false }
     let bytes = std.bytes.Bytes.new()

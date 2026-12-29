@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+// Foreground checks run in a fresh PSEC environment. Grant reads of the
+// actual selected files. A general read grant for the project would also
+// include private files, symlinks and anything created after preflight.
+priv fn check_drive(mut rules: SandboxRules, path: str) {
+    let drive = path[..3].clone()
+    for other in rules.list {
+        if std.text.ascii_lower(drive.byte(0)) == std.text.ascii_lower(other.byte(0)) { return }
+    }
+    rules.list.push(drive)
+}
+
+priv fn check_sources(project: ProjectRoot, mut rules: SandboxRules, mut pins: Vec<u64>) -> bool needs { ProjectFs } {
+    let size = 0u64
+    pins.push(project_open(project.path, project.closed.view_linear(), true, mut size) ?? return false)
+    let folders: Vec<str> = ["."]
+    let n = 0u64
+    let count = 0u64
+    while n < folders.len() {
+        let path = folders[n].clone()
+        n += 1
+        let found = project_list(project, path) catch { ProjectLimit {} => return false }
+        let entries = found ?? return false
+        for entry in entries {
+            count += 1
+            if count > TOOL_ENTRIES { return false }
+            if entry.ends_with("/") {
+                let leaf = entry[..entry.len() - 1].clone()
+                if entry_rule(leaf, .SkipDir) || same_name(leaf, "target") { continue }
+                let folder = tool_join(path, leaf)
+                let full = secret_join(project.path, folder.replace("/", "\\"))
+                pins.push(project_open(full, project.closed.view_linear(), true, mut size) ?? return false)
+                folders.push(folder)
+            } else {
+                if entry_rule(entry, .SkipFile) { continue }
+                let relative = tool_join(path, entry).replace("/", "\\")
+                let full = secret_join(project.path, relative)
+                pins.push(project_open(full, project.closed.view_linear(), false, mut size) ?? return false)
+                rules.read.push(full)
+            }
+        }
+    }
+    true
+}
+
+priv fn check_install(project: ProjectRoot, root: str) -> bool needs { ProjectFs } {
+    if scope_intersects(project.path, root) { return false }
+    for item in project.closed {
+        let name = std.sys.utf16_slice_to_utf8(item.view_linear()[..item.len() - 1]) ?? return false
+        if scope_intersects(name, root) { return false }
+    }
+    true
+}
+
+priv fn check_env(system: str, git: str) -> Option<Vec<(str, str)>> needs { std.sys.Env } {
+    let end = system.rfind("\\") ?? return .None
+    if end <= 3 { return .None }
+    let windows = system[..end].clone()
+    let path = "$git\\usr\\bin;$git\\bin;$git\\mingw64\\bin;$system"
+    let vars: Vec<(str, str)> = [
+        ("SYSTEMROOT", windows.clone()), ("WINDIR", windows.clone()),
+        ("SYSTEMDRIVE", windows[..2].clone()), ("COMSPEC", secret_join(system, "cmd.exe")),
+        ("PATH", path), ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+        ("LANG", "C.UTF-8"), ("LC_ALL", "C.UTF-8"), ("HOME", "/tmp"),
+        ("TERM", "dumb"), ("NO_COLOR", "1"), ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0"),
+    ]
+    // Windows relocates these into the PSEC package's per-process profile.
+    for key in ["TEMP","TMP","LOCALAPPDATA"] {
+        if std.sys.Env.var(key) is .Some(raw) && psec_path(raw, false) {
+            vars.push((key.clone(), raw))
+        }
+    }
+    .Some(move vars)
+}
+
+priv const CHECK_PROBE: str = "x=$$(echo a | /usr/bin/cat); (exit 0) & wait; [ \"$$x\" = a ] && cd /tmp && printf 'psec-ok'"
+priv const CHECK_CLOSED: str = "error: PSEC command unavailable. Check the Windows sandbox, project access and Git Bash."
+
+priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], timeout: u64, probe: bool, mut fields: Fields, mut stop: bool)
+    -> str needs { ProjectFs, ProgramFs, Psec, std.sys.Clock, std.sys.Env, std.Unsafe, ChildPipe, WinJobs, WinLaunch, LogText }
+{
+    let system = program_system() ?? return CHECK_CLOSED
+    if !check_install(project, git.root) || !check_install(project, system) { return CHECK_CLOSED }
+    let vars = check_env(system, git.root) ?? return CHECK_CLOSED
+    let rules = SandboxRules {}
+    check_drive(mut rules, system)
+    check_drive(mut rules, git.root)
+    check_drive(mut rules, project.path)
+    check_drive(mut rules, exe)
+    rules.read.push(system.clone())
+    for part in ["bin", "usr", "etc", "mingw64"] {
+        rules.read.push(secret_join(git.root, part))
+    }
+    if !under_scope(exe, git.root) && !under_scope(exe, system) {
+        // A PATH match can grant this executable, never the entire folder.
+        rules.read.push(exe.clone())
+    }
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    if !check_sources(project, mut rules, mut pins) { return "error: PSEC cannot establish a bounded project file list." }
+    let sandbox = sandbox_open(rules) ?? return "error: PSEC policy unavailable."
+    defer sandbox_close(move sandbox)
+    let count = if probe { 3u64 } else { 1u64 }
+    for i in 0..count {
+        let result = protected_child(exe, args, project.path, vars, sandbox_handle(sandbox), timeout)
+        if result.stop == .Unconfirmed { stop = true }
+        if !probe { return check_text(result, mut fields) }
+        if result.error == 0 && result.code == 0 && result.output.view_of() == b"psec-ok" {
+            fields.bad = false
+            return ""
+        }
+        if i + 1 == count || result.error != 0 {
+            let code = result.code
+            let error = result.error
+            return "error: PSEC Git Bash probe failed (Windows $error, exit $code)."
+        }
+    }
+    CHECK_CLOSED
+}
+
+priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: bool)
+    -> str needs { std.sys.Env, std.sys.Clock, std.Unsafe, ProjectFs, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText }
+{
+    if (std.sys.Env.var("ZARYA_WALL") ?? "") == "0" { return "error: PSEC disabled by ZARYA_WALL." }
+    if !probe {
+        let intent = check_intent(check)
+        if intent == .Destructive || intent == .External {
+            return "error: destructive or external actions are unavailable for sandbox checks"
+        }
+    }
+    let project = project_root() ?? return CHECK_CLOSED
+    let git = resolve_bash(project) ?? return "error: PSEC requires a trusted compatible Git Bash."
+    defer project_release(git.handles)
+    if !probe && check.words.len() > 0 {
+        let program = resolve_program(project, check.words[0]) ?? return "error: executable not available from a trusted path"
+        defer project_release(program.handles)
+        return run_checked(project, git, program.path, check.words.view_linear()[1..], check.timeout, false, mut fields, mut stop)
+    }
+    let command = if probe { CHECK_PROBE } else { check.command.clone() }
+    let args: Vec<str> = ["--noprofile", "--norc", "-c", command]
+    run_checked(project, git, git.path, args, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop)
+}

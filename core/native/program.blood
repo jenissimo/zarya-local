@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only a trusted host path can nominate a directory. Keep every component
+// pinned until CreateProcessW has consumed the fully qualified executable.
+// The owner of a successful resolution must defer project_release(p.handles).
+priv struct Program {
+    path: str
+    root: str
+    handles: Vec<u64> = []
+}
+
+priv extern service ProgramFs {
+    fn system(@ptr mut out: [u16], capacity: u32) -> u32 = "GetSystemDirectoryW"
+}
+
+priv fn program_same(a: str, b: str) -> bool needs { ProjectFs } {
+    let first = std.sys.utf8_to_utf16_nul(a)
+    let second = std.sys.utf8_to_utf16_nul(b)
+    first.len() == second.len() && ProjectFs.compare(first, -1, second, -1, 1) == 2
+}
+
+priv fn program_system() -> Option<str> needs { ProjectFs, ProgramFs } {
+    let data = Vec.filled<u16>(32768, 0)
+    let n = ProgramFs.system(mut data.slice_mut(0, 32768), 32768).to_u64()
+    if n == 0 || n >= 32768 { return .None }
+    let raw = std.sys.utf16_slice_to_utf8(data.view_linear()[..n]) ?? return .None
+    if !psec_path(raw, false) { return .None }
+    let (path, redirected) = project_resolve_once(raw) ?? return .None
+    if redirected || !program_same(path, raw) { return .None }
+    .Some(path)
+}
+
+priv fn program_folder(raw: str) -> Option<str> {
+    let path = raw.replace("/", "\\")
+    if path.ends_with("\\") { path = path[..path.len() - 1].clone() }
+    if path.contains(";") || !psec_path(path, false) { return .None }
+    .Some(path)
+}
+
+// Ignore quoted PATH elements containing separators as a unit. A simple
+// split would accidentally promote their middle fragments to trusted roots.
+priv fn program_dirs(raw: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    let start = 0u64
+    let quoted = false
+    let n = raw.len()
+    for i in 0..(n + 1) {
+        if i < n && raw.byte(i) == '"' { quoted = !quoted }
+        if quoted || (i < n && raw.byte(i) != ';') { continue }
+        let item = raw[start..i].clone()
+        start = i + 1
+        if item.len() >= 2 && item.starts_with("\"") && item.ends_with("\"") {
+            item = item[1..item.len() - 1].clone()
+        }
+        if program_folder(item) is .Some(path) { dirs.push(path) }
+    }
+    dirs
+}
+
+priv fn program_request(name: str) -> Option<(str, str)> {
+    if name == "" || name.len() > 32766 || name.starts_with("'") || name.ends_with("'") { return .None }
+    let path = name.replace("/", "\\")
+    let folder = ""
+    let leaf = path.clone()
+    let at = path.rfind("\\") ?? path.len()
+    if at < path.len() {
+        if !psec_path(path, false) { return .None }
+        folder = program_folder(path[..at].clone()) ?? return .None
+        leaf = path[at + 1..].clone()
+    }
+    if !project_name(leaf) || leaf.starts_with(" ") || leaf.starts_with("'") || leaf.contains(";") { return .None }
+    let lower = std.text.ascii_lower_str(leaf)
+    let extension = lower.ends_with(".exe")
+    let stem = if extension { lower[..lower.len() - 4].clone() } else { lower.clone() }
+    if !project_name(stem) || stem == "cmd" || stem.ends_with(".cmd") || stem.ends_with(".bat")
+        || stem.ends_with(".ps1") { return .None }
+    if !extension { leaf.push(".exe") }
+    .Some((folder, leaf))
+}
+
+// Reject links and short aliases *before* descending through a component.
+// Only genuine OS binaries in GetSystemDirectoryW may have WinSxS aliases.
+priv fn program_pin(project: ProjectRoot, path: str, system: bool, read: bool, mut handles: Vec<u64>) -> Option<u64>
+    needs { ProjectFs }
+{
+    if !psec_path(path, false) || under_scope(path, project.path) || !project_local(path) { return .None }
+    let full = std.sys.utf8_to_utf16_nul(path)
+    if full.len() > 32763 || !project_allowed(full, project.closed.view_linear()) { return .None }
+    let at = 3u64
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '\\')
+        let folder = end < path.len()
+        let prefix = path[..end].clone()
+        let wide = std.sys.utf8_to_utf16_nul("\\\\?\\$prefix")
+        // Include data, execute or traverse access. An attributes-only
+        // handle can permit another opener to replace the name.
+        let mode = if !folder && read { 0x81u32 } else { 0xa0u32 }
+        let h = ProjectFs.open(wide, mode, 1, 0, 3, 0x02200000, 0)
+        if h == std.u64.MAX || h == 0 { return .None }
+        handles.push(h)
+        let info: [u32; 13] = [0; 13]
+        if ProjectFs.info(h, mut info) == 0 || (info[0] & 0x440) != 0 ||
+            ((info[0] & 0x10) != 0) != folder { return .None }
+        let actual = project_final(h) ?? return .None
+        if !program_same(actual, prefix) { return .None }
+        if !folder {
+            if info[10] == 0 || (!system && info[10] != 1) { return .None }
+            return .Some((info[8].to_u64() << 32) | info[9].to_u64())
+        }
+        at = end + 1
+    }
+    .None
+}
+
+priv fn program_in(project: ProjectRoot, dir: str, leaf: str, system: bool) -> Option<Program> needs { ProjectFs } {
+    if scope_intersects(dir, project.path) { return .None }
+    let p = Program { path: secret_join(dir, leaf), root: dir.clone() }
+    if program_pin(project, p.path, system, false, mut p.handles) is .None {
+        project_release(p.handles)
+        return .None
+    }
+    .Some(move p)
+}
+
+priv fn resolve_program(project: ProjectRoot, name: str) -> Option<Program> needs { ProjectFs, ProgramFs, std.sys.Env } {
+    let (requested, leaf) = program_request(name) ?? return .None
+    let system = program_system() ?? return .None
+    let dirs = program_dirs(std.sys.Env.var("PATH") ?? "")
+    dirs.push(system.clone())
+    for dir in dirs {
+        if requested != "" && !program_same(requested, dir) { continue }
+        if program_in(project, dir, leaf, program_same(dir, system)) is .Some(p) { return .Some(move p) }
+        if requested != "" { return .None }
+    }
+    .None
+}
+
+priv fn program_git_root(path: str) -> Option<str> {
+    if !psec_path(path, false) || path.contains(";") { return .None }
+    let lower = std.text.ascii_lower_str(path)
+    for tail in ["\\usr\\bin\\bash.exe", "\\bin\\bash.exe"] {
+        if lower.ends_with(tail) {
+            let root = path[..path.len() - tail.len()].clone()
+            if psec_path(root, false) { return .Some(root) }
+        }
+    }
+    .None
+}
+
+// Same MSYS compatibility check as wall.rs::knows_walls. Never try an
+// older runtime under PSEC. Only inspect the handle held through launch.
+priv fn program_msys(h: u64, size: u64) -> bool needs { ProjectFs } {
+    let sign = "GetAppContainerNamedObjectPath"
+    if size < sign.len() || size > 16 * 1024 * 1024 { return false }
+    let data = std.bytes.Bytes.new()
+    data.resize(size, 0)
+    let at = 0u64
+    while at < size {
+        let got = 0u32
+        if ProjectFs.read(h, mut data.slice_mut(at, size), (size - at).to_u32(), mut got, 0) == 0 || got == 0 {
+            return false
+        }
+        at += got.to_u64()
+    }
+    std.bytes.find(data.view_of(), 0, size, sign) < size
+}
+
+priv fn program_git_files(project: ProjectRoot, mut git: Program) -> bool needs { ProjectFs } {
+    if scope_intersects(git.root, project.path) { return false }
+    if program_pin(project, git.path, false, false, mut git.handles) is .None { return false }
+    let runtime = secret_join(git.root, "usr\\bin\\bash.exe")
+    if !program_same(git.path, runtime) &&
+       program_pin(project, runtime, false, false, mut git.handles) is .None { return false }
+    let library = secret_join(git.root, "usr\\bin\\msys-2.0.dll")
+    let size = program_pin(project, library, false, true, mut git.handles) ?? return false
+    program_msys(git.handles[git.handles.len() - 1], size)
+}
+
+priv fn program_git(project: ProjectRoot, raw: str) -> Option<Program> needs { ProjectFs } {
+    let path = raw.replace("/", "\\")
+    let root = program_git_root(path) ?? return .None
+    let git = Program { path, root }
+    if !program_git_files(project, mut git) {
+        project_release(git.handles)
+        return .None
+    }
+    .Some(move git)
+}
+
+priv fn resolve_bash(project: ProjectRoot) -> Option<Program> needs { ProjectFs, std.sys.Env } {
+    if std.sys.Env.var("ZARYA_BASH") is .Some(path) { return program_git(project, path) }
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        let raw = std.sys.Env.var(key) ?? continue
+        let base = program_folder(raw) ?? continue
+        for suffix in ["Git\\bin\\bash.exe", "Programs\\Git\\bin\\bash.exe"] {
+            if program_git(project, secret_join(base, suffix)) is .Some(git) { return .Some(move git) }
+        }
+    }
+    for dir in program_dirs(std.sys.Env.var("PATH") ?? "") {
+        let last = dir.rfind("\\") ?? continue
+        let leaf = std.text.ascii_lower_str(dir[last + 1..].clone())
+        if leaf != "cmd" && leaf != "bin" { continue }
+        let candidate = program_in(project, dir, "git.exe", false) ?? continue
+        project_release(candidate.handles)
+        let base = dir[..last].clone()
+        if program_git(project, secret_join(base, "bin\\bash.exe")) is .Some(git) { return .Some(move git) }
+    }
+    .None
+}
+
+test "literal executable selection excludes scripts, quotes and aliases" {
+    let .Some((dir, leaf)) = program_request("C:/Program Files/Tools/run.EXE") else { assert false; return }
+    assert dir == "C:\\Program Files\\Tools" && leaf == "run.EXE"
+    let .Some((none, plain)) = program_request("python3.11") else { assert false; return }
+    assert none == "" && plain == "python3.11.exe"
+    for bad in ["", ".", "cmd", "CmD.ExE", "run.BAT", "run.cmd", "run.ps1", "run.ps1.exe",
+        "run.exe:stream", "c:run", "/x", "./run", "bin\\run", "../run", "NUL", "x\x00", "'x'", "\"x\"",
+        "a.", " bad", "x ", "C:\\bad\\..\\test.exe", "C:\\test.exe", "\\\\server\\bin\\run.exe"] {
+        assert program_request(bad) is .None
+    }
+}
+
+test "PATH grants only unambiguous absolute directories" {
+    let dirs = program_dirs(";.;;X:relative;\"D:\\Test Tools\\\";C:\\a;\"C:\\odd;X:\\not-trusted;C:\\b\";Z:/run")
+    assert dirs.len() == 3 && dirs[0] == "D:\\Test Tools" && dirs[1] == "C:\\a" && dirs[2] == "Z:\\run"
+    assert program_git_root("D:\\Git\\bin\\bash.exe") == .Some("D:\\Git")
+    assert program_git_root("D:\\Git\\usr\\bin\\bash.exe") == .Some("D:\\Git")
+    for other in ["C:\\Windows\\System32\\bash.exe", "D:\\Git\\bin\\other.exe", "D:\\bin\\bash.exe", "bash.exe"] {
+        assert program_git_root(other) is .None
+    }
+}
+
+test "command roots exclude the project and honor relocated credentials" {
+    provide { std.Unsafe } {
+        provide { ProjectFs, ProgramFs } {
+            let system = program_system() ?? ""
+            assert system != ""
+            let own = ProjectRoot { path: system.clone(), closed: [] }
+            assert program_in(own, system, "where.exe", true) is .None
+            let closed = std.sys.utf8_to_utf16_nul(secret_join(system, "where.exe"))
+            let hidden = ProjectRoot { path: "X:\\work", closed: [closed] }
+            assert program_in(hidden, system, "where.exe", true) is .None
+            let outside = ProjectRoot { path: "X:\\work", closed: [] }
+            let .Some(p) = program_in(outside, system, "where.exe", true) else { assert false; return }
+            defer project_release(p.handles)
+            assert p.handles.len() >= 2 && p.root == system
+        }
+    }
+}

@@ -8,10 +8,11 @@ priv struct ProjectCall {
     valid: bool
     input: ToolInput
     change: FileChange
+    check: ShellCheck
     error: str
 }
 
-priv fn instructions(a: Answer, read_only: bool) -> Option<Vec<ProjectCall>> needs { SseHost } {
+priv fn instructions(a: Answer, read_only: bool, sandbox: bool) -> Option<Vec<ProjectCall>> needs { SseHost } {
     let batch: Vec<ProjectCall> = []
     let doc = std.json.Doc.new()
     for i in 0..a.calls.len() {
@@ -23,15 +24,17 @@ priv fn instructions(a: Answer, read_only: bool) -> Option<Vec<ProjectCall>> nee
         let valid = decode(mut doc, args, detached_sink()) == .Ok && doc.root().is_object()
         let input = ToolInput {}
         let change = FileChange {}
+        let check = ShellCheck {}
         let error = if !valid { "error: expected a JSON argument object" }
             else if changing && read_only { "error: read-only project access" }
             else if changing { change_arguments(name, doc.root(), mut change) }
+            else if name == "bash" && sandbox && !read_only { check_args(doc.root(), mut check) }
             else { tool_arguments(name, doc.root(), mut input) }
         if changing && error == "" && project_parts(change.path, false) is .None {
             error = "error: expected an ordinary project-relative file path"
         }
         if error != "" && a.calls.len() > 1 { return .None }
-        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, error })
+        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, error })
     }
     .Some(move batch)
 }
@@ -75,10 +78,11 @@ priv fn result_row(id: str, content: str) -> str {
 }
 
 priv fn run_project(settings: Options, config: ChatConfig, task: str) -> u8
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite }
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText }
 {
     let history: Vec<str> = [chat_row("system", config.system), chat_row("user", task)]
-    let schema = if settings.read_only { INSPECT_SCHEMA } else { AGENT_SCHEMA }
+    let schema = if settings.read_only { INSPECT_SCHEMA } else if settings.sandbox { SANDBOX_SCHEMA } else { AGENT_SCHEMA }
     let bytes = history[0].len() + history[1].len() + schema.len()
     let versions = Versions {}
     let trail: Vec<u64> = []
@@ -114,7 +118,7 @@ priv fn run_project(settings: Options, config: ChatConfig, task: str) -> u8
             if !event_line(mut head, .Answer, fields, text, stream.answer.finish, "") { return 1 }
             return project_end(mut head, "")
         }
-        let batch = instructions(stream.answer, settings.read_only) ?? return project_end(mut head, "Invalid tool call batch.")
+        let batch = instructions(stream.answer, settings.read_only, settings.sandbox) ?? return project_end(mut head, "Invalid tool call batch.")
         calls += batch.len()
         if calls > 128 { return project_end(mut head, "Project tool call limit reached.") }
         if head.events && !event_line(mut head, .Answer, fields, stream.answer.text.view_of(), stream.answer.finish, "") { return 1 }
@@ -126,17 +130,26 @@ priv fn run_project(settings: Options, config: ChatConfig, task: str) -> u8
             let c = batch[i]
             if head.events && !event_line(mut head, .Call, Fields {}, c.id, c.name, event_arguments(c)) { return 1 }
             let began = if head.events { std.sys.Clock.now() } else { 0u64 }
-            let ok = false
-            let result = if c.error == "" { project_tool(c, settings.read_only, mut versions, mut ok) } else { c.error.clone() }
+            let status = Fields { bad: true }
+            let stop = false
+            let result = if c.error != "" { c.error.clone() }
+                else if c.name == "bash" && settings.sandbox && !settings.read_only { run_check(c.check, false, mut status, mut stop) }
+                else {
+                    let ok = false
+                    let text = project_tool(c, settings.read_only, mut versions, mut ok)
+                    status.bad = !ok
+                    text
+                }
             if head.events {
                 let seconds = event_seconds(began, std.sys.Clock.now())
-                if !event_line(mut head, .Result, Fields { bad: !ok }, result, "", seconds) { return 1 }
+                if !event_line(mut head, .Result, status, result, "", seconds) { return 1 }
             }
+            if stop { return project_end(mut head, "Cannot confirm that all sandbox processes stopped.") }
             let reply = result_row(c.id, result)
             bytes += reply.len()
             history.push(move reply)
             // IDs change on every retry. A committed change breaks a cycle.
-            if (c.name == "edit" || c.name == "write") && ok {
+            if (c.name == "edit" || c.name == "write") && !status.bad {
                 trail.clear()
                 continue
             }
@@ -161,7 +174,7 @@ test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs
             let args = std.bytes.Bytes.new()
             args.push_str("{\"path\":\"я\"}")
             a.calls.push(SseCall { id: "\"x", name, args })
-            let .Some(batch) = instructions(a, true) else { assert false; return }
+            let .Some(batch) = instructions(a, true, false) else { assert false; return }
             assert batch[0].valid
             let row = assistant_row(a, batch.view_linear())
             let doc = std.json.Doc.new()

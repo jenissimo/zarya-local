@@ -6,13 +6,15 @@ This development build runs a single project task using Blood and static LuaJIT.
 
 ## Build and verify
 
-Use the [same compiler and static LuaJIT library](../standalone/README.md#build-and-verify) as for chat. Choose an unused output directory. There is no Cargo or Rust library in this build. Python prepares the source tree, embeds the version from Cargo.toml and the trusted prompt and tool descriptions, and invokes the Blood compiler offline. The build removes the shared modules' C export annotations in the staging directory so their functions can be called directly with Blood services.
+Use the [same compiler and static LuaJIT library](../standalone/README.md#build-and-verify) as for chat. Choose an unused output directory. There is no Cargo or Rust library in this build. Python prepares the source tree, embeds the version from Cargo.toml and the trusted prompt and tool descriptions, and invokes the Blood compiler offline. The build removes C export annotations from the pure shared modules in the staging directory. Native process and policy code calls Blood helpers directly.
 
 ~~~powershell
 python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit C:\path\to\static\lua51.lib --prefix out/native --test
 python -B core/test/native_agent.py out/native/zarya.exe
 python -B core/test/native_changes.py out/native/zarya.exe
 python -B core/test/native_events.py out/native/zarya.exe
+$env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
+python -B core/test/native_sandbox.py out/native/zarya.exe
 ~~~
 
 The integration tests use a temporary Windows project, real junctions and hard links, and a scripted local model. They exercise fragmented SSE, multiple calls, history, output, loop detection, path restrictions, competing file changes, alternate streams and private chat without loading weights.
@@ -25,6 +27,7 @@ Run in the project directory. Set ZARYA_CONTEXT to the context size of your serv
 $env:ZARYA_URL = 'http://127.0.0.1:18089/v1'
 out/native/zarya.exe --read-only -p 'Find the project entry point and explain how it handles input.'
 out/native/zarya.exe --json --read-only -p 'Inspect the build instructions.'
+out/native/zarya.exe --sandbox -p 'Check the text fixtures using Git Bash.'
 out/native/zarya.exe -p 'Create an example under examples and read it back.'
 out/native/zarya.exe --private
 ~~~
@@ -47,14 +50,23 @@ With `--json`, each stdout line contains one UTF-8 JSON object. A turn emits `in
 | grep | Case-sensitive literal search with line numbers and an optional simple glob |
 | edit | Up to 128 unique disjoint changes to a UTF-8 file, preserving the BOM and local line endings |
 | write | Create a UTF-8 file with parents or replace an unchanged, fully observed file |
+| bash | Optional foreground command or literal argv, requires `--sandbox` |
 
 Tool output is limited to 50 KiB plus diagnostics. Search visits up to 4,096 entries and scans up to 64 MiB of file contents. The traversal skips hidden entries, dot names, protected credential paths, reparse points and multiply linked files. It uses built-in exclusions and **does not interpret .gitignore**. Treat ordinary project files as readable, including ignored files. Keep sensitive content outside the project.
 
 Before opening a project file the client requires a complete HTTP response and a terminated tool stream. It checks the batch, validates arguments, then opens files for reading through the handle checks in [files.blood](files.blood). A single malformed argument can be returned to the model for correction. A malformed multi-call request is rejected as a unit. The client bounds each event to 256 KiB, each response to 16 MiB, each batch to 32 calls, and each task to 128 calls. Repeated inspections with identical results stop early. There is no automatic context folding.
 
+## Windows command checks
+
+Only use `--sandbox` with a trusted toolchain and a disposable or version-controlled project. This option adds commands to the usual editable project tools. **Read-only access applies to the child processes. The model can still use edit and write.** The client rejects combinations with `--read-only`, `--private`, `--incognito` or `--chat`. A compatible Git for Windows and Windows PSEC 1.1 are required. A missing or failed probe, or `ZARYA_WALL=0`, prevents the task from starting. There is no unprotected retry.
+
+The [launcher](guard.blood) rebuilds the file list before each command, pins the selected files and directories against replacement, and gives the job a fresh temporary area. It skips protected paths, hidden files, links, selected binaries and generated folders. More than 4,096 selected entries can prevent a check. A command can read regular project files including ignored files and run project code. Keep secrets outside the project. Use the tool only with trusted local Git and PATH directories. The process has read grants for System32 and parts of Git. An extra executable must come from a checked absolute PATH directory or System32. Its adjacent DLLs and supporting files may be unavailable. The sandbox requests denial of external traffic and retains the host loopback policy described in [SECURITY.md](../../SECURITY.md).
+
+Use exactly one of `command` for Git Bash or `argv` for an executable. Arguments remain separate, including empty and quoted values. Shell startup files are disabled. Each command has closed stdin and runs inside a Windows Job Object with a 30 second default timeout, configurable up to 300 seconds. The client retains the last 50 KiB and up to 2,000 lines of merged output and stops the job above 50 MiB. It attempts UTF-8, then the system ANSI and OEM code pages line by line. Failure to confirm job termination stops the task. The sandbox does not persist build products between calls.
+
 ## Editing and limits
 
-Only the last two tools modify files. The `--read-only` option omits both tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. A writable task with `ZARYA_PROTECT=1` fails before contacting the model. Use the [full agent](../blood/README.md) for recovery, protected commands, network requests, permissions, persistent sessions, managed startup, the reader and the terminal UI. Those features still use the Rust session host.
+The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. A writable task with `ZARYA_PROTECT=1` fails before contacting the model. Use the [full agent](../blood/README.md) for recovery, commands that write project files, background jobs, network requests, permissions, persistent sessions, managed startup, the reader and the terminal UI. Those features still use the Rust session host.
 
 An existing file needs a complete read in an earlier response before `write`, or a previous successful write in the same task. A partial or clipped result grants no permission to overwrite the entire file. A targeted `edit` can select a unique block directly. After an observation, both tools check the SHA-256 digest of the original bytes. Write refuses to empty a populated file. Each change is limited to 1 MiB of accumulated JSON arguments and 8 MiB of resulting text. Large calls must arrive in fragments within the event limit. Schema errors reject a multi-call response before any writes. File operations then commit individually, so a later filesystem error does not undo an earlier success.
 

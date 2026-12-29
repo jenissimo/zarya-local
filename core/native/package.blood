@@ -15,7 +15,19 @@ Package {
             "GetLastError", "CloseHandle", "ReadFile", "CompareStringOrdinal",
             "DeviceIoControl", "QueryDosDeviceW",
             "CreateDirectoryW", "WriteFile", "FlushFileBuffers", "MoveFileExW",
-            "ReplaceFileW", "SetFileInformationByHandle", "BCryptGenRandom"
+            "ReplaceFileW", "SetFileInformationByHandle", "BCryptGenRandom",
+            "MultiByteToWideChar", "GetStringTypeW",
+            "GetSystemDirectoryW", "GetCurrentProcess", "DuplicateHandle", "CreateJobObjectW",
+            "SetInformationJobObject", "IsProcessInJob", "AssignProcessToJobObject",
+            "LocalAlloc", "LocalFree", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute",
+            "DeleteProcThreadAttributeList", "CreateProcessW", "ResumeThread", "TerminateProcess",
+            "GetEnvironmentStringsW", "FreeEnvironmentStringsW",
+            "LoadLibraryExW", "GetProcAddress", "FreeLibrary",
+            "GetProcessId", "WaitForSingleObject", "GetExitCodeProcess", "QueryInformationJobObject",
+            "TerminateJobObject", "CreatePipe", "PeekNamedPipe", "Sleep",
+            "zarya_win_sandbox_open", "zarya_win_sandbox_close", "zarya_win_launch",
+            "zarya_win_id", "zarya_win_wait", "zarya_win_active", "zarya_win_left",
+            "zarya_win_kill", "zarya_win_release", "zarya_risk"
         ]
         windows: Link {
             lib_dirs: ["lib"]

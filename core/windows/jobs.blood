@@ -32,30 +32,34 @@ priv fn win_timeout(ms: u64) -> u32 {
 // can have *any* DWORD exit code, including STILL_ACTIVE or WAIT_FAILED.
 @export("zarya_win_wait")
 pub fn win_wait(process: u64, ms: u64, mut code: u32) -> u32 {
+    provide { std.Unsafe } {
+        provide { WinJobs } { process_wait(process, ms, mut code) }
+    }
+}
+
+priv fn process_wait(process: u64, ms: u64, mut code: u32) -> u32 needs { WinJobs } {
     code = 0
     if !win_owned(process) { return std.u32.MAX }
-    provide { std.Unsafe } {
-        provide { WinJobs } {
-            let result = WinJobs.wait(process, win_timeout(ms))
-            if result == 258 { return result }
-            if result != 0 || WinJobs.status(process, mut code) == 0 { return std.u32.MAX }
-            0
-        }
-    }
+    let result = WinJobs.wait(process, win_timeout(ms))
+    if result == 258 { return result }
+    if result != 0 || WinJobs.status(process, mut code) == 0 { return std.u32.MAX }
+    0
 }
 
 @export("zarya_win_active")
 pub fn win_active(job: u64) -> bool {
-    if !win_owned(job) { return true }
     provide { std.Unsafe } {
-        provide { WinJobs } {
-            // JobObjectBasicAccountingInformation: four LARGE_INTEGERs,
-            // then four DWORDs. ActiveProcesses is at byte offset 40.
-            // Only a successful query with zero active members confirms exit.
-            let info: [u64; 6] = [0; 6]
-            WinJobs.query(job, 1, mut info, 48, 0) == 0 || (info[5] & 0xffff_ffff) != 0
-        }
+        provide { WinJobs } { job_active(job) }
     }
+}
+
+priv fn job_active(job: u64) -> bool needs { WinJobs } {
+    if !win_owned(job) { return true }
+    // JobObjectBasicAccountingInformation: four LARGE_INTEGERs,
+    // then four DWORDs. ActiveProcesses is at byte offset 40.
+    // Only a successful query with zero active members confirms exit.
+    let info: [u64; 6] = [0; 6]
+    WinJobs.query(job, 1, mut info, 48, 0) == 0 || (info[5] & 0xffff_ffff) != 0
 }
 
 @export("zarya_win_left")
@@ -81,13 +85,15 @@ pub fn win_left(job: u64, mut ids: [u32]) -> u32 {
 // release after normal completion clears JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
 @export("zarya_win_kill")
 pub fn win_kill(job: u64) -> u32 {
-    if !win_owned(job) { return 6 }
     provide { std.Unsafe } {
-        provide { WinJobs, WinLaunch } {
-            if WinJobs.kill(job, 1) == 0 { return win_failure() }
-            0
-        }
+        provide { WinJobs, WinLaunch } { job_kill(job) }
     }
+}
+
+priv fn job_kill(job: u64) -> u32 needs { WinJobs, WinLaunch } {
+    if !win_owned(job) { return 6 }
+    if WinJobs.kill(job, 1) == 0 { return win_failure() }
+    0
 }
 
 @export("zarya_win_release")

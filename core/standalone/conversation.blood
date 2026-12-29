@@ -76,6 +76,7 @@ priv struct Options {
     task: Option<str>
     flags: Flags
     read_only: bool
+    sandbox: bool = false
 }
 
 @derive(Copy)
@@ -87,6 +88,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     let args = std.os.args()
     let flags = Flags { private_chat: chat_only, chat: chat_only }
     let read_only = chat_only
+    let sandbox = false
     let task: Option<str> = .None
     let model = std.sys.Env.var("ZARYA_MODEL") ?? "muse-sm86"
     let effort = std.sys.Env.var("ZARYA_EFFORT") ?? "xhigh"
@@ -95,6 +97,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         let arg = args[i]
         i += 1
         if !chat_only && arg == "--read-only" { read_only = true; continue }
+        if !chat_only && arg == "--sandbox" { sandbox = true; continue }
         match argument_step(mut flags, arg, false) {
             .Next => {
                 if (flags.events && (chat_only || flags.chat || flags.private_chat)) ||
@@ -115,6 +118,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
             _ => fail Exit { code: fail_chat(help) },
         }
     }
+    if sandbox && (flags.private_chat || flags.chat || read_only) { fail Exit { code: fail_chat(help) } }
     if !flags.chat && !flags.private_chat && task is .None { fail Exit { code: fail_chat(help) } }
     let raw = std.sys.Env.var("ZARYA_URL") ?? fail Exit { code: fail_chat(help) }
     let address = std.text.strip_prefix(raw, "http://") ?? raw.clone()
@@ -127,7 +131,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         task = read_task()
         if task is .None { fail Exit { code: fail_chat("Unable to read UTF-8 input.") } }
     }
-    Options { address, model, effort, limit, task, flags, read_only }
+    Options { address, model, effort, limit, task, flags, read_only, sandbox }
 }
 
 priv fn private_session(settings: Options) -> u8
