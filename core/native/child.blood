@@ -16,6 +16,7 @@ priv enum ChildStop { None, Timeout, Flood, Descendants, Unconfirmed }
 
 priv struct ChildReport {
     output: std.bytes.Bytes
+    log: TrialLog = TrialLog {}
     // A process can return any DWORD. Only inspect code when error is zero.
     code: u32 = 0
     error: u32 = 0
@@ -40,6 +41,7 @@ priv fn child_trim(mut report: ChildReport) {
 }
 
 priv fn child_payload(mut report: ChildReport, mut received: u64, data: [u8]) -> bool {
+    trial_bytes(mut report.log, data)
     report.output.push_bytes(data)
     if report.output.len() >= CHILD_TAIL * 2 { child_trim(mut report) }
     received += data.len()
@@ -148,7 +150,7 @@ priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
     result
 }
 
-priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)], psec: u64, timeout_ms: u64)
+priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)], psec: u64, timeout_ms: u64, trial: Trial)
     -> ChildReport needs { std.sys.Clock, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs }
 {
     let bad = ChildReport { output: std.bytes.Bytes.new(), error: 87 }
@@ -161,6 +163,9 @@ priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)],
     let inherited: Vec<std.sys.EnvEntryBytes> = []
     let env = win_env_block(move inherited, vars, true, .None) ?? return bad
     let result = ChildReport { output: std.bytes.Bytes.new() }
+    result.log.watch = trial.direct && trial.suite != ""
+    result.log.report.explicit_only = trial.reporter
+    result.log.report.go_verbose = trial.verbose
     let n = command.len()
     let status = child_run(exe, mut command.slice_mut(0, n), env, folder, psec, timeout_ms, mut result)
     result.error = status
@@ -183,9 +188,9 @@ test "invalid protected requests fail before creating a child" {
         provide { std.sys.Clock.Live, ChildPipe, WinJobs, WinLaunch, ProjectFs } {
             let args: Vec<str> = []
             let vars: Vec<(str, str)> = []
-            let result = protected_child("X:\\tools\\test.exe", args, "X:\\fixture", vars, 0, 500)
+            let result = protected_child("X:\\tools\\test.exe", args, "X:\\fixture", vars, 0, 500, Trial {})
             assert result.error == 87 && result.output.len() == 0
-            let malformed = protected_child("X:\\tools\\test.exe", ["a\x00b"], "X:\\fixture", vars, 44, 500)
+            let malformed = protected_child("X:\\tools\\test.exe", ["a\x00b"], "X:\\fixture", vars, 44, 500, Trial {})
             assert malformed.error == 87 && malformed.output.len() == 0
         }
     }

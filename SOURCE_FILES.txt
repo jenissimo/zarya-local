@@ -97,6 +97,7 @@ core/native/changes.blood
 core/native/check.blood
 core/native/child.blood
 core/native/events.blood
+core/native/evidence.blood
 core/native/extract.blood
 core/native/files.blood
 core/native/guard.blood
@@ -110,6 +111,8 @@ core/native/points.blood
 core/native/program.blood
 core/native/publish.blood
 core/native/recovery.blood
+core/native/report_detail.blood
+core/native/reports.blood
 core/native/restore.blood
 core/native/scope.blood
 core/native/setup.lua
@@ -225,6 +228,7 @@ core/test/model_meter.py
 core/test/native_agent.py
 core/test/native_changes.py
 core/test/native_events.py
+core/test/native_evidence.py
 core/test/native_iterations.py
 core/test/native_recovery.py
 core/test/native_safety.py

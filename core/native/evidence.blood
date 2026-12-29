@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: Apache-2.0
+// A run, its pipe, and a check of the files are separate facts. The pipe
+// sees all bytes, even those dropped from the final tool result.
+priv struct Trial {
+    suite: str = ""
+    direct: bool = false
+    reporter: bool = false
+    verbose: bool = false
+    evidence: bool = false
+}
+
+priv struct TrialLog {
+    watch: bool = false
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    report: Report = Report {}
+    tally: TrialTally = TrialTally {}
+}
+
+// Short counters such as "1 pass" occur in arbitrary logs. Require matching
+// named case lines, explicit zero failures and the closing execution total.
+priv struct TrialTally {
+    cases: u64 = 0
+    skipped: u64 = 0
+    positive: bool = false
+    zero: bool = false
+    closed: bool = false
+}
+
+priv fn trial_tally(mut t: TrialTally, text: str) -> bool {
+    if text.starts_with("(fail) ") { return false }
+    if text.starts_with("(pass) ") || text.starts_with("(skip) ") || text.starts_with("(todo) ") {
+        if t.closed || t.positive || t.zero { return false }
+        if text.starts_with("(pass) ") { t.cases += 1 }
+        else { t.skipped += 1 }
+        return true
+    }
+    let end = detail_digits(text, 0)
+    if end != 0 && text[end..] == " fail" {
+        if t.zero || text[..end] != "0" { return false }
+        t.zero = true
+    } else if end != 0 && text[end..] == " pass" {
+        if t.positive || t.zero || t.cases == 0 || (std.num.parse_u64(text[..end]) ?? 0) != t.cases { return false }
+        t.positive = true
+    } else if t.positive && t.zero && text.starts_with("Ran ") {
+        let n = detail_digits(text, 4)
+        let total = std.num.parse_u64(text[4..n]) ?? return false
+        if t.closed || total != t.cases + t.skipped { return false }
+        let label = if total == 1 { " test across " } else { " tests across " }
+        if !text[n..].starts_with(label) || !summary_nonzero(text, n + label.len()) { return false }
+        t.closed = true
+    }
+    true
+}
+
+priv fn trial_key(check: Check) -> str {
+    let name = match check.runner {
+        .Pytest => "pytest", .Ctest => "ctest", .Unittest => "unittest", .Cargo => "cargo",
+        .Test => "test", .Node => "node", .Make => "make", .Script => "script",
+        .Program => "program", .Unknown => return "",
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(name)
+    bytes.push_byte(':')
+    bytes.push_hex(check.key, 16, .Lower)
+    bytes.into_str() ?? ""
+}
+
+priv fn trial_command(shell: ShellCheck) -> Trial {
+    let check = Check {}
+    let verbose = false
+    if shell.words.len() > 0 {
+        // The host passes literal arguments, including spaces and quotes.
+        // Never reparse a concatenated argv as a shell command.
+        for arg in shell.words {
+            match arg {
+                "--help" | "-h" | "--version" | "--collect-only" | "--co" | "--no-run" | "--list" | "--dry-run" => return Trial {},
+                _ => {},
+            }
+        }
+        check.runner = command_runner(shell.words.view_linear())
+        check.key = check_key(shell.words.view_linear())
+        check.direct = true
+        verbose = check_basename(shell.words[0], true) == "go"
+    } else {
+        identify_check(mut check, shell.command, false)
+        if check.runner == .Unknown || (!check.direct && check.runner == .Program) {
+            identify_check(mut check, shell.command, true)
+            // The shared parser restricts build prefixes. An unfamiliar
+            // wrapper can still contain an apparent test in its final leg.
+            // Only request a direct rerun, never trust this indirect result.
+            if check.runner == .Unknown {
+                let start = shell.command.rfind("&&") ?? return Trial {}
+                identify_check(mut check, shell.command[start + 2..], false)
+            }
+            check.direct = false
+        }
+        let head = check_trim(shell.command)
+        let end = 0u64
+        while end < head.len() && head.byte(end) != ' ' && head.byte(end) != '\t' { end += 1 }
+        verbose = check_basename(head[..end].clone(), false) == "go"
+    }
+    if check.runner == .Unknown || (check.runner == .Program && !check.direct) { return Trial {} }
+    Trial { suite: trial_key(check), direct: check.direct, reporter: check.runner == .Program,
+            verbose: check.runner == .Test && verbose }
+}
+
+priv fn trial_line(mut log: TrialLog) {
+    if log.line.len() == 0 || log.report.negative { return }
+    let bytes = log.line.view_of()
+    let clean: [u8; 4096] = [0; 4096]
+    let len = normalize_log(bytes, mut clean)
+    let text = std.bytes.to_str(clean[..len]) ?? {
+        // A foreign encoding can hide an error, even when the UI can render
+        // the line using the host code page. Keep the check unconfirmed.
+        log.report.negative = true
+        return
+    }
+    let line = check_trim(text)
+    if !trial_tally(mut log.tally, line) { log.report.negative = true }
+    observe_line(mut log.report, line)
+    log.line.clear()
+}
+
+priv fn trial_bytes(mut log: TrialLog, bytes: [u8]) {
+    if !log.watch || log.report.negative { return }
+    let start = 0u64
+    for i in 0..bytes.len {
+        if bytes[i] != 10 && bytes[i] != 13 { continue }
+        if log.line.len() + i - start > 4096 { log.report.negative = true; return }
+        log.line.push_bytes(bytes[start..i])
+        trial_line(mut log)
+        if log.report.negative { return }
+        start = i + 1
+    }
+    if log.line.len() + bytes.len - start > 4096 { log.report.negative = true; return }
+    log.line.push_bytes(bytes[start..])
+}
+
+priv fn trial_result(mut log: TrialLog) -> bool {
+    if !log.watch { return false }
+    trial_line(mut log)
+    if log.tally.closed { let _ = evidence(mut log.report, .Good, "", "") }
+    else if log.tally.cases > 0 || log.tally.positive { return false }
+    evidence(mut log.report, .Finish, "", "")
+}
+
+priv struct CheckHistory {
+    key: str
+    failed: bool = false
+    unconfirmed: bool = false
+}
+
+// A direct program can become a reporter after its first explicit report.
+// A later crash of that same program counts even if it prints no summary.
+priv fn trial_suite(state: Recovery, trial: Trial) -> str {
+    if trial.reporter && !trial.evidence && !state.reporters.contains(trial.suite) { return "" }
+    trial.suite.clone()
+}
+
+priv fn trial_record(mut state: Recovery, key: str, status: str) {
+    if status == "observed" { return }
+    let i = 0u64
+    while i < state.suites.len() && state.suites[i].key != key { i += 1 }
+    if i == state.suites.len() { state.suites.push(CheckHistory { key: key.clone() }) }
+    if status == "checked" {
+        state.suites[i].failed = false
+        state.suites[i].unconfirmed = false
+    } else if status == "failed" { state.suites[i].failed = true }
+    else { state.suites[i].unconfirmed = true }
+}
+
+test "test commands distinguish literal argv, build chains, pipelines and dry runs" {
+    let direct = trial_command(ShellCheck { command: "bash 'tests one.sh'" })
+    let literal = trial_command(ShellCheck { words: ["bash", "tests one.sh"] })
+    assert direct.direct && literal.direct && direct.suite.starts_with("script:") && direct.suite == literal.suite
+    let masked = trial_command(ShellCheck { command: "bash 'tests one.sh' | tail" })
+    assert !masked.direct && masked.suite == direct.suite
+    let tail = trial_command(ShellCheck { command: "make && bash 'tests one.sh'" })
+    assert !tail.direct && tail.suite == direct.suite
+    let script = trial_command(ShellCheck { command: "bash build.sh && bash 'tests one.sh'" })
+    assert !script.direct && script.suite == direct.suite
+    let wrapped = trial_command(ShellCheck { command: "bun run build && bun test" })
+    assert !wrapped.direct && wrapped.suite == trial_command(ShellCheck { command: "bun test" }).suite
+    assert trial_command(ShellCheck { words: ["bun", "test", "--dry-run"] }).suite == ""
+    assert trial_command(ShellCheck { words: ["bun", "test"] }).suite.starts_with("test:")
+    assert trial_command(ShellCheck { command: "printf '1 test passed'" }).suite == ""
+}
+
+test "reports see fragmented ANSI, CR and final lines before output clipping" {
+    let log = TrialLog { watch: true }
+    for part in ["banner\r\n\x1b[3", "2m5 che", "cks passed\x1b[0m"] { trial_bytes(mut log, part) }
+    assert trial_result(mut log)
+    let bad = TrialLog { watch: true }
+    trial_bytes(mut bad, "1 fai")
+    trial_bytes(mut bad, "led\r")
+    for _ in 0..1024 { trial_bytes(mut bad, "ok\n") }
+    trial_bytes(mut bad, "100 tests passed")
+    assert !trial_result(mut bad)
+    let unknown = TrialLog { watch: true }
+    trial_bytes(mut unknown, b"\xff\n10 checks passed")
+    assert !trial_result(mut unknown)
+    let long = TrialLog { watch: true }
+    let s = Vec.filled<u8>(4097, 'a')
+    trial_bytes(mut long, s)
+    trial_bytes(mut long, "\n5 passed")
+    assert !trial_result(mut long)
+}
+
+test "compact runner summaries require a case, accurate totals and zero failures" {
+    let normal = TrialLog { watch: true }
+    trial_bytes(mut normal, "(pass) exact match\n(skip) later\n 1 pass\n 1 skip\n 0 fail\nRan 2 tests across 1 file.")
+    assert trial_result(mut normal)
+    for output in ["1 pass\n0 fail\nRan 1 test across 1 file.",
+                   "(pass) a\n1 pass\n0 fail", "(pass) a\n1 pass\n0 fail\nRan 2 tests across 1 file.",
+                   "(pass) a\n1 pass\n1 fail\nRan 1 test across 1 file.",
+                   "(skip) a\n0 pass\n0 fail\nRan 1 test across 1 file.",
+                   "(pass) a\n2 pass\n0 fail\nRan 2 tests across 1 file."] {
+        let partial = TrialLog { watch: true }
+        trial_bytes(mut partial, output)
+        assert !trial_result(mut partial)
+    }
+}

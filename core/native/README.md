@@ -16,6 +16,7 @@ python -B core/test/native_events.py out/native/zarya.exe
 $env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
 python -B core/test/native_sandbox.py out/native/zarya.exe
 python -B core/test/native_safety.py out/native/zarya.exe
+python -B core/test/native_evidence.py out/native/zarya.exe
 # Optional cross-checks with a separate build of the full hybrid client
 python -B core/test/native_recovery.py out/native/zarya.exe out/full/zarya.exe
 python -B core/test/native_iterations.py out/native/zarya.exe out/full/zarya.exe
@@ -56,6 +57,16 @@ Comparison checks current file contents and the read-only attribute against both
 
 Private chat and read-only tasks ignore the environment switch and reject the explicit protection flag. A protected task never opens a private transcript. Run only one writer per project. The journal lock serializes storage updates, while project files can still change during a task.
 
+## Confirmation of test reports
+
+With `--protect --sandbox`, the client watches the full command stream before clipping the model's view. A recognized direct check must exit cleanly with positive evidence and a complete, unchanged tree. The client then saves a separate `checked` point. It records failures and inconclusive results by suite, so a different passing command cannot clear an earlier failure. A missing or changed file, a mode change or a still-unresolved failure can invalidate the final verdict.
+
+The audit field `final.verified` refers to the current snapshot. The field `final.checked` identifies the most recent confirmed run, which may be older. A successful exit from the agent only means the conversation completed. A script can print a misleading report. Inspect the tests before relying on the result. Unsupported summaries, non-UTF-8 output and lines longer than 4 KiB can leave a check unconfirmed.
+
+If the model tries to finish with a failed, stale or inconclusive check, the client can send one follow-up within the existing tool and context limits. The local audit records `review`, then `final` at completion. The client withholds the provisional answer. It grants no new permissions. The model may rerun the affected check or explain the limitation. The user sees a note in the JSON stream or a warning on stderr if the problem persists.
+
+To exercise the optional real runner test, set `ZARYA_TEST_BUN` to a trusted Bun executable before running `native_evidence.py`. The test uses one temporary toolchain outside the project, disables automatic environment loading and package installation, and checks passing, failing and skipped cases. The Windows launcher refuses multiply linked third-party executables. Keep a regular executable in a trusted host PATH directory when using such an installation.
+
 ## Project events
 
 With `--json`, each stdout line contains one UTF-8 JSON object. A turn emits `inference` followed by `answer` and any `call` and `result` pairs in order. The last `end` has a null `trouble` on success. Errors during a task also end the stream with a diagnostic and a nonzero exit code. Startup failures can produce only stderr. Treat a missing end or failed exit as an incomplete task. A failed tool can be retried in a later turn. Invalid JSON arguments are represented by null.
@@ -88,7 +99,7 @@ Use exactly one of `command` for Git Bash or `argv` for an executable. Arguments
 
 ## Editing and limits
 
-The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for independent verification of test reports, commands that write project files, background jobs, network requests, permissions, persistent sessions, managed startup, the reader and the terminal UI. Those features still use the Rust session host.
+The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for the independent risk judge, commands that write project files, background jobs, network requests, permissions, persistent sessions, managed startup, the reader and the terminal UI. Those features still use the Rust session host.
 
 An existing file needs a complete read in an earlier response before `write`, or a previous successful write in the same task. A partial or clipped result grants no permission to overwrite the entire file. A targeted `edit` can select a unique block directly. After an observation, both tools check the SHA-256 digest of the original bytes. Write refuses to empty a populated file. Each change is limited to 1 MiB of accumulated JSON arguments and 8 MiB of resulting text. Large calls must arrive in fragments within the event limit. Schema errors reject a multi-call response before any writes. File operations then commit individually, so a later filesystem error does not undo an earlier success.
 

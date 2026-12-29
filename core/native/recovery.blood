@@ -11,7 +11,12 @@ priv struct Recovery {
     incident: bool = false
     warned: bool = false
     notice: str = ""
-    unconfirmed: u64 = 0
+    reminded: bool = false
+    announced: str = ""
+    concluded: bool = false
+    checked: Snapshot = Snapshot {}
+    suites: Vec<CheckHistory> = []
+    reporters: Map<str, bool> = Map.new()
 }
 
 priv fn audit_bool(value: bool) -> str { if value { "true" } else { "false" } }
@@ -133,7 +138,15 @@ priv fn recovery_begin(mut state: Recovery, tool: str, risk: RiskClass) -> Optio
     .Some(refusal)
 }
 
-priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool) -> Option<str>
+priv fn recovery_equal(first: Snapshot, last: Snapshot) -> bool {
+    if first.names.len() != last.names.len() { return false }
+    for name in first.names {
+        if !same_version(first.files.get_cloned(name), last.files.get_cloned(name)) { return false }
+    }
+    true
+}
+
+priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool, trial: Trial) -> Option<str>
     needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
 {
     let after = journal_capture(mut state.journal, "after") ?? return .None
@@ -151,6 +164,7 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
         } else {
             change.removed += 1
             if state.initial.contains(name) { change.lost_input = true }
+            if state.checked.files.contains(name) { change.lost_checked = true }
         }
         paths.push(name.clone())
     }
@@ -159,18 +173,30 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
         if !state.last.files.contains(name) { changed += 1 }
     }
     // Successful exit alone is not independent evidence of a passing test.
-    let _ = assess(risk, mut change)
+    if trial.reporter && trial.evidence { state.reporters.insert(trial.suite.clone(), true) }
+    let suite = trial_suite(state, trial)
+    change.trustworthy = trial.direct && suite != ""
+    change.stable = state.last.skipped.len() == 0 && after.skipped.len() == 0 && recovery_equal(state.last, after)
+    change.evidence = trial.evidence
+    let action = assess(risk, mut change)
+    let status = "observed"
+    if suite != "" || risk == .Check {
+        if action == .Recheck {
+            let verified = journal_capture(mut state.journal, "checked") ?? return .None
+            if verified.skipped.len() == 0 && recovery_equal(after, verified) {
+                state.checked = verified.clone()
+                after = move verified
+                status = "checked"
+            } else { status = "changed" }
+        } else if action == .Failed { status = "failed" }
+        else { status = "unconfirmed" }
+        trial_record(mut state, suite, status)
+    }
     let old = state.last.id.clone()
     let note = ""
     if change.suspect {
         let saved = journal_capture(mut state.journal, "incident") ?? return .None
-        let same = saved.names.len() == after.names.len() && saved.skipped.len() == 0 && state.last.skipped.len() == 0
-        for name in after.names {
-            let a = after.files.get_cloned(name) ?? return .None
-            if saved.files.get_cloned(name) is .Some(b) {
-                if a.digest != b.digest || a.mode != b.mode { same = false }
-            } else { same = false }
-        }
+        let same = saved.skipped.len() == 0 && state.last.skipped.len() == 0 && recovery_equal(saved, after)
         let complete = audit_bool(same)
         let names = audit_names(paths.view_linear())
         let id = saved.id
@@ -187,9 +213,9 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
     let id = after.id
     let success = audit_bool(ok)
     let removed = change.removed
-    let status = if risk == .Check { "unconfirmed" } else { "observed" }
-    if risk == .Check { state.unconfirmed += 1 }
-    if !journal_event(state.journal, "{\"event\":\"after\",\"tool\":\"$tool\",\"before\":\"$old\",\"after\":\"$id\",\"ok\":$success,\"status\":\"$status\",\"changed\":$changed,\"removed\":$removed,\"overlap\":false,\"suite\":null}") {
+    let label = if suite == "" { "null" } else { "\"$suite\"" }
+    let found = if tool == "bash" { audit_bool(trial.evidence) } else { "null" }
+    if !journal_event(state.journal, "{\"event\":\"after\",\"tool\":\"$tool\",\"before\":\"$old\",\"after\":\"$id\",\"ok\":$success,\"status\":\"$status\",\"changed\":$changed,\"removed\":$removed,\"overlap\":false,\"suite\":$label,\"evidence\":$found}") {
         return .None
     }
     recovery_track(mut state, after)
@@ -197,10 +223,12 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
     .Some(note)
 }
 
-priv fn recovery_finish(mut state: Recovery) -> bool
+priv fn recovery_finish(mut state: Recovery, may_recheck: bool) -> bool
     needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
 {
-    if state.journal.dir == "" { return true }
+    if state.journal.dir == "" || state.concluded { return true }
+    state.concluded = true
+    state.notice = ""
     let saved = journal_capture(mut state.journal, "final") ?? return false
     let missing: Vec<str> = []
     for name in state.lost {
@@ -211,20 +239,46 @@ priv fn recovery_finish(mut state: Recovery) -> bool
     }
     missing.sort()
     missing.dedup()
-    let h = Handoff { warned: state.warned, skipped: saved.skipped.len() != 0, unconfirmed: state.unconfirmed > 0,
+    let failures = 0u64
+    let unconfirmed = 0u64
+    for run in state.suites {
+        if run.failed { failures += 1 }
+        if run.unconfirmed { unconfirmed += 1 }
+    }
+    let checked = state.checked.id
+    let h = Handoff { checked: checked != "", changed: checked != "" && !recovery_equal(state.checked, saved),
+                      warned: state.warned, skipped: saved.skipped.len() != 0, unconfirmed: unconfirmed > 0, failed: failures > 0,
                       incident: state.incident, missing: missing.len() > 0 }
     let gap = conclude(mut h)
     if gap == .Missing { state.notice = "Recovery warning: files are missing from the project. Review the saved iterations before further changes." }
     else if gap == .Incident { state.notice = "Recovery warning: review unexpected changes in the saved iterations." }
+    else if gap == .Changed { state.notice = "The project changed after the last confirmed test. Rerun the affected checks." }
+    else if gap == .Failed { state.notice = "A test command failed. The current project has not been verified." }
+    else if gap == .Unconfirmed { state.notice = "The test output did not confirm a complete run on this project version." }
     let id = saved.id
     let incomplete = audit_bool(h.skipped)
     let uncertain = audit_bool(!h.verified)
     let verified = audit_bool(h.verified)
     let unresolved = audit_bool(h.incident)
     let warned = audit_bool(h.warned)
-    let unconfirmed = state.unconfirmed
+    let checkpoint = if checked == "" { "null" } else { "\"$checked\"" }
+    let changed = audit_bool(h.changed)
     let names = audit_names(missing.view_linear())
-    journal_event(state.journal, "{\"event\":\"final\",\"id\":\"$id\",\"checked\":null,\"verified\":$verified,\"incomplete\":$incomplete,\"warned\":$warned,\"changed\":false,\"missing\":$names,\"pending\":0,\"failures\":0,\"unconfirmed\":$unconfirmed,\"unresolved\":$unresolved,\"uncertain\":$uncertain}")
+    // Ask once about a specific gap. No automatic shell retries, no extra
+    // permissions, and no second task when the model reports a limitation.
+    let retry = may_recheck && !state.reminded && state.suites.len() != 0 &&
+        (gap == .Changed || gap == .Failed || gap == .Unconfirmed)
+    let event = if retry { "review" } else { "final" }
+    if !journal_event(state.journal, "{\"event\":\"$event\",\"id\":\"$id\",\"checked\":$checkpoint,\"verified\":$verified,\"incomplete\":$incomplete,\"warned\":$warned,\"changed\":$changed,\"missing\":$names,\"pending\":0,\"failures\":$failures,\"unconfirmed\":$unconfirmed,\"unresolved\":$unresolved,\"uncertain\":$uncertain}") {
+        return false
+    }
+    if retry {
+        state.reminded = true
+        state.concluded = false
+        recovery_track(mut state, saved)
+        state.last = move saved
+    }
+    true
 }
 
 test "concurrent changes during an action require a fresh read even after the next capture" {

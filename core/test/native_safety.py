@@ -105,10 +105,11 @@ class Safety(unittest.TestCase):
         # Exercise check classification without depending on an installed test runner.
         command = "pytest() { printf 'simulated passing result'; }; pytest"
         self.responses.extend([wire.http(agent.call("check", "bash", {"command": command})),
+                               wire.http(wire.answer("draft")),
                                wire.http(wire.answer(agent.FINAL))])
         out, err = self.run_client("--sandbox", "--protect", "--json")
         self.assertFalse(self.responses)
-        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(len(self.requests), 3)
         rows = [json.loads(line) for line in out.splitlines()]
         result, = [row for row in rows if row["type"] == "result"]
         self.assertIs(result["bad"], False, result)
@@ -116,7 +117,8 @@ class Safety(unittest.TestCase):
         self.assertIn("simulated passing result", result["text"])
         self.assertNotIn(agent.SECRET, out + err + str(self.requests))
         self.assertEqual(agent.files(self.work), before)
-        session, ticket, after, final = self.audit("session", "before", "after", "final")
+        session, ticket, after, review, final = self.audit("session", "before", "after", "review", "final")
+        self.assertIs(review["verified"], False)
         self.assertIs(session["psec"], True)
         self.assertEqual(ticket["risk"], "Check")
         self.assertEqual(after["status"], "unconfirmed")

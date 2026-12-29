@@ -17,7 +17,8 @@ pub fn main() -> u8 {
             if settings.sandbox {
                 let fields = Fields { bad: true }
                 let stop = false
-                let error = run_check(ShellCheck {}, true, mut fields, mut stop)
+                let probe = Trial {}
+                let error = run_check(ShellCheck {}, true, mut fields, mut stop, mut probe)
                 if fields.bad || stop { return fail_chat(error) }
             }
             let adapter = if settings.read_only { INSPECT_PROMPT } else if settings.sandbox { SANDBOX_PROMPT } else { AGENT_PROMPT }

@@ -77,7 +77,7 @@ priv fn check_env(system: str, git: str) -> Option<Vec<(str, str)>> needs { std.
 priv const CHECK_PROBE: str = "x=$$(echo a | /usr/bin/cat); (exit 0) & wait; [ \"$$x\" = a ] && cd /tmp && printf 'psec-ok'"
 priv const CHECK_CLOSED: str = "error: PSEC command unavailable. Check the Windows sandbox, project access and Git Bash."
 
-priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], timeout: u64, probe: bool, mut fields: Fields, mut stop: bool)
+priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], timeout: u64, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial)
     -> str needs { ProjectFs, ProgramFs, Psec, std.sys.Clock, std.sys.Env, std.Unsafe, ChildPipe, WinJobs, WinLaunch, LogText }
 {
     let system = program_system() ?? return CHECK_CLOSED
@@ -103,9 +103,12 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], t
     defer sandbox_close(move sandbox)
     let count = if probe { 3u64 } else { 1u64 }
     for i in 0..count {
-        let result = protected_child(exe, args, project.path, vars, sandbox_handle(sandbox), timeout)
+        let result = protected_child(exe, args, project.path, vars, sandbox_handle(sandbox), timeout, trial)
         if result.stop == .Unconfirmed { stop = true }
-        if !probe { return check_text(result, mut fields) }
+        if !probe {
+            trial.evidence = result.stop == .None && result.error == 0 && trial_result(mut result.log)
+            return check_text(result, mut fields)
+        }
         if result.error == 0 && result.code == 0 && result.output.view_of() == b"psec-ok" {
             fields.bad = false
             return ""
@@ -119,7 +122,7 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], t
     CHECK_CLOSED
 }
 
-priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: bool)
+priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial)
     -> str needs { std.sys.Env, std.sys.Clock, std.Unsafe, ProjectFs, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText }
 {
     if (std.sys.Env.var("ZARYA_WALL") ?? "") == "0" { return "error: PSEC disabled by ZARYA_WALL." }
@@ -133,11 +136,11 @@ priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: 
     let git = resolve_bash(project) ?? return "error: PSEC requires a trusted compatible Git Bash."
     defer project_release(git.handles)
     if !probe && check.words.len() > 0 {
-        let program = resolve_program(project, check.words[0]) ?? return "error: executable not available from a trusted path"
+        let program = resolve_program(project, check.words[0]) ?? return "error: executable not available from a trusted path. Use a regular executable in a host PATH folder outside the project. Links and aliases may be blocked."
         defer project_release(program.handles)
-        return run_checked(project, git, program.path, check.words.view_linear()[1..], check.timeout, false, mut fields, mut stop)
+        return run_checked(project, git, program.path, check.words.view_linear()[1..], check.timeout, false, mut fields, mut stop, mut trial)
     }
     let command = if probe { CHECK_PROBE } else { check.command.clone() }
     let args: Vec<str> = ["--noprofile", "--norc", "-c", command]
-    run_checked(project, git, git.path, args, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop)
+    run_checked(project, git, git.path, args, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop, mut trial)
 }
