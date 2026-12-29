@@ -4,6 +4,8 @@ This source distribution contains the Zarya client, reader, engine and launcher.
 
 ## Source inventory
 
+The optional [Blood backend](core/blood/README.md) uses [Blood 0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26) as an external build tool. Its generated library includes the Blood runtime. The [Anomaly MIT notice](LICENSES/Blood-MIT.txt) comes from that release and accompanies local client builds. This repository contains the Zarya sources for the library and excludes compiled Blood artifacts.
+
 The optional [Windows developer build](docs/WINDOWS.md) uses the [CPython 3.14.11 embeddable package for Windows x64](https://www.python.org/downloads/release/python-31411/). The build script checks the archive against its published SHA-256 and preserves the runtime files, including `runtime/LICENSE.txt`. Review its notices before distributing a binary package. CPython and PortableGit are separate downloads and are absent from this source tree.
 
 The [file list](SOURCE_FILES.txt) combines the client snapshot `b1a127730908cace35785be8b000aea1527ba2e6` (0.1.0-rc.2) and Zarya Engine snapshot `88eac3262cbde8ab55217fe2cef32fbe55479832` (0.1.0-rc.1) with the launcher, integration tests and documentation. The engine now lives in `engine/`. The original snapshot hashes identify the inputs to integration. Each combined release needs its own checksums.

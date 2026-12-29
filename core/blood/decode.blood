@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+// Monotonic clock offsets in nanoseconds. Keep both endpoints of the window.
+priv const WINDOW: i64 = 2000000000
+priv const INTERVAL: i64 = 100000000
+priv const WARMUP: i64 = 300000000
+
+// At least 100 ms between records, so 2 s / 100 ms + 1 = 21 slots suffice.
+@repr(C)
+pub struct Decode {
+    pub count: u64 = 0
+    pub end: i64 = 0
+    pub head: u64 = 0
+    pub len: u64 = 0
+    pub counts: [u64; 21]
+    pub times: [i64; 21]
+}
+
+@export("zarya_sample")
+pub fn sample(mut d: Decode, n: u64, at: i64) {
+    if n <= d.count { return }
+    d.count = n
+    d.end = at
+    let capacity = d.times.len()
+    while d.len > 0 && at - d.times[d.head] > WINDOW {
+        d.head = (d.head + 1) % capacity
+        d.len -= 1
+    }
+    let next = (d.head + d.len) % capacity
+    let previous = (next + capacity - 1) % capacity
+    if d.len == 0 || at - d.times[previous] >= INTERVAL {
+        d.counts[next] = n
+        d.times[next] = at
+        d.len += 1
+    }
+}
+
+// Zero means no live estimate yet. Valid samples always increase the count.
+@export("zarya_rate")
+pub fn rate(d: Decode, now: i64) -> f64 {
+    if d.len == 0 || now - d.end >= WINDOW { return 0.0 }
+    let elapsed = d.end - d.times[d.head]
+    if elapsed < WARMUP { return 0.0 }
+    // Match Duration::as_secs_f64 rounding, including times above one second.
+    let seconds = (elapsed / 1000000000).to_f64() + (elapsed % 1000000000).to_f64() / 1000000000.0
+    (d.count - d.counts[d.head]).to_f64() / seconds
+}
+
+test "both endpoints fit, the oldest expires one tick later" {
+    let d = Decode { counts: [0; 21], times: [0; 21] }
+    for i in 0..=20u64 {
+        sample(mut d, i + 1, i.to_i64() * INTERVAL)
+    }
+    assert d.len == 21
+    assert rate(d, WINDOW) == 10.0
+    sample(mut d, 22, WINDOW + 1)
+    assert d.len == 20
+    assert rate(d, WINDOW * 2 + 1) == 0.0
+}

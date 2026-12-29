@@ -38,9 +38,23 @@ def build(args):
     cargo = ['cargo', 'build', '--locked', '--release', '--target-dir', target]
     if args.offline:
         cargo.append('--offline')
-    run(cargo, cwd=CORE)
+    library = None
+    if getattr(args, 'blood', False):
+        # Use this build's exact OUT_DIR. Another feature set may have left
+        # an older DLL under the same Cargo target.
+        messages = run([*cargo, '--features', 'blood', '--message-format=json-render-diagnostics'],
+                       cwd=CORE, stdout=subprocess.PIPE).stdout
+        outputs = [Path(msg['out_dir']) for msg in map(json.loads, messages.splitlines())
+                   if msg['reason'] == 'build-script-executed' and 'dylib=zarya_blood' in msg['linked_libs']]
+        if len(outputs) != 1 or not (outputs[0]/'zarya_blood.dll').is_file():
+            raise ValueError('Cargo did not produce a unique Blood DLL')
+        library = outputs[0]/'zarya_blood.dll'
+    else:
+        run(cargo, cwd=CORE)
     prefix.mkdir(parents=True)
     shutil.copy2(target/'release'/PROGRAM, prefix/PROGRAM)
+    if library:
+        shutil.copy2(library, prefix/library.name)
     shutil.copy2(ROOT/'tools/start.py',prefix/'start.py')
     for part in RESOURCES:
         shutil.copytree(CORE/part, prefix/part)
@@ -149,6 +163,8 @@ def check(args):
     if sys.flags.optimize:
         raise RuntimeError('Run checks without -O')
     cargo=['cargo','test','--locked','--target-dir',(args.target or ROOT/'target').resolve()]
+    if (args.prefix/'zarya_blood.dll').is_file():
+        cargo.extend(['--features', 'blood'])
     if args.offline:
         cargo.append('--offline')
     env=minimal_env()
@@ -184,6 +200,8 @@ def main():
         if name in ('build','check','setup'):
             p.add_argument('--offline',action='store_true')
             p.add_argument('--target',type=Path)
+        if name == 'build' and os.name == 'nt':
+            p.add_argument('--blood', action='store_true', help='Build the experimental Blood TUI backend')
         if name=='setup':
             p.add_argument('--connect',type=int,metavar='PORT',help='trusted loopback server port')
             p.add_argument('--model')

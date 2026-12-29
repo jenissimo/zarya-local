@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "SOURCE_FILES.txt"
 PINS = {
     "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "LICENSES/Blood-MIT.txt": "b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021",
     "LICENSES/Pi-MIT.txt": "0567286d50b2c4b4afae9b98caa0824e38e68ea3bb9382782232e0af372cd1ef",
     "reader/vendor/pele/LICENSE": "311bccc30de6f7b9cbfb64232bb0c911ccb2191abe316550813ae25b2c7925b9",
     "reader/vendor/pele/ascii.js": "e7bc54b0ffb2ae9307cd0f85104df185387d8f9f25ec79a13d46c3dcb26d595b",
@@ -28,7 +29,7 @@ REQUIRED = set(PINS) | {
     "engine/licenses/QEngine.txt", "engine/licenses/Strata-ggml.txt", "engine/licenses/ggml.txt",
     "tools/models.json", "engine/ze/models.json", "zarya.py", "core/Cargo.lock", "reader/Cargo.lock",
 }
-SUFFIXES = set(".md .txt .lua .py .rs .toml .lock .h .c .cpp .cu .cuh .inc .css .html .js "
+SUFFIXES = set(".md .txt .lua .py .rs .blood .toml .lock .h .c .cpp .cu .cuh .inc .css .html .js "
                ".mmd .cmd .ps1 .json .sha256 .yml .yaml .QEngine".split())
 DOTFILES = {".gitignore", ".gitattributes"}
 LOCAL = {"target", "build", "cache", "out", "dist", "venv", "__pycache__", "node_modules"}

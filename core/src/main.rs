@@ -13,12 +13,15 @@ mod direct;
 mod stable;
 #[cfg(windows)]
 mod app;
+#[cfg(feature = "blood")]
+mod blood;
 mod chat;
 #[cfg(windows)]
 mod clip;
 #[cfg(windows)]
 mod edit;
 mod ext;
+#[cfg_attr(all(feature = "blood", not(test)), allow(dead_code))]
 mod flow;
 mod head;
 mod hooks;

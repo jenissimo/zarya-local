@@ -1,5 +1,9 @@
 //! The conversation as blocks of text. A block is laid out only while it is on the screen.
-use crate::flow::{Flow, Letter};
+#[cfg(feature = "blood")]
+use crate::blood::Flow;
+#[cfg(not(feature = "blood"))]
+use crate::flow::Flow;
+use crate::flow::Letter;
 use crate::screen::{ITALIC, Screen, Style, width};
 
 #[derive(Clone, Copy, PartialEq)]

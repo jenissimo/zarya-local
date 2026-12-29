@@ -5,7 +5,14 @@ use crate::ext::Ext;
 use crate::model::Draft;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+#[cfg(any(test, not(feature = "blood")))]
+use std::time::Duration;
+use std::time::Instant;
+
+#[cfg(feature = "blood")]
+use crate::blood::Decode;
+#[cfg(not(feature = "blood"))]
+use RustDecode as Decode;
 
 #[derive(Default)]
 pub struct Activity {
@@ -21,13 +28,19 @@ pub struct Activity {
 
 /// Counts come from the engine, never from text lengths or SSE events. Keep a
 /// short moving window so DFlash's bursts don't turn into per-chunk spikes.
+#[cfg(any(test, not(feature = "blood")))]
 #[derive(Default)]
-struct Decode {
+struct RustDecode {
     window: VecDeque<(u64, Instant)>,
     last: Option<(u64, Instant)>,
 }
 
-impl Decode {
+#[cfg(any(test, not(feature = "blood")))]
+impl RustDecode {
+    fn count(&self) -> u64 {
+        self.last.map_or(0, |(n, _)| n)
+    }
+
     fn sample(&mut self, n: u64, at: Instant) {
         if n == 0 || self.last.is_some_and(|(count, _)| n <= count) { return; }
         self.last = Some((n, at));
@@ -203,7 +216,7 @@ impl Activity {
     }
 
     pub fn publish(&self, ext: &Ext, written: u64, pieces: u64) {
-        let delta = self.live.last.map_or(0, |(n, _)| n);
+        let delta = self.live.count();
         let tps = if self.finished && self.seconds > 0.0 {
             Some(self.decoded as f64 / self.seconds)
         } else {
@@ -288,6 +301,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "blood")]
+    fn blood_matches_rust_decode() {
+        let start = Instant::now();
+        let mut rust = RustDecode::default();
+        let mut blood = Decode::default();
+        let mut sample = |n, ns| {
+            let at = start + Duration::from_nanos(ns);
+            rust.sample(n, at);
+            blood.sample(n, at);
+            assert_eq!(rust.count(), blood.count(), "count after {n} at {ns} ns");
+            for offset in [0, 1_999_999_999, 2_000_000_000] {
+                let now = at + Duration::from_nanos(offset);
+                assert_eq!(rust.rate(now), blood.rate(now), "rate after {n} at {ns} + {offset} ns");
+            }
+        };
+        for (n, ns) in [
+            (0, 0), (10, 0), (11, 99_999_999), (12, 100_000_000),
+            (30, 299_999_999), (31, 300_000_000), (32, 1_477_111_111),
+            (32, 1_500_000_000), (6, 1_600_000_000), (33, 120_000_000),
+            (40, 2_000_000_000), (41, 2_000_000_001),
+        ] {
+            sample(n, ns);
+        }
+        // Fill all 21 slots and wrap many times, including a long pause.
+        for i in 0..500 {
+            sample(50 + 3 * i, 5_000_000_000 + i * 100_000_000);
+        }
+        sample(u64::MAX, 55_000_000_000);
+    }
+
+    #[test]
     fn final_tps_uses_only_successful_turn_decode_time() {
         let mut a = Activity::default();
         for event in [
@@ -302,6 +346,6 @@ mod tests {
         a.observe(&Step::Turn);
         a.observe(&Step::Tokens(80, Instant::now()));
         a.observe(&Step::Cut);
-        assert!(a.live.last.is_none());
+        assert_eq!(a.live.count(), 0);
     }
 }

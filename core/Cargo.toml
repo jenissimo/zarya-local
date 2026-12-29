@@ -6,6 +6,9 @@ license = "Apache-2.0"
 description = "A local coding agent with a Rust core and LuaJIT extensions"
 publish = false
 
+[features]
+blood = []
+
 [dependencies]
 mlua = { version = "0.10.5", default-features = false, features = ["luajit", "vendored"] }
 reader = { path = "../reader" }

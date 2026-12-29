@@ -4,6 +4,7 @@
 .gitignore
 CONTRIBUTING.md
 LICENSE
+LICENSES/Blood-MIT.txt
 LICENSES/Cargo-MIT.txt
 LICENSES/LuaJIT-COPYRIGHT.txt
 LICENSES/Pi-MIT.txt
@@ -23,6 +24,11 @@ core/agents/planner.md
 core/agents/reviewer.md
 core/agents/scout.md
 core/agents/worker.md
+core/blood/README.md
+core/blood/decode.blood
+core/blood/flow.blood
+core/blood/package.blood
+core/build.rs
 core/get-git.ps1
 core/lang/ru.json
 core/lua/access.lua
@@ -66,6 +72,7 @@ core/skills/review-code/SKILL.md
 core/src/activity.rs
 core/src/agent.rs
 core/src/app.rs
+core/src/blood.rs
 core/src/cascade.rs
 core/src/chat.rs
 core/src/checks.rs
