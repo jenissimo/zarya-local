@@ -258,14 +258,14 @@ priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput, mut vers
     text
 }
 
-priv fn project_tool(call: ProjectCall, read_only: bool, mut versions: Versions, mut ok: bool)
+priv fn project_tool(call: ProjectCall, read_only: bool, state: Recovery, mut versions: Versions, mut ok: bool)
     -> str needs { ProjectFs, ProjectWrite, std.sys.Env }
 {
     let change = call.name == "write" || call.name == "edit"
     if change && read_only { return "error: read-only project access" }
     let project = project_root() ?? return "error: project access is unavailable"
     if change {
-        return change_file(project, call.change, mut versions, mut ok) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
+        return change_file(project, call.change, state, mut versions, mut ok) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
     }
     tool_execute(project, call.name, call.input, mut versions, mut ok) catch { ProjectLimit {} => "error: project file or directory exceeds the inspection limit" }
 }

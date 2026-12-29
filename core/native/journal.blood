@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: Apache-2.0
+// Compatible with the project-local recovery protocol in iterations.rs.
+// Pinned directories live for the task. Only publication holds the cross-
+// process lock, never a model request or an inspection of the workspace.
+priv extern service JournalClock {
+    fn time(mut ticks: u64) = "GetSystemTimePreciseAsFileTime"
+    fn pid() -> u32 = "GetCurrentProcessId"
+}
+
+priv const JOURNAL_BYTES: u64 = 512 * 1024 * 1024
+priv const JOURNAL_POINTS: u64 = 4096
+
+priv struct JournalPoint {
+    id: str = ""
+    hash: str = ""
+    raw: str = ""
+}
+
+priv struct Journal {
+    dir: str = ""
+    stamp: u64 = 0
+    before: JournalPoint = JournalPoint {}
+    after: JournalPoint = JournalPoint {}
+    prior: Vec<str> = []
+}
+
+priv fn journal_hash(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_str_in(digest, .Lower)
+}
+
+priv fn journal_folder(mut pins: Vec<u64>) -> Option<str> needs { ProjectFs, ProjectWrite, std.sys.Env } {
+    let project = project_root() ?? return .None
+    let profile = std.sys.Env.var("USERPROFILE") ?? return .None
+    let raw = std.sys.Env.var("ZARYA_HOME") ?? secret_join(profile, ".zarya")
+    let state = raw.replace("/", "\\")
+    while state.len() > 3 && state.ends_with("\\") { state = state[..state.len() - 1].clone() }
+    if !psec_path(state, false) || scope_intersects(project.path, state) { return .None }
+    if !store_folder(project.path, false, mut pins) { return .None }
+    let root = project_resolve(project.path) ?? return .None
+    let identity = std.text.lower(root.replace("İ", "i\u{307}"))
+    let dir = secret_join(secret_join(state, "iterations"), journal_hash(identity))
+    for part in ["objects", "trees", "points"] {
+        if !store_folder(secret_join(dir, part), true, mut pins) { return .None }
+    }
+    .Some(dir)
+}
+
+priv fn journal_point(tree: Inventory, kind: str, hash: str, ns: u64, pid: u32, seq: u64) -> Option<JournalPoint> {
+    let clock = std.bytes.Bytes.new()
+    clock.push_str("0000000000000000")
+    clock.push_hex(ns, 16, .Lower)
+    clock.push_byte('-')
+    clock.push_hex(pid.to_u64(), 8, .Lower)
+    clock.push_byte('-')
+    clock.push_hex(seq, 16, .Lower)
+    let stamp = clock.into_str() ?? return .None
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"at\":")
+    out.push_u64(ns / 1000000)
+    out.push_str(",\"bytes\":")
+    out.push_u64(tree.bytes)
+    out.push_str(",\"files\":")
+    out.push_u64(tree.files.len())
+    out.push_str(",\"kind\":")
+    std.json.push_str_bytes(mut out, kind)
+    out.push_str(",\"skipped\":")
+    if !inventory_skips(mut out, tree) { return .None }
+    out.push_str(",\"stamp\":\"$stamp\",\"tree\":\"$hash\"}")
+    if out.len() > INVENTORY_MANIFEST { return .None }
+    let raw = out.into_str() ?? return .None
+    let time = stamp[..32].clone()
+    let digest = journal_hash(raw)
+    .Some(JournalPoint { id: "$time-$digest", hash: hash.clone(), raw })
+}
+
+priv fn journal_usage(data: [u8]) -> Option<(u64, u64)> needs { SseHost } {
+    let doc = std.json.Doc.new()
+    if decode(mut doc, data, detached_sink()) != .Ok { return .None }
+    let root = doc.root()
+    if !root.is_array() || root.len() != 2 { return .None }
+    let bytes = root.at(0) ?? return .None
+    let count = root.at(1) ?? return .None
+    let used = bytes.as_u64() ?? return .None
+    let total = count.as_u64() ?? return .None
+    if used > JOURNAL_BYTES || total > JOURNAL_POINTS { return .None }
+    .Some((used, total))
+}
+
+priv fn journal_stored(path: str, expected: [u8]) -> StoreState needs { ProjectFs } {
+    let data = std.bytes.Bytes.new()
+    let state = store_read(path, expected.len, mut data)
+    if state == .Present && !std.bytes.eq(data.view_of(), expected) { return .Failed }
+    state
+}
+
+priv fn journal_publish(dir: str, tree: Inventory, manifest: str, point: JournalPoint, reused: bool)
+    -> bool needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, SseHost }
+{
+    let lock = store_lock("$dir\\lock") ?? return false
+    defer { let _ = ProjectFs.close(lock) }
+    let id = point.id
+    let hash = point.hash
+    let record = "$dir\\points\\$id"
+    let usage = "$dir\\usage.json"
+    let path = "$dir\\trees\\$hash"
+    let data = std.bytes.Bytes.new()
+    let state = store_read(usage, 1024, mut data)
+    if state == .Failed || (reused && state == .Missing) { return false }
+    let (used, count) = if state == .Missing { (0u64, 0u64) } else { journal_usage(data.view_of()) ?? return false }
+    if count == 0 || used == 0 {
+        if count != 0 || used != 0 || !store_unused(dir) { return false }
+    }
+    if !reused && count >= JOURNAL_POINTS { return false }
+    let prior = journal_stored(path, manifest)
+    if prior == .Failed || (reused && prior != .Present) { return false }
+    let size = point.raw.len()
+    if prior == .Missing { size += manifest.len() }
+    let fresh: Vec<u64> = []
+    let index = Map.new<str, u64>()
+    for i in 0..tree.files.len() {
+        let file = tree.files[i]
+        let key = file.digest
+        if index.get_cloned(key) is .Some(old) {
+            if !std.bytes.eq(tree.files[old].data.view_of(), file.data.view_of()) { return false }
+            continue
+        }
+        index.insert(key.clone(), i)
+        let object = journal_stored("$dir\\objects\\$key", file.data.view_of())
+        if object == .Failed || (reused && object != .Present) { return false }
+        if object == .Missing {
+            fresh.push(i)
+            size += file.data.len()
+        }
+    }
+    if reused { return journal_stored(record, point.raw) == .Present }
+    if size > JOURNAL_BYTES - used { return false }
+    // Reserve first. A crash may consume quota but cannot publish a partial point.
+    let next = std.bytes.Bytes.new()
+    next.push_byte('[')
+    next.push_u64(used + size)
+    next.push_byte(',')
+    next.push_u64(count + 1)
+    next.push_byte(']')
+    if !store_publish(usage, next.view_of(), state == .Present) { return false }
+    for i in fresh {
+        let key = tree.files[i].digest
+        if !store_publish("$dir\\objects\\$key", tree.files[i].data.view_of(), false) { return false }
+    }
+    if prior == .Missing && !store_publish(path, manifest, false) { return false }
+    store_publish(record, point.raw, false)
+}
+
+// Drop raw contents after publication. Never keep an unbounded list of older
+// trees or file bodies while waiting for user or model input.
+priv struct FileMark {
+    digest: str
+    size: u64
+    mode: u32
+}
+
+priv struct Snapshot {
+    id: str = ""
+    bytes: u64 = 0
+    entries: u64 = 0
+    files: Map<str, FileMark> = Map.new()
+    names: Vec<str> = []
+    skipped: Vec<str> = []
+    generated: Vec<str> = []
+}
+
+priv fn journal_capture(mut journal: Journal, kind: str) -> Option<Snapshot>
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
+{
+    let project = project_root() ?? return .None
+    let tree = inventory(project, journal.prior.view_linear()) ?? return .None
+    let manifest = tree_json(tree) ?? return .None
+    let hash = journal_hash(manifest)
+    let point = if kind == "before" { journal.before.clone() }
+        else if kind == "after" { journal.after.clone() } else { JournalPoint {} }
+    let reused = point.hash == hash
+    if !reused {
+        let ticks = 0u64
+        JournalClock.time(mut ticks)
+        if ticks < 116444736000000000 || ticks > 300912176737095516 { return .None }
+        let ns = (ticks - 116444736000000000) * 100
+        journal.stamp += 1
+        point = journal_point(tree, kind, hash, ns, JournalClock.pid(), journal.stamp) ?? return .None
+    }
+    if !journal_publish(journal.dir, tree, manifest, point, reused) { return .None }
+    let saved = Snapshot { id: point.id.clone(), skipped: tree.skipped.clone(), generated: tree.generated.clone(),
+                           bytes: tree.bytes, entries: tree.entries }
+    if kind == "before" { journal.before = point.clone() }
+    if kind == "after" { journal.after = point.clone() }
+    for i in 0..tree.files.len() {
+        let file = tree.files[i]
+        saved.names.push(file.name.clone())
+        saved.files.insert(file.name.clone(), FileMark { digest: file.digest.clone(), size: file.data.len(), mode: file.mode })
+    }
+    journal.prior = saved.names.clone()
+    .Some(move saved)
+}
+
+priv fn journal_event(journal: Journal, line: str) -> bool needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock } {
+    let dir = journal.dir
+    let lock = store_lock("$dir\\lock") ?? return false
+    defer { let _ = ProjectFs.close(lock) }
+    store_append("$dir\\events.jsonl", "$line\n")
+}
+
+test "journal addresses and stamps have the portable point format" {
+    assert journal_hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let hash = journal_hash("[{},{},[]]")
+    let .Some(point) = journal_point(Inventory {}, "initial", hash, 1234567, 99, 1) else { assert false; return }
+    assert point.id.len() == 97 && point.id.starts_with("0000000000000000000000000012d687-")
+    assert point.raw.contains("\"at\":1,") && point.raw.contains("-00000063-0000000000000001\"")
+}
+
+test "usage must be a pair of bounded unsigned integers" {
+    provide { std.Unsafe } {
+        provide { SseHost } {
+            assert journal_usage("[536870912,4096]") is .Some(_)
+            for invalid in ["[-1,0]", "[]", "[1,2,3]", "[0,4097]", "[536870913,1]", "null", "[1,\"1\"]"] {
+                assert journal_usage(invalid) is .None
+            }
+        }
+    }
+}

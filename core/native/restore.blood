@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+// Offline operations have no chat, model, Lua or shell dependencies. Keep
+// the restore plan separate from extraction, which always needs a new folder.
+priv fn restore_tree(point: IterationPoint, data: [u8]) -> Option<Snapshot> needs { SseHost } {
+    if journal_hash(data) != point.tree { return .None }
+    let doc = std.json.Doc.new()
+    if decode(mut doc, data, detached_sink()) != .Ok { return .None }
+    let root = doc.root()
+    if !root.is_array() || root.len() != 3 { return .None }
+    let files = root.at(0) ?? return .None
+    let modes = root.at(1) ?? return .None
+    let skipped = point_skips(root.at(2) ?? return .None) ?? return .None
+    if !files.is_object() || !modes.is_object() || files.len() != point.files || modes.len() != point.files
+        || point.skipped.len() != skipped.len() { return .None }
+    for i in 0..skipped.len() {
+        if point.skipped[i] != skipped[i] { return .None }
+    }
+    // Both writers sort the two maps by complete relative UTF-8 paths.
+    // Consume them in lockstep to catch duplicate keys and missing modes.
+    let saved = Snapshot { id: point.id.clone(), skipped, bytes: point.bytes }
+    let keys = files.fields()
+    let attrs = modes.fields()
+    while keys.next(files) is .Some(field) {
+        let attr = attrs.next(modes) ?? return .None
+        let name = field.key_str()
+        if !entry_rule(name, .Eligible) || !attr.key_eq(name) { return .None }
+        if saved.names.len() > 0 && std.bytes.cmp(saved.names[saved.names.len() - 1], name) != .Less { return .None }
+        let digest = field.value.as_str() ?? return .None
+        let mode = attr.value.as_u64() ?? return .None
+        if !point_hex(digest, 64) || mode > 1 { return .None }
+        saved.names.push(name.clone())
+        saved.files.insert(name.clone(), FileMark { digest, mode: mode.to_u32(), size: 0 })
+    }
+    if saved.names.len() != point.files || attrs.next(modes) is .Some(_) { return .None }
+    .Some(move saved)
+}
+
+priv fn restore_read(dir: str, id: str) -> Option<Snapshot> needs { ProjectFs, SseHost } {
+    let point = read_point(dir, id) ?? return .None
+    let tree = point.tree
+    let data = std.bytes.Bytes.new()
+    if store_read("$dir\\trees\\$tree", INVENTORY_MANIFEST, mut data) != .Present { return .None }
+    restore_tree(point, data.view_of())
+}
+
+priv fn same_version(a: Option<FileMark>, b: Option<FileMark>) -> bool {
+    if a is .Some(old) {
+        let now = b ?? return false
+        return old.mode == now.mode && old.digest == now.digest
+    }
+    b is .None
+}
+
+priv fn restore_plan(project: ProjectRoot, old: Snapshot, new: Snapshot) -> str needs { ProjectFs } {
+    let all = old.names.clone()
+    for name in new.names { all.push(name.clone()) }
+    all.sort()
+    all.dedup()
+    let skip = old.skipped.clone()
+    for name in new.skipped { skip.push(name.clone()) }
+    let ready: Vec<str> = []
+    let conflicts: Vec<str> = []
+    let unchanged: Vec<str> = []
+    for name in all {
+        let first = old.files.get_cloned(name)
+        let last = new.files.get_cloned(name)
+        if same_version(first, last) { continue }
+        if snapshot_omitted(old, name) || snapshot_omitted(new, name) {
+            skip.push(name.clone())
+            continue
+        }
+        // Compare to both saved versions using one live read. A denied,
+        // linked or unreadable path can never be classified as missing.
+        let status = extract_source(project, name)
+        let live: Option<FileMark> = .None
+        if status == .Present {
+            let mode = 0u32
+            if inventory_read(project, name, PROJECT_BYTES, mut mode) is .Some(data) {
+                live = .Some(FileMark { digest: journal_hash(data.view_of()), mode, size: data.len() })
+            } else { status = .Failed }
+        }
+        if status == .Failed { conflicts.push(name.clone()) }
+        else if same_version(first, live) { unchanged.push(name.clone()) }
+        else if same_version(last, live) { ready.push(name.clone()) }
+        else { conflicts.push(name.clone()) }
+    }
+    skip.sort()
+    skip.dedup()
+    let before = old.id
+    let after = new.id
+    let a = audit_names(conflicts.view_linear())
+    let b = audit_names(ready.view_linear())
+    let c = audit_names(skip.view_linear())
+    let d = audit_names(unchanged.view_linear())
+    "{\"after\":\"$after\",\"before\":\"$before\",\"conflicts\":$a,\"ready\":$b,\"skipped\":$c,\"unchanged\":$d}"
+}
+
+priv fn recover_offline(args: [str]) -> u8 needs { ProjectFs, ProjectWrite, SseHost, std.sys.Stdio, std.sys.Env } {
+    let list = args[0] == "--iterations"
+    let compare = args[0] == "--compare"
+    let selected: Vec<str> = []
+    if list {
+        if args.len != 1 { return fail_chat(AGENT_HELP) }
+    } else {
+        if args.len < 3 || !point_id(args[1]) { return fail_chat(AGENT_HELP) }
+        if compare {
+            if args.len != 3 || !point_id(args[2]) { return fail_chat(AGENT_HELP) }
+        } else {
+            if args[0] != "--extract" || args[2].starts_with("--") || project_parts(args[2], false) is .None {
+                return fail_chat(AGENT_HELP)
+            }
+            let i = 3u64
+            while i < args.len {
+                if args[i] != "--only" || i + 1 >= args.len || extract_parts(args[i + 1].replace("\\", "/")) is .None {
+                    return fail_chat(AGENT_HELP)
+                }
+                selected.push(args[i + 1].clone())
+                i += 2
+            }
+            selected.sort()
+            selected.dedup()
+        }
+    }
+    if !project_scope() { return fail_chat("Choose an ordinary local project folder.") }
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let dir = journal_folder(mut pins) ?? return fail_chat("Iteration store unavailable.")
+    if list { return list_points(dir) }
+    let old = restore_read(dir, args[1]) ?? return fail_chat("Invalid or damaged iteration.")
+    if compare {
+        let new = restore_read(dir, args[2]) ?? return fail_chat("Invalid or damaged iteration.")
+        let project = project_root() ?? return fail_chat("Project unavailable.")
+        return if say(restore_plan(project, old, new), false) { 0 } else { 1 }
+    }
+    if selected.len() == 0 && old.skipped.len() > 0 {
+        return fail_chat("Incomplete iteration. Choose saved files with --only.")
+    }
+    let count = extract_files(dir, old, args[2], selected.view_linear())
+        ?? return fail_chat("Cannot extract these files. Check the objects, access and new destination.")
+    let id = old.id
+    if say("{\"extracted\":$count,\"id\":\"$id\"}", false) { 0 } else { 1 }
+}
+
+test "comparison distinguishes missing files from changed content or attributes" {
+    let mark = FileMark { digest: "x", mode: 1, size: 3 }
+    assert same_version(.None, .None)
+    assert !same_version(.Some(mark.clone()), .None)
+    assert !same_version(.None, .Some(mark.clone()))
+    assert same_version(.Some(mark.clone()), .Some(FileMark { digest: "x", mode: 1, size: 0 }))
+    assert !same_version(.Some(mark.clone()), .Some(FileMark { digest: "x", mode: 0, size: 3 }))
+    assert !same_version(.Some(mark.clone()), .Some(FileMark { digest: "y", mode: 1, size: 3 }))
+}

@@ -87,7 +87,7 @@ class Changes(unittest.TestCase):
         self.assertEqual((self.work / path).read_bytes(), results[2].encode())
 
     def test_existing_safety_requests_are_not_silently_ignored(self):
-        for key, value in [("ZARYA_PROTECT", "1"), ("USERPROFILE", str(self.work)),
+        for key, value in [("USERPROFILE", str(self.work)),
                            ("ZARYA_HOME", str(self.work / "state")), ("PROGRAMDATA", str(self.work))]:
             with self.subTest(key=key):
                 env = self.env.copy()

@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const AGENT_HELP: str = "zarya [-m model] [--effort level] [--read-only | --sandbox] [--json] -p -|text\nRun a task with project file access. By default the model may write and edit project files.\nUse --read-only for inspection or --private for tool-free chat.\n--sandbox also enables PSEC commands with read-only project access.\n--json includes tool arguments and results. Only use it with trusted consumers.\nSet ZARYA_URL to a loopback HTTP server. Use -p - for UTF-8 stdin."
+priv const AGENT_HELP: str = "zarya [-m model] [--effort level] [--read-only | --sandbox] [--json] [--protect] -p -|text\nzarya --iterations\nzarya --compare BEFORE AFTER\nzarya --extract ID NEW_FOLDER [--only PATH]...\n--protect saves project snapshots outside the workspace.\nRun a task with project file access. By default the model may write and edit project files.\nUse --read-only for inspection or --private for tool-free chat.\n--sandbox also enables PSEC commands with read-only project access.\n--json includes tool arguments and results. Only use it with trusted consumers.\nSet ZARYA_URL to a loopback HTTP server. Use -p - for UTF-8 stdin."
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
         provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live,
-                  std.sys.Clock.Live, ChatLua, SseHost, ProjectFs, ProjectWrite, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText } {
+                  std.sys.Clock.Live, ChatLua, SseHost, ProjectFs, ProjectWrite, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock } {
+            let args = std.os.args()
+            if args.len() > 0 && (args[0] == "--iterations" || args[0] == "--compare" || args[0] == "--extract") {
+                return recover_offline(args.view_linear())
+            }
             let settings = options("zarya", AGENT_HELP, false) catch { Exit { code } => return code }
             if settings.flags.private_chat || settings.flags.chat { return private_session(settings) }
-            if !settings.read_only && (std.sys.Env.var("ZARYA_PROTECT") ?? "") == "1" {
-                return fail_chat("Recovery was requested. This build cannot save checkpoints. Use the full agent.")
-            }
             if !project_scope() { return fail_chat("Choose an ordinary local project folder, or use --private for tool-free chat.") }
             let task = settings.task.clone() ?? return fail_chat(AGENT_HELP)
             if blank(task) { return fail_chat("Provide a non-empty task.") }

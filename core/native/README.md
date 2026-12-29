@@ -2,7 +2,7 @@
 
 This development build runs a single project task using Blood and static LuaJIT. It needs a running local model server. The [private chat build](../standalone/README.md) excludes the project modules entirely. Both share their argument parser, prompt loader, console, loopback HTTP client and model protocol with this build.
 
-**Project mode can now change files.** Start with `--read-only -p` to inspect an unfamiliar project. Use an isolated copy or a version-controlled project for edits. The native client does not yet offer a recovery journal.
+**Project mode can now change files.** Start with `--read-only -p` to inspect an unfamiliar project. Use an isolated copy or a version-controlled project for edits. Add `--protect` to save recoverable project snapshots.
 
 ## Build and verify
 
@@ -15,6 +15,10 @@ python -B core/test/native_changes.py out/native/zarya.exe
 python -B core/test/native_events.py out/native/zarya.exe
 $env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
 python -B core/test/native_sandbox.py out/native/zarya.exe
+python -B core/test/native_safety.py out/native/zarya.exe
+# Optional cross-checks with a separate build of the full hybrid client
+python -B core/test/native_recovery.py out/native/zarya.exe out/full/zarya.exe
+python -B core/test/native_iterations.py out/native/zarya.exe out/full/zarya.exe
 ~~~
 
 The integration tests use a temporary Windows project, real junctions and hard links, and a scripted local model. They exercise fragmented SSE, multiple calls, history, output, loop detection, path restrictions, competing file changes, alternate streams and private chat without loading weights.
@@ -33,6 +37,24 @@ out/native/zarya.exe --private
 ~~~
 
 The default model is muse-sm86 at xhigh effort. Paths must be relative to the working directory on a supported local drive. The client rejects broad system, profile and state roots. No guide, startup script or plug-in is read automatically. By default only the final answer goes to stdout. The client keeps its history in memory. The server receives the prompt, selected file contents, tool outputs and prior assistant turns, and can retain them. Use only a trusted loopback server.
+
+## Recovery
+
+For writable project tasks, `--protect` or `ZARYA_PROTECT=1` enables [project snapshots](journal.blood). The client saves the initial tree before sending the task to the server, records actions and their before and after versions, and saves a final point before delivering the answer. The shell still needs `--sandbox`. A missing input or an unresolved incident produces a warning on stderr or a JSON `note`. A successful command alone leaves `verified` false. Use the full client for the optional risk judge. An explicit request for the judge with protection stops the standalone task.
+
+The [journal](../../docs/RECOVERY.md) uses the same format as the full Windows client. It stores project content in plaintext, separately from the conversation, under `ZARYA_HOME\iterations` or `%USERPROFILE%\.zarya\iterations`. Choose a private absolute local directory outside the project. Keep secrets out of the project. Included files may contain secrets even when Git ignores them. The native path restrictions still apply, so hidden files and other inaccessible paths may make a snapshot incomplete. Snapshots cover at most 8,192 entries, 48 directory levels, 8 MiB per file and 48 MiB of file contents in total. Identical files share storage. A protected write requires a usable earlier snapshot and the new bytes must appear in the next one.
+
+Run the following in the same project. These commands need no server. Replace the example IDs with values from the listing.
+
+~~~powershell
+zarya.exe --iterations
+zarya.exe --compare BEFORE_ID AFTER_ID
+zarya.exe --extract BEFORE_ID recovered --only src/main.txt --only tests/example.txt
+~~~
+
+Comparison checks current file contents and the read-only attribute against both versions. Extraction checks all selected objects and permissions before creating a new relative folder. The parent directory must already exist. Omit `--only` to extract an entire complete snapshot. Incomplete snapshots require explicit selection. Inspect the extracted files before applying them yourself. An interrupted extraction can leave a partially populated new directory.
+
+Private chat and read-only tasks ignore the environment switch and reject the explicit protection flag. A protected task never opens a private transcript. Run only one writer per project. The journal lock serializes storage updates, while project files can still change during a task.
 
 ## Project events
 
@@ -66,7 +88,7 @@ Use exactly one of `command` for Git Bash or `argv` for an executable. Arguments
 
 ## Editing and limits
 
-The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. A writable task with `ZARYA_PROTECT=1` fails before contacting the model. Use the [full agent](../blood/README.md) for recovery, commands that write project files, background jobs, network requests, permissions, persistent sessions, managed startup, the reader and the terminal UI. Those features still use the Rust session host.
+The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for independent verification of test reports, commands that write project files, background jobs, network requests, permissions, persistent sessions, managed startup, the reader and the terminal UI. Those features still use the Rust session host.
 
 An existing file needs a complete read in an earlier response before `write`, or a previous successful write in the same task. A partial or clipped result grants no permission to overwrite the entire file. A targeted `edit` can select a unique block directly. After an observation, both tools check the SHA-256 digest of the original bytes. Write refuses to empty a populated file. Each change is limited to 1 MiB of accumulated JSON arguments and 8 MiB of resulting text. Large calls must arrive in fragments within the event limit. Schema errors reject a multi-call response before any writes. File operations then commit individually, so a later filesystem error does not undo an earlier success.
 

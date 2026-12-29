@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+// Recovery writes only into a new subdirectory. Saved paths are untrusted:
+// reapply current project restrictions even when an object digest is valid.
+priv fn extract_parts(name: str) -> Option<Vec<str>> {
+    if !entry_rule(name, .Eligible) { return .None }
+    let parts = project_parts(name, false) ?? return .None
+    if parts.len() == 0 || parts.len() > INVENTORY_DEPTH + 1 { return .None }
+    for part in parts {
+        if part.len() > 255 && std.sys.utf8_to_utf16_nul(part).len() > 256 { return .None }
+    }
+    .Some(move parts)
+}
+
+// An absent parent is allowed: deleted source files are recoverable. An
+// inaccessible parent, reparse point, alias or non-file is never "missing".
+priv fn extract_source(project: ProjectRoot, name: str) -> StoreState needs { ProjectFs } {
+    let parts = extract_parts(name) ?? return .Failed
+    let full = secret_join(project.path, name.replace("/", "\\"))
+    if publish_path(project, full) is .None { return .Failed }
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, parts.view_linear()[..0], true) { return .Failed }
+    for i in 0..parts.len() {
+        view.path.push("\\")
+        view.path.push(parts[i])
+        let path = publish_path(project, view.path) ?? return .Failed
+        if publish_absent(path) { return .Missing }
+        let folder = i + 1 < parts.len()
+        let h = project_open(view.path, project.closed.view_linear(), folder, mut view.size) ?? return .Failed
+        view.handles.push(h)
+    }
+    .Present
+}
+
+priv fn extract_selection(saved: Snapshot, only: [str]) -> Option<Vec<str>> {
+    if only.len > INVENTORY_ENTRIES || saved.names.len() > INVENTORY_ENTRIES { return .None }
+    if only.len == 0 && saved.skipped.len() != 0 { return .None }
+    let names: Vec<str> = []
+    if only.len == 0 { names = saved.names.clone() }
+    else {
+        for raw in only {
+            let name = raw.replace("\\", "/")
+            names.push(std.text.strip_prefix(name, "./") ?? name.clone())
+        }
+    }
+    names.sort()
+    names.dedup()
+    // A tampered manifest could ask us to create both a file and a folder
+    // at the same path. Check conflicts before creating the destination.
+    let files = Map.new<str, bool>()
+    for name in names {
+        if !saved.files.contains(name) || extract_parts(name) is .None { return .None }
+        let folded = std.text.lower(name)
+        if files.contains(folded) { return .None }
+        files.insert(folded, true)
+    }
+    for name in names {
+        let at = 0u64
+        while at < name.len() {
+            let end = std.bytes.find_byte(name, at, name.len(), '/')
+            if end < name.len() && files.contains(std.text.lower(name[..end].clone())) { return .None }
+            at = end + 1
+        }
+    }
+    .Some(move names)
+}
+
+// CREATE_NEW sets the saved read-only bit at creation. The sole writer
+// keeps its original handle, never reopening the path to change attributes.
+priv fn extract_write(path: [u16], file: SourceFile) -> bool needs { ProjectFs, ProjectWrite } {
+    let flags = if file.mode == 0 { 0x00200080u32 } else { 0x00200001u32 }
+    let h = ProjectFs.open(path, 0x40010080, 0, 0, 1, flags, 0)
+    if h == 0 || h == std.u64.MAX { return false }
+    let keep = false
+    defer {
+        if !keep { publish_discard(h) }
+        let _ = ProjectFs.close(h)
+    }
+    let data = file.data.view_of()
+    let at = 0u64
+    while at < data.len {
+        let n = 0u32
+        if ProjectWrite.write(h, data[at..], (data.len - at).to_u32(), mut n, 0) == 0
+            || n == 0 || n.to_u64() > data.len - at { return false }
+        at += n.to_u64()
+    }
+    if ProjectWrite.flush(h) == 0 { return false }
+    let meta = store_metadata(h, path, false) ?? return false
+    if meta.size != data.len || meta.readonly != (file.mode != 0) { return false }
+    keep = true
+    true
+}
+
+priv fn extract_one(project: ProjectRoot, folder: str, file: SourceFile) -> bool needs { ProjectFs, ProjectWrite } {
+    if extract_source(project, file.name) == .Failed { return false }
+    let parts = extract_parts(file.name) ?? return false
+    let view = ProjectView { path: folder.clone() }
+    defer project_release(view.handles)
+    let target = secret_join(folder, file.name.replace("/", "\\"))
+    let wide = publish_path(project, target) ?? return false
+    if !publish_parent(project, mut view, parts.view_linear()[..parts.len() - 1], true) { return false }
+    extract_write(wide, file)
+}
+
+priv fn extract_files(dir: str, saved: Snapshot, dest: str, only: [str]) -> Option<u64>
+    needs { ProjectFs, ProjectWrite, std.sys.Env }
+{
+    let project = project_root() ?? return .None
+    let parts = project_parts(dest, true) ?? return .None
+    if parts.len() == 0 || parts.len() > INVENTORY_DEPTH { return .None }
+    for part in parts {
+        if entry_rule(part, .SkipDir) || std.sys.utf8_to_utf16_nul(part).len() > 256 { return .None }
+    }
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, parts.view_linear()[..parts.len() - 1], true) { return .None }
+    let folder = secret_join(view.path, parts[parts.len() - 1])
+    let wide = publish_path(project, folder) ?? return .None
+    if scope_intersects(dir, folder) || !publish_absent(wide) { return .None }
+    let names = extract_selection(saved, only) ?? return .None
+    let selected: Vec<SourceFile> = []
+    let remaining = INVENTORY_BYTES
+    for name in names {
+        let mark = saved.files.get_cloned(name) ?? return .None
+        let key = mark.digest
+        if !point_hex(key, 64) || mark.mode > 1 || extract_source(project, name) == .Failed { return .None }
+        if publish_path(project, secret_join(folder, name.replace("/", "\\"))) is .None { return .None }
+        let data = std.bytes.Bytes.new()
+        let limit = if remaining < PROJECT_BYTES { remaining } else { PROJECT_BYTES }
+        if store_read("$dir\\objects\\$key", limit, mut data) != .Present
+            || journal_hash(data.view_of()) != key { return .None }
+        remaining -= data.len()
+        selected.push(SourceFile { name: name.clone(), digest: key.clone(), mode: mark.mode, data })
+    }
+    // No destination exists until every selected object has been verified.
+    if ProjectWrite.mkdir(wide, 0) == 0 { return .None }
+    let h = project_open(folder, project.closed.view_linear(), true, mut view.size) ?? return .None
+    view.handles.push(h)
+    for i in 0..selected.len() {
+        if !extract_one(project, folder, selected[i]) { return .None }
+    }
+    .Some(selected.len())
+}
+
+test "extraction requires explicit selection for partial snapshots and rejects conflicting paths" {
+    let saved = Snapshot {}
+    for name in ["src/a", "Src/A", "src", ".hidden", "node_modules/dep", "src/file.key"] {
+        saved.files.insert(name.clone(), FileMark { digest: "", size: 0, mode: 0 })
+        saved.names.push(name.clone())
+    }
+    saved.skipped.push("gone")
+    assert extract_selection(saved, []) is .None
+    for name in ["unknown", "../src", ".hidden", "node_modules/dep", "src/file.key", "/src/a"] {
+        assert extract_selection(saved, [name.clone()]) is .None
+    }
+    assert extract_selection(saved, ["src", "Src/A"]) is .None
+    assert extract_selection(saved, ["src/a", "Src/A"]) is .None
+    let .Some(names) = extract_selection(saved, ["src\\a", "./src/a"]) else { assert false; return }
+    assert names.len() == 1 && names[0] == "src/a"
+}
