@@ -30,9 +30,27 @@ The demo runs the installed client against a scripted loopback server. It writes
 
 ## Run Glimmer locally
 
-On Windows x64 with NVIDIA or on Apple Silicon, run `python zarya.py plan` from this checkout to inspect the selected model and available memory. The portable profiles for 16 GiB laptops need about 13.35 GiB of downloads on Windows or 10.25 GiB on Mac. Review [model sources and requirements](engine/docs/PORTABLE.md) first. Linux users can connect to an existing local server below.
+On Windows x64 with NVIDIA or on Apple Silicon, run `python zarya.py plan` from this checkout to inspect the selected model and available memory without loading weights. The 16 GiB profiles need about 13.35 GiB of downloads on Windows or 10.23 GiB on Mac. Review [model sources and requirements](engine/THIRD_PARTY.md) first. Linux users can connect to an existing local server below.
 
-If the plan fits, run `python zarya.py prepare --download` after setup. To build and provision in one step, use `python zarya.py setup --download`. From a trusted, disposable project, substitute the absolute path to your checkout and run
+**Apple Silicon.** By default Zarya uses the CPU with MLX, mlx-kquant's ARM NEON kernels and Accelerate. It memory-maps IQ2_XS, uses a 4096-token window and runs without a draft model. Generation can be very slow if macOS has to keep reading evicted pages from disk.
+
+From the repository root, use the [local Python environment](docs/UNIFIED.md) to start the server. If weights are missing, add `--download` to `prepare` to fetch them at up to 8,000,000 bytes/s.
+
+~~~sh
+.venv/bin/python zarya.py plan
+.venv/bin/python zarya.py prepare
+.venv/bin/python zarya.py serve --direct-answer
+~~~
+
+`--direct-answer` prefills the `to=user` header for requests without tools. Requests with tools ignore it. For images, add `--vision` to all three commands. This requires a separate Q8_0 projector (2,055,298,080 bytes).
+
+To try [hybrid inference](engine/docs/METAL.md), add `--gpu-layers N` to `plan`, `prepare` and `serve`. Choose 1 to 20 layers with IQ2_XS and a 4096-token window. Metal runs the first N of 52 decoder layers. The CPU handles the rest, including embeddings, output and image encoding. With weights ready, try a single question without a server using `.venv/bin/python zarya.py ask "What is 2 + 3?" --gpu-layers 4`.
+
+[LayerFit TCQ2](engine/docs/METAL.md) streams packed weights to Metal one layer at a time. The weights and tokenizer require a separate 7.53 GB download. Select `--backend tcq` for `plan`, `prepare`, `ask`, `serve` and `run`. Images use the same Q8_0 projector on the CPU. For text on a 16 GiB M1 Pro, `.venv/bin/python zarya.py run --backend tcq --tcq-mapped` gives Metal direct read-only access to all 52 layers. The aligned cache needs an additional 6.29 GB of disk space. One `orders-v1` run completed both tool calls and solved the task in 95.73 seconds at 6.85 tokens/s after the first token. Under tighter memory limits, try `--tcq-cache-layers 20` without `--tcq-mapped`.
+
+All GPU modes on Mac are experimental, including full `--backend metal`. Short hybrid tests with 4, 12 and 20 GPU layers completed on an M1 Pro. An earlier GPU test with a draft model coincided with a kernel panic. Save your work before testing.
+
+**Windows with NVIDIA.** If the plan fits, run `python zarya.py prepare --download` after setup. To build and provision in one step, use `python zarya.py setup --download`. From a trusted, disposable project, substitute the absolute path to your checkout and run
 
 ~~~sh
 python /path/to/zarya-local/zarya.py run -- --protect -p "List the test commands for this project."

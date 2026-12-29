@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -14,7 +16,7 @@ ENGINE = ROOT / "engine"
 PROGRAM = "zarya.exe" if os.name == "nt" else "zarya"
 sys.path[:0] = [str(ENGINE),str(ROOT/"tools")]
 from ze import MODEL, __main__ as cli
-from ze import native, plan, portable
+from ze import metal, native, plan, portable
 from ze.server import Server
 from ze.session import Session
 import model_cache
@@ -27,6 +29,16 @@ USAGE = """Zarya — local source preview
   python zarya.py check --offline            Check an installed client
   python zarya.py plan                       Inspect hardware, no download
   python zarya.py prepare --download         Verify or install selected engine assets
+  python zarya.py ask "Question" [--image FILE] [--gpu-layers N]
+                                             Local Apple CPU or hybrid answer, no tools or server
+  python zarya.py ask "Question" --backend tcq [--image FILE]
+                                             Experimental TCQ2 with CPU image encoding on Apple Silicon
+  python zarya.py ask "Question" --backend tcq --draft MLX4 --stats
+                                             Experimental TCQ2 text with a 4-bit DFlash2 drafter
+  python zarya.py plan --backend tcq --tcq-resident
+                                             Check memory for all TCQ2 layers without a drafter
+  python zarya.py plan --backend tcq --tcq-mapped
+                                             Check memory for file-backed TCQ2 layers without a drafter
   python zarya.py run [engine options] -- [client arguments]
   python zarya.py bench --single --out NEW.json
   python zarya.py serve                      Engine only
@@ -77,7 +89,9 @@ def run_client(session, prefix, args, port=0, *, cwd=None, bash=None):
 
 
 def paths(a):
-    if a.backend in ("metal", "cuda"):
+    cli.validate_tcq_options(a)
+    if (a.backend in cli.APPLE_BACKENDS or a.backend=="cuda" or a.target=="TCQ2"
+            or (a.backend=="auto" and a.gpu_layers)):
         return
     if not a.library and os.getenv("ZARYA_LIBRARY"):
         a.library = Path(os.environ["ZARYA_LIBRARY"])
@@ -96,11 +110,13 @@ def paths(a):
 
 
 def select(a):
+    cli.validate_tcq_options(a)
     if not 0<=a.device<64:
         raise ValueError("Invalid GPU index")
-    return plan.choose(plan.detect(a.device),backend=a.backend,target=a.target,
-                       draft=None if a.draft=="off" else a.draft,context=a.context,
-                       vision=a.vision,native_available=bool(a.library and a.model))
+    p = plan.choose(plan.detect(a.device),backend=a.backend,target=a.target,
+                    draft=None if a.draft=="off" else a.draft,context=a.context,
+                    vision=a.vision,native_available=bool(a.library and a.model),gpu_layers=a.gpu_layers)
+    return cli.tcq_placement(a, p)
 
 
 def acquire_native(a,p):
@@ -112,20 +128,114 @@ def acquire_native(a,p):
     model_cache.ensure(a.model.parent,download=True)
 
 
+def backend_label(p):
+    if p.backend == "tcq":
+        if p.tcq_mapped:
+            if p.tcq_mapped_layers != plan.TCQ_LAYERS:
+                return f"tcq ({p.tcq_mapped_layers}/{plan.TCQ_LAYERS} layers mapped, experimental)"
+            return "tcq (mapped, experimental)"
+        return "tcq (resident, experimental)" if p.tcq_resident else "tcq (experimental)"
+    if p.backend != "hybrid":
+        return p.backend
+    unit = "layer" if p.gpu_layers == 1 else "layers"
+    return f"hybrid ({p.gpu_layers} GPU {unit})"
+
+
 def run(a, args):
     if not (a.prefix/PROGRAM).is_file():
         raise ValueError("Run python zarya.py setup before starting the local client")
     if a.draft_path and a.draft in ("auto","off") or a.target_path and a.target=="auto":
         raise ValueError("Set an explicit profile for a supplied GGUF path")
     p = select(a)
-    print(f"Zarya Engine · {p.backend} / {p.target} / {p.draft or 'off'} · {p.context} tokens", flush=True)
+    print(f"Zarya Engine · {backend_label(p)} / {p.target} / {p.draft or 'off'} · {p.context} tokens", flush=True)
     acquire_native(a,p)
     cfg=cli.config(a,p)
-    runtime = (native.open_native(cfg) if p.backend=="native" else
-               portable.serve(cfg,download=a.download,before_start=lambda:cli.guard(p)))
+    if p.backend=="native":
+        runtime = native.open_native(cfg)
+    elif p.backend in cli.APPLE_BACKENDS:
+        runtime = metal.open_apple(cfg,download=a.download)
+    else:
+        runtime = portable.serve(cfg,download=a.download,before_start=lambda:cli.guard(p))
     with runtime as backend:
         session = Session(backend,p,reuse=not a.no_reuse)
         return run_client(session,a.prefix,args,a.port)
+
+
+def ask(argv):
+    """Submit a plain question locally, without launching the agent or a server."""
+    parser = argparse.ArgumentParser(prog="zarya.py ask", description=ask.__doc__, allow_abbrev=False)
+    parser.add_argument("prompt")
+    parser.add_argument("--backend", choices=("cpu", "hybrid", "tcq"), help=cli.TCQ_HELP)
+    cli.gpu_layers_option(parser)
+    parser.add_argument("--draft", choices=("off", "MLX4"), default="off",
+                        help="Enable experimental DFlash2 with --backend tcq --draft MLX4")
+    cli.tcq_options(parser)
+    parser.add_argument("--image", action="append", type=Path, default=[], help="Repeat for multiple images")
+    parser.add_argument("--max-tokens", type=int, default=64)
+    parser.add_argument("--stats", action="store_true",
+                        help="Print timings and token counts as JSON on stderr")
+    parser.add_argument("--cache", type=Path, default=metal.CACHE)
+    args = parser.parse_args(argv)
+    options = cli.tcq_decode_options(args, bool(args.image))
+    if args.backend == "tcq" and args.gpu_layers:
+        raise ValueError("--backend tcq does not support --gpu-layers")
+    if not args.prompt.strip() or not 1 <= args.max_tokens < 4096 or len(args.image) > 8:
+        raise ValueError("Expected a question, 1–4095 output tokens and up to eight images")
+    parts = []
+    for path in args.image:
+        mime = path.suffix.lower().lstrip(".")
+        if mime not in ("png", "jpeg", "jpg", "webp", "gif", "bmp") or not path.is_file():
+            raise ValueError(f"Expected a local image file: {path}")
+        with path.open("rb") as f:
+            raw = f.read(9_000_001)
+        if len(raw) > 9_000_000:
+            raise ValueError("Image too large for inline input")
+        url = f"data:image/{mime};base64," + base64.b64encode(raw).decode("ascii")
+        parts.append({"type": "image_url", "image_url": {"url": url}})
+    parts.append({"type": "text", "text": args.prompt})
+    messages = [{"role": "user", "content": parts if args.image else args.prompt}]
+    backend_name = args.backend or ("hybrid" if args.gpu_layers else "cpu")
+    p = plan.choose(plan.detect(), backend=backend_name, target="auto",
+                    draft=None if args.draft=="off" else args.draft,
+                    gpu_layers=args.gpu_layers, vision=bool(args.image))
+    p = cli.tcq_placement(args, p)
+    cli.guard_apple_execution(p, backend_name, args)
+    cfg = metal.Config(backend=p.backend, target=p.target, context=p.context, cache=args.cache,
+                       vision=bool(args.image), direct_answer=True, gpu_layers=p.gpu_layers, **options)
+    def report(msg):
+        print(msg, file=sys.stderr, flush=True)
+    if p.backend in ("hybrid", "tcq"):
+        report(f"Zarya Engine · {backend_label(p)} / {p.target} / {p.draft or 'off'}")
+    with metal.open_apple(cfg, report=report) as backend:
+        session = Session(backend, p)
+        request = dict(model=MODEL, messages=messages, temperature=0, reasoning_effort="low",
+                       max_tokens=args.max_tokens)
+        for event in session.run(request):
+            for choice in event["choices"]:
+                if content := choice["delta"].get("content"):
+                    print(content, end="", flush=True)
+        print()
+        if backend.last["finish"] == "length":
+            report("Answer reached --max-tokens")
+        if args.stats:
+            info = backend.last
+            elapsed = info["elapsed_s"] - info["first_s"]
+            steps = info["completion"] - 1
+            rate = round(steps / elapsed, 3) if steps > 0 and elapsed > 0 else None
+            stats = dict(backend=p.backend, target=p.target, **p.layer_placement(info.get("cached_layers", 0)),
+                         prompt=info["prompt"], completion=info["completion"],
+                         first_s=round(info["first_s"], 3), decode_tps=rate,
+                         elapsed_s=round(info["elapsed_s"], 3))
+            for key in ("cached_layers", "copied_bytes", "mapped_bytes", "drafted", "accepted", "verified",
+                        "verification_rows", "draft_block", "mlx_peak_mib", "swap_growth_mib",
+                        "draft_mapped_bytes", "embedding_warm_s",
+                        "decode_pageins", "decode_read_bytes"):
+                if key in info:
+                    stats[key] = info[key]
+            if args.image:
+                stats.update(image_tokens=info["image_tokens"], images_encoded=info["images_encoded"])
+            report(json.dumps(stats))
+    return 0
 
 
 def main(argv):
@@ -133,6 +243,8 @@ def main(argv):
         print(USAGE)
         return 0
     action,*options=argv
+    if action=="ask":
+        return ask(options)
     if action=="app":
         import onboard
         return onboard.start(CLIENT,run_client,options)

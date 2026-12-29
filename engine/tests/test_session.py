@@ -15,7 +15,8 @@ def request(**kw):
 
 
 def plan(backend):
-    return SimpleNamespace(backend=backend, context=4096, target="IQ3_XXS", draft="L3", reasons=[])
+    return SimpleNamespace(backend=backend, context=4096, target="IQ3_XXS",
+                           draft=None if backend=="metal" else "L3", reasons=[])
 
 
 class Native:
@@ -56,6 +57,19 @@ class Formatter:
     def events(self, record, spec, *, progress=False):
         for _ in record:
             yield self.content
+
+
+class DirectMetal(Native):
+    token_backend = True
+
+    def __init__(self):
+        super().__init__()
+        self.cfg = SimpleNamespace(vision=False, vector=False)
+        self.formatter = Formatter()
+
+    def steer(self, value):
+        if value:
+            raise ValueError("Steering is unavailable on Metal")
 
 
 class Portable:
@@ -247,6 +261,22 @@ class PortableSessions(unittest.TestCase):
         self.assertEqual(self.s.stats, [])
         self.s.complete(request())
         self.assertGreaterEqual(self.backend.resets, 2)
+
+
+class DirectMetalSessions(unittest.TestCase):
+    def test_embedded_backend_uses_token_protocol_without_native_paths(self):
+        backend = DirectMetal()
+        active = session.Session(backend, plan("metal"))
+        answer = active.complete(request())
+        self.assertTrue(active.token_backend)
+        self.assertEqual(answer["choices"][0]["message"]["content"], "xx")
+        self.assertEqual(answer["usage"]["completion_tokens"], 2)
+        self.assertEqual(active.identity, "model-A")
+        self.assertEqual(active.describe()["capabilities"],
+                         {"images": False, "steering": False, "dflash2": False,
+                          "tools": True, "video": False})
+        with self.assertRaises(ValueError):
+            active.complete(request(steering_scale=1))
 
 
 if __name__ == "__main__":
