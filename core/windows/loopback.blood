@@ -2,13 +2,25 @@
 // Windows x64. Blood initializes WinSock once. The host owns the socket on
 // success. Only the three canonical loopback forms bypass the host resolver.
 // No DNS, proxy, redirect or remote connection is attempted here.
+@repr(C) @derive(Copy)
+priv struct LoopSet {
+    count: u32 = 1
+    sockets: [u64; 64] = [0; 64]
+}
+
+@repr(C) @derive(Copy)
+priv struct LoopTimeout {
+    seconds: i32 = 0
+    micros: i32 = 100000
+}
+
 priv extern service WinLoop {
     fn open(family: i32, kind: i32, protocol: i32, info: u64, group: u32, flags: u32) -> u64 = "WSASocketW"
     fn close(socket: u64) -> i32 = "closesocket"
     fn error() -> i32 = "WSAGetLastError"
     fn ioctl(socket: u64, command: u32, mut value: u32) -> i32 = "ioctlsocket"
     fn connect(socket: u64, address: std.os.SockAddrIn, length: i32) -> i32 = "connect"
-    fn poll(mut fd: std.sys.WsaPollFd, count: u32, ms: i32) -> i32 = "WSAPoll"
+    fn select(n: i32, read: u64, mut write: LoopSet, mut errors: LoopSet, timeout: LoopTimeout) -> i32 = "select"
     fn get(socket: u64, level: i32, name: i32, mut value: i32, mut length: i32) -> i32 = "getsockopt"
     fn set(socket: u64, level: i32, name: i32, value: std.os.SockOpt, length: i32) -> i32 = "setsockopt"
     fn send(socket: u64, @ptr bytes: [u8], length: i32, flags: i32) -> i32 = "send"
@@ -42,8 +54,9 @@ priv fn loop_error() -> u32 needs { WinLoop } {
     if code > 0 { code.to_u32() } else { 10022 }
 }
 
-// Only connect is non-blocking. A writable poll descriptor alone does not
-// mean success: the completed connect may carry an error in SO_ERROR.
+// Only connect is non-blocking. WinSock select reports successful connection
+// in writefds and failed connection in exceptfds. A redundant SO_ERROR query
+// on a successful socket can stall a local request for a Windows timer tick.
 priv fn loop_join(socket: u64, address: std.sys.SocketAddr) -> u32 needs { WinLoop } {
     let (addr, size) = std.os.sockaddr_encode(address)
     let on = 1u32
@@ -51,18 +64,22 @@ priv fn loop_join(socket: u64, address: std.sys.SocketAddr) -> u32 needs { WinLo
     if WinLoop.connect(socket, addr, size.to_i32()) != 0 {
         let error = loop_error()
         if error != 10035 && error != 10036 && error != 10037 { return error }
-        let fd = std.sys.WsaPollFd.new(socket, std.sys.WSA_POLLWRNORM)
-        let ready = WinLoop.poll(mut fd, 1, 100)
+        let write = LoopSet {}
+        let errors = LoopSet {}
+        write.sockets[0] = socket
+        errors.sockets[0] = socket
+        let ready = WinLoop.select(0, 0, mut write, mut errors, LoopTimeout {})
         if ready < 0 { return loop_error() }
         if ready == 0 { return 10060 }
-        if (fd.revents & std.sys.WSA_POLLNVAL) != 0 { return 10038 }
-        if !std.sys.wsa_connect_revents_ready(fd.revents) { return 10057 }
+        if errors.count != 0 {
+            let pending = 0i32
+            let length = 4i32
+            if WinLoop.get(socket, std.os.SOL_SOCKET, std.os.SO_ERROR, mut pending, mut length) != 0 { return loop_error() }
+            if length != 4 || pending <= 0 { return 10057 }
+            return pending.to_u32()
+        }
+        if write.count != 1 || write.sockets[0] != socket { return 10057 }
     }
-    let pending = 0i32
-    let length = 4i32
-    if WinLoop.get(socket, std.os.SOL_SOCKET, std.os.SO_ERROR, mut pending, mut length) != 0 { return loop_error() }
-    if length != 4 || pending < 0 { return 10022 }
-    if pending != 0 { return pending.to_u32() }
     let off = 0u32
     if WinLoop.ioctl(socket, std.os.FIONBIO.to_u32(), mut off) != 0 { return loop_error() }
     let enabled = std.os.SockOpt { value: 1 }

@@ -37,7 +37,7 @@ Package {
             "GetProcessId", "WaitForSingleObject", "GetExitCodeProcess", "QueryInformationJobObject",
             "TerminateJobObject", "zarya_win_id", "zarya_win_wait", "zarya_win_active",
             "zarya_win_left", "zarya_win_kill", "zarya_win_release",
-            "WSASocketW", "WSAGetLastError", "ioctlsocket", "connect", "WSAPoll", "getsockopt",
+            "WSASocketW", "WSAGetLastError", "ioctlsocket", "connect", "select", "getsockopt",
             "setsockopt", "closesocket", "send", "recv", "zarya_win_connect", "zarya_win_send",
             "zarya_win_recv",
             "zarya_literal_page"
