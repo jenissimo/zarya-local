@@ -871,7 +871,7 @@ impl Work {
     }
 
     fn task(&mut self) -> Result<bool, String> {
-        use driver::{Action::*, Driver};
+        use driver::{Action::*, Driver, Outcome};
         let mut trail = Trail::default();
         let mut compact = crate::compact::Compact::configured();
         let mut adaptive = AdaptiveEffort::active(&self.setup, self.hired).then(|| {
@@ -879,17 +879,16 @@ impl Work {
                 && AdaptiveEffort::single_source(&self.setup.cwd);
             AdaptiveEffort { changes: false, level: if single { -1 } else { 0 } }
         });
-        let mut state = Driver::default();
-        let (mut action, mut reply, mut trouble) = (Infer, Reply::default(), None);
+        let (mut reply, mut trouble) = (Reply::default(), None);
         let (mut reserve, mut place) = (0, 0);
-        loop {
+        driver::run(&mut |action, state| {
             let mut yes = false;
             match action {
                 Infer => {
-                    let Some(turn) = self.request_turn(&mut trail, adaptive.as_ref())? else { return Ok(true) };
+                    let Some(turn) = self.request_turn(&mut trail, adaptive.as_ref())? else { return Ok(Outcome::End(true)) };
                     (reply, reserve) = turn;
                     trouble = reply.trouble.take();
-                    state = Driver {
+                    *state = Driver {
                         tries: state.tries,
                         stopped: self.over(),
                         hurried: self.control.hurried(),
@@ -940,7 +939,7 @@ impl Work {
                     self.unread(why, &reply);
                 }
                 Fail => {
-                    let Some(Trouble::Unread(why) | Trouble::Link(why) | Trouble::Refused(why)) = trouble else { unreachable!() };
+                    let Some(Trouble::Unread(why) | Trouble::Link(why) | Trouble::Refused(why)) = trouble.take() else { unreachable!() };
                     return Err(why);
                 }
                 Publish => {
@@ -953,7 +952,7 @@ impl Work {
                         return Err("Cannot run tools from an incomplete turn".into());
                     }
                     if self.run_calls(std::mem::take(&mut reply), reserve, place, &mut trail, &mut adaptive, compact.as_mut())? {
-                        return Ok(true);
+                        return Ok(Outcome::End(true));
                     }
                 }
                 Answer => {
@@ -968,18 +967,18 @@ impl Work {
                 }
                 Decline => {
                     self.control.stop();
-                    return Ok(true);
+                    return Ok(Outcome::End(true));
                 }
                 Finish => {
                     yes = self.finish_reply(std::mem::take(&mut reply));
                     state.stopped = self.control.stopped();
                 }
                 Truncated => return Err(tr!("The final answer was cut off by the token limit (max_tokens).")),
-                Done => return Ok(false),
-                Stop => return Ok(true),
+                Done => return Ok(Outcome::End(false)),
+                Stop => return Ok(Outcome::End(true)),
             }
-            action = state.advance(action, yes);
-        }
+            Ok(Outcome::Resume(yes))
+        })
     }
 
     fn request_turn(&mut self, trail: &mut Trail, adaptive: Option<&AdaptiveEffort>) -> Result<Option<(Reply, u64)>, String> {

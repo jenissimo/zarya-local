@@ -38,6 +38,10 @@ priv const INTERVAL_BYTES: u64 = 2000
 // cannot keep an otherwise idle connection open.
 @export("zarya_stream")
 pub fn stream_event(mut s: Stream, now: Observation, tokens: u64, thinking: u64, budget: u64) {
+    observe_event(mut s, now, tokens, thinking, budget)
+}
+
+priv fn observe_event(mut s: Stream, now: Observation, tokens: u64, thinking: u64, budget: u64) {
     if !s.seen { s.look = TAIL }
     s.accepted = tokens > s.tokens && tokens <= 1073741824
     if s.accepted { s.tokens = tokens }
@@ -73,6 +77,10 @@ priv fn gram_slot(table: [u16], tail: [u8], lo: u64, hi: u64) -> u64 {
 // Only pure reasoning is truncated, so text and tool calls need no backtrack.
 @export("zarya_repetition")
 pub fn repetition(data: [u8], backtrack: bool) -> u64 {
+    repetition_start(data, backtrack)
+}
+
+priv fn repetition_start(data: [u8], backtrack: bool) -> u64 {
     if data.len() < TAIL { return data.len() }
     let start = data.len() - TAIL
     let tail = data[start..]

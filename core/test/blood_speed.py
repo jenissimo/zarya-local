@@ -13,10 +13,11 @@ import time
 from console import serve
 
 
-def fixtures(work):
+def fixtures(work, unique):
     (work / "src").mkdir()
     for i in range(1300):
-        (work / "src" / f"file_{i:04}.{'rs' if i % 24 == 0 else 'h'}").touch()
+        file = work / "src" / f"file_{i:04}.{'rs' if i % 24 == 0 else 'h'}"
+        file.write_bytes((f"file {i} Привет " * 10).encode() if unique else b"")
     line = "        a short log line, no symbols " + "." * 55 + "\r\n"
     part = ("ERROR   registered an entry at 14:25\r\n" + line * 49).encode()
     (work / "test.log").write_bytes(part * 10500 + b"LAST_KEY ok\r\n")
@@ -38,14 +39,14 @@ def fixtures(work):
     return original, expected.encode(), steps, (work / "test.log").stat().st_size
 
 
-def bench(exes, pairs):
+def bench(exes, pairs, unique):
     samples = []
     signatures = None
     with tempfile.TemporaryDirectory(prefix="zarya time ") as tmp:
         root = Path(tmp).resolve()
         work = root / "work"
         work.mkdir()
-        original, expected, steps, log_bytes = fixtures(work)
+        original, expected, steps, log_bytes = fixtures(work, unique)
         # A fixed output for both clients. Use a fresh connection and a clean
         # transcript on each run, never let a live model determine the workload.
         def answer(n, _):
@@ -93,7 +94,7 @@ def bench(exes, pairs):
                 samples.append(row)
                 print(json.dumps(row), flush=True)
     data = {"executables": [hashlib.sha256(exe.read_bytes()).hexdigest() for exe in exes],
-            "step_sha256": signatures, "pairs": pairs, "log_bytes": log_bytes}
+            "step_sha256": signatures, "pairs": pairs, "log_bytes": log_bytes, "unique": unique}
     for key, f in [(s[0], lambda r, i=i: r["tools"][i]) for i, s in enumerate(steps)] + [
             ("sum", lambda r: sum(r["tools"])), ("wall", lambda r: r["wall"])]:
         data[key] = [statistics.median(f(r) for r in samples if r["pair"] and r["exe"] == i) for i in [0, 1]]
@@ -104,7 +105,8 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("executables", nargs=2, type=Path)
     cli.add_argument("--pairs", type=int, default=8)
+    cli.add_argument("--unique", action="store_true", help="Write a different payload in each of the 1300 source files")
     args = cli.parse_args()
     if args.pairs < 1:
         cli.error("Expected at least one measured pair")
-    bench([p.resolve(strict=True) for p in args.executables], args.pairs)
+    bench([p.resolve(strict=True) for p in args.executables], args.pairs, args.unique)

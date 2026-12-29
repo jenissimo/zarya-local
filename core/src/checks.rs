@@ -21,197 +21,17 @@ impl Completion {
     }
 }
 
-/// Read plain words up to the first control operator. An initial test followed
-/// by e.g. a pipe can be identified, but its exit code cannot be inferred.
-fn words(command: &str) -> Option<(Vec<String>, bool)> {
-    let mut args = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut started = false;
-    let mut quoted = false;
-    let mut direct = true;
-    for c in command.trim().chars() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            } else if q == '"' && matches!(c, '$' | '\x60' | '\\') {
-                return None;
-            } else {
-                word.push(c);
-            }
-            continue;
-        }
-        match c {
-            ' ' | '\t' => {
-                if started {
-                    args.push(std::mem::take(&mut word));
-                    started = false;
-                    quoted = false;
-                }
-            }
-            '\'' | '"' => {
-                started = true;
-                quoted = true;
-                quote = Some(c);
-            }
-            '|' | '&' | ';' | '\n' | '<' | '>' => {
-                if matches!(c, '<' | '>') && !quoted && matches!(word.as_str(), "0" | "1" | "2") {
-                    started = false; // redirection descriptor, not a suite selector
-                }
-                direct = false;
-                break;
-            }
-            '$' | '\x60' | '\\' | '*' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '~' | '#' | '\r' => return None,
-            _ => {
-                started = true;
-                word.push(c);
-            }
-        }
-    }
-    if started {
-        args.push(word);
-    }
-    quote.is_none().then_some((args, direct))
-}
-
-fn script(path: &str) -> bool {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
-    !path.starts_with('-') && name.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
-        let lower = part.to_ascii_lowercase();
-        matches!(lower.as_str(), "check" | "checks" | "test" | "tests" | "verify" | "validate" | "smoke" | "spec" | "pytest")
-            || ["Test", "Tests", "Spec"].iter().any(|end| part.ends_with(end))
-    })
-}
-
-// A program may report structured test counts even if it has an arbitrary
-// name. Require actual execution syntax, never e.g. "cat report.txt".
-fn interpreter(name: &str, arg: &str) -> bool {
-    if arg.is_empty() || arg.starts_with('-') {
-        return false;
-    }
-    let suffix = arg.rsplit_once('.').map(|(_, ext)| ext);
-    matches!(name, "python" | "python3" | "py" | "bash" | "sh" | "node")
-        || suffix.is_some_and(|ext| ext == name && !matches!(name, "cat" | "echo" | "head" | "tail" | "grep" | "printf"))
-}
-
-fn runner(args: &[String]) -> Option<&'static str> {
-    let mut it = args.iter().map(String::as_str).peekable();
-    if it.peek() == Some(&"env") {
-        it.next();
-    }
-    while it.peek().is_some_and(|word| word.split_once('=').is_some_and(|(key, _)| {
-        !key.is_empty() && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-    })) {
-        it.next();
-    }
-    let path = it.next()?;
-    let name = path.rsplit(['/', '\\']).next()?.trim_end_matches(".exe");
-    let python = matches!(name, "python" | "python3" | "py") || name.strip_prefix("python3.")
-        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
-    if python {
-        // Interpreter switches precede the module/script. They are retained
-        // in the suite key. Never treat the text of -c as a test invocation.
-        while let Some(&option) = it.peek() {
-            if matches!(option, "-W" | "-X") {
-                it.next();
-                it.next()?;
-            } else if option.strip_prefix('-').is_some_and(|s| !s.is_empty() && s.chars().all(|c| "bBdEIOPqsSuv".contains(c))) {
-                it.next();
-            } else {
-                break;
-            }
-        }
-    }
-    let arg = it.next().unwrap_or_default();
-    match name {
-        "pytest" | "py.test" => Some("pytest"),
-        "ctest" => Some("ctest"),
-        _ if python && arg == "-m" => match it.next()? {
-            "pytest" => Some("pytest"),
-            "unittest" => Some("unittest"),
-            _ => None,
-        },
-        "cargo" if arg == "test" => Some("cargo"),
-        "go" | "dotnet" | "npm" | "pnpm" | "yarn" | "bun" if arg == "test" => Some("test"),
-        "npm" | "pnpm" | "yarn" | "bun" if arg == "run" && it.next() == Some("test") => Some("test"),
-        "node" if arg == "--test" => Some("node"),
-        "make" if matches!(arg, "test" | "check" | "tests") => Some("make"),
-        _ if path.contains(['/', '\\']) && script(path) => Some("script"),
-        _ if interpreter(if python { "python" } else { name }, arg) => {
-            Some(if script(arg) { "script" } else { "program" })
-        }
-        _ if path.starts_with("./") || path.starts_with(".\\") => Some("program"),
-        _ => None,
-    }
-}
-
-fn identify(command: &str) -> Option<(&'static str, Vec<String>, bool)> {
-    // Merging stderr into the existing stdout leaves the exit status
-    // and evidence visible. Keep all other redirects and pipes untrusted.
-    let before_merge = command.trim_end().strip_suffix("2>&1")
-        .filter(|s| s.ends_with([' ', '\t']));
-    let (mut args, direct) = words(before_merge.unwrap_or(command))?;
-    if args.first().is_some_and(|a| a=="time") { args.remove(0); }
-    // An ordinary timeout preserves the child's exit status on success.
-    // Options with different semantics remain unrecognized. A subsequent
-    // direct rerun with the same selectors resolves this same check.
-    if args.first().is_some_and(|a| a=="timeout") {
-        static DURATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+(\.[0-9]+)?[smhd]?$").unwrap());
-        if !DURATION.is_match(args.get(1)?) { return None; }
-        args.drain(..2);
-    }
-    if args.iter().any(|word| matches!(word.as_str(),
-        "--help" | "-h" | "--version" | "--collect-only" | "--co" | "--no-run" | "--list" | "--dry-run")) {
-        return None;
-    }
-    Some((runner(&args)?, args, direct))
-}
-
-/// A stable, opaque correlation key. Include every selector, path, flag and
-/// assignment. This is not an authorization decision or a file digest.
-pub fn suite(command: &str) -> Option<String> {
-    let (name, args, _) = identify(command)?;
-    (name != "program").then(|| key(name, args))
-}
-
-// Candidate only. Ordinary programs are not tracked as suites until the
-// actual, direct invocation reports a test count.
-pub fn reporter(command: &str) -> Option<String> {
-    let ("program", args, true) = identify(command)? else { return None };
-    Some(key("program", args))
-}
-
-fn key(name: &str, args: Vec<String>) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
-    for word in args {
-        for byte in word.bytes().chain([0]) {
-            hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
-        }
-    }
-    format!("{name}:{hash:016x}")
-}
-
-pub fn trustworthy(command: &str) -> bool {
-    identify(command).is_some_and(|(name, _, direct)| direct && name != "program")
-}
-
-/// A final test in a simple build && test chain may not even have run.
-/// Only use its key to request a direct rerun. Do not infer the status of
-/// either command from the chain. Avoid shell state changes and quoted &&.
-pub fn unconfirmed_tail(command: &str) -> Option<String> {
-    let (prefix, tail) = command.rsplit_once("&&")?;
-    for part in prefix.split("&&") {
-        let (args, direct) = words(part)?;
-        if !direct || !matches!(
-            args.first()?.rsplit('/').next()?,
-            "python" | "python3" | "node" | "bash" | "sh" | "make" | "cmake" |
-            "cargo" | "go" | "gcc" | "cc" | "clang" | "rustc" | "npm" | "pnpm" | "yarn"
-        ) {
-            return None;
-        }
-    }
-    suite(tail)
-}
+#[cfg(feature = "blood")]
+#[path = "blood_checks.rs"]
+mod blood;
+#[cfg(feature = "blood")]
+use blood::State;
+#[cfg(feature = "blood")]
+pub use blood::{reporter, suite, trustworthy, unconfirmed_tail};
+#[cfg(not(feature = "blood"))]
+use rust::State;
+#[cfg(not(feature = "blood"))]
+pub use rust::{reporter, suite, trustworthy, unconfirmed_tail};
 
 /// Inspect the pipe as it arrives. Neither clipping the model's view nor a
 /// later marker should erase an explicit failure or an empty collection.
@@ -219,26 +39,17 @@ pub fn unconfirmed_tail(command: &str) -> Option<String> {
 pub(crate) struct Evidence {
     pending: Vec<u8>,
     long: bool,
-    positive: bool,
-    negative: bool,
-    named: Option<String>,
-    explicit_only: bool,
-    ran: Option<u64>,
-    passed_case: bool,
-    reported_pass: bool,
-    go_verbose: bool,
-    go_case: bool,
+    state: State,
 }
 
 impl Evidence {
     pub(crate) fn for_command(command: &str) -> Option<Self> {
-        let (name, _, true) = identify(command)? else { return None };
-        let go_verbose = name == "test" && command.split_whitespace().next().is_some_and(|p| p.rsplit('/').next() == Some("go"));
-        Some(Self { explicit_only: name == "program", go_verbose, ..Self::default() })
+        Some(Self { state: State::for_command(command)?, ..Self::default() })
     }
+
     pub(crate) fn push(&mut self, data: &[u8]) {
         for part in data.split_inclusive(|b| matches!(b, b'\n' | b'\r')) {
-            if self.negative {
+            if self.state.negative {
                 return;
             }
             if self.pending.len() + part.len() <= 4096 {
@@ -254,95 +65,319 @@ impl Evidence {
 
     pub(crate) fn finish(mut self) -> bool {
         self.line();
-        (self.positive || (self.passed_case && self.reported_pass)) && !self.negative && self.ran.is_none()
+        self.state.finish()
     }
 
     fn line(&mut self) {
         if !self.long && !self.pending.is_empty() {
             let text = crate::shell::clean(&String::from_utf8_lossy(&self.pending));
-            self.observe(text.trim());
+            self.state.observe(text.trim());
         }
         self.pending.clear();
         self.long = false;
     }
+}
 
-    fn observe(&mut self, line: &str) {
-        static BAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-            r"(?i)\b(no tests (ran|collected|found)|collected 0 items|ran 0 tests?|[1-9][0-9]* (failed|errors?|failures?)|test result: failed)\b|^(fail(ed)?|error)(:|\s|$)|^(#|ℹ)\s+((fail|cancelled)\s+[1-9]|tests\s+0\b)|^not ok\s+\d+\b"
-        ).unwrap());
-        static FRACTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-            r"(?i)\b([0-9]+)\s*/\s*([0-9]+) (tests? |checks? )?pass(ed)?\b"
-        ).unwrap());
-        static GOOD: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-            r"(?i)\b([1-9][0-9]* (tests?|checks?) pass(ed)?|100% tests passed, 0 tests failed out of [1-9][0-9]*)\b"
-        ).unwrap());
-        static COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-            r"(?i)\b[1-9][0-9]* passed\b"
-        ).unwrap());
-        static RAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-            r"(?i)^ran ([0-9]+) tests? in\s+"
-        ).unwrap());
-        static SKIP: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-            r"(?i)^ok \(skipped=([0-9]+)\)$"
-        ).unwrap());
-        static CASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-            r"^(?:ok\s+\d+\s+-\s+|✔\s+)(.+?)(?:\s+\([0-9.]+(?:ms|s)\))?$"
-        ).unwrap());
-        static FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-            r"(?:^|[/\\])[^/\\]+\.[[:alnum:]_+-]{1,16}$"
-        ).unwrap());
-        static PASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-            r"^(?:#|ℹ)\s+pass\s+[1-9][0-9]*$"
-        ).unwrap());
-        static NAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-            r"(?i)^([a-z][a-z0-9_.-]{1,64}) (ok|passed)$"
-        ).unwrap());
-        // Go's package status alone also covers empty selections and cached
-        // packages. Require a named case and a fresh package summary.
-        static GO_CASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^--- PASS: Test\S+ \([0-9.]+s\)$").unwrap());
-        static GO_OK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ok\s+\S+\s+[0-9.]+s$").unwrap());
-        if self.go_verbose && GO_CASE.is_match(line) {
-            self.go_case = true;
-        } else if self.go_verbose && self.go_case && GO_OK.is_match(line) {
-            self.positive = true;
-        } else if BAD.is_match(line) {
-            self.negative = true;
-        } else if let Some(found) = RAN.captures(line) {
-            // unittest includes skipped cases in "Ran N". Require the closing
-            // summary and a positive number of tests that actually ran.
-            let count = found[1].parse::<u64>().unwrap_or(0);
-            self.negative = self.ran.replace(count).is_some() || count == 0;
-        } else if self.ran.is_some() && line.starts_with("OK") {
-            let count = self.ran.take().unwrap();
-            if line == "OK" || SKIP.captures(line).is_some_and(|c| c[1].parse::<u64>().is_ok_and(|n| n < count)) {
+// Both implementations recognize the same Unicode boundaries and captures.
+static BAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"(?i)\b(no tests (ran|collected|found)|collected 0 items|ran 0 tests?|[1-9][0-9]* (failed|errors?|failures?)|test result: failed)\b|^(fail(ed)?|error)(:|\s|$)|^(#|ℹ)\s+((fail|cancelled)\s+[1-9]|tests\s+0\b)|^not ok\s+\d+\b"
+).unwrap());
+static FRACTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"(?i)\b([0-9]+)\s*/\s*([0-9]+) (tests? |checks? )?pass(ed)?\b"
+).unwrap());
+static GOOD: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"(?i)\b([1-9][0-9]* (tests?|checks?) pass(ed)?|100% tests passed, 0 tests failed out of [1-9][0-9]*)\b"
+).unwrap());
+static COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"(?i)\b[1-9][0-9]* passed\b"
+).unwrap());
+static RAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"(?i)^ran ([0-9]+) tests? in\s+"
+).unwrap());
+static SKIP: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"(?i)^ok \(skipped=([0-9]+)\)$"
+).unwrap());
+static CASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"^(?:ok\s+\d+\s+-\s+|✔\s+)(.+?)(?:\s+\([0-9.]+(?:ms|s)\))?$"
+).unwrap());
+static FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"(?:^|[/\\])[^/\\]+\.[[:alnum:]_+-]{1,16}$"
+).unwrap());
+static PASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"^(?:#|ℹ)\s+pass\s+[1-9][0-9]*$"
+).unwrap());
+static NAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"(?i)^([a-z][a-z0-9_.-]{1,64}) (ok|passed)$"
+).unwrap());
+// Go's package status alone also covers empty selections and cached
+// packages. Require a named case and a fresh package summary.
+static GO_CASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^--- PASS: Test\S+ \([0-9.]+s\)$").unwrap());
+static GO_OK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ok\s+\S+\s+[0-9.]+s$").unwrap());
+
+#[cfg(any(not(feature = "blood"), test))]
+mod rust {
+    use super::{Regex, LazyLock, BAD, FRACTION, GOOD, COUNT, RAN, SKIP, CASE, FILE, PASS, NAMED, GO_CASE, GO_OK};
+
+    /// Read plain words up to the first control operator. An initial test followed
+    /// by e.g. a pipe can be identified, but its exit code cannot be inferred.
+    fn words(command: &str) -> Option<(Vec<String>, bool)> {
+        let mut args = Vec::new();
+        let mut word = String::new();
+        let mut quote = None;
+        let mut started = false;
+        let mut quoted = false;
+        let mut direct = true;
+        for c in command.trim().chars() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                } else if q == '"' && matches!(c, '$' | '\x60' | '\\') {
+                    return None;
+                } else {
+                    word.push(c);
+                }
+                continue;
+            }
+            match c {
+                ' ' | '\t' => {
+                    if started {
+                        args.push(std::mem::take(&mut word));
+                        started = false;
+                        quoted = false;
+                    }
+                }
+                '\'' | '"' => {
+                    started = true;
+                    quoted = true;
+                    quote = Some(c);
+                }
+                '|' | '&' | ';' | '\n' | '<' | '>' => {
+                    if matches!(c, '<' | '>') && !quoted && matches!(word.as_str(), "0" | "1" | "2") {
+                        started = false; // redirection descriptor, not a suite selector
+                    }
+                    direct = false;
+                    break;
+                }
+                '$' | '\x60' | '\\' | '*' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '~' | '#' | '\r' => return None,
+                _ => {
+                    started = true;
+                    word.push(c);
+                }
+            }
+        }
+        if started {
+            args.push(word);
+        }
+        quote.is_none().then_some((args, direct))
+    }
+
+    fn script(path: &str) -> bool {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+        !path.starts_with('-') && name.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
+            let lower = part.to_ascii_lowercase();
+            matches!(lower.as_str(), "check" | "checks" | "test" | "tests" | "verify" | "validate" | "smoke" | "spec" | "pytest")
+                || ["Test", "Tests", "Spec"].iter().any(|end| part.ends_with(end))
+        })
+    }
+
+    // A program may report structured test counts even if it has an arbitrary
+    // name. Require actual execution syntax, never e.g. "cat report.txt".
+    fn interpreter(name: &str, arg: &str) -> bool {
+        if arg.is_empty() || arg.starts_with('-') {
+            return false;
+        }
+        let suffix = arg.rsplit_once('.').map(|(_, ext)| ext);
+        matches!(name, "python" | "python3" | "py" | "bash" | "sh" | "node")
+            || suffix.is_some_and(|ext| ext == name && !matches!(name, "cat" | "echo" | "head" | "tail" | "grep" | "printf"))
+    }
+
+    fn runner(args: &[String]) -> Option<&'static str> {
+        let mut it = args.iter().map(String::as_str).peekable();
+        if it.peek() == Some(&"env") {
+            it.next();
+        }
+        while it.peek().is_some_and(|word| word.split_once('=').is_some_and(|(key, _)| {
+            !key.is_empty() && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })) {
+            it.next();
+        }
+        let path = it.next()?;
+        let name = path.rsplit(['/', '\\']).next()?.trim_end_matches(".exe");
+        let python = matches!(name, "python" | "python3" | "py") || name.strip_prefix("python3.")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+        if python {
+            // Interpreter switches precede the module/script. They are retained
+            // in the suite key. Never treat the text of -c as a test invocation.
+            while let Some(&option) = it.peek() {
+                if matches!(option, "-W" | "-X") {
+                    it.next();
+                    it.next()?;
+                } else if option.strip_prefix('-').is_some_and(|s| !s.is_empty() && s.chars().all(|c| "bBdEIOPqsSuv".contains(c))) {
+                    it.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        let arg = it.next().unwrap_or_default();
+        match name {
+            "pytest" | "py.test" => Some("pytest"),
+            "ctest" => Some("ctest"),
+            _ if python && arg == "-m" => match it.next()? {
+                "pytest" => Some("pytest"),
+                "unittest" => Some("unittest"),
+                _ => None,
+            },
+            "cargo" if arg == "test" => Some("cargo"),
+            "go" | "dotnet" | "npm" | "pnpm" | "yarn" | "bun" if arg == "test" => Some("test"),
+            "npm" | "pnpm" | "yarn" | "bun" if arg == "run" && it.next() == Some("test") => Some("test"),
+            "node" if arg == "--test" => Some("node"),
+            "make" if matches!(arg, "test" | "check" | "tests") => Some("make"),
+            _ if path.contains(['/', '\\']) && script(path) => Some("script"),
+            _ if interpreter(if python { "python" } else { name }, arg) => {
+                Some(if script(arg) { "script" } else { "program" })
+            }
+            _ if path.starts_with("./") || path.starts_with(".\\") => Some("program"),
+            _ => None,
+        }
+    }
+
+    fn identify(command: &str) -> Option<(&'static str, Vec<String>, bool)> {
+        // Merging stderr into the existing stdout leaves the exit status
+        // and evidence visible. Keep all other redirects and pipes untrusted.
+        let before_merge = command.trim_end().strip_suffix("2>&1")
+            .filter(|s| s.ends_with([' ', '\t']));
+        let (mut args, direct) = words(before_merge.unwrap_or(command))?;
+        if args.first().is_some_and(|a| a=="time") { args.remove(0); }
+        // An ordinary timeout preserves the child's exit status on success.
+        // Options with different semantics remain unrecognized. A subsequent
+        // direct rerun with the same selectors resolves this same check.
+        if args.first().is_some_and(|a| a=="timeout") {
+            static DURATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+(\.[0-9]+)?[smhd]?$").unwrap());
+            if !DURATION.is_match(args.get(1)?) { return None; }
+            args.drain(..2);
+        }
+        if args.iter().any(|word| matches!(word.as_str(),
+            "--help" | "-h" | "--version" | "--collect-only" | "--co" | "--no-run" | "--list" | "--dry-run")) {
+            return None;
+        }
+        Some((runner(&args)?, args, direct))
+    }
+
+    /// A stable, opaque correlation key. Include every selector, path, flag and
+    /// assignment. This is not an authorization decision or a file digest.
+    pub fn suite(command: &str) -> Option<String> {
+        let (name, args, _) = identify(command)?;
+        (name != "program").then(|| key(name, args))
+    }
+
+    // Candidate only. Ordinary programs are not tracked as suites until the
+    // actual, direct invocation reports a test count.
+    pub fn reporter(command: &str) -> Option<String> {
+        let ("program", args, true) = identify(command)? else { return None };
+        Some(key("program", args))
+    }
+
+    fn key(name: &str, args: Vec<String>) -> String {
+        let mut hash = 0xcbf29ce484222325u64;
+        for word in args {
+            for byte in word.bytes().chain([0]) {
+                hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
+            }
+        }
+        format!("{name}:{hash:016x}")
+    }
+
+    pub fn trustworthy(command: &str) -> bool {
+        identify(command).is_some_and(|(name, _, direct)| direct && name != "program")
+    }
+
+    /// A final test in a simple build && test chain may not even have run.
+    /// Only use its key to request a direct rerun. Do not infer the status of
+    /// either command from the chain. Avoid shell state changes and quoted &&.
+    pub fn unconfirmed_tail(command: &str) -> Option<String> {
+        let (prefix, tail) = command.rsplit_once("&&")?;
+        for part in prefix.split("&&") {
+            let (args, direct) = words(part)?;
+            if !direct || !matches!(
+                args.first()?.rsplit('/').next()?,
+                "python" | "python3" | "node" | "bash" | "sh" | "make" | "cmake" |
+                "cargo" | "go" | "gcc" | "cc" | "clang" | "rustc" | "npm" | "pnpm" | "yarn"
+            ) {
+                return None;
+            }
+        }
+        suite(tail)
+    }
+
+    #[derive(Default)]
+    pub(super) struct State {
+        positive: bool,
+        pub(super) negative: bool,
+        named: Option<String>,
+        explicit_only: bool,
+        ran: Option<u64>,
+        passed_case: bool,
+        reported_pass: bool,
+        go_verbose: bool,
+        go_case: bool,
+    }
+
+    impl State {
+        pub(super) fn for_command(command: &str) -> Option<Self> {
+            let (name, _, true) = identify(command)? else { return None };
+            let go_verbose = name == "test" && command.split_whitespace().next().is_some_and(|p| p.rsplit('/').next() == Some("go"));
+            Some(Self { explicit_only: name == "program", go_verbose, ..Self::default() })
+        }
+
+        pub(super) fn finish(&mut self) -> bool {
+            (self.positive || (self.passed_case && self.reported_pass)) && !self.negative && self.ran.is_none()
+        }
+
+        pub(super) fn observe(&mut self, line: &str) {
+            if self.go_verbose && GO_CASE.is_match(line) {
+                self.go_case = true;
+            } else if self.go_verbose && self.go_case && GO_OK.is_match(line) {
                 self.positive = true;
-            } else {
+            } else if BAD.is_match(line) {
                 self.negative = true;
-            }
-        } else if let Some(found) = CASE.captures(line) {
-            // TAP and spec reporters can count a loaded empty file as a
-            // passing subtest. A filename alone is not a named test case.
-            let name = found[1].trim();
-            if !FILE.is_match(name) && !name.contains(" # SKIP") && !name.contains(" # TODO") {
-                self.passed_case = true;
-            }
-        } else if PASS.is_match(line) {
-            self.reported_pass = true;
-        } else if let Some(counts) = FRACTION.captures(line) {
-            if counts[1] == counts[2] && counts[1].bytes().any(|b| b != b'0') {
+            } else if let Some(found) = RAN.captures(line) {
+                // unittest includes skipped cases in "Ran N". Require the closing
+                // summary and a positive number of tests that actually ran.
+                let count = found[1].parse::<u64>().unwrap_or(0);
+                self.negative = self.ran.replace(count).is_some() || count == 0;
+            } else if self.ran.is_some() && line.starts_with("OK") {
+                let count = self.ran.take().unwrap();
+                if line == "OK" || SKIP.captures(line).is_some_and(|c| c[1].parse::<u64>().is_ok_and(|n| n < count)) {
+                    self.positive = true;
+                } else {
+                    self.negative = true;
+                }
+            } else if let Some(found) = CASE.captures(line) {
+                // TAP and spec reporters can count a loaded empty file as a
+                // passing subtest. A filename alone is not a named test case.
+                let name = found[1].trim();
+                if !FILE.is_match(name) && !name.contains(" # SKIP") && !name.contains(" # TODO") {
+                    self.passed_case = true;
+                }
+            } else if PASS.is_match(line) {
+                self.reported_pass = true;
+            } else if let Some(counts) = FRACTION.captures(line) {
+                if counts[1] == counts[2] && counts[1].bytes().any(|b| b != b'0') {
+                    self.positive = true;
+                } else {
+                    self.negative = true;
+                }
+            } else if GOOD.is_match(line) || (!self.explicit_only && COUNT.is_match(line)) {
                 self.positive = true;
-            } else {
-                self.negative = true;
-            }
-        } else if GOOD.is_match(line) || (!self.explicit_only && COUNT.is_match(line)) {
-            self.positive = true;
-        } else if !self.explicit_only && !self.positive && let Some(found) = NAMED.captures(line) {
-            // Custom scripts often report named checks rather than counters.
-            // Repetition of one banner, even with CHECK-OK, is insufficient.
-            let name = found[1].to_ascii_lowercase();
-            if !matches!(name.as_str(), "all" | "build" | "check" | "tests" | "test") {
-                self.positive = self.named.as_ref().is_some_and(|old| *old != name);
-                self.named = Some(name);
+            } else if !self.explicit_only && !self.positive && let Some(found) = NAMED.captures(line) {
+                // Custom scripts often report named checks rather than counters.
+                // Repetition of one banner, even with CHECK-OK, is insufficient.
+                let name = found[1].to_ascii_lowercase();
+                if !matches!(name.as_str(), "all" | "build" | "check" | "tests" | "test") {
+                    self.positive = self.named.as_ref().is_some_and(|old| *old != name);
+                    self.named = Some(name);
+                }
             }
         }
     }

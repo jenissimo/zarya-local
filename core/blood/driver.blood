@@ -29,6 +29,32 @@ priv const ATTEMPTS: u32 = 3
 
 @export("zarya_advance")
 pub fn drive(mut d: Driver, completed: Action, yes: bool) -> Action {
+    following(mut d, completed, yes)
+}
+
+priv extern service TaskHost {
+    @indirect fn execute(f: u64, context: u64, action: Action, mut state: Driver) -> i32
+}
+
+// One owner per agent, including when a tool starts another agent. The host
+// can terminate the task on any effect. A return of 0 or 1 resumes this loop.
+@export("zarya_task")
+pub fn run_task(context: u64, effect: std.ffi.CFn<fn(u64, Action, mut Driver) -> i32>) {
+    let state = Driver {}
+    let action: Action = .Infer
+    provide { std.Unsafe } {
+        provide { TaskHost } {
+            let host = std.ffi.CFn.raw(effect)
+            loop {
+                let outcome = TaskHost.execute(host, context, action, mut state)
+                if outcome != 0 && outcome != 1 { return }
+                action = following(mut state, action, outcome == 1)
+            }
+        }
+    }
+}
+
+priv fn following(mut d: Driver, completed: Action, yes: bool) -> Action {
     match completed {
         .Infer => {
             d.discard = d.stopped || d.hurried || d.link || d.unread || d.refused || d.length || d.looped

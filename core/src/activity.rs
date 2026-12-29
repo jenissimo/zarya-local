@@ -1,26 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Short-lived TUI counters. Never copy a draft, command or tool output into the status line.
-use crate::agent::Step;
-use crate::ext::Ext;
-use crate::model::Draft;
+#[cfg(feature = "blood")]
+#[path = "blood_activity.rs"]
+mod blood_activity;
+#[cfg(feature = "blood")]
+pub use blood_activity::Activity;
+#[cfg(not(feature = "blood"))]
+pub use RustActivity as Activity;
+
+#[cfg(any(test, not(feature = "blood")))]
+use crate::{agent::Step, ext::Ext, model::Draft};
+#[cfg(any(test, not(feature = "blood")))]
 use serde_json::{Value, json};
+#[cfg(any(test, not(feature = "blood")))]
 use std::collections::VecDeque;
 #[cfg(any(test, not(feature = "blood")))]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-#[cfg(feature = "blood")]
+#[cfg(all(test, feature = "blood"))]
 use crate::blood::Decode;
-#[cfg(not(feature = "blood"))]
+#[cfg(all(test, not(feature = "blood")))]
 use RustDecode as Decode;
 
+#[cfg(any(test, not(feature = "blood")))]
 #[derive(Default)]
-pub struct Activity {
+pub struct RustActivity {
     current: Option<Operation>,
     count: u64,
     failed: u64,
     tokens: u64,
-    live: Decode,
+    live: RustDecode,
     decoded: u64,
     seconds: f64,
     finished: bool,
@@ -63,6 +72,7 @@ impl RustDecode {
 
 /// A task's final TPS is weighted by actual decode time, excluding prefill,
 /// tool execution, review time, failed retries and background suggestions.
+#[cfg(any(test, not(feature = "blood")))]
 fn decoded(event: &Value) -> Option<(u64, f64)> {
     if event["kind"] != "turn" || !event["error"].is_null() { return None; }
     let timing = &event["timings"];
@@ -75,6 +85,7 @@ fn decoded(event: &Value) -> Option<(u64, f64)> {
     (seconds > 0.0 && seconds.is_finite()).then_some((n, seconds))
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 struct Operation {
     mode: &'static str,
     name: String,
@@ -92,12 +103,14 @@ struct Operation {
 
 /// Moving rate over the last two seconds of this response. Never count time
 /// in permission dialogs or bytes from a previous redirect.
+#[cfg(any(test, not(feature = "blood")))]
 #[derive(Default)]
 struct Transfer {
     total: u64,
     window: VecDeque<(Instant, u64)>,
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 impl Transfer {
     fn sample(&mut self, at: Instant, bytes: u64, total: Option<usize>) {
         self.total = total.map_or(0, |n| n as u64);
@@ -117,19 +130,20 @@ impl Transfer {
     }
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 impl Operation {
-    fn new(mode: &'static str, name: &str, index: u64) -> Self {
-        let now = Instant::now();
+    fn new(mode: &'static str, name: &str, index: u64, now: Instant) -> Self {
         let name = name.chars().filter(|c| c.is_ascii_alphanumeric() || "_.-".contains(*c)).take(40).collect();
         Self { mode, name, index, since: now, changed: now, file: String::new(),
                bytes: 0, tokens: 0, draft_tokens: 0, first_amount: 0, token_rate: false, download: None }
     }
 }
 
-impl Activity {
-    fn draft(&mut self, d: &Draft) {
+#[cfg(any(test, not(feature = "blood")))]
+impl RustActivity {
+    fn draft(&mut self, d: &Draft, now: Instant) {
         if self.current.as_ref().is_none_or(|op| op.mode != "draft" || op.index != d.index) {
-            let mut op = Operation::new("draft", &d.name, d.index);
+            let mut op = Operation::new("draft", &d.name, d.index, now);
             // A reply-wide counter can include earlier reasoning or other calls.
             // Only the difference since the first sample belongs to this operation.
             op.token_rate = d.tokens > 0 || d.draft_tokens > 0;
@@ -141,23 +155,28 @@ impl Activity {
             op.name.clone_from(&d.name);
         }
         if d.bytes > op.bytes || d.tokens > op.tokens || d.draft_tokens > op.draft_tokens {
-            op.changed = Instant::now();
+            op.changed = now;
             op.bytes = op.bytes.max(d.bytes);
             op.tokens = op.tokens.max(d.tokens);
             op.draft_tokens = op.draft_tokens.max(d.draft_tokens);
         }
     }
 
+    #[cfg(not(feature = "blood"))]
     pub fn shell(&mut self) {
-        self.current = Some(Operation::new("run", "bash", 0));
+        self.current = Some(Operation::new("run", "bash", 0, Instant::now()));
     }
 
     pub fn observe(&mut self, step: &Step) {
+        self.observe_at(step, Instant::now());
+    }
+
+    fn observe_at(&mut self, step: &Step, now: Instant) {
         match step {
             Step::Tokens(n, at) => self.live.sample(*n, *at),
             Step::Draft(d) => {
-                self.live.sample(d.tokens, Instant::now());
-                self.draft(d);
+                self.live.sample(d.tokens, now);
+                self.draft(d, now);
             }
             Step::Inference(event) => {
                 if let Some((n, seconds)) = decoded(event) {
@@ -166,7 +185,7 @@ impl Activity {
                 }
             }
             Step::Call { call, args, .. } => {
-                let mut op = Operation::new("run", &call.name, 0);
+                let mut op = Operation::new("run", &call.name, 0, now);
                 if let Some(path) = args["path"].as_str() {
                     op.file = path.rsplit(['/', '\\']).next().unwrap_or_default().chars()
                         .filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
@@ -176,7 +195,6 @@ impl Activity {
             }
             Step::Download { received, total, .. } => {
                 if let Some(op) = self.current.as_mut().filter(|op| op.mode == "run" && op.name == "fetch") {
-                    let now = Instant::now();
                     if op.download.is_none() || *received == 0 && total.is_none() {
                         op.download = Some(Transfer::default());
                         op.changed = now;
@@ -190,7 +208,7 @@ impl Activity {
                 if let Some(op) = self.current.as_mut().filter(|op| op.mode == "run" && op.download.is_none()) {
                     // This is the current preview, which can be truncated or replaced.
                     op.bytes = text.len() as u64;
-                    op.changed = Instant::now();
+                    op.changed = now;
                 }
             }
             Step::Result { done, .. } | Step::Ran(done, _) => {
@@ -198,57 +216,63 @@ impl Activity {
                 self.failed += u64::from(done.bad);
                 if let Some(op) = &mut self.current {
                     op.mode = if done.bad { "fail" } else { "done" };
-                    op.changed = Instant::now();
+                    op.changed = now;
                 }
             }
             Step::Reply { written, .. } => {
                 self.tokens = self.tokens.saturating_add(*written);
-                self.live = Decode::default();
+                self.live = RustDecode::default();
                 self.current = None;
             }
             Step::Cut | Step::Turn | Step::End(_) | Step::Fold => {
                 self.finished = matches!(step, Step::End(Ok(false)));
-                self.live = Decode::default();
+                self.live = RustDecode::default();
                 self.current = None;
             }
             _ => {}
         }
     }
 
-    pub fn publish(&self, ext: &Ext, written: u64, pieces: u64) {
+    fn snapshot(&self, written: u64, pieces: u64, now: Instant) -> (Option<f64>, u64, u64, u64, Option<Value>) {
         let delta = self.live.count();
         let tps = if self.finished && self.seconds > 0.0 {
             Some(self.decoded as f64 / self.seconds)
         } else {
-            self.live.rate(Instant::now())
+            self.live.rate(now)
         };
-        ext.tell("tps", tps.filter(|n| n.is_finite() && *n > 0.0 && *n < 1e7));
-        ext.tell("live_tokens", delta);
-        ext.tell("tokens", self.tokens.saturating_add(delta));
-        ext.tell("pieces", pieces);
-        ext.tell("tool_count", self.count);
-        ext.tell("tool_failed", self.failed);
-        ext.tell("written", written.saturating_add(pieces.max(delta)));
-        let Some(op) = &self.current else {
-            ext.tell("tool", mlua::Value::Nil);
-            return;
-        };
+        let tps = tps.filter(|n| n.is_finite() && *n > 0.0 && *n < 1e7);
+        let tokens = self.tokens.saturating_add(delta);
+        let written = written.saturating_add(pieces.max(delta));
+        let Some(op) = &self.current else { return (tps, delta, tokens, written, None); };
         let amount = if op.token_rate { op.tokens.max(op.draft_tokens) } else { op.bytes };
         let seconds = op.changed.duration_since(op.since).as_secs_f64();
-        let quiet = op.changed.elapsed().as_secs_f64();
+        let quiet = now.saturating_duration_since(op.changed).as_secs_f64();
         let speed = if let Some(transfer) = &op.download {
             if quiet < 2.0 { transfer.speed() } else { 0.0 }
         } else if op.mode == "draft" && seconds > 0.3 && quiet < 2.0 {
             amount.saturating_sub(op.first_amount) as f64 / seconds
         } else { 0.0 };
-        ext.tell("tool",ext.lua(&json!({
+        let tool = json!({
             "mode":op.mode, "name":op.name, "file":op.file,
-            "ms":op.since.elapsed().as_secs_f64()*1000.0, "quiet":quiet*1000.0,
+            "ms":now.saturating_duration_since(op.since).as_secs_f64()*1000.0, "quiet":quiet*1000.0,
             "download":op.download.is_some(), "total":op.download.as_ref().map_or(0, |d| d.total),
             "bytes":op.bytes, "speed":speed, "token_rate":op.token_rate,
             "tokens":op.tokens, "draft_tokens":op.draft_tokens,
             "count":self.count, "failed":self.failed,
-        })));
+        });
+        (tps, delta, tokens, written, Some(tool))
+    }
+
+    pub fn publish(&self, ext: &Ext, written: u64, pieces: u64) {
+        let (tps, delta, tokens, written, tool) = self.snapshot(written, pieces, Instant::now());
+        ext.tell("tps", tps);
+        ext.tell("live_tokens", delta);
+        ext.tell("tokens", tokens);
+        ext.tell("pieces", pieces);
+        ext.tell("tool_count", self.count);
+        ext.tell("tool_failed", self.failed);
+        ext.tell("written", written);
+        ext.tell("tool", tool.as_ref().map(|value| ext.lua(value)));
     }
 }
 
@@ -258,7 +282,7 @@ mod tests {
 
     #[test]
     fn only_body_bytes_in_transfer_stats_and_each_hop_starts_fresh() {
-        let mut a = Activity { current: Some(Operation::new("run", "fetch", 0)), ..Activity::default() };
+        let mut a = RustActivity { current: Some(Operation::new("run", "fetch", 0, Instant::now())), ..RustActivity::default() };
         let hop = |received, total| Step::Download { host: "download.invalid".into(), received, total };
         a.observe(&hop(0, None));
         a.observe(&hop(500, Some(1000)));
@@ -333,7 +357,7 @@ mod tests {
 
     #[test]
     fn final_tps_uses_only_successful_turn_decode_time() {
-        let mut a = Activity::default();
+        let mut a = RustActivity::default();
         for event in [
             json!({"kind":"turn","completion_tokens":501,"timings":{"predicted_n":500,"predicted_ms":2000}}),
             json!({"kind":"turn","completion_tokens":100,"timings":{"tok_s":100}}),

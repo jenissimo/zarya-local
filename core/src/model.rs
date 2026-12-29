@@ -1,12 +1,16 @@
 //! Talks to the local server: one request, an answer that arrives in pieces.
 use crate::agent::Control;
 use serde_json::{Value, json};
+#[cfg(any(test, not(feature = "blood")))]
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "blood")]
+#[path = "blood_sse.rs"]
+mod blood_sse;
+#[cfg(all(test, feature = "blood"))]
 #[path = "blood_stream.rs"]
 mod blood_stream;
 
@@ -36,6 +40,7 @@ fn tool_name(s: &str) -> String {
     }
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 impl Draft {
     fn from_event(value: &Value) -> Option<Self> {
         let index = value.get("index")?.as_u64()?;
@@ -72,12 +77,14 @@ pub struct Reply {
 }
 
 /// How an answer ends that was nothing but thinking for too long.
+#[cfg(any(test, not(feature = "blood")))]
 pub const THOUGHTS: &str = "thoughts";
 /// How one ends that only repeats itself.
 pub const LOOP: &str = "loop";
 
 // The idle clock observes changes, including a missing count becoming zero.
 // Keep optionality explicit in both implementations and across the C ABI.
+#[cfg(any(test, not(feature = "blood")))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Observation {
@@ -96,6 +103,7 @@ struct Observation {
     finished: bool,
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 impl Observation {
     fn new(reply: &Reply, args: usize, metrics: &Metrics, status: &Value) -> Self {
         let tokens = status["tokens"].as_u64();
@@ -119,6 +127,7 @@ impl Observation {
     }
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 #[repr(C)]
 #[derive(Debug, Default, PartialEq)]
 struct Stream {
@@ -133,6 +142,7 @@ struct Stream {
     over_budget: bool,
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 trait Processor {
     fn advance(s: &mut Stream, now: &Observation, tokens: u64, thinking: u64, budget: u64);
     /// The byte offset before a repeated suffix, without UTF-8 alignment.
@@ -180,6 +190,7 @@ impl Processor for RustStream {
 }
 
 /// The start of the letter at this byte.
+#[cfg(any(test, not(feature = "blood")))]
 fn letter(text: &str, mut at: usize) -> usize {
     while !text.is_char_boundary(at) {
         at -= 1;
@@ -219,6 +230,7 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    #[cfg(any(test, not(feature = "blood")))]
     fn update(&mut self, event: &Value) {
         if self.id.is_none() {
             self.id = event["id"].as_str().filter(|s| !s.is_empty()).map(String::from);
@@ -227,8 +239,12 @@ impl Metrics {
         self.prompt = usage["prompt_tokens"].as_u64().or(self.prompt);
         self.completion = usage["completion_tokens"].as_u64().or(self.completion);
         self.cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64().or(self.cached);
+        self.merge_timings(&event["timings"]);
+    }
+
+    fn merge_timings(&mut self, timings: &Value) {
         // Do not pass a server's arbitrary strings, prompts or token arrays to the event log.
-        if let Some(timings) = event["timings"].as_object() {
+        if let Some(timings) = timings.as_object() {
             for (key, value) in timings {
                 if value.is_number() || value.is_boolean() || (key == "mode" && value.is_string()) {
                     self.timings[key] = value.clone();
@@ -340,12 +356,12 @@ fn talk(address: &str, body: &str, thoughts: u64, control: &Control, piece: &mut
 
 fn read_stream(reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Piece), reply: &mut Reply, metrics: &mut Metrics, idle: Duration) -> Result<(), Trouble> {
     #[cfg(feature = "blood")]
-    type Engine = blood_stream::Blood;
+    return blood_sse::read(reader, thoughts, piece, reply, metrics, idle);
     #[cfg(not(feature = "blood"))]
-    type Engine = RustStream;
-    read_events::<Engine>(reader, thoughts, piece, reply, metrics, idle)
+    read_events::<RustStream>(reader, thoughts, piece, reply, metrics, idle)
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 fn read_events<P: Processor>(mut reader: impl BufRead, thoughts: u64, piece: &mut dyn FnMut(Piece), reply: &mut Reply, metrics: &mut Metrics, idle: Duration) -> Result<(), Trouble> {
     let mut line = String::new();
     let mut stream = Stream::default();
@@ -579,6 +595,7 @@ fn shape(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
 }
 
 /// A failed batch must not run even its first, otherwise valid, write.
+#[cfg(any(test, not(feature = "blood")))]
 fn complete(reply: &Reply) -> Result<(), Trouble> {
     if reply.finish.is_empty() {
         return Err(Trouble::Link(tr!("the answer broke off")));
@@ -607,6 +624,7 @@ fn complete(reply: &Reply) -> Result<(), Trouble> {
 }
 
 /// Return just the new argument bytes so progress never rescans older calls.
+#[cfg(any(test, not(feature = "blood")))]
 fn take(event: &Value, reply: &mut Reply, piece: &mut dyn FnMut(Piece)) -> Result<usize, Trouble> {
     let mut added = 0;
     let choice = &event["choices"][0];

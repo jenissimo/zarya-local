@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+// Recovery manifests contain only portable, relative, UTF-8 file names.
+// Capture, direct rechecks and extraction use the same exclusions.
+@repr(u8) @derive(Copy, Eq)
+pub enum EntryRule { Valid, SkipDir, SkipFile, Eligible }
+
+priv fn same_name(s: [u8], lit: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(s, 0, s.len, lit)
+}
+
+priv fn skip_folder(s: [u8]) -> bool {
+    same_name(s, ".git") || same_name(s, ".hg") || same_name(s, ".svn")
+        || same_name(s, "node_modules") || same_name(s, "__pycache__")
+        || same_name(s, ".venv") || same_name(s, "venv")
+        || same_name(s, ".pytest_cache") || same_name(s, ".mypy_cache")
+        || same_name(s, ".ruff_cache") || same_name(s, ".cache")
+}
+
+priv fn skip_file(s: [u8]) -> bool {
+    if same_name(s, ".git") || same_name(s, ".env") || same_name(s, ".npmrc")
+        || same_name(s, ".netrc") || same_name(s, "credentials.toml") { return true }
+    if s.len >= 5 && std.bytes.eq_ignore_ascii_case(s, 0, 5, ".env.") {
+        return !same_name(s, ".env.example") && !same_name(s, ".env.sample")
+    }
+    // OBJ meshes and PDB structures can be user inputs.
+    let dot = std.bytes.rfind_byte(s, '.') ?? return false
+    let ext = s[dot + 1..]
+    same_name(ext, "pyc") || same_name(ext, "o") || same_name(ext, "rlib")
+        || same_name(ext, "rmeta") || same_name(ext, "exe") || same_name(ext, "dll")
+        || same_name(ext, "so") || same_name(ext, "pem") || same_name(ext, "pfx")
+        || same_name(ext, "p12") || same_name(ext, "key")
+}
+
+@export("zarya_entry")
+pub fn entry_rule(s: [u8], rule: EntryRule) -> bool {
+    if rule == .SkipDir { return skip_folder(s) }
+    if rule == .SkipFile { return skip_file(s) }
+    if s.len == 0 || s.len > 4096 { return false }
+    let start = 0u64
+    for i in 0..s.len {
+        let c = s[i]
+        // The caller supplies UTF-8. C0, DEL and C1 are Unicode controls.
+        if c < 32 || c == 127 || c == '\\' || c == ':' { return false }
+        if c == 194 && i + 1 < s.len && s[i + 1] >= 128 && s[i + 1] <= 159 { return false }
+        if c == '/' {
+            if i == start || s[i - 1] == ' ' || s[i - 1] == '.' { return false }
+            if rule == .Eligible && skip_folder(s[start..i]) { return false }
+            start = i + 1
+        }
+    }
+    if start == s.len || s[s.len - 1] == ' ' || s[s.len - 1] == '.' { return false }
+    rule == .Valid || !skip_file(s[start..])
+}
+
+test "skip secrets and keep samples, meshes and unknown project inputs" {
+    assert entry_rule("src/a.ObJ", .Eligible)
+    assert entry_rule("src/.ENV.Example", .Eligible)
+    assert !entry_rule("src/.env.local", .Eligible)
+    assert !entry_rule(".Git/config", .Eligible)
+    assert !entry_rule("src/./a", .Valid)
+    assert !entry_rule("../src", .Valid)
+    assert !entry_rule("folder./a", .Valid)
+    assert !entry_rule("folder //a", .Valid)
+    assert !entry_rule("a:b", .Valid)
+    assert !entry_rule("folder/", .Valid)
+}

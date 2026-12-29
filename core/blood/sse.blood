@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: Apache-2.0
+@repr(u8) @derive(Copy, Eq)
+pub enum SseStatus { Ok, Broken, Link, Unread, Io, Interrupted, More }
+
+@repr(u8) @derive(Copy, Eq)
+pub enum SseKind { Think, Text, Tokens, Draft, Call, Reply, Summary, Timings, Error, Validate }
+
+@repr(C) @derive(Copy)
+pub struct SsePacket {
+    pub index: u64 = 0
+    pub bytes: u64 = 0
+    pub tokens: u64 = 0
+    pub draft_tokens: u64 = 0
+    pub kind: SseKind
+    pub has_prompt: bool = false
+    pub has_completion: bool = false
+    pub has_cached: bool = false
+}
+
+priv extern service SseHost {
+    @indirect fn line(f: u64, context: u64, refresh: bool, mut out: [u8]) -> i64
+    @indirect fn send(f: u64, context: u64, packet: SsePacket, a: [u8], b: [u8], c: [u8]) -> SseStatus
+}
+
+// One synchronous call owns all the data accumulated during a request. The
+// host borrows slices only while reading a line or reporting a piece/result.
+@derive(Copy)
+priv struct Transport { context: u64, line: u64, send: u64 }
+
+priv struct SseCall {
+    id: str = ""
+    name: std.bytes.Bytes
+    args: std.bytes.Bytes
+}
+
+priv struct Answer {
+    think: std.bytes.Bytes
+    text: std.bytes.Bytes
+    draft: std.bytes.Bytes
+    calls: Vec<SseCall>
+    stream: Stream
+    now: Observation
+    args: u64 = 0
+    finish: str = ""
+    looped: std.bytes.Bytes
+    id: str = ""
+    cached: u64 = 0
+    has_cached: bool = false
+    why: str = ""
+}
+
+priv fn report(t: Transport, packet: SsePacket, a: [u8], b: [u8], c: [u8]) -> bool needs { SseHost } {
+    SseHost.send(t.send, t.context, packet, a, b, c) == .Ok
+}
+
+priv fn present(n: Option<std.json.DocNode>) -> bool {
+    let .Some(v) = n else { return false }
+    !v.is_null()
+}
+
+priv fn number(n: Option<std.json.DocNode>) -> Option<u64> {
+    let .Some(v) = n else { return .None }
+    v.as_u64()
+}
+
+priv fn blank(text: [u8]) -> bool {
+    let i = 0u64
+    while i < text.len() {
+        let d = std.bytes.decode_utf8_at(text, i) catch { std.Malformed { .. } => return false }
+        if !std.text.is_whitespace(d.c) { return false }
+        i += d.len
+    }
+    true
+}
+
+// Doc keeps numbers losslessly. serde_json rejects some decimals at the
+// f64 overflow boundary even when correctly rounded f64 would be finite.
+// Check the original JSON once in that consumer only for possible overflow,
+// including ignored fields and shadowed occurrences of duplicate keys.
+priv fn needs_number_check(n: std.json.DocNode) -> bool {
+    if n.is_number() {
+        let raw = n.raw_bytes()
+        return raw.len() >= 309 || std.bytes.find_byte(raw, 0, raw.len(), 'e') < raw.len()
+            || std.bytes.find_byte(raw, 0, raw.len(), 'E') < raw.len()
+    }
+    if n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(elem) {
+            if needs_number_check(elem) { return true }
+        }
+    } else if n.is_object() {
+        let it = n.fields()
+        while it.next(n) is .Some(field) {
+            if needs_number_check(field.value) { return true }
+        }
+    }
+    false
+}
+
+priv fn decode(mut doc: std.json.Doc, data: [u8], t: Transport) -> SseStatus needs { SseHost } {
+    doc.parse_bytes_into_with(data, std.json.ParseOptions { max_depth: 127, surrogates: .Reject }) catch { std.json.Bad { .. } => return .Broken }
+    if needs_number_check(doc.root()) {
+        return SseHost.send(t.send, t.context, SsePacket { kind: .Validate }, data, "", "")
+    }
+    .Ok
+}
+
+priv fn unread(mut a: Answer, message: str) -> SseStatus {
+    a.why = message.clone()
+    .Unread
+}
+
+// Never commit a partial batch. A single call with malformed arguments is
+// still handed to the tool so it can produce its more specific diagnostic.
+priv fn complete_answer(mut a: Answer, t: Transport) -> SseStatus needs { SseHost } {
+    if a.finish == "" { return .Broken }
+    if a.finish == "length" { return .Ok }
+    if a.draft.len() != 0 || (a.finish == "tool_calls" && a.calls.len() == 0) {
+        return unread(mut a, "Incomplete tool call")
+    }
+    let ids = Map.new<str, bool>()
+    let doc = std.json.Doc.new()
+    for i in 0..a.calls.len() {
+        if (a.finish != "tool_calls" && a.finish != "stop") || blank(a.calls[i].name.view_of()) {
+            return unread(mut a, "Incomplete tool call")
+        }
+        let id = a.calls[i].id
+        if blank(id) || ids.contains(id) { return unread(mut a, "Missing or duplicate tool call ID") }
+        ids.insert(id.clone(), true)
+        if a.calls.len() > 1 && !blank(a.calls[i].args.view_of()) {
+            let status = decode(mut doc, a.calls[i].args.view_of(), t)
+            if status == .Interrupted { return status }
+            if status != .Ok || !doc.root().is_object() {
+                return unread(mut a, "Invalid arguments in a tool call batch")
+            }
+        }
+    }
+    .Ok
+}
+
+priv fn count_hint(n: u64) -> u64 { if n <= 1073741824 { n } else { 0 } }
+
+priv fn progress(t: Transport, now: Observation, node: std.json.DocNode) -> bool needs { SseHost } {
+    let index = number(node.get("index")) ?? return true
+    let bytes = count_hint(now.bytes)
+    let tokens = count_hint(now.tokens)
+    let draft = count_hint(now.draft_tokens)
+    if index > 4096 || bytes + tokens + draft == 0 || (tokens > 0 && draft > tokens) { return true }
+    let name = node.get("name") ?? return true
+    if !name.is_str() { return true }
+    report(t, SsePacket { kind: .Draft, index, bytes, tokens, draft_tokens: draft }, name.as_str_bytes() ?? "", "", "")
+}
+
+priv fn append_call(mut a: Answer, t: Transport, part: std.json.DocNode, missing: std.json.DocNode) -> SseStatus needs { SseHost } {
+    a.draft.clear()
+    let at = a.calls.len()
+    if part.get("index") is .Some(idx) {
+        at = idx.as_u64() ?? return unread(mut a, "Invalid tool call index")
+        if at > a.calls.len() { return unread(mut a, "Invalid tool call index") }
+    }
+    if at == a.calls.len() {
+        a.calls.push(SseCall { name: std.bytes.Bytes.new(), args: std.bytes.Bytes.new() })
+    }
+    if part.get("id") is .Some(key) {
+        let id = key.as_str() ?? ""
+        if id != "" {
+            if a.calls[at].id != "" && a.calls[at].id != id {
+                return unread(mut a, "Conflicting IDs for the same tool call")
+            }
+            a.calls[at].id = id
+        }
+    }
+    let f = part.get("function") ?? missing
+    let args = (f.get("arguments") ?? missing).as_str_bytes() ?? ""
+    a.args += args.len()
+    a.calls[at].name.push_bytes((f.get("name") ?? missing).as_str_bytes() ?? "")
+    a.calls[at].args.push_bytes(args)
+    let packet = SsePacket { kind: .Draft, index: at, bytes: a.calls[at].args.len() }
+    if !report(t, packet, a.calls[at].name.view_of(), "", "") { return .Interrupted }
+    .Ok
+}
+
+priv fn letter_start(data: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i > 0 && (data[i] & 0xc0) == 0x80 { i -= 1 }
+    i
+}
+
+priv fn inspect_tail(data: [u8], thinking: bool, mut suffix: std.bytes.Bytes) -> u64 {
+    let start = repetition_start(data, thinking)
+    if start == data.len() { return start }
+    suffix.push_bytes(data[letter_start(data, data.len() - 200)..])
+    letter_start(data, start)
+}
+
+priv fn stop_loop(mut a: Answer) -> bool {
+    if a.draft.len() != 0 {
+        let _ = inspect_tail(a.draft.view_of(), false, mut a.looped)
+    } else if a.calls.len() != 0 {
+        let _ = inspect_tail(a.calls[a.calls.len() - 1].args.view_of(), false, mut a.looped)
+    } else if !blank(a.text.view_of()) {
+        let _ = inspect_tail(a.text.view_of(), false, mut a.looped)
+    } else {
+        let end = inspect_tail(a.think.view_of(), true, mut a.looped)
+        a.think.truncate(end)
+    }
+    if a.looped.len() == 0 { return false }
+    a.finish = "loop"
+    true
+}
+
+priv fn consume(mut a: Answer, t: Transport, event: std.json.DocNode, missing: std.json.DocNode, budget: u64) -> SseStatus needs { SseHost } {
+    if !event.is_object() { return unread(mut a, "Invalid SSE event") }
+    if a.id == "" && event.get("id") is .Some(id) { a.id = id.as_str() ?? "" }
+    let usage = event.get("usage") ?? missing
+    if number(usage.get("prompt_tokens")) is .Some(v) {
+        a.now.prompt = v
+        a.now.has_prompt = true
+    }
+    if number(usage.get("completion_tokens")) is .Some(v) {
+        a.now.completion = v
+        a.now.has_completion = true
+    }
+    if number((usage.get("prompt_tokens_details") ?? missing).get("cached_tokens")) is .Some(v) {
+        a.cached = v
+        a.has_cached = true
+    }
+    // Keep arbitrary timing names and numeric formatting in the host's
+    // event-log representation, behind the same redaction filter.
+    if event.get("timings") is .Some(values) {
+        if values.is_object() && !report(t, SsePacket { kind: .Timings }, values.raw_bytes(), "", "") {
+            return .Interrupted
+        }
+    }
+    if event.get("error") is .Some(err) {
+        if !err.is_null() {
+            let message = err.get("message")
+            if message is .Some(m) && m.is_str() {
+                a.why = m.as_str() ?? ""
+            } else if !report(t, SsePacket { kind: .Error }, "", err.raw_bytes(), "") {
+                return .Interrupted
+            }
+            if (number(err.get("code")) ?? 0) >= 500 { return .Link }
+            return .Unread
+        }
+    }
+    let choices = event.get("choices") ?? missing
+    let choice = choices.at(0) ?? missing
+    let node = choice.get("delta")
+    let delta = node ?? missing
+    let finish = choice.get("finish_reason")
+    if present(choice.get("error")) || present(delta.get("error")) {
+        return unread(mut a, "Error in streamed choice")
+    }
+    if a.finish != "" {
+        if present(finish) { return unread(mut a, "Unexpected data after the finish reason") }
+        if node is .Some(d) {
+            if !d.is_null() && (!d.is_object() || d.len() != 0) {
+                return unread(mut a, "Unexpected data after the finish reason")
+            }
+        }
+    }
+    let think = (delta.get("reasoning_content") ?? missing).as_str_bytes() ?? ""
+    if think.len() > 0 {
+        a.think.push_bytes(think)
+        if !report(t, SsePacket { kind: .Think }, think, "", "") { return .Interrupted }
+    }
+    let text = (delta.get("content") ?? missing).as_str_bytes() ?? ""
+    if text.len() > 0 {
+        a.text.push_bytes(text)
+        if !report(t, SsePacket { kind: .Text }, text, "", "") { return .Interrupted }
+    }
+    let hints = delta.get("tool_progress") ?? missing
+    let tokens = number(hints.get("tokens"))
+    let bytes = number(hints.get("bytes"))
+    let draft_tokens = number(hints.get("draft_tokens"))
+    a.now.tokens = tokens ?? 0
+    a.now.bytes = bytes ?? 0
+    a.now.draft_tokens = draft_tokens ?? 0
+    a.now.has_tokens = tokens is .Some(_)
+    a.now.has_bytes = bytes is .Some(_)
+    a.now.has_draft_tokens = draft_tokens is .Some(_)
+    if !progress(t, a.now, hints) { return .Interrupted }
+    let draft = delta.get("tool_draft") ?? missing
+    let fragment = (draft.get("text") ?? missing).as_str_bytes() ?? ""
+    if fragment.len() > 0 {
+        a.draft.push_bytes(fragment)
+        let packet = SsePacket { kind: .Draft, bytes: a.draft.len() }
+        if !report(t, packet, (draft.get("name") ?? missing).as_str_bytes() ?? "", "", "") { return .Interrupted }
+    }
+    if delta.get("tool_calls") is .Some(batch) {
+        if !batch.is_null() && !batch.is_array() { return unread(mut a, "Invalid tool call batch") }
+        let parts = batch.elems()
+        while parts.next(batch) is .Some(part) {
+            let status = append_call(mut a, t, part, missing)
+            if status != .Ok { return status }
+        }
+    }
+    if finish is .Some(reason) {
+        if reason.as_str() is .Some(value) { a.finish = value }
+    }
+    a.now.size = a.think.len() + a.text.len() + a.args + a.draft.len()
+    a.now.calls = a.calls.len()
+    a.now.finished = a.finish != ""
+    let total = number(delta.get("zarya_tokens")) ?? 0
+    observe_event(mut a.stream, a.now, total, a.think.len(), budget)
+    if a.stream.accepted && !report(t, SsePacket { kind: .Tokens, tokens: total }, "", "", "") {
+        return .Interrupted
+    }
+    if a.stream.inspect && stop_loop(mut a) { return .Ok }
+    if a.stream.over_budget && a.draft.len() == 0 && blank(a.text.view_of()) {
+        a.finish = "thoughts"
+        return .Ok
+    }
+    .More
+}
+
+priv fn receive(mut a: Answer, t: Transport, budget: u64) -> SseStatus needs { SseHost } {
+    let buf = std.bytes.Bytes.new()
+    buf.resize(4096, 0)
+    let doc = std.json.Doc.new()
+    let empty = std.json.Doc.new()
+    loop {
+        let room = buf.len()
+        let out = buf.slice_mut(0, room)
+        let n = SseHost.line(t.line, t.context, a.stream.refresh, mut out)
+        a.stream.refresh = false
+        if n == -2 { return .Interrupted }
+        if n < 0 { return .Io }
+        if n == 0 {
+            if a.finish != "" && a.calls.len() == 0 && a.draft.len() == 0 { return complete_answer(mut a, t) }
+            return .Broken
+        }
+        if n.to_u64() > room {
+            buf.resize(n.to_u64(), 0)
+            continue
+        }
+        let line = buf.view_of()[..n.to_u64()]
+        if line.len() < 5 || !std.bytes.eq(line[..5], "data:") { continue }
+        let data = line[5..]
+        if data.len() >= 6 && std.bytes.eq(data[data.len() - 6..], "[DONE]") && blank(data[..data.len() - 6]) {
+            return complete_answer(mut a, t)
+        }
+        let decoded = decode(mut doc, data, t)
+        if decoded != .Ok { return decoded }
+        let result = consume(mut a, t, doc.root(), empty.root(), budget)
+        if result != .More { return result }
+    }
+}
+
+priv fn publish(a: Answer, t: Transport) -> bool needs { SseHost } {
+    for i in 0..a.calls.len() {
+        if !report(t, SsePacket { kind: .Call }, a.calls[i].id, a.calls[i].name.view_of(), a.calls[i].args.view_of()) { return false }
+    }
+    // Usage on a malformed choice updates the metrics, not the last accepted
+    // reply counts. Export both snapshots, including their presence bits.
+    let reply = SsePacket { kind: .Reply, index: a.stream.context, tokens: a.stream.previous.completion }
+    if !report(t, reply, a.think.view_of(), a.text.view_of(), a.draft.view_of()) { return false }
+    let summary = SsePacket {
+        kind: .Summary, index: a.now.prompt, tokens: a.now.completion, bytes: a.cached,
+        has_prompt: a.now.has_prompt, has_completion: a.now.has_completion, has_cached: a.has_cached,
+    }
+    if !report(t, summary, a.finish, a.looped.view_of(), a.id) { return false }
+    a.why == "" || report(t, SsePacket { kind: .Error }, a.why, "", "")
+}
+
+@export("zarya_sse")
+pub fn sse(
+    context: u64, budget: u64,
+    line: std.ffi.CFn<fn(u64, bool, mut [u8]) -> i64>,
+    send: std.ffi.CFn<fn(u64, SsePacket, [u8], [u8], [u8]) -> SseStatus>,
+) -> SseStatus {
+    let a = Answer {
+        think: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), draft: std.bytes.Bytes.new(),
+        looped: std.bytes.Bytes.new(), calls: [], now: Observation {}, stream: Stream { previous: Observation {} },
+    }
+    provide { std.Unsafe } {
+        provide { SseHost } {
+            let t = Transport { context, line: std.ffi.CFn.raw(line), send: std.ffi.CFn.raw(send) }
+            let status = receive(mut a, t, budget)
+            if status != .Interrupted && !publish(a, t) { return .Interrupted }
+            return status
+        }
+    }
+}

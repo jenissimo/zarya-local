@@ -150,11 +150,18 @@ fn mode(m: &Metadata) -> u32 {
     m.permissions().readonly() as u32
 }
 
-pub(crate) fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, u32)> {
+fn open_reader(path: &Path) -> Result<File> {
     let mut opts = private_options();
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 1);
-    let mut file = opts.read(true).open(path).map_err(error(path))?;
+    opts.read(true).open(path).map_err(error(path))
+}
+
+pub(crate) fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, u32)> {
+    read_open(open_reader(path)?, path, limit)
+}
+
+fn read_open(mut file: File, path: &Path, limit: u64) -> Result<(Vec<u8>, u32)> {
     let m = regular(&file).map_err(error(path))?;
     if m.len() > limit {
         return Err(format!("File exceeds iteration budget: {}", path.display()));
@@ -240,7 +247,32 @@ pub(crate) fn lock(path: &Path) -> Result<File> {
     }
 }
 
-fn valid(path: &str) -> bool {
+#[cfg(feature = "blood")]
+fn entry_rule(path: &str, rule: u8) -> bool {
+    unsafe extern "C" {
+        fn zarya_entry(bytes: *const u8, n: usize, rule: u8) -> bool;
+    }
+    // SAFETY: the UTF-8 view is borrowed for this call. The four callers
+    // below pass the corresponding discriminants of EntryRule.
+    let yes = unsafe { zarya_entry(path.as_ptr(), path.len(), rule) };
+    crate::blood::check_trap();
+    yes
+}
+
+#[cfg(feature = "blood")]
+fn valid(s: &str) -> bool { entry_rule(s, 0) }
+#[cfg(feature = "blood")]
+fn ignored_dir(s: &str) -> bool { entry_rule(s, 1) }
+#[cfg(feature = "blood")]
+fn ignored_file(s: &str) -> bool { entry_rule(s, 2) }
+#[cfg(feature = "blood")]
+fn eligible(s: &str) -> bool { entry_rule(s, 3) }
+
+#[cfg(not(feature = "blood"))]
+use {reference_valid as valid, reference_ignored_dir as ignored_dir, reference_ignored_file as ignored_file, reference_eligible as eligible};
+
+#[cfg(any(not(feature = "blood"), test))]
+fn reference_valid(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 4096
         && !path.contains(['\\', ':'])
@@ -248,7 +280,8 @@ fn valid(path: &str) -> bool {
         && path.split('/').all(|s| !s.is_empty() && s != "." && s != ".." && !s.ends_with([' ', '.']))
 }
 
-fn ignored_dir(s: &str) -> bool {
+#[cfg(any(not(feature = "blood"), test))]
+fn reference_ignored_dir(s: &str) -> bool {
     matches!(
         s.to_ascii_lowercase().as_str(),
         ".git"
@@ -265,7 +298,8 @@ fn ignored_dir(s: &str) -> bool {
     )
 }
 
-fn ignored_file(s: &str) -> bool {
+#[cfg(any(not(feature = "blood"), test))]
+fn reference_ignored_file(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     matches!(lower.as_str(), ".git" | ".env" | ".npmrc" | ".netrc" | "credentials.toml")
         || lower.starts_with(".env.") && !matches!(lower.as_str(), ".env.example" | ".env.sample")
@@ -277,9 +311,10 @@ fn ignored_file(s: &str) -> bool {
         )
 }
 
-fn eligible(name: &str) -> bool {
+#[cfg(any(not(feature = "blood"), test))]
+fn reference_eligible(name: &str) -> bool {
     let mut parts = name.split('/');
-    valid(name) && parts.next_back().is_some_and(|f| !ignored_file(f)) && !parts.any(ignored_dir)
+    reference_valid(name) && parts.next_back().is_some_and(|f| !reference_ignored_file(f)) && !parts.any(reference_ignored_dir)
 }
 
 fn hex(s: &str, n: usize) -> bool {
@@ -296,6 +331,50 @@ struct Tree {
     bytes: u64,
     seen: usize,
     data: BTreeMap<String, (Vec<u8>, String)>,
+}
+
+// Filesystem operations dominate large Windows checkpoints. Join all work
+// before returning, preserve input order and fall back to inline work when
+// the OS cannot provide a worker. The caller owns the journal lock throughout
+// any publication. Workers never publish a point, a manifest or a quota.
+fn ordered<T: Sync, R: Send>(rows: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if !cfg!(windows) || rows.len() < 48 {
+        return rows.iter().map(f).collect();
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let width = rows.len().div_ceil(workers);
+    let f = &f;
+    std::thread::scope(|scope| {
+        let mut parts = rows.chunks(width);
+        let first = parts.next().unwrap();
+        let jobs: Vec<_> = parts.map(|part| {
+            let run = move || part.iter().map(f).collect::<Vec<_>>();
+            (part, std::thread::Builder::new().spawn_scoped(scope, run))
+        }).collect();
+        let mut result = Vec::with_capacity(rows.len());
+        result.extend(first.iter().map(f));
+        for (part, job) in jobs {
+            match job {
+                Ok(job) => result.extend(job.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))),
+                Err(_) => result.extend(part.iter().map(f)),
+            }
+        }
+        result
+    })
+}
+
+impl Tree {
+    // Two source paths may share one object. Validate their equality now,
+    // then read that object exactly once per capture, including reused points.
+    fn objects(&self) -> Result<Vec<(&str, &[u8])>> {
+        let mut by_key = BTreeMap::new();
+        for (data, key) in self.data.values() {
+            if let Some(other) = by_key.insert(key.as_str(), data.as_slice()) && other != data.as_slice() {
+                return Err("Inconsistent bytes for one iteration object".into());
+            }
+        }
+        Ok(by_key.into_iter().collect())
+    }
 }
 
 impl Snapshot {
@@ -350,7 +429,9 @@ impl Journal {
     }
 
     fn allowed(&self, path: &Path) -> bool {
-        self.access.may_read(path) && self.access.may_change(path)
+        // may_change performs the same secret exclusion as may_read on
+        // the very same canonical path that it uses for the allow list.
+        self.access.may_change(path)
     }
 
     // A directory named "target" may be a real source subtree. Cargo declares
@@ -372,6 +453,7 @@ impl Journal {
             return Err("Folder unavailable".into());
         }
         let entries = fs::read_dir(&folder).map_err(error(&folder))?;
+        let mut batch = Vec::new();
         for entry in entries {
             if tree.seen >= MAX_ENTRIES {
                 if tree.snapshot.skipped.last().is_none_or(|p| p != ".") {
@@ -380,7 +462,10 @@ impl Journal {
                 break;
             }
             tree.seen += 1;
-            let entry = entry.map_err(error(&folder))?;
+            let entry = entry.map_err(|e| {
+                self.include_batch(&mut batch, tree);
+                error(&folder)(e)
+            })?;
             let Ok(part) = entry.file_name().into_string() else {
                 tree.snapshot.skipped.push(if relative.is_empty() { ".".into() } else { relative.into() });
                 continue;
@@ -397,6 +482,7 @@ impl Journal {
             // DirEntry::metadata does not traverse symlinks.
             let ok = match m {
                 Ok(m) if !linked(&m) && m.is_dir() => {
+                    self.include_batch(&mut batch, tree);
                     if part.eq_ignore_ascii_case("target") && self.cargo_cache(&path, &name) {
                         tree.snapshot.generated.insert(name.clone());
                         true
@@ -405,7 +491,11 @@ impl Journal {
                     }
                 }
                 Ok(m) if !linked(&m) && m.is_file() => {
-                    ignored_file(&part) || self.include(&path, name.clone(), tree).is_ok()
+                    if !ignored_file(&part) {
+                        batch.push((path, name));
+                        if !cfg!(windows) || batch.len() >= 128 { self.include_batch(&mut batch, tree); }
+                    }
+                    continue;
                 }
                 _ => false,
             };
@@ -413,17 +503,30 @@ impl Journal {
                 tree.snapshot.skipped.push(name);
             }
         }
+        self.include_batch(&mut batch, tree);
         Ok(())
     }
 
-    fn include(&self, path: &Path, name: String, tree: &mut Tree) -> Result<()> {
-        if !self.allowed(path) {
-            return Err(self.access.refusal(path));
+    fn include_batch(&self, batch: &mut Vec<(PathBuf, String)>, tree: &mut Tree) {
+        // Only open independent handles concurrently. The ordinary-file,
+        // reparse and single-link checks, byte budget and traversal order
+        // still apply when consuming each handle. Never trust the dir entry.
+        let opened = ordered(batch, |(path, _)| {
+            if self.allowed(path) { open_reader(path) } else { Err(self.access.refusal(path)) }
+        });
+        for ((path, name), file) in batch.drain(..).zip(opened) {
+            let bytes = file.and_then(|f| read_open(f, &path, MAX_FILE.min(MAX_TREE - tree.bytes)));
+            match bytes {
+                Ok((data, mode)) => self.include(name, data, mode, tree),
+                Err(_) => tree.snapshot.skipped.push(name),
+            }
         }
-        let (data, mode) = read(path, MAX_FILE.min(MAX_TREE - tree.bytes))?;
+    }
+
+    fn include(&self, name: String, data: Vec<u8>, mode: u32, tree: &mut Tree) {
         if data.starts_with(b"\x7fELF") {
             tree.snapshot.generated.insert(name);
-            return Ok(());
+            return;
         }
         let digest = self.cache.get(&name).filter(|(prior, _)| prior == &data).map_or_else(|| sha256(&data), |(_, hash)| hash.clone());
         tree.bytes += data.len() as u64;
@@ -431,7 +534,6 @@ impl Journal {
         tree.snapshot.modes.insert(name.clone(), mode);
         tree.snapshot.files.insert(name.clone(), digest.clone());
         tree.data.insert(name, (data, digest));
-        Ok(())
     }
 
     /// A bounded capture of cwd, never of all Access::open roots.
@@ -458,6 +560,9 @@ impl Journal {
         }
         let hash = sha256(&content);
         let manifest = self.dir.join("trees").join(&hash);
+        let dir = self.dir.join("objects");
+        let objects = tree.objects()?;
+        let check = |(key, data): &(&str, &[u8])| stored(&dir.join(key), data, "object");
         // Each operation is recorded in events.jsonl. Repeated checks of the
         // same tree in a task can refer to one before/after point per kind.
         if kind == "initial" {
@@ -471,8 +576,8 @@ impl Journal {
             if self.point(id)?["tree"] != hash || !stored(&manifest, &content, "tree")? {
                 return Err("Missing or changed iteration".into());
             }
-            for (data, key) in tree.data.values() {
-                if !stored(&self.dir.join("objects").join(key), data, "object")? {
+            for ((key, _), result) in objects.iter().zip(ordered(&objects, check)) {
+                if !result? {
                     return Err(format!("Missing or changed iteration object: {key}"));
                 }
             }
@@ -497,26 +602,21 @@ impl Journal {
         if count >= MAX_POINTS {
             return Err("Iteration count limit reached".into());
         }
-        let mut fresh = BTreeMap::new();
-        for (data, key) in tree.data.values() {
-            let object = self.dir.join("objects").join(key);
-            if !stored(&object, data, "object")? {
-                fresh.insert(object, data.as_slice());
-            }
+        let mut fresh = Vec::new();
+        for ((key, data), result) in objects.iter().zip(ordered(&objects, check)) {
+            if !result? { fresh.push((dir.join(key), *data)); }
         }
-        if !stored(&manifest, &content, "tree")? {
-            fresh.insert(manifest, content.as_slice());
-        }
-        let size = fresh.values().map(|b| b.len() as u64).sum::<u64>() + point.len() as u64;
+        let new_tree = !stored(&manifest, &content, "tree")?;
+        let size = fresh.iter().map(|(_, b)| b.len() as u64).sum::<u64>() + point.len() as u64
+            + if new_tree { content.len() as u64 } else { 0 };
         if used.saturating_add(size) > MAX_STORE {
             return Err("Iteration storage limit reached".into());
         }
         // Reserve before publishing. After interruption at worst a reservation
         // is lost, never a previously published point or an unbounded orphan.
         publish(&usage, &serde_json::to_vec(&(used + size, count + 1)).map_err(parse)?)?;
-        for (path, data) in fresh {
-            publish(&path, data)?;
-        }
+        for result in ordered(&fresh, |(path, data)| publish(path, data)) { result?; }
+        if new_tree { publish(&manifest, &content)?; }
         if version != self.access.version() {
             return Err("Folder access changed during capture".into());
         }
@@ -787,6 +887,67 @@ mod tests {
                 let _ = fs::remove_dir_all(&self.base);
             }
         }
+    }
+
+    #[test]
+    fn mixed_object_batches_detect_damaged_backups_and_preserve_order() {
+        let a = Area::new();
+        let mut journal = a.open();
+        let names: Vec<_> = (0..275).map(|i| format!("item-{i:03}.mi")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let data = if i % 3 == 0 { "shared".to_string() } else { format!("id-{i}") };
+            fs::write(a.root.join(name), data).unwrap();
+        }
+        let first = journal.capture("initial").unwrap();
+        assert_eq!(first.files.len(), names.len());
+        assert!(first.skipped.is_empty());
+        assert_eq!(fs::read_dir(journal.dir.join("objects")).unwrap().count(), 184);
+        let before = journal.capture("before").unwrap();
+        assert_eq!(before.id, journal.capture("before").unwrap().id);
+        assert_eq!(first.files, before.files);
+        let changed = a.root.join(&names[129]);
+        fs::write(&changed, b"second").unwrap();
+        assert!(!journal.matches(&before, &changed).unwrap());
+        let after = journal.capture("after").unwrap();
+        assert_ne!(after.files[&names[129]], first.files[&names[129]]);
+        let shared = journal.dir.join("objects").join(&first.files[&names[0]]);
+        fs::write(&shared, b"broken").unwrap();
+        for kind in ["before", "after", "initial"] {
+            assert!(journal.capture(kind).unwrap_err().contains("Damaged iteration object"));
+        }
+        let items: Vec<_> = (0..271).collect();
+        assert_eq!(ordered(&items, |x| x * 5), items.iter().map(|x| x * 5).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn different_data_must_not_share_a_checkpoint_object() {
+        let mut tree = Tree::default();
+        tree.data.insert("one".into(), (vec![9], "same".into()));
+        tree.data.insert("two".into(), (vec![8], "same".into()));
+        assert!(tree.objects().is_err());
+    }
+
+    #[cfg(feature = "blood")]
+    #[test]
+    fn manifest_eligibility_matches_reference() {
+        let parts = ["", ".", "..", "...", "a.", "a ", ".Git", ".hG", ".svn", "NodE_modules",
+            "__pycache__", "venv", ".VENV", ".pytest_cache", ".myPy_cache", ".ruff_cache", ".cache",
+            "src", "target", ".env", ".env.test", ".env.Example", ".env.Sample", ".NPMRC", ".NETRC",
+            "credentials.toml", "x.pyc", ".O", "b.rlib", ".rmeta", "x.EXE", ".dll", "x.so",
+            "a.pem", "x.pfx", "x.p12", ".key", "a.obj", ".pdb", "a:b", "b\\c", "\n", "\0", "\u{7f}",
+            "\u{80}", "\u{9f}", "\u{a0}", "Заря", "罗", "🐱"];
+        for part in parts {
+            assert_eq!(ignored_file(part), reference_ignored_file(part), "{part:?}");
+            assert_eq!(ignored_dir(part), reference_ignored_dir(part), "{part:?}");
+            for other in parts {
+                for name in [format!("{part}/{other}"), format!("{part}{other}")] {
+                    assert_eq!(valid(&name), reference_valid(&name), "{name:?}");
+                    assert_eq!(eligible(&name), reference_eligible(&name), "{name:?}");
+                }
+            }
+        }
+        assert!(valid(&"x".repeat(4096)));
+        assert!(!valid(&"x".repeat(4097)));
     }
 
     #[test]

@@ -38,8 +38,58 @@ const ACTIONS: [Action; 18] = [
     Done, Stop,
 ];
 
+pub(super) enum Outcome { Resume(bool), End(bool) }
+
+type Effect<'a> = dyn FnMut(Action, &mut Driver) -> Result<Outcome, String> + 'a;
+
+#[cfg(not(feature = "blood"))]
+pub(super) fn run(effect: &mut Effect<'_>) -> Result<bool, String> {
+    let mut state = Driver::default();
+    let mut action = Infer;
+    loop {
+        match effect(action, &mut state)? {
+            Outcome::End(stopped) => return Ok(stopped),
+            Outcome::Resume(yes) => action = state.advance(action, yes),
+        }
+    }
+}
+
+#[cfg(feature = "blood")]
+pub(super) fn run(effect: &mut Effect<'_>) -> Result<bool, String> {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    struct Host<'a> {
+        effect: &'a mut Effect<'a>,
+        result: Option<Result<bool, String>>,
+        panic: Option<Box<dyn std::any::Any + Send>>,
+    }
+    type Execute = unsafe extern "C" fn(u64, u8, &mut Driver) -> i32;
+    unsafe extern "C" {
+        fn zarya_task(context: u64, execute: Execute);
+    }
+    unsafe extern "C" fn execute(context: u64, tag: u8, state: &mut Driver) -> i32 {
+        // SAFETY: a synchronous callback has exclusive access to both state
+        // and host. A child job receives its own distinct host and state.
+        let host = unsafe { &mut *(context as *mut Host<'_>) };
+        if host.panic.is_some() || host.result.is_some() { return -1; }
+        match catch_unwind(AssertUnwindSafe(|| (host.effect)(ACTIONS[tag as usize], state))) {
+            Ok(Ok(Outcome::Resume(yes))) => return i32::from(yes),
+            Ok(Ok(Outcome::End(stopped))) => host.result = Some(Ok(stopped)),
+            Ok(Err(reason)) => host.result = Some(Err(reason)),
+            Err(payload) => host.panic = Some(payload),
+        }
+        -1
+    }
+    let mut host = Host { effect, result: None, panic: None };
+    // SAFETY: one synchronous call. No pointers, callbacks or effects are
+    // retained. A panic can only resume after leaving the Blood frame.
+    unsafe { zarya_task(std::ptr::from_mut(&mut host) as u64, execute) };
+    crate::blood::check_trap();
+    if let Some(payload) = host.panic { resume_unwind(payload); }
+    host.result.unwrap_or_else(|| Err("Agent ended without a terminal action".into()))
+}
+
 impl Driver {
-    #[cfg(feature = "blood")]
+    #[cfg(all(feature = "blood", test))]
     pub fn advance(&mut self, completed: Action, yes: bool) -> Action {
         unsafe extern "C" {
             fn zarya_advance(driver: &mut Driver, completed: u8, yes: bool) -> u8;
@@ -97,6 +147,37 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_tasks_own_their_state_and_can_fail_from_any_effect() {
+        let mut outer = Vec::new();
+        let result = run(&mut |action, state| {
+            outer.push(action);
+            if action == Infer {
+                state.calls = true;
+                let inner = run(&mut |a, inner| {
+                    assert_eq!(a, Infer);
+                    assert_eq!(*inner, Driver::default());
+                    inner.link = true;
+                    Err("cancel".into())
+                });
+                assert_eq!(inner, Err("cancel".into()));
+                assert!(!state.link);
+            }
+            if action == Tools { return Ok(Outcome::End(false)) }
+            assert!(outer.len() < 5);
+            Ok(Outcome::Resume(false))
+        });
+        assert_eq!(result, Ok(false));
+        assert_eq!(outer, [Infer, Record, Publish, Tools]);
+    }
+
+    #[test]
+    fn panic_returns_to_rust_before_unwinding() {
+        let r = std::panic::catch_unwind(|| run(&mut |_, _| panic!("cancel test")));
+        assert!(r.is_err());
+        assert_eq!(run(&mut |_, _| Ok(Outcome::End(true))), Ok(true));
+    }
 
     // Verify complete paths independently of the state machine, including the
     // priority of stop and steering over all five causes of a discarded turn.

@@ -14,7 +14,9 @@ Package {
             "zarya_edit",
             "zarya_editor", "zarya_editor_rows", "zarya_editor_cursor",
             "zarya_advance",
-            "zarya_spec"
+            "zarya_spec", "@indirect", "zarya_sse",
+            "zarya_activity", "zarya_activity_frame", "zarya_check", "zarya_evidence", "zarya_entry",
+            "zarya_task"
         ]
         windows: Link {
             lib_dirs: ["lib"]
