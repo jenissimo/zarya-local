@@ -259,6 +259,7 @@ class DraftArithmetic(unittest.TestCase):
         self.assertEqual(calls, [[[2, 201818]], [[2, 201818, 201818, 201818]]])
         self.assertEqual(draft.propose(2, 5), [5, 7, 0, 0])
         self.assertEqual(draft.propose(2, 6), [5, 7, 0, 0, 0])
+        self.assertEqual(draft.propose(2, 8), [5, 7, 0, 0, 0, 0, 0])
         self.assertEqual(draft.offset, 25)
 
 

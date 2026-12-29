@@ -28,7 +28,7 @@ MAPPED_DRAFT_CACHE_MIB = 16
 MAPPED_DRAFT_STREAM_CACHE_MIB = 160
 MAPPED_DRAFT_MLX_SCRATCH_MIB = 640
 TCQ_LAYERS = 52
-TCQ_DRAFT_BLOCKS = (2, 4, 5, 6)
+TCQ_DRAFT_BLOCKS = (2, 4, 5, 6, 8)
 TCQ_LAYER_BYTES = 120_979_456  # Exact eight trellises per layer, pinned LayerFit build.
 TCQ_GROUP = 1
 # On the 16 GiB M1 Pro, two full-load attempts encountered a pressure

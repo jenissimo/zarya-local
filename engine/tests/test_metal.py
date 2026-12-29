@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Embedded Metal adapter tests without loading MLX or model weights."""
+"""Embedded adapter tests. Optional MLX checks use synthetic inputs only."""
 from contextlib import contextmanager
 import ctypes
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -243,6 +244,59 @@ class PressureTests(unittest.TestCase):
                 apple_split.check_pressure()
 
 
+class SamplingTests(unittest.TestCase):
+    def test_inclusive_nucleus_before_top_k_and_ambiguous_boundaries(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("Requires NumPy")
+        row = np.zeros(metal.VOCAB, dtype=np.float32)
+        # Leaders share a single group. The discarded tail still contributes
+        # to the nucleus; no renormalization over the shortlist is allowed.
+        row[:5] = [.60, .25, .08, .04, .03]
+        self.assertEqual(metal._nucleus_floor(row, .9, 64), float(row[2]))
+        self.assertEqual(metal._nucleus_floor(row, .9, 2), float(row[1]))
+        self.assertEqual(metal._nucleus_floor(row, .1, 1), float(row[0]))
+        self.assertIsNone(metal._nucleus_floor(row, .85, 64))
+        row[:5] = [.60, .10, .10, .10, .10]
+        self.assertIsNone(metal._nucleus_floor(row, .95, 2))
+        self.assertIsNone(metal._nucleus_floor(row, .75, 64))
+        row[0] = np.nan
+        self.assertIsNone(metal._nucleus_floor(row, .95, 64))
+
+    @unittest.skipUnless(os.getenv("ZE_TEST_TCQ_METAL") == "1", "requires pinned MLX")
+    def test_cpu_sampler_matches_mask_token_and_next_rng_state(self):
+        import numpy as np
+        import mlx.core as mx
+        from gmlx._vendor.mlx_lm.sample_utils import apply_top_k, apply_top_p, make_sampler
+
+        rt = SimpleNamespace(mx=mx, make_sampler=make_sampler)
+        rng = np.random.default_rng(312)
+        with mx.stream(mx.cpu):
+            for k, p, temp in ((1, .6, .8), (64, .95, 1.), (128, .99, 1.25)):
+                baseline = make_sampler(temp=temp, top_k=k, top_p=p)
+                fallback = Mock(side_effect=baseline)
+                sample = metal._tcq_sampler(rt, fallback, temp, p, k)
+                for i, scale in enumerate((0., 1., 5., 10.)):
+                    x = mx.array(rng.standard_normal((1, metal.VOCAB), dtype=np.float32) * scale)
+                    x = x - mx.logsumexp(x, axis=-1, keepdims=True)
+                    probs = mx.exp(x)
+                    floor = metal._nucleus_floor(np.asarray(probs), p, k)
+                    if floor is not None:
+                        expected = apply_top_k(apply_top_p(x, p), k)
+                        masked = mx.where(probs >= floor, x, -float("inf"))
+                        self.assertTrue(mx.array_equal(masked, expected).item())
+                    mx.random.seed(700 + i)
+                    want = baseline(x).item()
+                    after = mx.random.uniform(shape=(16,))
+                    mx.eval(after)
+                    mx.random.seed(700 + i)
+                    self.assertEqual(sample(x).item(), want)
+                    self.assertTrue(mx.array_equal(after, mx.random.uniform(shape=(16,))).item())
+                self.assertGreater(fallback.call_count, 0)
+                self.assertLess(fallback.call_count, 4)
+
+
 class VerificationTests(unittest.TestCase):
     EOS = 200008
 
@@ -263,7 +317,7 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(backend._draft.committed, expected)
 
     def test_exact_match_samples_bonus_and_counts_anchor_in_verify_rows(self):
-        for block in (2, 4, 5, 6):
+        for block in (2, 4, 5, 6, 8):
             replies = list(range(10, 11 + block))
             rt, engine, draft = self.backend(replies, replies[1:-1], block=block)
             with self.subTest(block=block):

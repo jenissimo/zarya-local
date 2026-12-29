@@ -27,7 +27,8 @@ def gpu_layers_option(parser):
 
 def tcq_options(parser):
     parser.add_argument("--draft-block-size", type=int, choices=plan.TCQ_DRAFT_BLOCKS,
-                        help="Verification rows including the anchor for --draft MLX4 (default 4)")
+                        help="Verification rows including the anchor for --draft MLX4 (default 4). "
+                             "8 uses experimental matrix products with different FP32 rounding.")
     parser.add_argument("--tcq-cache-layers", type=int, metavar="N",
                         help="Cache up to N TCQ2 layers as memory allows (0 to 52, default 0). Text only.")
     parser.add_argument("--tcq-resident", action="store_true",

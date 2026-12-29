@@ -190,7 +190,7 @@ def cache_layers(mx, tensors, resident, limit, guard, selected):
     return count
 
 
-def _projection_type(mx, tensors, resident):
+def _projection_type(mx, tensors, resident, *, matrix=False):
     import mlx.nn as nn
 
     class Trellis(nn.Module):
@@ -210,7 +210,10 @@ def _projection_type(mx, tensors, resident):
                 if len(resident) == LAYERS * 8:
                     raise RuntimeError("Missing resident TCQ2 projection")
                 code = mx.array(tensors[key])
-            fn = tcq_simd.project if x.size <= tcq_simd.MAX_ROWS * x.shape[-1] else project
+            rows = x.size // x.shape[-1]
+            if matrix and 8 <= rows <= tcq_simd.MATRIX_ROWS:
+                return tcq_simd.project(mx, x, code, self.suh, self.svh, matrix=True)
+            fn = tcq_simd.project if rows <= tcq_simd.MAX_ROWS else project
             return fn(mx, x, code, self.suh, self.svh)
 
     return Trellis
@@ -236,7 +239,7 @@ def _configure_layer(mx, layer, index, tensors, args, projection):
         setattr(layer.mlp, key, projection(prefix + "mlp." + key))
 
 
-def load(mx, directory, tensors, resident):
+def load(mx, directory, tensors, resident, *, matrix=False):
     """Build gmlx's Glimmer with native HF rotation and centered layer norms."""
     import mlx.nn as nn
     import numpy as np
@@ -291,7 +294,7 @@ def load(mx, directory, tensors, resident):
     model.model.embed_tokens = RowEmbedding()
     model.model.norm.weight = bf16(tensors["language_model.model.norm.weight"])
     model.lm_head = Head()
-    projection = _projection_type(mx, tensors, resident)
+    projection = _projection_type(mx, tensors, resident, matrix=matrix)
     for index, layer in enumerate(model.layers):
         _configure_layer(mx, layer, index, tensors, args, projection)
     # Check the actual parameter tree before evaluating any lazy initializers.

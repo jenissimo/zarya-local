@@ -263,7 +263,7 @@ class Drafter:
         if type(anchor) is not int or not 0 <= anchor < _VOCAB:
             raise ValueError("Invalid DFlash2 anchor")
         if type(block_size) is not int or block_size not in plan.TCQ_DRAFT_BLOCKS:
-            raise ValueError("DFlash2 requires a block of 2, 4, 5 or 6 rows")
+            raise ValueError("DFlash2 requires a block of 2, 4, 5, 6 or 8 rows")
         if not self.offset or self.offset + block_size > MAX_CONTEXT + 1:
             raise ValueError("DFlash2 requires a nonempty, unrotated prefix")
         mx = self.mx

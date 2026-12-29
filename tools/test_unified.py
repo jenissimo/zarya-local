@@ -352,7 +352,7 @@ class Unified(unittest.TestCase):
             self.assertEqual((details["mapped_gpu_layers"],details["draft"],details["draft_block"]),(52,"MLX4",4))
             self.assertEqual(details["tcq_mapped_layers"],52)
             prepare.assert_not_called()
-            for block in (2,4,5,6):
+            for block in (2,4,5,6,8):
                 self.assertEqual(z.main(["prepare",*opts,"--draft-block-size",str(block)]),0)
                 cfg=prepare.call_args.args[0]
                 self.assertTrue(cfg.tcq_mapped)

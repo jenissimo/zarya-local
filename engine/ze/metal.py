@@ -88,7 +88,7 @@ class Config:
         if (type(self.tcq_cache) is not int or not 0 <= self.tcq_cache <= plan.TCQ_LAYERS
                 or type(self.draft_block) is not int or self.draft_block not in (0, *plan.TCQ_DRAFT_BLOCKS)
                 or ((self.tcq_cache or self.draft_block) and (self.backend != "tcq" or self.vision))):
-            raise ValueError("TCQ2 text only: cache up to 52 layers and use a DFlash2 block of 2, 4, 5 or 6")
+            raise ValueError("TCQ2 text only: cache up to 52 layers and use a DFlash2 block of 2, 4, 5, 6 or 8")
         if not isinstance(self.target, str):
             raise ValueError("Expected a Glimmer target name")
         key = self.target.upper()
@@ -318,6 +318,59 @@ def _runtime(cpu=False, hybrid=False) -> _Runtime:
         release_prompt_cache,
         merge_suppressed_tokens,
     )
+
+
+def _nucleus_floor(probs, top_p, top_k):
+    """Find a probability cutoff only when both ranks and FP32 sums are unambiguous."""
+    import numpy as np
+
+    # The top K+1 groups by maximum cover the top K+1 values, including
+    # the neighbour just outside the mask. Equal values can cross groups.
+    width = 64
+    groups = probs.reshape(-1, width)
+    need = top_k + 1
+    maxima = groups.max(axis=1)
+    winners = np.argpartition(maxima, -need)[-need:]
+    pool = groups[winners].reshape(-1)
+    high = np.sort(np.partition(pool, -need)[-need:])[::-1]
+
+    total = probs.sum(dtype=np.float64)
+    if not 0.99 < total < 1.01:
+        return None
+    # gmlx sums in ascending order, keeping tokens whose inclusive CDF
+    # exceeds 1-p. Subtract larger probabilities from the measured total.
+    tails = np.empty(top_k, dtype=np.float64)
+    tails[0] = total
+    tails[1:] = total - np.cumsum(high[:top_k - 1], dtype=np.float64)
+    bound = float(np.float32(1.0 - top_p))
+    # At 202048 nonnegative FP32 terms the worst-case relative summation
+    # error is below 1.3%. Give it 2%, plus an absolute rounding margin.
+    if np.any(np.abs(tails - bound) <= bound * .02 + 1e-9):
+        return None
+    rank = np.count_nonzero(tails > bound)
+    if not rank or high[rank - 1] == high[rank]:
+        return None
+    return float(high[rank - 1])
+
+
+def _tcq_sampler(rt, fallback, temp, top_p, top_k):
+    """Keep the pinned full-width categorical draw and its exact RNG sequence."""
+    import numpy as np
+
+    mx = rt.mx
+    draw = rt.make_sampler(temp=temp, top_p=0., top_k=0, min_p=0.)
+
+    def sample(logprobs):
+        if (mx.default_device() != mx.cpu or logprobs.shape != (1, VOCAB)
+                or logprobs.dtype != mx.float32):
+            return fallback(logprobs)
+        probs = mx.exp(logprobs)
+        floor = _nucleus_floor(np.asarray(probs), top_p, top_k)
+        if floor is None:
+            return fallback(logprobs)
+        return draw(mx.where(probs >= floor, logprobs, -float("inf")))
+
+    return sample
 
 
 def _check_platform(cfg: Config) -> None:
@@ -572,7 +625,8 @@ def _loaded(cfg, target, report, verified, selected):
                         raise MetalError("Incomplete mapped TCQ2 decoder")
             if cfg.tcq_window:
                 window = tcq_mapped.LayerWindow(mx, tensors, resident, frames)
-            model, tokenizer = tcq_metal.load(mx, target, tensors, window if window is not None else resident)
+            model, tokenizer = tcq_metal.load(mx, target, tensors, window if window is not None else resident,
+                                              matrix=cfg.draft_block == 8)
             if cfg.draft_block:
                 from . import tcq_draft
                 guard.check()
@@ -622,7 +676,8 @@ def _loaded(cfg, target, report, verified, selected):
         if cfg.vision:
             identity["vision_projector"] = apple_vision.PROFILE.sha256
         if tcq:
-            identity.update(kernel="simd2", cached_layers=cached, draft_block=cfg.draft_block)
+            identity.update(kernel="matrix1" if cfg.draft_block == 8 else "simd2",
+                            cached_layers=cached, draft_block=cfg.draft_block)
             if cfg.tcq_mapped:
                 identity["mapped"] = tcq_mapped.PACK.sha256
                 identity["mapped_layers"] = cfg.tcq_mapped_layers
@@ -983,6 +1038,8 @@ class Backend:
             sampler = rt.make_sampler(
                 temp=temp, top_p=top_p, top_k=0 if top_k == VOCAB else top_k, min_p=min_p
             )
+            if self.cfg.backend == "tcq" and temp and 0 < top_k <= 128 and top_p < 1 and not min_p:
+                sampler = _tcq_sampler(rt, sampler, temp, top_p, top_k)
             processors = rt.make_logits_processors(
                 logit_bias=rt.merge_suppressed_tokens(None, self._tokenizer),
                 presence_penalty=presence or None, frequency_penalty=frequency or None,

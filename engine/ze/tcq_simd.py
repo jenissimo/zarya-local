@@ -2,13 +2,15 @@
 """Three-dispatch TCQ2 projection for short sequences on Apple GPUs.
 
 The STQ PAIR1 layout and constants are from Sushi (MIT, see THIRD_PARTY.md).
-All rows in a verification block use the same accumulation order as one row.
+The word kernel preserves single-row arithmetic. The optional matrix kernel
+accumulates floating-point products in a different order.
 """
 from __future__ import annotations
 
 from functools import cache
 
 MAX_ROWS = 6
+MATRIX_ROWS = 32
 
 
 # Each lane owns positions i, i + 32, i + 64, i + 96 in a block. Complete
@@ -128,6 +130,81 @@ _OUTPUT = """
 """
 
 
+# FP32 8x8 matrix products for an eight-row speculative block or a
+# prefill chunk. The thread layout here is specific to Apple GPUs.
+_MATRIX = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint part = threadgroup_position_in_grid.y;
+    const uint start = part * (IT / PARTS);
+
+    // Each lane owns two adjacent entries at (m, n:n+2) of an 8x8 tile.
+    const uint m = (lane >> 4) * 4 + ((lane >> 1) & 3u);
+    const uint n = ((lane >> 3) & 1u) * 4 + (lane & 1u) * 2;
+    const uint wordoff = m * 2 + n / 4;
+    const uint shift = (lane & 1u) ? 0u : 4u;
+    simdgroup_float8x8 acc0[BLOCKS], acc1[BLOCKS];
+    for (uint j = 0; j < BLOCKS; ++j) {
+        acc0[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+        acc1[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+    }
+    for (uint k = start; k < start + IT / PARTS; ++k) {
+        const uint at = (tile / 2 * IT + k) * 32 + (tile & 1u) * 16;
+        const uint word = code[at + wordoff];
+        const uint carry = code[at + ((wordoff + 15u) & 15u)];
+        #pragma clang loop unroll(full)
+        for (uint h = 0; h < 2; ++h) {
+            // PAIR1 windows for output channels m and m+8. Reuse the
+            // two weight fragments for every eight-token input fragment.
+            const uint state = h ? word : (carry << 16) | (word >> 16);
+            const uint window = state >> shift;
+            const uint2 prod = (uint2(window >> 8, window) & 65535u) * 0x3B22BE15u;
+            const uint2 left = prod & 0x8ED78C13u;
+            const uint2 right = ((prod << 3u) | (prod >> 29u)) & 0x8ECE8C03u;
+            const half4 a = as_type<half4>(uint2(left.x, right.x));
+            const half4 b = as_type<half4>(uint2(left.y, right.y));
+            const float2 wa = float2(a.xz + a.yw), wb = float2(b.xz + b.yw);
+            simdgroup_float8x8 a0, a1;
+            a0.thread_elements()[0] = wa.x;
+            a0.thread_elements()[1] = wa.y;
+            a1.thread_elements()[0] = wb.x;
+            a1.thread_elements()[1] = wb.y;
+            const uint pos = k * 16 + (m / 4) * 8 + h * 4 + (m & 3u);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < BLOCKS; ++j) {
+                // The last tile can be short. Every lane must still
+                // participate in both matrix operations.
+                const uint r = j * 8 + n;
+                simdgroup_float8x8 x;
+                x.thread_elements()[0] = ordered[min(r, uint(ROWS-1)) * IT * 16 + pos];
+                x.thread_elements()[1] = ordered[min(r+1, uint(ROWS-1)) * IT * 16 + pos];
+                simdgroup_multiply_accumulate(acc0[j], a0, x, acc0[j]);
+                simdgroup_multiply_accumulate(acc1[j], a1, x, acc1[j]);
+            }
+        }
+    }
+    for (uint j = 0; j < BLOCKS; ++j) {
+        for (uint v = 0; v < 2; ++v) {
+            const uint r = j * 8 + n + v;
+            if (r < ROWS) {
+                const uint dst = (part * ROWS + r) * OUT + tile * 16 + m;
+                partials[dst] = acc0[j].thread_elements()[v] * 4096.f;
+                partials[dst + 8] = acc1[j].thread_elements()[v] * 4096.f;
+            }
+        }
+    }
+"""
+
+
+@cache
+def _matrix_kernel():
+    import mlx.core as mx
+    return mx.fast.metal_kernel(
+        name="ze_tcq2_matrix", input_names=["code", "ordered"], output_names=["partials"],
+        source=_MATRIX, header="#include <metal_simdgroup_matrix>\n",
+    )
+
+
 @cache
 def _kernels():
     import mlx.core as mx
@@ -142,8 +219,8 @@ def _kernels():
     )
 
 
-def project(mx, x, code, suh, svh):
-    """Compute one to six rows, sharing decoded weights across all rows."""
+def project(mx, x, code, suh, svh, *, matrix=False):
+    """Share decoded weights across one to six short rows or an 8–32 row matrix."""
     groups, it, pairs, words = code.shape
     width, out = it * 16, groups * 32
     if (it <= 0 or groups <= 0 or (pairs, words) != (2, 16) or it % 16 or out % 128
@@ -151,24 +228,35 @@ def project(mx, x, code, suh, svh):
             or suh.shape != (width,) or svh.shape != (out,)):
         raise ValueError("Unexpected TCQ2 projection layout")
     rows = x.size // width
-    if not 1 <= rows <= MAX_ROWS:
+    if matrix:
+        if not 8 <= rows <= MATRIX_ROWS:
+            raise ValueError(f"TCQ2 matrix projection requires 8 to {MATRIX_ROWS} input rows")
+    elif not 1 <= rows <= MAX_ROWS:
         raise ValueError(f"TCQ2 short projection requires 1 to {MAX_ROWS} input rows")
 
     pack, gemv, finish = _kernels()
-    parts = 16
-    # Keep independent splits for one row and the narrow K/V projections.
-    # At 256 outputs, grouping by tile would leave only eight threadgroups.
-    local_parts = parts if rows > 1 and out >= 4096 else 1
-    planes = parts // local_parts
     shape = [("ROWS", rows), ("OUT", out)]
+    if matrix:
+        gemv = _matrix_kernel()
+        parts = 4 if out >= 4096 else 16
+        local_parts = 1
+        mode = ("BLOCKS", (rows + 7) // 8)
+        threads = out * 2
+    else:
+        # Independent splits for one row and the narrow K/V projections.
+        parts = 16
+        local_parts = parts if rows > 1 and out >= 4096 else 1
+        mode = ("LOCAL", local_parts)
+        threads = out
+    planes = parts // local_parts
     ordered = pack(
         inputs=[x, suh], template=[("WIDTH", width)],
         grid=(width // 4, rows, 1), threadgroup=(32, 1, 1),
         output_shapes=[(rows, width)], output_dtypes=[mx.float32],
     )[0]
     partials = gemv(
-        inputs=[code, ordered], template=[*shape, ("PARTS", parts), ("LOCAL", local_parts), ("IT", it)],
-        grid=(out, parts, 1), threadgroup=(32, local_parts, 1),
+        inputs=[code, ordered], template=[*shape, ("PARTS", parts), mode, ("IT", it)],
+        grid=(threads, parts, 1), threadgroup=(32, local_parts, 1),
         output_shapes=[(planes, rows, out)], output_dtypes=[mx.float32],
     )[0]
     return finish(
