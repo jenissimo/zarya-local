@@ -133,10 +133,20 @@ priv fn watch_post(link: ModelLink, body: [u8], mut stream: ChatStream, ui: TuiS
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck,
             ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
 {
+    let fatal = false
+    watch_post_checked(link, body, mut stream, ui, mut fatal)
+}
+
+// The lead fails on an incomplete reply. A delegated call can instead
+// report a transport problem to the lead, but losing the terminal is fatal.
+priv fn watch_post_checked(link: ModelLink, body: [u8], mut stream: ChatStream, ui: TuiScreen, mut fatal: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck,
+            ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
+{
     let endpoint = chat_endpoint(link.address) ?? return false
     let document = ChatDocument { pid: link.pid }
     let state = WatchState {}
-    if !wait_open(mut state) { return false }
+    if !wait_open(mut state) { fatal = true; return false }
     if state.scenes { let _ = Activity.metric("reply", 0) }
     let now = std.sys.Clock.now()
     stream.pulse = Pulse { active: true, started: now, changed: now }
@@ -149,8 +159,9 @@ priv fn watch_post(link: ModelLink, body: [u8], mut stream: ChatStream, ui: TuiS
     let keep = watch_sample(mut state, mut stream.pulse, std.sys.Clock.now(), true, ui)
     // Always release the overlay before any approval, tool or reader can own
     // the keyboard. A final Esc or Ctrl+C must still veto a ready tool call.
-    if !wait_finish(mut state, ui) {
+    if !wait_finish(mut state, ui) || state.failed {
         // Losing control of the console is fatal even after a cancellation.
+        fatal = true
         stream.pulse.cancelled = false
         return false
     }

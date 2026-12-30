@@ -107,6 +107,8 @@ core/native/child.blood
 core/native/collect.blood
 core/native/compact_cmd.blood
 core/native/context_fold.blood
+core/native/crew.blood
+core/native/crew_run.blood
 core/native/diagnostics.blood
 core/native/dialog.blood
 core/native/draft.blood
@@ -320,6 +322,10 @@ core/test/native_collect.py
 core/test/native_compact.py
 core/test/native_console.py
 core/test/native_controls.py
+core/test/native_crew.py
+core/test/native_crew_engine.py
+core/test/native_crew_live.py
+core/test/native_crew_wall.py
 core/test/native_diff.py
 core/test/native_engine.py
 core/test/native_engine_stop.py

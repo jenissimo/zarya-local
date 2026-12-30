@@ -36,9 +36,6 @@ priv fn template_command(input: str, mut question: str) -> str needs { ProjectFs
     if !file.found {
         name = move key
         file.source = template_builtin(name, skill) ?? return TEMPLATE_UNKNOWN
-        if !skill && (name == "check" || name == "implement" || name == "implement-and-review" || name == "scout-and-plan") {
-            return "This built-in prompt requires the subagent tool. It is unavailable in this client."
-        }
         if skill { file.folder = "builtin:skills/$name" }
     }
     let args = chat_control_trim(input[end..].clone())

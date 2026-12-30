@@ -34,6 +34,8 @@ def agent_constants(read_only, sandbox=False, outputs=False, network=False):
     if network:
         allowed.append('fetch')
     groups = {'': allowed}
+    if sandbox and not network and not outputs:
+        groups['CREW_'] = [name for name in allowed if name != 'job']
     if not read_only:
         groups['DIRECT_'] = [*allowed, 'ask_user']
         groups['AUTO_'] = [*groups['DIRECT_'], 'start_intent', 'choose_workflow']
@@ -79,6 +81,37 @@ def draft_constants():
             f'priv const SPEC_AFTER: str = {literal(after)}\n'
             f'priv const INTENT_BEFORE: str = {literal(opening)}\n'
             f'priv const INTENT_AFTER: str = {literal(closing)}\n')
+
+
+def stage_crew(stage):
+    roles = ('scout', 'planner', 'reviewer', 'judge', 'worker', 'checker')
+    about = []
+    lines = ['priv fn crew_role(name: str) -> Option<str> {']
+    for role in roles:
+        path = CORE / 'agents' / (role + '.md')
+        if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_size > 65536:
+            raise ValueError(f'Invalid built-in role path {role}')
+        header, sep, body = path.read_text(encoding='utf-8').partition('\n---\n')
+        fields = dict(line.split(': ', 1) for line in header.splitlines()[1:] if ': ' in line)
+        tools = set(x.strip() for x in fields.get('tools', '').split(',') if x)
+        expected = set() if role in ('worker', 'checker') else {'ls', 'find', 'grep', 'read'}
+        if (not sep or not header.startswith('---\n') or fields.get('name') != role or not body.strip()
+                or tools != expected or fields.get('gets') != {'checker': 'requests', 'judge': 'goal'}.get(role)):
+            raise ValueError(f'Unexpected role policy for {role}')
+        about.append(f"{role}: {fields['description']}")
+        lines.append(f'    if name == "{role}" {{ return .Some({literal(body.strip())}) }}')
+    lines += ['    .None', '}']
+    tool = dict(type='function', function=dict(
+        name='subagent', description='Delegate one task alone and wait for its report. Same project and model, '
+        'separate context. Only worker and checker can edit when the parent may edit. '
+        'Provide all necessary details. ' + '\n'.join(about),
+        parameters=dict(type='object', properties=dict(
+            agent=dict(type='string', enum=roles),
+            task=dict(type='string', description='Full task. {previous} inserts the last successful report.')),
+            required=['agent', 'task'], additionalProperties=False)))
+    encoded = json.dumps(tool, ensure_ascii=False, separators=(',', ':'))
+    lines.append(f'priv const CREW_TOOL: str = {literal(encoded)}')
+    (stage / 'crew_roles.blood').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
 def stage_templates(stage):
@@ -191,6 +224,7 @@ def stage_sources(stage, library, agent=False):
         stage_themes(stage)
         stage_radio(stage)
         stage_templates(stage)
+        stage_crew(stage)
         # No project path, external plugin search or user settings in this VM.
         adapter = ui_adapter()
         rhythm = (CORE / 'lua/rhythm.lua').read_text(encoding='utf-8')

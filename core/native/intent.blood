@@ -30,7 +30,9 @@ priv fn intent_blocked(mut review: TaskReview, batch: [ProjectCall]) -> bool {
     if review.spec.mode != .Auto && review.spec.mode != .Intent { return false }
     for call in batch {
         if call.error != "" { continue }
-        let permit = spec_step(mut review.spec, .Permit, call.name, false)
+        // A delegated writer has the same review barrier as a direct edit.
+        let action = if call.name == "subagent" && !crew_read_only(call.crew.agent) { "agent" } else { call.name.clone() }
+        let permit = spec_step(mut review.spec, .Permit, action, false)
         if permit == .BeginIntent || permit == .Pending { return true }
     }
     false

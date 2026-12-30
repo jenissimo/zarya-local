@@ -13,6 +13,7 @@ priv struct SessionLog {
     size: u64 = 0
     lines: u64 = 0
     replay_work: u64 = 0
+    crew: CrewMemory = CrewMemory {}
 }
 
 priv fn session_home(mut log: SessionLog, create: bool, mut pins: Vec<u64>) -> StoreState
@@ -139,9 +140,11 @@ priv fn session_prepare_view(latest: bool, selected: str, mut log: SessionLog, m
         at += got.to_u64()
     }
     let lines = session_lines(bytes) ?? return "Session exceeds the transcript limits."
-    if !replay_session_view_work(bytes, log.folder, mut past, mut aborted, collect, mut visible, mut log.replay_work) {
+    let crew = CrewMemory {}
+    if !replay_session_view_work(bytes, log.folder, mut past, mut aborted, collect, mut visible, mut log.replay_work, mut crew) {
         return "Invalid, incomplete or incompatible project session. Original left unchanged."
     }
+    log.crew = move crew
     log.lines = lines
     ""
 }
@@ -233,7 +236,11 @@ priv fn session_result(mut log: SessionLog, row: str, call: ProjectCall, bad: bo
     std.json.push_str_bytes(mut data, call.name)
     data.push_str(",\"args\":")
     data.push_str(event_arguments(call))
-    data.push_str(",\"view\":null,\"bad\":")
+    data.push_str(",\"view\":")
+    if call.name == "subagent" && log.crew.published.len() != 0 {
+        std.json.push_str_bytes(mut data, crew_view(log.crew.published.view_linear()))
+    } else { data.push_str("null") }
+    data.push_str(",\"bad\":")
     data.push_str(if bad { "true" } else { "false" })
     data.push_str(",\"seconds\":$seconds}}\n")
     session_append(mut log, data.view_of())

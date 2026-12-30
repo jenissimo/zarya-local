@@ -17,8 +17,7 @@ import blood_chat as wire
 import native_agent as agent
 
 ROOT = Path(__file__).resolve().parents[1]
-PROMPTS = ("plan", "spec-review")
-NEEDS_SUBAGENT = ("check", "implement", "implement-and-review", "scout-and-plan")
+PROMPTS = ("plan", "spec-review", "check", "implement", "implement-and-review", "scout-and-plan")
 SKILLS = ("fix-bug", "review-code")
 
 
@@ -79,15 +78,8 @@ class Templates(unittest.TestCase):
             with self.subTest(name=name):
                 sent = self.one_user("/" + name + " " + args)
                 self.assertEqual(sent, expand(body(ROOT / "prompts" / (name + ".md")), args))
-
-    def test_builtin_subagent_prompts_refuse_locally(self):
-        for name in NEEDS_SUBAGENT:
-            with self.subTest(name=name):
-                start = len(self.requests)
-                out, err = wire.Chat.client(self, "--interactive", "--no-session",
-                                             stdin="/" + name + " example\n/exit\n")
-                self.assertIn("subagent", (out + err).lower())
-                self.assertEqual(len(self.requests), start)
+                schema = {t["function"]["name"] for t in self.requests[-1][2].get("tools", [])}
+                self.assertIn("subagent", schema)
 
     def test_builtin_skills_have_stable_builtin_folder(self):
         for name in SKILLS:

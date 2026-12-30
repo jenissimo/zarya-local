@@ -24,6 +24,9 @@ python -B core/test/native_worker.py out/native/zarya.exe
 python -B core/test/native_collect.py out/native/zarya.exe
 python -B core/test/native_console.py out/native/zarya.exe
 python -B core/test/native_controls.py out/native/zarya.exe
+python -B core/test/native_crew.py out/native/zarya.exe
+python -B core/test/native_crew_live.py out/native/zarya.exe
+python -B core/test/native_crew_engine.py out/native/zarya.exe
 python -B core/test/native_stats.py out/native/zarya.exe
 python -B core/test/native_templates.py out/native/zarya.exe
 python -B core/test/native_rhythm.py out/native/zarya.exe
@@ -35,6 +38,7 @@ python -B core/test/native_changes.py out/native/zarya.exe
 python -B core/test/native_events.py out/native/zarya.exe
 $env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
 python -B core/test/native_sandbox.py out/native/zarya.exe
+python -B core/test/native_crew_wall.py out/native/zarya.exe
 python -B core/test/native_access.py out/native/zarya.exe
 python -B core/test/native_child_life.py out/native/zarya.exe
 python -B core/test/native_jobs.py out/native/zarya.exe
@@ -165,6 +169,9 @@ Input recall keeps up to 64 ordinary project questions and 128 KiB in memory. Lo
 | Command | Action |
 | --- | --- |
 | `/plan TASK` or `/spec-review TASK` | Expand a bundled prompt as one project message. |
+| `/scout-and-plan TASK` | Ask a scout and a planner for a plan. |
+| `/implement TASK` or `/implement-and-review TASK` | Request sequential work by specialized roles. |
+| `/check [FOCUS]` | Ask a checker to verify the work against the original requests. |
 | `/skill:fix-bug TASK` or `/skill:review-code TASK` | Attach a built-in skill to the task. |
 | `/start TASK` | Choose Build, Spec, Interview or Intent from the console. |
 | `/intent TASK` | Ask for a proposal before starting work, even when no tool is needed. |
@@ -188,7 +195,19 @@ Use `//plan` to send the literal text `/plan`. At the project prompt, `/name` lo
 
 Use ASCII letters, digits, underscores or hyphens in a name, up to 64 characters. Keep each template within 256 KiB of UTF-8 and the resulting message within 1 MiB. For a prompt, `$@` and `$ARGUMENTS` stand for all arguments, `$1` through `$9` for single words and `${@:-fallback}` for the arguments or a default. For a skill the client keeps the body literal and appends the arguments. The model sees the skill's folder label or local path. The normal tool policy still applies. A saved project session records the command and its expanded text. Resuming reuses that text without reopening the template.
 
-The bundled prompts for `/check`, `/implement`, `/implement-and-review` and `/scout-and-plan` require the subagent tool. Until this tool is available in the project dialog, these four prompts report the missing capability locally.
+### Delegation in a project conversation
+
+The bundled prompts ask the lead model to call `subagent` with an agent name and a task. The model chooses the calls. Each role runs synchronously in the same project with a new conversation, the same model and effort, and its own record of which files it has read. The lead waits for the result. A managed server stays under the same lease through the handoff. Stop the current task with Esc or Ctrl+C. Changes already made remain on disk. Use `--protect` to record recovery points.
+
+| Roles | Available operations |
+| --- | --- |
+| scout, planner, reviewer, judge | Read, list and search the project. |
+| worker, checker | Also edit and write within the parent scope. In a sandbox they can run foreground Bash checks without writable output grants. |
+| Any role under `--read-only` | Read, list and search only. |
+
+Only the lead can delegate. It must send a single call with a nonblank task of at most 16 KiB. A role cannot delegate, ask for permissions, fetch URLs, run background jobs or read the parent's conversation. The checker and judge receive a bounded selection of the original user requests and changed paths. The judge currently uses the requests fallback. Delegation is unavailable during draft or Intent review, private chats and one-shot CLI runs. In the default workflow a request for a writer starts Intent review before the writer runs. Use `/build` to request the direct workflow.
+
+A task may contain `{previous}` to insert the last successful report in this running conversation, including changes observed by the host. A new or resumed conversation starts without that handoff. A saved session contains the outer tool call and its result. It omits the inner conversation. Recorded file paths are context for later checks and grant no access. User-defined role files and mid-task input forwarding are still unsupported. The separate `--workers` command below uses isolated copies and a collection step.
 
 The document viewer is read-only. Closing it cannot approve a spec. Automatic viewing starts enabled. After a successful interactive task it can open Markdown files written with the write tool, or offer a choice if there are several. An edit alone does not trigger the viewer. A non-Markdown write or edit, a spec draft and cancellation suppress the automatic view.
 

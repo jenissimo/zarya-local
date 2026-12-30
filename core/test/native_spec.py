@@ -196,8 +196,11 @@ class Spec(unittest.TestCase):
         app.key("/approve\r")
         self.expect(app, "changed")
         self.expect(app, "Fresh proposal ready")
-        self.expect(app, lambda screen: screen.count("/approve") >= 2)
+        # The first prompt and the echoed /approve already make two hits.
+        # Input buffered before the new review is deliberately discarded.
+        self.expect(app, lambda screen: "(0 notes)" in screen.partition("Fresh proposal ready")[2])
         app.key("/cancel\r")
+        self.expect(app, lambda screen: "›" in screen.partition("Fresh proposal ready")[2])
         self.finish(app)
         self.assertFalse(self.responses)
         self.assertEqual(path.read_bytes(), SPEC.replace("\n", "\r\n").encode())

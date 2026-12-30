@@ -214,10 +214,11 @@ priv fn replay_session_view(data: [u8], folder: str, mut history: Vec<str>, mut 
     needs { SseHost, ProjectFs }
 {
     let work = 0u64
-    replay_session_view_work(data, folder, mut history, mut aborted, collect, mut visible, mut work)
+    let crew = CrewMemory {}
+    replay_session_view_work(data, folder, mut history, mut aborted, collect, mut visible, mut work, mut crew)
 }
 
-priv fn replay_session_view_work(data: [u8], folder: str, mut history: Vec<str>, mut aborted: Vec<str>, collect: bool, mut visible: Vec<TuiVisible>, mut work: u64) -> bool
+priv fn replay_session_view_work(data: [u8], folder: str, mut history: Vec<str>, mut aborted: Vec<str>, collect: bool, mut visible: Vec<TuiVisible>, mut work: u64, mut crew: CrewMemory) -> bool
     needs { SseHost, ProjectFs }
 {
     if history.len() != 0 || aborted.len() != 0 || folder == "" || folder.contains("\x00") { return false }
@@ -241,6 +242,12 @@ priv fn replay_session_view_work(data: [u8], folder: str, mut history: Vec<str>,
             if found.contains("\x00") || !program_same(found, folder) { return false }
         } else if row.get("m") is .Some(_) {
             if !replay_message(row, mut log) { return false }
+            // Recover user-authored requests from the validated original
+            // rows, including those hidden by a later summary.
+            if row.get("asked") is .Some(question) {
+                crew_ask(mut crew, question.as_str() ?? return false)
+            }
+            if row.get("seen") is .Some(seen) { crew_restore_change(mut crew, seen) }
             if collect && !tui_collect(row, mut shown, mut shown_bytes) { return false }
         } else if !replay_reduce(row, mut log) { return false }
         start = end + 1
@@ -272,7 +279,8 @@ test "session replay reports cumulative fold work for later appends" {
     let work = 0u64
     provide { std.Unsafe } {
         provide { SseHost, ProjectFs } {
-            assert replay_session_view_work(data, "D:\\Work", mut history, mut pending, false, mut visible, mut work)
+            let crew = CrewMemory {}
+            assert replay_session_view_work(data, "D:\\Work", mut history, mut pending, false, mut visible, mut work, mut crew)
         }
     }
     assert work == 4 && history.len() == 2 && pending.len() == 0
