@@ -30,6 +30,7 @@ python -B core/test/native_workers.py out/native/zarya.exe
 python -B core/test/native_reader.py out/native/zarya.exe
 python -B core/test/native_blocks.py out/native/zarya.exe
 python -B core/test/native_safety.py out/native/zarya.exe
+python -B core/test/native_judge.py out/native/zarya.exe
 python -B core/test/native_evidence.py out/native/zarya.exe
 # Optional cross-checks with a separate build of the full hybrid client
 python -B core/test/native_recovery.py out/native/zarya.exe out/full/zarya.exe
@@ -140,7 +141,11 @@ Use `--no-session` or `ZARYA_NO_SESSION=1` for tasks that must leave no conversa
 
 ## Recovery
 
-For writable project tasks, `--protect` or `ZARYA_PROTECT=1` enables [project snapshots](journal.blood). The client saves the initial tree before sending the task to the server, records actions and their before and after versions, and saves a final point before delivering the answer. The shell still needs `--sandbox`. A missing input or an unresolved incident produces a warning on stderr or a JSON `note`. A successful command alone leaves `verified` false. Use the full client for the optional risk judge. An explicit request for the judge with protection stops the standalone task.
+For writable project tasks, `--protect` or `ZARYA_PROTECT=1` enables [project snapshots](journal.blood). The client saves the initial tree before sending the task to the server, records actions and their before and after versions, and saves a final point before delivering the answer. The shell still needs `--sandbox`. A missing input or an unresolved incident produces a warning on stderr or a JSON `note`. A successful command alone leaves `verified` false.
+
+Set `ZARYA_RISK_JUDGE=1` to request independent advice on unexpected changes during protected tasks. The [reviewer](incident.blood) uses the same loopback model with an eight-second deadline. Each request contains the operation type, counts, file categories, temporary IDs and backup and check status. The separate request omits file names, file contents, commands, conversation history and tools. The local audit maps any suggested IDs back to their original paths. The reviewer cannot grant permissions, run tools or restore files.
+
+A complete backup is required. Lost inputs, destructive and external actions and changes affecting more than 24 existing files skip the request. The first opinion can flag a subset of the paths or defer. After a direct passing check, the client can acknowledge an exact restoration itself. Only a successful rewrite within a granted command output directory can receive a second opinion. It must preserve files, avoid severe shrinkage and have no other outstanding checks or incidents. The client compares the project again after the reply. A stale, missing or malformed acceptance leaves the incident open. Private chat does not use the reviewer.
 
 The [journal](../../docs/RECOVERY.md) uses the same format as the full Windows client. It stores project content in plaintext, separately from the conversation, under `ZARYA_HOME\iterations` or `%USERPROFILE%\.zarya\iterations`. Choose a private absolute local directory outside the project. Keep secrets out of the project. Included files may contain secrets even when Git ignores them. The native path restrictions still apply, so hidden files and other inaccessible paths may make a snapshot incomplete. Snapshots cover at most 8,192 entries, 48 directory levels, 8 MiB per file and 48 MiB of file contents in total. Identical files share storage. A protected write requires a usable earlier snapshot and the new bytes must appear in the next one.
 
@@ -304,7 +309,7 @@ The [Blood reader](../../reader/blood/README.md) provides source previews and li
 
 ## Editing and limits
 
-The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for the independent risk judge, commands that write source files, background jobs, network requests, broader permissions, the reader and the terminal UI. Those features still use the Rust session host.
+The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for commands that write source files, background jobs, network requests, broader permissions, the reader and the terminal UI. Those features still use the Rust session host.
 
 An existing file needs a complete read in an earlier response before `write`, or a previous successful write in the same task. A partial or clipped result grants no permission to overwrite the entire file. A targeted `edit` can select a unique block directly. After an observation, both tools check the SHA-256 digest of the original bytes. Write refuses to empty a populated file. Each change is limited to 1 MiB of accumulated JSON arguments and 8 MiB of resulting text. Large calls must arrive in fragments within the event limit. Schema errors reject a multi-call response before any writes. File operations then commit individually, so a later filesystem error does not undo an earlier success.
 

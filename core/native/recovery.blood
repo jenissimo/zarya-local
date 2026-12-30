@@ -9,6 +9,7 @@ priv struct Recovery {
     lost: Vec<str> = []
     serial: u64 = 0
     incident: bool = false
+    advice: IncidentReview = IncidentReview {}
     warned: bool = false
     notice: str = ""
     reminded: bool = false
@@ -39,7 +40,8 @@ priv fn recovery_start(mut state: Recovery, dir: str, sandbox: bool) -> bool
     state.last = journal_capture(mut state.journal, "initial") ?? return false
     for name in state.last.names { state.initial.insert(name.clone(), true) }
     let psec = audit_bool(sandbox)
-    journal_event(state.journal, "{\"event\":\"session\",\"psec\":$psec,\"private\":false,\"scope\":\"project\",\"host_ack\":false,\"judge_requested\":false}")
+    let requested = audit_bool(state.advice.enabled)
+    journal_event(state.journal, "{\"event\":\"session\",\"psec\":$psec,\"private\":false,\"scope\":\"project\",\"host_ack\":false,\"judge_requested\":$requested}")
 }
 
 priv fn snapshot_omitted(saved: Snapshot, path: str) -> bool needs { ProjectFs } {
@@ -146,8 +148,10 @@ priv fn recovery_equal(first: Snapshot, last: Snapshot) -> bool {
     true
 }
 
-priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool, trial: Trial) -> Option<str>
-    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
+priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool, trial: Trial,
+                       link: ModelLink, model: str, output: str) -> Option<str>
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock,
+            std.sys.Net, std.sys.Poll, PeerCheck }
 {
     let after = journal_capture(mut state.journal, "after") ?? return .None
     let change = Change { ok }
@@ -196,13 +200,19 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
     }
     let old = state.last.id.clone()
     let note = ""
+    if status == "checked" && state.incident {
+        note = follow_incident(mut state, after, link, model) ?? return .None
+    }
     if change.suspect {
         let saved = journal_capture(mut state.journal, "incident") ?? return .None
-        let same = saved.skipped.len() == 0 && state.last.skipped.len() == 0 && recovery_equal(saved, after)
+        let same = saved.skipped.len() == 0 && state.last.skipped.len() == 0 &&
+            after.skipped.len() == 0 && recovery_equal(saved, after)
         let complete = audit_bool(same)
         let names = audit_names(paths.view_linear())
         let id = saved.id
-        if !journal_event(state.journal, "{\"event\":\"incident\",\"before\":\"$old\",\"after\":\"$id\",\"paths\":$names,\"complete\":$complete,\"overlap\":false,\"judge\":null,\"reason\":null,\"review_paths\":null}") {
+        let opinion = record_incident(mut state, saved, same, tool, risk, change, changed, paths.view_linear(), link, model, output) ?? return .None
+        let fields = advice_fields(opinion, true)
+        if !journal_event(state.journal, "{\"event\":\"incident\",\"before\":\"$old\",\"after\":\"$id\",\"paths\":$names,\"complete\":$complete,\"overlap\":false,$fields}") {
             return .None
         }
         state.incident = true
@@ -210,6 +220,10 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
             if !after.files.contains(name) { state.lost.push(name.clone()) }
         }
         note = "\nProject files changed unexpectedly. Check the change before proceeding. Before $old and after $id. Do not overwrite concurrent edits."
+        if opinion is .Some(value) {
+            if value.decision == "narrow" { note.push(" Independent review recommends checking the files listed in the incident record first.") }
+            else { note.push(" Independent review could not confirm this change.") }
+        }
         after = move saved
     }
     let id = after.id

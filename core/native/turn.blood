@@ -115,9 +115,9 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
     history.push(chat_row("user", task))
     let state = Recovery {}
     if settings.protect {
-        if (std.sys.Env.var("ZARYA_RISK_JUDGE") ?? "") == "1" {
-            return project_end(mut head, "The optional independent reviewer requires the full agent.")
-        }
+        // Tool-free private chat never enters this function.
+        state.advice.enabled = !settings.flags.private_chat && !settings.flags.chat && !settings.read_only &&
+            (std.sys.Env.var("ZARYA_RISK_JUDGE") ?? "") == "1"
         let dir = journal_folder(mut pins) ?? return project_end(mut head, "Cannot open a separate local recovery store.")
         if !recovery_start(mut state, dir, settings.sandbox) {
             return project_end(mut head, "Cannot save the initial recovery point or audit record.")
@@ -213,7 +213,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if interactive && !say("  Thinking ...", true) { return "Cannot write the task status." }
         let start = if head.events { std.sys.Clock.now() } else { 0u64 }
         let received = post_chat(link, body.view_of(), mut stream)
-        ModelAccess.close(mut link)
+        // Keep the peer lease for an advisory exchange during a tool batch.
+        // Release it before a human review or a turn with no tool calls.
+        if !state.advice.enabled || stream.answer.calls.len() == 0 { ModelAccess.close(mut link) }
         let complete = received && finish_stream(mut stream)
         if interactive && complete && stream.answer.now.has_completion {
             let tokens = stream.answer.now.completion
@@ -280,6 +282,13 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         let batch = instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear(),
                                  settings.outputs.view_linear(), settings.ask_output, review.spec.mode)
             ?? return "Invalid tool call batch."
+        if state.advice.enabled {
+            let action = false
+            for call in batch {
+                if call.name == "write" || call.name == "edit" || call.name == "bash" { action = true }
+            }
+            if !action { ModelAccess.close(mut link) }
+        }
         let draft = drafting(review)
         let refusal = if draft { draft_batch(mut review, batch.view_linear()) } else { "" }
         let intent = intent_blocked(mut review, batch.view_linear())
@@ -341,7 +350,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                     text
                 }
             if tracked && accepted {
-                let note = recovery_after(mut state, c.name, risk, !status.bad, trial) ?? {
+                let note = recovery_after(mut state, c.name, risk, !status.bad, trial, link, settings.model, c.check.output) ?? {
                     state.warned = true
                     return "Recovery tracking is incomplete after the last tool. Check the project before proceeding."
                 }

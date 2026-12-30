@@ -113,10 +113,13 @@ core/native/evidence.blood
 core/native/extract.blood
 core/native/files.blood
 core/native/guard.blood
+core/native/incident.blood
 core/native/intent.blood
 core/native/interview.blood
 core/native/inventory.blood
 core/native/journal.blood
+core/native/judge.blood
+core/native/judge_http.blood
 core/native/log_text.blood
 core/native/main.blood
 core/native/outputs.blood
@@ -260,6 +263,7 @@ core/test/native_events.py
 core/test/native_evidence.py
 core/test/native_intent.py
 core/test/native_iterations.py
+core/test/native_judge.py
 core/test/native_output.py
 core/test/native_reader.py
 core/test/native_recovery.py

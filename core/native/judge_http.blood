@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: Apache-2.0
+// Single-use local, non-streaming risk-judge HTTP. This transport grants no
+// authority: callers must separately validate the returned JSON and verdict.
+priv const JUDGE_HEAD_LIMIT: u64 = 8 * 1024
+priv const JUDGE_BODY_LIMIT: u64 = 64 * 1024
+priv const JUDGE_TIMEOUT: u64 = 8_000_000_000
+
+// Header excludes the final CRLFCRLF. Only one decimal length and a 2xx
+// HTTP/1.x status are accepted; transfer coding and compression fail closed.
+priv fn judge_safe_text(text: [u8], tab: bool) -> bool {
+    let at = 0u64
+    while at < text.len() {
+        let d = std.bytes.decode_utf8_at(text, at) catch { std.Malformed { .. } => return false }
+        if (d.c < 32 && !(tab && d.c == 9)) || (d.c >= 127 && d.c <= 159) { return false }
+        at += d.len
+    }
+    true
+}
+
+priv fn judge_length(header: [u8]) -> Option<u64> {
+    if !std.bytes.is_valid_utf8(header) { return .None }
+    let end = std.bytes.find(header, 0, header.len(), "\r\n")
+    let status = header[..end]
+    if !judge_safe_text(status, false) || status.len() < 12 || (status.len() > 12 && status[12] != ' ') { return .None }
+    if !std.bytes.eq(status[..9], "HTTP/1.0 ") && !std.bytes.eq(status[..9], "HTTP/1.1 ") { return .None }
+    if status[9] != '2' || status[10] < '0' || status[10] > '9' || status[11] < '0' || status[11] > '9' { return .None }
+    if end == header.len() { return .None }
+    let at = end + 2
+    let length = 0u64
+    let seen = false
+    while at < header.len() {
+        let stop = std.bytes.find(header, at, header.len(), "\r\n")
+        let line = header[at..stop]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() || !chat_field_name(line[..colon]) || !judge_safe_text(line[colon + 1..], true) { return .None }
+        let value = http_trim(line[colon + 1..])
+        if std.bytes.eq_ignore_ascii_case(line, 0, colon, "content-length") {
+            if seen || value.len() == 0 { return .None }
+            for c in value { if c < '0' || c > '9' { return .None } }
+            length = http_uint(value, 10) ?? return .None
+            if length > JUDGE_BODY_LIMIT { return .None }
+            seen = true
+        } else if std.bytes.eq_ignore_ascii_case(line, 0, colon, "transfer-encoding") { return .None }
+        else if std.bytes.eq_ignore_ascii_case(line, 0, colon, "content-encoding") &&
+            !std.bytes.eq_ignore_ascii_case(value, 0, value.len(), "identity") { return .None }
+        at = if stop < header.len() { stop + 2 } else { stop }
+    }
+    if seen { .Some(length) } else { .None }
+}
+
+priv struct JudgeFrame {
+    head: std.bytes.Bytes = std.bytes.Bytes.new()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    expected: u64 = 0
+    headers: bool = false
+    complete: bool = false
+}
+
+priv fn judge_feed(mut frame: JudgeFrame, input: [u8]) -> bool {
+    let at = 0u64
+    while at < input.len() {
+        if frame.complete { return false }
+        if frame.headers {
+            let take = std.num.min(input.len() - at, frame.expected - frame.body.len())
+            frame.body.push_bytes(input[at..at + take])
+            at += take
+            if frame.body.len() == frame.expected { frame.complete = true }
+        } else {
+            frame.head.push_byte(input[at])
+            at += 1
+            let size = frame.head.len()
+            if size > JUDGE_HEAD_LIMIT { return false }
+            if size >= 4 && std.bytes.eq(frame.head.view_of()[size - 4..], "\r\n\r\n") {
+                frame.expected = judge_length(frame.head.view_of()[..size - 4]) ?? return false
+                frame.headers = true
+                frame.complete = frame.expected == 0
+            } else if size == JUDGE_HEAD_LIMIT { return false }
+        }
+    }
+    true
+}
+
+priv fn judge_post(link: ModelLink, body: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck }
+{
+    let deadline = std.sys.Clock.now().saturating_add(JUDGE_TIMEOUT)
+    if body.len() > JUDGE_BODY_LIMIT { return .None }
+    let endpoint = chat_endpoint(link.address) ?? return .None
+    let host = endpoint.host
+    if endpoint.route != "v1/chat/completions" || (link.address != host && link.address != "$host/v1") { return .None }
+    let head = std.bytes.Bytes.new()
+    head.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: ")
+    head.push_str(endpoint.host)
+    head.push_str("\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: ")
+    head.push_u64(body.len())
+    head.push_str("\r\n\r\n")
+    let now = std.sys.Clock.now()
+    if now >= deadline { return .None }
+    let dial = std.num.min(deadline - now, 150_000_000u64)
+    let timeout = std.os.Timespec { sec: 0, nsec: dial.to_i64() }
+    let fd: std.os.Fd = std.sys.Net.connect(endpoint.socket, .Some(timeout)) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    if std.sys.Clock.now() >= deadline { return .None }
+    if link.pid != 0 {
+        let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => return .None }
+        if !PeerCheck.accepted(endpoint.socket.port().to_u32(), port.to_u32(), link.pid) { return .None }
+    }
+    if std.sys.Clock.now() >= deadline { return .None }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => return .None }
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let token = std.sys.Token { raw: 1 }
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Writable)) catch { std.sys.IoError { .. } => return .None }
+    let wire: [u8] = body
+    let sent = 0u64
+    while sent < head.len() + body.len() {
+        if std.sys.Clock.now() >= deadline { return .None }
+        let head_at = std.num.min(sent, head.len())
+        let body_at = sent - head_at
+        match (try std.sys.Net.send_vectored2(fd, head.view_of()[head_at..], wire[body_at..])) {
+            .Ok(n) => { if n == 0 { return .None }; sent += n },
+            .Err(e) => {
+                if e.is_interrupted() { continue }
+                if !(e.kind is .WouldBlock) || !chat_wait(mut poll, mut ready, deadline) { return .None }
+            },
+        }
+    }
+    std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return .None }
+    let frame = JudgeFrame {}
+    let part = std.bytes.Bytes.new()
+    while !frame.complete {
+        if std.sys.Clock.now() >= deadline { return .None }
+        part.clear()
+        match (try std.sys.Net.recv_upto(fd, mut part, 4096)) {
+            .Ok(n) => { if n == 0 || !judge_feed(mut frame, part.view_of()) { return .None } },
+            .Err(e) => {
+                if e.is_interrupted() { continue }
+                if !(e.kind is .WouldBlock) || !chat_wait(mut poll, mut ready, deadline) { return .None }
+            },
+        }
+    }
+    if std.sys.Clock.now() >= deadline { return .None }
+    .Some(frame.body.into_str() ?? return .None)
+}
+
+test "judge HTTP accepts one bounded 2xx length and fragmented UTF-8 body" {
+    let wire: [u8] = "HTTP/1.1 201 OK\r\nContent-Length: 3\r\nContent-Encoding: identity\r\n\r\n猫"
+    let frame = JudgeFrame {}
+    for i in 0..wire.len() { assert judge_feed(mut frame, wire[i..i + 1]) }
+    assert frame.complete && frame.body.to_str()? == "猫"
+    assert !judge_feed(mut frame, "x")
+}
+
+test "judge HTTP rejects ambiguous, unsupported and unbounded frames" {
+    for bad in ["HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX: y\r\n\r\n"] {
+        let frame = JudgeFrame {}
+        assert !judge_feed(mut frame, bad)
+    }
+    let frame = JudgeFrame {}
+    assert judge_feed(mut frame, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx")
+    assert !frame.complete
+    assert !judge_feed(mut frame, "yz")
+}
+
+test "judge HTTP enforces header and UTF-8 boundaries" {
+    let frame = JudgeFrame {}
+    let padding: Vec<u8> = Vec.filled(JUDGE_HEAD_LIMIT, 65u8)
+    assert !judge_feed(mut frame, padding.view_linear())
+    let invalid = JudgeFrame {}
+    assert judge_feed(mut invalid, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+    assert judge_feed(mut invalid, b"\xff") && invalid.complete
+    assert !std.bytes.is_valid_utf8(invalid.body.view_of())
+}
+
+test "judge HTTP rejects control characters and invalid header names" {
+    for bad in ["HTTP/1.1 200 OK\nFake\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\rFake\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 O\tK\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX: value\nFake\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX: value\rFake\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX: \x00\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX: \u{009b}\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nBad(Name): x\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n"] {
+        let frame = JudgeFrame {}
+        assert !judge_feed(mut frame, bad)
+    }
+    let ok = JudgeFrame {}
+    assert judge_feed(mut ok, "HTTP/1.1 200 OK\r\nX-Note: a\tb\r\nContent-Length: 0\r\n\r\n")
+    assert ok.complete
+}
