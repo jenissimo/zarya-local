@@ -141,6 +141,7 @@ priv struct Options {
     sandbox: bool = false
     protect: bool = false
     writable: Vec<str> = []
+    editable: Vec<str> = []
     allowed: Vec<str> = []
     outputs: Vec<str> = []
     ask_output: bool = false
@@ -162,6 +163,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     let sandbox = false
     let protect = false
     let writable: Vec<str> = []
+    let editable: Vec<str> = []
     let allowed: Vec<str> = []
     let outputs: Vec<str> = []
     let ask_output = false
@@ -206,10 +208,19 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         }
         if !chat_only && arg == "--allow-write" {
             let path = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
-            if path == "" || path.starts_with("-") || writable.len() >= 128 {
+            if path == "" || path.starts_with("-") || writable.len() + editable.len() >= 128 {
                 fail Exit { code: fail_chat(help) }
             }
             writable.push(move path)
+            i += 1
+            continue
+        }
+        if !chat_only && program == "zarya-posix" && arg == "--allow-edit" {
+            let path = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
+            if path == "" || path.starts_with("-") || writable.len() + editable.len() >= 128 {
+                fail Exit { code: fail_chat(help) }
+            }
+            editable.push(move path)
             i += 1
             continue
         }
@@ -242,23 +253,23 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
             _ => fail Exit { code: fail_chat(help) },
         }
     }
-    if (sandbox || protect || writable.len() > 0) && (flags.private_chat || flags.chat || read_only) {
+    if (sandbox || protect || writable.len() > 0 || editable.len() > 0) && (flags.private_chat || flags.chat || read_only) {
         fail Exit { code: fail_chat(help) }
     }
-    if allowed.len() > 0 && (flags.private_chat || flags.chat || writable.len() > 0) {
+    if allowed.len() > 0 && (flags.private_chat || flags.chat || writable.len() > 0 || editable.len() > 0) {
         fail Exit { code: fail_chat("--allow needs an unassigned project session.") }
     }
-    if flags.trust_project && (flags.private_chat || flags.chat || writable.len() > 0) {
+    if flags.trust_project && (flags.private_chat || flags.chat || writable.len() > 0 || editable.len() > 0) {
         fail Exit { code: fail_chat("--trust-project requires an unscoped project session.") }
     }
-    if (outputs.len() > 0 || ask_output) && (!sandbox || writable.len() > 0) {
+    if (outputs.len() > 0 || ask_output) && (!sandbox || writable.len() > 0 || editable.len() > 0) {
         fail Exit { code: fail_chat(help) }
     }
     if ask_output && (outputs.len() > 0 || interactive || flags.events || task is .Some(_) ||
                       !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2)) {
         fail Exit { code: fail_chat("--ask-output requires an interactive project terminal and --sandbox.") }
     }
-    let save = !ephemeral && !flags.private_chat && !flags.chat && writable.len() == 0
+    let save = !ephemeral && !flags.private_chat && !flags.chat && writable.len() == 0 && editable.len() == 0
     if record_as != "" && (!save || !read_only || picked || flags.last) { fail Exit { code: fail_chat(help) } }
     if (flags.pick && flags.last) || (!save && (flags.last || flags.pick)) {
         fail Exit { code: fail_chat(help) }
@@ -288,7 +299,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         task = read_task()
         if task is .None { fail Exit { code: fail_chat("Unable to read UTF-8 input.") } }
     }
-    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, allowed, outputs, ask_output, save, resume, record_as }
+    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, editable, allowed, outputs, ask_output, save, resume, record_as }
 }
 
 priv fn private_session(settings: Options) -> u8

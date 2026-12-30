@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Offline POSIX scoped edits through a disposable scripted loopback model.
+
+    python3 -B core/test/posix_replace.py /absolute/path/to/zarya-posix
+"""
+import os
+from pathlib import Path
+import sys
+import unittest
+
+import blood_chat as wire
+import native_agent as agent
+import posix_create as create
+import posix_project as fixture
+
+
+FINAL = "REPLACE-FIXTURE-COMPLETE"
+
+
+def call(ident, name, args):
+    return agent.call(ident, name, args)
+
+
+def edit(path, old, new):
+    return {"path": path, "edits": [{"oldText": old, "newText": new}]}
+
+
+class PosixReplace(unittest.TestCase):
+    tearDown = wire.Chat.tearDown
+    snapshot = fixture.PosixProject.snapshot
+    execute = create.PosixCreate.execute
+
+    def setUp(self):
+        fixture.PosixProject.setUp(self)
+        self.env.pop("ZARYA_NO_SESSION", None)
+        self.path = self.work / self.doc
+
+    def run_calls(self, replies, *flags):
+        return self.execute(["--allow-edit", self.doc, *flags, "-p", "-"], replies)
+
+    def recovery(self):
+        folder = self.path.parent / ".zarya-recovery"
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        return [p.read_bytes() for p in folder.iterdir() if p.name != ".gitignore"]
+
+    def test_read_then_write_and_edit_retain_original_versions(self):
+        original = self.path.read_bytes()
+        updated = "новое содержимое\nneedle 🐾\n"
+        final = "новое содержимое\nchanged 🐾\n"
+        calls = [call("r1", "read", {"path": self.doc}),
+                 call("w", "write", {"path": self.doc, "content": updated}),
+                 call("r2", "read", {"path": self.doc}),
+                 call("e", "edit", edit(self.doc, "needle", "changed")), wire.answer(FINAL)]
+        code, out, err, req = self.run_calls(calls)
+        self.assertEqual(code, 0, (out, err))
+        self.assertIn(FINAL, out)
+        self.assertEqual(len(req), 5)
+        self.assertTrue({"read", "write", "edit"} <= fixture.tools(req[0]))
+        for ident, index in (("r1", 1), ("w", 2), ("r2", 3), ("e", 4)):
+            self.assertFalse(fixture.results(req[index])[ident].lower().startswith("error"))
+        self.assertEqual(self.path.read_text(encoding="utf-8"), final)
+        backups = self.recovery()
+        self.assertIn(original, backups)
+        self.assertIn(updated.encode(), backups)
+        folder = self.path.parent / ".zarya-recovery"
+        for backup in folder.iterdir():
+            if backup.name != ".gitignore":
+                self.assertIn(str(backup.relative_to(self.work)), err)
+
+    def test_create_and_edit_grants_coexist(self):
+        name = "created-allow-write.txt"
+        calls = [call("r", "read", {"path": self.doc}),
+                 call("w", "write", {"path": self.doc, "content": "replaced"}),
+                 call("new", "write", {"path": name, "content": "created"}), wire.answer(FINAL)]
+        code, out, err, req = self.run_calls(calls, "--allow-write", name)
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(self.path.read_bytes(), b"replaced")
+        self.assertEqual((self.work / name).read_bytes(), b"created")
+        self.assertFalse(fixture.results(req[-1])["new"].lower().startswith("error"))
+
+    def test_missing_or_partial_read_denies_replacement_and_edit(self):
+        for reading in (None, {"path": self.doc, "limit": 1}, {"path": self.doc, "offset": 2}):
+            for kind in ("write", "edit"):
+                with self.subTest(reading=reading, kind=kind):
+                    before = self.path.read_bytes()
+                    args = ({"path": self.doc, "content": "bad"} if kind == "write"
+                            else edit(self.doc, "needle", "bad"))
+                    replies = ([] if reading is None else [call("r", "read", reading)])
+                    replies += [call("change", kind, args), wire.answer(FINAL)]
+                    code, out, err, req = self.run_calls(replies)
+                    self.assertEqual(code, 0, (out, err))
+                    self.assertTrue(fixture.results(req[-1])["change"].lower().startswith("error"))
+                    self.assertEqual(self.path.read_bytes(), before)
+
+    def test_read_and_change_same_batch_does_not_authorize_replacement(self):
+        before = self.path.read_bytes()
+        for kind in ("write", "edit"):
+            with self.subTest(kind=kind):
+                args = ({"path": self.doc, "content": "bad"} if kind == "write"
+                        else edit(self.doc, "needle", "bad"))
+                batch = create.batch(("r", "read", {"path": self.doc}),
+                                     ("change", kind, args))
+                code, out, err, req = self.run_calls([batch, wire.answer(FINAL)])
+                self.assertEqual(code, 0, (out, err))
+                self.assertTrue(fixture.results(req[-1])["change"].lower().startswith("error"))
+                self.assertEqual(self.path.read_bytes(), before, (out, err))
+
+    def test_second_write_without_fresh_read_is_rejected(self):
+        original = self.path.read_bytes()
+        calls = [call("r", "read", {"path": self.doc}),
+                 call("first", "write", {"path": self.doc, "content": "first version"}),
+                 call("second", "write", {"path": self.doc, "content": "bad"}), wire.answer(FINAL)]
+        code, out, err, req = self.run_calls(calls)
+        self.assertEqual(code, 0, (out, err))
+        self.assertFalse(fixture.results(req[-1])["first"].lower().startswith("error"))
+        self.assertTrue(fixture.results(req[-1])["second"].lower().startswith("error"))
+        self.assertEqual(self.path.read_bytes(), b"first version")
+        self.assertIn(original, self.recovery())
+
+    def test_folded_read_revokes_only_its_own_grant(self):
+        self.env["ZARYA_CONTEXT"] = "8192"
+        original = ("first\n" + "middle\n" * 900 + "last " + "x" * 32000).encode()
+        self.path.write_bytes(original)
+        small = self.work / "small.txt"
+        small.write_bytes(b"visible")
+        replies = [call("big", "read", {"path": self.doc}),
+                   call("small", "read", {"path": small.name}),
+                   call("deny", "write", {"path": self.doc, "content": "lost"}),
+                   call("ok", "edit", edit(small.name, "visible", "updated")), wire.answer(FINAL)]
+        code, out, err, req = self.run_calls(replies, "--allow-edit", small.name)
+        self.assertEqual(code, 0, (out, err))
+        self.assertIn("Output shortened", fixture.results(req[1])["big"])
+        self.assertTrue(fixture.results(req[-1])["deny"].startswith("error:"))
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(small.read_bytes(), b"updated")
+
+    def test_conflicting_edits_and_unintended_erasure_keep_original(self):
+        self.path.write_bytes(b"needle\nneedle\n")
+        for name, args in (("edit", edit(self.doc, "needle", "changed")),
+                           ("write", {"path": self.doc, "content": ""})):
+            with self.subTest(tool=name):
+                code, out, err, req = self.run_calls(
+                    [call("r", "read", {"path": self.doc}), call("w", name, args), wire.answer(FINAL)])
+                self.assertEqual(code, 0, (out, err))
+                self.assertTrue(fixture.results(req[-1])["w"].startswith("error:"))
+                self.assertEqual(self.path.read_bytes(), b"needle\nneedle\n")
+                self.assertFalse((self.path.parent / ".zarya-recovery").exists())
+
+    def test_empty_existing_file_and_bom_crlf_roundtrip(self):
+        self.path.write_bytes(b"")
+        text = "\ufeffone\r\ntwo\r\nthree\r\n"
+        replies = [call("r1", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": text}),
+                   call("r2", "read", {"path": self.doc}),
+                   call("e", "edit", edit(self.doc, "one\ntwo", "alpha\nbeta")), wire.answer(FINAL)]
+        code, out, err, req = self.run_calls(replies)
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(self.path.read_bytes(), "\ufeffalpha\r\nbeta\r\nthree\r\n".encode())
+        self.assertCountEqual(self.recovery(), [b"", text.encode()])
+
+    def test_allow_edit_does_not_create_missing_file(self):
+        name = "missing-edit-target.txt"
+        code, out, err, req = self.execute(["--allow-edit", name, "-p", "-"],
+            [call("w", "write", {"path": name, "content": "bad"}), wire.answer(FINAL)])
+        self.assertEqual(code, 0, (out, err))
+        self.assertTrue(fixture.results(req[-1])["w"].lower().startswith("error"))
+        self.assertFalse((self.work / name).exists(), (out, err))
+
+    def test_overlapping_create_and_edit_grants_are_rejected(self):
+        pairs = [(self.doc, self.doc), ("./" + self.doc, self.doc),
+                 ("папка", self.doc), (self.doc + "/child", self.doc)]
+        before = self.snapshot()
+        for create_name, edit_name in pairs:
+            with self.subTest(create=create_name, edit=edit_name):
+                code, out, err, req = self.execute(["--allow-write", create_name,
+                                                    "--allow-edit", edit_name, "-p", "-"], [])
+                self.assertNotEqual(code, 0, (out, err))
+                self.assertFalse(req)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_recovery_data_is_not_exposed_to_tools(self):
+        secret = "RECOVERY-CONTENT-MARKER-7295"
+        self.path.write_text(secret, encoding="utf-8")
+        calls = [call("r", "read", {"path": self.doc}),
+                 call("w", "write", {"path": self.doc, "content": "replacement"}), wire.answer(FINAL)]
+        code, out, err, _ = self.run_calls(calls)
+        self.assertEqual(code, 0, (out, err))
+        folder = self.path.parent / ".zarya-recovery"
+        backup, = [p for p in folder.iterdir() if p.name != ".gitignore"]
+        self.assertEqual(backup.read_text(encoding="utf-8"), secret)
+        relative = str(backup.relative_to(self.work))
+        self.assertIn(relative, err)
+        checks = [("read", {"path": relative}),
+                  ("ls", {"path": str(folder.relative_to(self.work))}),
+                  ("find", {"path": "папка", "pattern": "*"}),
+                  ("grep", {"path": "папка", "pattern": "RECOVERY-CONTENT", "literal": True})]
+        for tool, args in checks:
+            with self.subTest(tool=tool):
+                code, out, err, req = self.run_calls([call("probe", tool, args), wire.answer(FINAL)])
+                self.assertNotIn(secret, out + err + str(req))
+                if code == 0:
+                    text = fixture.results(req[-1])["probe"]
+                    if not text.lower().startswith("error"):
+                        self.assertNotIn(backup.name, text)
+                        self.assertNotIn(".zarya-recovery", text)
+                self.assertEqual(backup.read_text(encoding="utf-8"), secret)
+
+    def test_changed_inode_or_content_after_read_is_rejected(self):
+        for change in ("inode", "content"):
+            for kind in ("write", "edit"):
+                with self.subTest(change=change, kind=kind):
+                    original = self.path.read_bytes()
+                    external = original if change == "inode" else b"external edit\n"
+                    def mutate():
+                        if change == "inode":
+                            other = self.path.with_name("external-copy.txt")
+                            other.write_bytes(external)
+                            os.replace(other, self.path)
+                        else:
+                            self.path.write_bytes(external)
+                        args = ({"path": self.doc, "content": "bad"} if kind == "write"
+                                else edit(self.doc, "needle", "bad"))
+                        return wire.http(call("change", kind, args))
+                    code, out, err, req = self.run_calls(
+                        [call("r", "read", {"path": self.doc}), mutate, wire.answer(FINAL)])
+                    self.assertEqual(code, 0, (out, err))
+                    self.assertTrue(fixture.results(req[-1])["change"].lower().startswith("error"))
+                    self.assertEqual(self.path.read_bytes(), external)
+                    self.path.write_bytes(original)
+
+    def test_read_does_not_authorize_later_interactive_task(self):
+        before = self.path.read_bytes()
+        replies = [call("r", "read", {"path": self.doc}), wire.answer("FIRST-DONE"),
+                   call("w", "write", {"path": self.doc, "content": "bad"}), wire.answer("SECOND-DONE")]
+        code, out, err, req = self.execute(["--allow-edit", self.doc, "--interactive"], replies,
+                                           "first task\nsecond task\n/exit\n")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(req), 4)
+        self.assertTrue(fixture.results(req[-1])["w"].lower().startswith("error"))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_invalid_batch_is_rejected_without_any_effect(self):
+        allowed = ("good", "write", {"path": self.doc, "content": "bad"})
+        bad = [("outside", "edit", edit("outside-scope.txt", "a", "b")),
+               ("bad-schema", "write", {"path": self.doc, "content": "bad", "extra": 1}),
+               ("bad-edit", "edit", {"path": self.doc, "edits": [{"oldText": 2}]}),
+               ("bash", "bash", {"command": "true"})]
+        before = self.snapshot()
+        for item in bad:
+            with self.subTest(item=item[0]):
+                code, out, err, req = self.run_calls([
+                    call("ready", "read", {"path": self.doc}),
+                    create.batch(allowed, item), wire.answer(FINAL)])
+                self.assertNotEqual(code, 0, (out, err))
+                self.assertEqual(len(req), 2)
+                self.assertFalse(fixture.results(req[-1])["ready"].startswith("error"))
+                self.assertEqual(self.snapshot(), before)
+
+    def test_incompatible_modes_rejected_before_model_contact(self):
+        modes = [("--read-only",), ("--private",), ("--save-session", "saved"),
+                 ("--resume", "saved")]
+        before = self.snapshot()
+        for mode in modes:
+            with self.subTest(mode=mode):
+                code, out, err, req = self.run_calls([], *mode)
+                self.assertNotEqual(code, 0, (out, err))
+                self.assertFalse(req)
+                self.assertEqual(self.snapshot(), before)
+
+
+if __name__ == "__main__":
+    if sys.platform not in ("linux", "darwin") or len(sys.argv) != 2:
+        sys.exit(__doc__)
+    path = Path(sys.argv[1])
+    if not path.is_absolute():
+        sys.exit("Provide an absolute executable path.")
+    PosixReplace.exe = path.resolve(strict=True)
+    unittest.main(argv=sys.argv[:1], verbosity=2)

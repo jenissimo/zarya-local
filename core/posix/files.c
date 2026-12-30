@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Descriptor-rooted project access for Linux and macOS. The create-only
-// tool uses the same path checks and credential exclusions.
+// Descriptor-rooted project access for Linux and macOS. Creation and
+// replacement use the same path checks and credential exclusions.
 #define _GNU_SOURCE 1
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1

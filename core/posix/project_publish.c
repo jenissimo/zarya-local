@@ -3,6 +3,13 @@
 
 #define Z_PUBLISH_LIMIT (8u * 1024u * 1024u)
 
+#include <sys/xattr.h>
+#ifdef __linux__
+#include <sys/random.h>
+#elif defined(__APPLE__)
+#include <sys/acl.h>
+#endif
+
 static int publish_same_entry(int parent, const char *name, int fd) {
     struct stat a,b;
     return !fstat(fd,&a) && !fstatat(parent,name,&b,AT_SYMLINK_NOFOLLOW) &&
@@ -123,4 +130,226 @@ done:
     if (temp>=0 && close(temp) && result==0) result=1;
     close_walk(&w);
     return result;
+}
+
+// An open descriptor pins the inode, not its contents: a different process
+// can still write through its own descriptor at any time. Successful swaps
+// therefore retain the displaced inode in the owner's recovery directory.
+static int replace_attrs_clear(int fd) {
+#ifdef __APPLE__
+    if (flistxattr(fd,NULL,0,0)!=0) return 0;
+    errno=0;
+    acl_t acl=acl_get_fd_np(fd,ACL_TYPE_EXTENDED);
+    if (acl) { acl_free(acl); return 0; }
+    return errno==ENOENT;
+#else
+    return flistxattr(fd,NULL,0)==0;
+#endif
+}
+
+static int replace_matches(int fd, const uint8_t *bytes, size_t len, struct stat *saved) {
+    struct stat before,after;
+    if (fstat(fd,&before) || !S_ISREG(before.st_mode) || before.st_nlink!=1 ||
+        before.st_uid!=geteuid() || !(before.st_mode & S_IWUSR) ||
+        (before.st_mode & (S_ISUID|S_ISGID|S_ISVTX)) || before.st_size<0 ||
+        (uint64_t)before.st_size!=len || !replace_attrs_clear(fd)) return 0;
+    unsigned char buf[8192]; size_t at=0;
+    while (at<len) {
+        size_t want=len-at<sizeof buf ? len-at : sizeof buf;
+        ssize_t n=pread(fd,buf,want,(off_t)at);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0 || memcmp(buf,bytes+at,(size_t)n)) return 0;
+        at+=(size_t)n;
+    }
+    if (fstat(fd,&after) || !unchanged(&before,&after) || !replace_attrs_clear(fd)) return 0;
+    if (saved) *saved=after;
+    return 1;
+}
+
+// Rename itself can update ctime, so it cannot be compared across the swap.
+// Verify identity, ownership, mode, size and mtime, in addition to bytes.
+static int replace_post_same(const struct stat *a, const struct stat *b) {
+    if (!same_id(a,b) || a->st_uid!=b->st_uid || a->st_gid!=b->st_gid ||
+        a->st_mode!=b->st_mode || a->st_nlink!=b->st_nlink || a->st_size!=b->st_size) return 0;
+#ifdef __APPLE__
+    return a->st_mtimespec.tv_sec==b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec==b->st_mtimespec.tv_nsec;
+#else
+    return a->st_mtim.tv_sec==b->st_mtim.tv_sec && a->st_mtim.tv_nsec==b->st_mtim.tv_nsec;
+#endif
+}
+
+// Revalidate the exact public path and every opened ancestor against policy.
+static int replace_parent(int root, const uint8_t *path, uint64_t len,
+                          struct policy *policy, struct walk *walk, char leaf[256]) {
+    if (!path || !len || len>Z_PATH_MAX || !policy_root(root,policy)) return 0;
+    int base=open_child(root,root,".",1);
+    if (base<0) return 0;
+    walk->fd[walk->count++]=base;
+    size_t begin=0;
+    for (size_t i=0;i<=len;i++) {
+        if (i<len && path[i]!='/') continue;
+        size_t n=i-begin;
+        if (!component((const char *)path+begin,n) || !utf8(path+begin,n)) return 0;
+        if (i==len) { memcpy(leaf,path+begin,n); leaf[n]=0; break; }
+        if (!descend(walk,(const char *)path+begin,n,1) || !policy_fd(policy,walk->fd[walk->count-1])) return 0;
+        begin=i+1;
+    }
+    char actual[Z_PATH_MAX+1], dest[Z_PATH_MAX+1], expected[Z_PATH_MAX+1];
+    int parent=walk->fd[walk->count-1];
+    if (!walk_ok(walk) || !policy_fd(policy,parent) || !fd_path(parent,actual) || hidden_ancestor(actual)) return 0;
+    int a=snprintf(dest,sizeof dest,"%s/%s",actual,leaf);
+    int b=snprintf(expected,sizeof expected,"%s/%.*s",policy->root,(int)len,(const char *)path);
+    return a>=0 && b>=0 && (size_t)a<sizeof dest && (size_t)b<sizeof expected &&
+           !strcmp(dest,expected) && !blocked(policy,dest);
+}
+
+// Check actual write access without truncating or writing the original.
+static int replace_writeable(int parent, const char *leaf, int held) {
+    int fd=openat(parent,leaf,O_WRONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+    if (fd<0) return 0;
+    struct stat a,b;
+    int ok=!fstat(fd,&a) && !fstat(held,&b) && same_id(&a,&b) && S_ISREG(a.st_mode) && a.st_nlink==1;
+    if (close(fd)) ok=0;
+    return ok;
+}
+
+int32_t zarya_hold_version(int32_t root, const uint8_t *path, uint64_t path_len,
+                           const uint8_t *expected, uint64_t expected_len) {
+    if ((!expected && expected_len) || expected_len>Z_PUBLISH_LIMIT) return -1;
+    struct policy p; struct walk w={0}; char leaf[256]; int held=-1;
+    if (!replace_parent(root,path,path_len,&p,&w,leaf)) goto out;
+    int parent=w.fd[w.count-1];
+    held=open_child(root,parent,leaf,0);
+    if (held<0) goto out;
+    if (!policy_fd(&p,held) || !replace_matches(held,expected,(size_t)expected_len,NULL) ||
+        !replace_writeable(parent,leaf,held) || !publish_same_entry(parent,leaf,held) || !walk_ok(&w)) {
+        close(held); held=-1;
+    }
+out:
+    close_walk(&w);
+    return held;
+}
+
+static int replace_random(unsigned char *out, size_t n) {
+#ifdef __APPLE__
+    arc4random_buf(out,n); return 1;
+#else
+    size_t at=0;
+    while (at<n) {
+        ssize_t got=getrandom(out+at,n-at,0);
+        if (got<0 && errno==EINTR) continue;
+        if (got<=0) return 0;
+        at+=(size_t)got;
+    }
+    return 1;
+#endif
+}
+
+static int replace_dir_ok(int parent, int dir) {
+    struct stat a,b;
+    return !fstat(dir,&a) && !fstatat(parent,".zarya-recovery",&b,AT_SYMLINK_NOFOLLOW) &&
+           S_ISDIR(a.st_mode) && S_ISDIR(b.st_mode) && same_id(&a,&b) &&
+           a.st_uid==geteuid() && (a.st_mode & 07777)==0700 && replace_attrs_clear(dir);
+}
+
+static int replace_gitignore(int dir, int created) {
+    int fd;
+    // An existing directory with the same name might belong to the project.
+    // Never make somebody else's files invisible to Git.
+    if (created) {
+        fd=openat(dir,".gitignore",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+        if (fd<0) return 0;
+        int ok=!fchmod(fd,0600) && publish_data(fd,(const uint8_t *)"*\n",2) &&
+               publish_check_data(fd,(const uint8_t *)"*\n",2,1) && replace_attrs_clear(fd);
+        if (close(fd)) ok=0;
+        if (!ok || fsync(dir)) return 0;
+    }
+    fd=openat(dir,".gitignore",O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+    if (fd<0) return 0;
+    struct stat st;
+    int ok=!fstat(fd,&st) && st.st_uid==geteuid() && publish_check_data(fd,(const uint8_t *)"*\n",2,1) &&
+           replace_attrs_clear(fd) && publish_same_entry(dir,".gitignore",fd);
+    if (close(fd)) ok=0;
+    return ok;
+}
+
+static int replace_open_dir(int root, int parent) {
+    int created=mkdirat(parent,".zarya-recovery",0700)==0;
+    if (!created && errno!=EEXIST) return -1;
+    int fd=openat(parent,".zarya-recovery",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) return -1;
+    if (!mount_ok(root,fd) || !replace_dir_ok(parent,fd) || !replace_gitignore(fd,created) ||
+        !replace_dir_ok(parent,fd) || (created && fsync(parent))) { close(fd); return -1; }
+    return fd;
+}
+
+static int replace_exchange(int parent, const char *leaf, int dir, const char *stage) {
+#ifdef __APPLE__
+    return renameatx_np(parent,leaf,dir,stage,RENAME_SWAP)==0;
+#else
+    return syscall(SYS_renameat2,parent,leaf,dir,stage,2u)==0;
+#endif
+}
+
+// -1: no swap; 0: swapped and checked; 2: swapped but conflicted or not
+// durable. On both 0 and 2 backup contains the retained sibling basename.
+// Do not discard it automatically: another editor may still hold its inode.
+int32_t zarya_replace_version_named(int32_t root, const uint8_t *path, uint64_t path_len,
+    int32_t held, const uint8_t *expected, uint64_t expected_len,
+    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity) {
+    if (held<0 || (!expected && expected_len) || (!data && data_len) ||
+        expected_len>Z_PUBLISH_LIMIT || data_len>Z_PUBLISH_LIMIT || !backup || capacity<45) return -1;
+    backup[0]=0;
+    struct policy p; struct walk w={0}; char leaf[256], stage[45]="";
+    int dir=-1, temp=-1, result=-1;
+    struct stat old, now, fresh;
+    if (!replace_parent(root,path,path_len,&p,&w,leaf)) goto done;
+    int parent=w.fd[w.count-1];
+    if (!policy_fd(&p,held) || !publish_same_entry(parent,leaf,held) ||
+        !replace_matches(held,expected,(size_t)expected_len,&old) || !replace_writeable(parent,leaf,held)) goto done;
+    dir=replace_open_dir(root,parent);
+    if (dir<0) goto done;
+    unsigned char random[16]; static const char hex[]="0123456789abcdef";
+    if (!replace_random(random,sizeof random)) goto done;
+    memcpy(stage,".zarya-",7);
+    for (size_t i=0;i<sizeof random;i++) { stage[7+2*i]=hex[random[i]>>4]; stage[8+2*i]=hex[random[i]&15]; }
+    memcpy(stage+39,".tmp",5);
+    temp=openat(dir,stage,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+    if (temp<0) goto done;
+    if (fchown(temp,(uid_t)-1,old.st_gid) || fchmod(temp,old.st_mode & 0777) ||
+        !publish_data(temp,data,(size_t)data_len) ||
+        !replace_matches(temp,data,(size_t)data_len,&fresh) || fresh.st_gid!=old.st_gid ||
+        (fresh.st_mode & 0777)!=(old.st_mode & 0777)) goto done;
+    if (!replace_dir_ok(parent,dir) || !replace_gitignore(dir,0) || !publish_same_entry(dir,stage,temp) || !walk_ok(&w) ||
+        !policy_fd(&p,parent) || !publish_same_entry(parent,leaf,held) ||
+        !replace_matches(held,expected,(size_t)expected_len,&now) || !unchanged(&old,&now) || old.st_gid!=now.st_gid ||
+        !replace_writeable(parent,leaf,held)) goto done;
+    if (!replace_exchange(parent,leaf,dir,stage)) goto done;
+    result=2;
+    memcpy(backup,stage,44);
+    if (!replace_dir_ok(parent,dir) || !replace_gitignore(dir,0) || !publish_same_entry(dir,stage,held) ||
+        !publish_same_entry(parent,leaf,temp) || !walk_ok(&w) || !policy_fd(&p,parent) ||
+        !replace_matches(held,expected,(size_t)expected_len,&now) || !replace_post_same(&old,&now) ||
+        !replace_matches(temp,data,(size_t)data_len,&fresh) || fresh.st_gid!=old.st_gid ||
+        (fresh.st_mode & 0777)!=(old.st_mode & 0777) || fsync(dir) || fsync(parent)) goto done;
+    if (!replace_dir_ok(parent,dir) || !replace_gitignore(dir,0) || !publish_same_entry(dir,stage,held) ||
+        !publish_same_entry(parent,leaf,temp) || !walk_ok(&w) || !policy_fd(&p,parent) ||
+        !replace_matches(held,expected,(size_t)expected_len,&now) || !replace_post_same(&old,&now) ||
+        !replace_matches(temp,data,(size_t)data_len,NULL)) goto done;
+    result=0;
+done:
+    // Never unlink by a checked pathname: a concurrent same-UID process can
+    // replace that name between the check and unlink. Even a failed staging
+    // file is left inside the private, ignored recovery directory.
+    if (temp>=0 && close(temp) && result==0) result=2;
+    if (dir>=0 && close(dir) && result==0) result=2;
+    close_walk(&w);
+    return result;
+}
+
+int32_t zarya_replace_version(int32_t root, const uint8_t *path, uint64_t path_len,
+    int32_t held, const uint8_t *expected, uint64_t expected_len,
+    const uint8_t *data, uint64_t data_len) {
+    uint8_t backup[45];
+    return zarya_replace_version_named(root,path,path_len,held,expected,expected_len,data,data_len,backup,sizeof backup);
 }

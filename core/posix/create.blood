@@ -20,19 +20,22 @@ priv fn posix_create_name(raw: str) -> Option<str> {
 
 // Inputs are bounded to 128 entries. Refuse duplicates and prefix conflicts
 // also under ASCII case-folding, conservatively on case-insensitive volumes.
-priv fn posix_assignment(paths: [str]) -> Option<str> {
-    if paths.len == 0 || paths.len > POSIX_CREATE_PATHS { return .None }
+priv fn posix_assignment(paths: [str], editable: [str]) -> Option<str> {
+    let count = paths.len + editable.len
+    if count == 0 || count > POSIX_CREATE_PATHS { return .None }
     let names: Vec<str> = []
     let rule = std.bytes.Bytes.new()
-    rule.push_str("The project is read-only except for creating these exact new files (JSON data). Never overwrite an existing file or create other paths: [")
-    for path in paths {
-        let name = posix_create_name(path) ?? return .None
+    rule.push_str("The project is read-only except for the following assignment (JSON data). New files, create only: [")
+    for i in 0..count {
+        if i == paths.len { rule.push_str("]. Existing files, replace only: [") }
+        let raw = if i < paths.len { paths[i].clone() } else { editable[i - paths.len].clone() }
+        let name = posix_create_name(raw) ?? return .None
         let folded = std.text.ascii_lower_str(name)
         for previous in names {
             let old = std.text.ascii_lower_str(previous)
             if folded == old || folded.starts_with("$old/") || old.starts_with("$folded/") { return .None }
         }
-        if names.len() != 0 { rule.push_byte(',') }
+        if i != 0 && i != paths.len { rule.push_byte(',') }
         std.json.push_str_bytes(mut rule, name)
         names.push(move name)
     }
@@ -77,14 +80,14 @@ priv fn posix_create(project: ProjectRoot, call: PosixCreate, mut uncertain: boo
 }
 
 test "POSIX create assignments preserve only exact ordinary paths" {
-    let rule = posix_assignment(["./src/новый.txt", "other.txt"]) ?? ""
+    let rule = posix_assignment(["./src/новый.txt", "other.txt"], []) ?? ""
     assert rule.contains("src/новый.txt") && rule.contains("other.txt")
-    assert posix_assignment([]) is .None
-    assert posix_assignment(["same", "./same"]) is .None
-    assert posix_assignment(["same", "SAME"]) is .None
-    assert posix_assignment(["src", "src/a"]) is .None
+    assert posix_assignment([], []) is .None
+    assert posix_assignment(["same", "./same"], []) is .None
+    assert posix_assignment(["same"], ["SAME"]) is .None
+    assert posix_assignment(["src"], ["src/a"]) is .None
     for path in ["../x", "/absolute", ".env", ".git/config", "node_modules/file", "a\\b", "a//b", "a/./b"] {
-        assert posix_assignment([path]) is .None
+        assert posix_assignment([path], []) is .None
     }
 }
 

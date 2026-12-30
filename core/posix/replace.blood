@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+// One task owns each held descriptor. Full reads are bounded by TOOL_BYTES,
+// and a task issues at most 128 calls. Transcripts never grant write access.
+priv struct PosixVersion {
+    path: str
+    bytes: str
+    fd: i32
+    proof: u64
+}
+
+priv fn posix_editable(paths: [str], name: str) -> bool {
+    for raw in paths {
+        if posix_create_name(raw) is .Some(path) && path == name { return true }
+    }
+    false
+}
+
+priv fn posix_release_versions(held: [PosixVersion]) needs { ProjectFs } {
+    for version in held { let _ = ProjectFs.release(version.fd) }
+}
+
+priv fn posix_take_version(mut held: Vec<PosixVersion>, name: str) -> Option<PosixVersion> {
+    for i in 0..held.len() {
+        if held[i].path == name { return held.try_remove(i) }
+    }
+    .None
+}
+
+priv fn posix_fold_versions(mut held: Vec<PosixVersion>, omitted: [ContextReplacement]) needs { ProjectFs } {
+    if omitted.len == 0 { return }
+    let i = held.len()
+    while i > 0 {
+        i -= 1
+        for row in omitted {
+            if row.index == held[i].proof {
+                if held.try_remove(i) is .Some(old) { let _ = ProjectFs.release(old.fd) }
+                break
+            }
+        }
+    }
+}
+
+priv fn posix_observe(project: ProjectRoot, input: ToolInput, eligible: [str],
+                      proof: u64, mut held: Vec<PosixVersion>) -> str needs { ProjectFs } fails { ProjectLimit } {
+    let name = posix_create_name(input.path) ?? ""
+    let grant = name != "" && posix_editable(eligible, name)
+    if grant && posix_take_version(mut held, name) is .Some(old) {
+        let _ = ProjectFs.release(old.fd)
+    }
+    let data = std.bytes.Bytes.new()
+    let coverage = Coverage {}
+    let result = tool_inspect_read(project, input, mut data, mut coverage)?
+    if grant && coverage.valid && coverage.whole && data.len() <= TOOL_BYTES {
+        let bytes = data.into_str() ?? return result
+        let fd = ProjectFs.hold(project.fd, name, name.len(), bytes, bytes.len())
+        if fd >= 0 {
+            held.push(PosixVersion { path: name, bytes, fd, proof })
+        }
+    }
+    result
+}
+
+// No backup paths or prior contents are added to the model response. On a
+// post-swap failure only the operator can inspect and resolve the two files.
+priv fn posix_replace(project: ProjectRoot, change: FileChange, batch: u64,
+                      mut held: Vec<PosixVersion>, mut uncertain: bool) -> str
+    needs { ProjectFs, std.sys.Stdio }
+{
+    let path = change.path
+    let need = "error: read the full current file in a separate earlier request before changing it"
+    let old = posix_take_version(mut held, path) ?? return need
+    defer { let _ = ProjectFs.release(old.fd) }
+    if old.proof >= batch { return need }
+    let fresh = ""
+    let error = apply_change(change, old.bytes, mut fresh)
+    if error != "" { return error }
+    if fresh == old.bytes { return "error: replacement would not change the file" }
+    let backup: [u8; 128] = [0; 128]
+    let code = ProjectFs.swap_file(project.fd, path, path.len(), old.fd, old.bytes, old.bytes.len(),
+                                   fresh, fresh.len(), mut backup, 128)
+    if code == -1 { return "error: file changed or could not be replaced. Read it again and check permissions." }
+    uncertain = true
+    let end = std.bytes.find_byte(backup, 0, 128, 0)
+    let name = std.bytes.to_str(backup[..end]) ?? ""
+    if end != 43 || !name.starts_with(".zarya-") || !name.ends_with(".tmp") {
+        return "File replacement unconfirmed. Inspect the file and .zarya-recovery in its directory."
+    }
+    let at = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { at = i + 1 }
+    }
+    let parent = path[..at].clone()
+    if !say("Recovery copy for $path in $parent.zarya-recovery/$name", true) {
+        return "Cannot display the recovery path. Inspect the file and .zarya-recovery in its directory."
+    }
+    if code != 0 { return "File replacement unconfirmed. Inspect both files before continuing." }
+    uncertain = false
+    "Successfully changed $path. Read the resulting file to verify it."
+}

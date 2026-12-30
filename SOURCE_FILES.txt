@@ -226,6 +226,7 @@ core/posix/files.c
 core/posix/main.blood
 core/posix/package.blood
 core/posix/project_publish.c
+core/posix/replace.blood
 core/posix/session.blood
 core/posix/session_store.c
 core/prompts/check.md
@@ -417,6 +418,7 @@ core/test/posix_create.py
 core/test/posix_files.py
 core/test/posix_project.py
 core/test/posix_publish.c
+core/test/posix_replace.py
 core/test/posix_sessions.py
 core/test/private_switch.py
 core/test/process_meter.py

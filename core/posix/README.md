@@ -1,6 +1,6 @@
 # Project client for Linux and Apple Silicon
 
-The project build adds read, ls, find and grep to the [standalone client](../standalone/README.md). The Blood code for interpreting requests, reading pages, matching globs, filtering results and shortening large tool messages is shared with Windows. LuaJIT provides the embedded prompt. A small C adapter opens files relative to the project directory. There is no Rust runtime or launcher.
+The project build adds read, ls, find and grep to the [standalone client](../standalone/README.md). Explicit filename grants can enable write and edit. Blood shares the request parser, text editor, pagination, glob matching, filtering and context reduction code with Windows. LuaJIT provides the embedded prompt. A C adapter opens files relative to the project directory. There is no Rust runtime or launcher.
 
 ## Build
 
@@ -34,6 +34,7 @@ python3 -B core/test/posix_files.py
 python3 -B core/test/posix_project.py "$PWD/out/inspect/zarya-posix"
 python3 -B core/test/posix_sessions.py "$PWD/out/inspect/zarya-posix"
 python3 -B core/test/posix_create.py "$PWD/out/inspect/zarya-posix"
+python3 -B core/test/posix_replace.py "$PWD/out/inspect/zarya-posix"
 ~~~
 
 Launch from a project you want the local model to inspect. Use a trusted external server bound to loopback. The server can retain prompts, tool results and cache entries. By default the client keeps history in memory. A literal prompt can remain in shell history. Use -p - to read it from standard input.
@@ -43,6 +44,7 @@ export ZARYA_URL=http://127.0.0.1:18089/v1
 out/inspect/zarya-posix --read-only -p 'Where are command line options parsed?'
 out/inspect/zarya-posix --read-only --interactive
 out/inspect/zarya-posix --allow-write notes.md -p 'Read the project and create notes.md with build instructions.'
+out/inspect/zarya-posix --allow-edit README.md --allow-write notes.md -p 'Fix typos in README.md and summarize the changes in notes.md.'
 out/inspect/zarya-posix --private
 ~~~
 
@@ -52,11 +54,23 @@ Use `/private` or `/incognito` for a separate conversation without tools or proj
 
 The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid or interrupted model response ends the session. The client has no shell, downloads, managed inference or project plug-ins.
 
-## Creating assigned files
+## Creating and editing assigned files
 
-Give one --allow-write option per new project-relative filename, up to 128. This mode keeps the conversation in memory and adds write to the inspection tools. It cannot resume an existing session. The parent directory must exist. The model may create an assigned UTF-8 file with mode 0600. It cannot overwrite that file or edit existing files. Tool arguments for one write are limited to 1 MiB of JSON. The read-only profile still rejects all writes.
+Give one `--allow-write` option per new project-relative filename. The parent directory must exist. The model may create an assigned UTF-8 file with mode 0600 once. A later write to the same name is refused. The read-only profile rejects all writes.
+
+Give one `--allow-edit` option per existing project-relative filename. The model can use edit for precise replacements and write for whole-file replacement. Each attempt requires a complete read in an earlier request of the same task. A partial read, a result shortened to fit context, an earlier task or a read in the same tool batch cannot authorize a change. A single read is limited to 50 KiB and the requested line count. Each edit or write accepts up to 1 MiB of JSON. The host refuses to empty a populated file with write. An edit must match the original text unambiguously.
+
+Both types of grants can be repeated, with up to 128 distinct, nonoverlapping paths in total. Granted paths cannot contain backslashes. Assignment mode keeps conversation history in memory and cannot resume or save a session. Tool access to inspect other ordinary project files remains available.
 
 The host validates the entire batch of tool arguments and assignments before acting. A filesystem error can occur after an earlier valid file was created. An occupied name always wins. If the final publication or durability check is inconclusive, the client stops the task. Inspect the destination before retrying.
+
+### Recovering the previous version
+
+Edits require an ordinary writable file owned by the current user, with one link and no extended attributes or special mode bits. The client holds the original file open, compares its identity and contents, then exchanges it with the prepared replacement. Linux requires `RENAME_EXCHANGE`. macOS uses `RENAME_SWAP` and needs testing on real hardware. The replacement keeps ordinary permission bits and group ownership. Unsupported filesystems and metadata fail closed.
+
+The previous file stays under `.zarya-recovery/` beside the target. The client prints its name to standard error. This per-directory store is private to the owner, contains its own `.gitignore`, and is inaccessible to the project tools. It holds real file contents, including writes made later through an editor's already-open handle. Review both files before restoring or deleting a copy. Versions are retained until you remove them. A failed attempt can leave an unused staged file there. Do not commit or distribute this directory.
+
+The exchange is atomic for a pair of names. The surrounding checks cannot prevent another process from modifying or moving files at the same time. If a post-exchange check fails, the original may be in the recovery directory and the destination may already have changed. The client stops without automatically retrying the write.
 
 ## Saving project conversations
 
@@ -80,7 +94,7 @@ File locks are advisory. Keep the state directory away from other writers. An in
 * Find and grep use case-sensitive ignore rules on these targets. Ignore rules guide discovery. They do not protect a file from an explicit read. Keep secrets outside the project even when ignored.
 * Descriptor checks and metadata comparisons can reject concurrent changes. They cannot prevent another local process from rewriting a file. Inspect a stable tree. This preview provides bounded file access only and does not provide a sandbox for running programs.
 
-## Checking file creation
+## Checking file creation and replacement
 
 A separate test exercises the filesystem adapter in a temporary project. It covers a late arrival, simultaneous writers, failed flushes, credential paths, links, special files and cleanup.
 

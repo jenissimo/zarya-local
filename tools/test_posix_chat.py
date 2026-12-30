@@ -63,6 +63,44 @@ class ObjectValidation(unittest.TestCase):
         self.assertIn("CREATE_SCHEMA", build(False, create_only=True))
         self.assertNotIn("CREATE_SCHEMA", build(True))
 
+    def test_assigned_replacement_schema_is_narrow_and_posix_only(self):
+        build = posix_chat.blood_chat.agent_constants
+        for kwargs in (dict(read_only=True), dict(read_only=False, sandbox=True),
+                       dict(read_only=False, outputs=True), dict(read_only=False, network=True),
+                       dict(read_only=False, create_only=True)):
+            with self.subTest(options=kwargs), self.assertRaises(ValueError):
+                build(**kwargs, replace_only=True)
+        output = build(False, replace_only=True)
+        lines = dict(line.removeprefix('priv const ').split(': str = ', 1)
+                     for line in output.splitlines())
+        self.assertEqual(set(lines), {'REPLACE_SCHEMA', 'REPLACE_PROMPT'})
+        schema = json.loads(json.loads(lines['REPLACE_SCHEMA']))
+        self.assertEqual([tool['function']['name'] for tool in schema],
+                         ['read', 'ls', 'find', 'grep', 'write', 'edit'])
+        self.assertTrue(all(tool['function']['parameters']['additionalProperties'] is False for tool in schema))
+        prompt = json.loads(lines['REPLACE_PROMPT'])
+        for term in ('local replace_only = true', 'assigned new files', 'assigned existing files',
+                     'separate earlier model request', 'same batch', 'read the resulting file again'):
+            self.assertIn(term, prompt)
+        for kwargs in (dict(read_only=True), dict(read_only=False), dict(read_only=False, create_only=True)):
+            self.assertNotIn('REPLACE_SCHEMA', build(**kwargs))
+
+    def test_project_staging_includes_pure_edit_and_private_excludes_it(self):
+        project = self.root / 'project'
+        private = self.root / 'private'
+        project.mkdir()
+        private.mkdir()
+        posix_chat.blood_chat.stage_sources(project, None, inspect=True)
+        posix_chat.blood_chat.stage_sources(private, None)
+        for name in ('changes.blood', 'edit.blood'):
+            self.assertTrue((project / name).is_file(), name)
+            self.assertFalse((private / name).exists(), name)
+        info = (project / 'info.blood').read_text(encoding='utf-8')
+        for label in ('INSPECT_SCHEMA', 'CREATE_SCHEMA', 'REPLACE_SCHEMA',
+                      'INSPECT_PROMPT', 'CREATE_PROMPT', 'REPLACE_PROMPT'):
+            self.assertIn('priv const ' + label + ':', info)
+        self.assertNotIn('REPLACE_SCHEMA', (private / 'info.blood').read_text(encoding='utf-8'))
+
     def test_supported_headers(self):
         self.assertIsNone(self.validate(elf_object(), "linux-x64"))
         self.assertIsNone(self.validate(macho_object(), "macos-arm64"))

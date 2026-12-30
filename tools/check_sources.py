@@ -32,7 +32,7 @@ REQUIRED = set(PINS) | {
     "tools/models.json", "engine/ze/models.json", "zarya.py", "tools/build_luajit.py",
     "tools/launcher/main.blood", "core/native/main.blood", "core/standalone/main.blood",
     "core/posix/main.blood", "core/posix/files.c", "core/posix/session_store.c",
-    "core/posix/create.blood", "core/posix/project_publish.c",
+    "core/posix/create.blood", "core/posix/replace.blood", "core/posix/project_publish.c",
     "core/posix/session.blood", "core/native/replay_rows.blood", "reader/blood/reader_blocks.blood",
 }
 RUST_LOCKS = {"core/Cargo.lock", "reader/Cargo.lock"}

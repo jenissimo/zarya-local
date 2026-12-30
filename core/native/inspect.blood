@@ -253,8 +253,8 @@ priv fn ignore_start(project: ProjectRoot, root: str, mut rules: IgnoreRules) ->
     .Some(base)
 }
 
-// Both wrappers use the same read and coverage computation. Windows keeps
-// these bytes for version tracking; POSIX never grants write coverage.
+// Both project clients use this coverage computation. They track versions
+// separately using the platform-specific file publication primitives.
 priv fn tool_inspect_read(project: ProjectRoot, input: ToolInput, mut file: std.bytes.Bytes,
                           mut coverage: Coverage) -> str needs { ProjectFs } fails { ProjectLimit } {
     file = project_read(project, input.path)? ?? return "error: file missing or not accessible"

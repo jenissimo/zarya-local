@@ -23,15 +23,18 @@ def literal(value):
     return json.dumps(value, ensure_ascii=False).replace('$', '$$')
 
 
-def agent_constants(read_only, sandbox=False, outputs=False, network=False, *, create_only=False):
+def agent_constants(read_only, sandbox=False, outputs=False, network=False, *, create_only=False, replace_only=False):
     native = CORE / 'native'
     specs = json.loads((native / 'tools.json').read_text(encoding='utf-8'))
     allowed = ['read', 'ls', 'find', 'grep']
-    if create_only:
-        if read_only or sandbox or outputs or network:
-            raise ValueError("Invalid create-only tool profile.")
-        allowed.append('write')
+    if create_only or replace_only:
+        if read_only or sandbox or outputs or network or (create_only and replace_only):
+            raise ValueError("Invalid assigned-file tool profile.")
+        allowed += ['write'] if create_only else ['write', 'edit']
         specs['write']['about'] = 'Create one assigned new file in an existing directory. No overwrites.'
+        if replace_only:
+            specs['write']['about'] = 'Create an assigned new file or replace an assigned existing file after a complete read in an earlier request.'
+            specs['edit']['about'] = 'Precisely edit an assigned existing file after a complete read in an earlier request.'
     elif not read_only:
         allowed += ['edit', 'write']
     if sandbox and not read_only:
@@ -41,7 +44,7 @@ def agent_constants(read_only, sandbox=False, outputs=False, network=False, *, c
     groups = {'': allowed}
     if sandbox and not network and not outputs:
         groups['CREW_'] = [name for name in allowed if name != 'job']
-    if not read_only and not create_only:
+    if not read_only and not create_only and not replace_only:
         groups['DIRECT_'] = [*allowed, 'ask_user']
         groups['AUTO_'] = [*groups['DIRECT_'], 'start_intent', 'choose_workflow']
     schema, descriptions = {}, []
@@ -59,12 +62,15 @@ def agent_constants(read_only, sandbox=False, outputs=False, network=False, *, c
         descriptions.append('{ name = %s, about = %s }' % (json.dumps(name), json.dumps(tool['about'], ensure_ascii=False)))
     adapter = ('local read_only = ' + json.dumps(read_only) + '\nlocal sandbox = ' + json.dumps(sandbox)
                + '\nlocal create_only = ' + json.dumps(create_only)
+               + '\nlocal replace_only = ' + json.dumps(replace_only)
                + '\nlocal network = ' + json.dumps(network)
                + '\nlocal outputs = ' + json.dumps(outputs) + '\nlocal tools = {'
                + ','.join(descriptions) + '}\n' + (native / 'setup.lua').read_text(encoding='utf-8'))
     label = 'OUTPUT' if outputs else 'SANDBOX' if sandbox else 'INSPECT' if read_only else 'AGENT'
     if create_only:
         label = 'CREATE'
+    if replace_only:
+        label = 'REPLACE'
     if network:
         label = 'WEB_' + label
     result = f'priv const {label}_PROMPT: str = {literal(adapter)}\n'
@@ -234,7 +240,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
         shutil.copy2(library, stage / 'lib' / 'luajit.lib')
     elif agent:
         raise ValueError('The project build requires a Windows LuaJIT library.')
-    inspection = "compact talk entries find read search".split()
+    inspection = "compact talk edit entries find read search".split()
     for name in MODULES + (PROJECT + WINDOWS if agent else inspection if inspect else []):
         module = CORE / ('windows' if name in WINDOWS else 'blood') / (name + '.blood')
         # An exported C entry point may not be called from a function that
@@ -259,7 +265,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
                 raise ValueError(f'Duplicate module {file.name}')
             shutil.copy2(file, stage)
     if inspect:
-        for name in 'message replay_rows path_parts inspect grep glob ignore_rules context_fold'.split():
+        for name in 'message replay_rows path_parts inspect grep glob ignore_rules context_fold changes'.split():
             shutil.copy2(CORE / 'native' / (name + '.blood'), stage)
     if agent:
         from blood_themes import stage_themes
@@ -287,7 +293,8 @@ def stage_sources(stage, library, agent=False, inspect=False):
            + agent_constants(False, True, True)
            + agent_constants(False, network=True) + agent_constants(False, True, network=True)
            + agent_constants(False, True, True, network=True) + draft_constants()
-           if agent else agent_constants(True) + agent_constants(False, create_only=True) if inspect else ''), encoding='utf-8')
+           if agent else agent_constants(True) + agent_constants(False, create_only=True)
+           + agent_constants(False, replace_only=True) if inspect else ''), encoding='utf-8')
 
 
 def check_imports(exe):
