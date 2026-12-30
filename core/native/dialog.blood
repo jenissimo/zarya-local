@@ -187,6 +187,8 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
     defer project_release(space.pins)
     let reader = chat_reader()
     let active = ChatConfig { system: config.system.clone(), max_tokens: config.max_tokens, effort: config.effort.clone() }
+    let controls = ChatControlState { effort: active.effort.clone() }
+    let efforts = GLIMMER_EFFORTS
     if settings.flags.trust_project && !guide_load(mut active.system) { return fail_chat(GUIDE_ERROR) }
     let initial = settings.resume.clone()
     if settings.flags.pick && initial == "" {
@@ -223,6 +225,18 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
         let input = dialog_trim(question)
         let cmd = if input.starts_with("/") { std.text.ascii_lower_str(input) } else { "" }
         if cmd == "/exit" || cmd == "/quit" { return 0 }
+        let features = ChatControlFeatures { read_only: settings.read_only, sessions: settings.save,
+            network: settings.network, terminal: keyboard, full_screen: ui.enabled }
+        if chat_controls_dispatch(input, mut controls, efforts, features) is .Some(control) {
+            if !chat_control_interactive(control, mut controls, efforts, keyboard, theme, mut reader, mut ui) { return 1 }
+            active.effort = controls.effort.clone()
+            continue
+        }
+        if task_command(input, "/diff") {
+            let result = chat_diff(dialog_trim(input[5..].clone()))
+            if !tui_message(mut ui, .Note, result) { return 1 }
+            continue
+        }
         if task_command(input, "/theme") {
             if keyboard {
                 if !tui_theme(mut ui, mut theme, dialog_trim(input[6..].clone())) { return 1 }
@@ -247,7 +261,7 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
             past = ChatPast {}
             // A nested prompt must consume the same buffered reader. Starting
             // another stdin reader can lose /back or send private lines later.
-            let chat = chat_config(PROMPT_SOURCE, settings.model, settings.effort, 98304)
+            let chat = chat_config(PROMPT_SOURCE, settings.model, active.effort, 98304)
                 ?? return fail_chat("Invalid private prompt or model settings.")
             let back = false
             if !tui_close(mut ui) { return 1 }

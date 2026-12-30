@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+// Read-only comparison against the most recent saved initial checkpoint.
+// No Git, process launch, checkpoint creation or model request is involved.
+priv const CHAT_DIFF_LIMIT: u64 = 50 * 1024
+priv const CHAT_DIFF_TEXT: u64 = 256 * 1024
+priv const CHAT_DIFF_LINES: u64 = 2000
+priv const CHAT_DIFF_ROWS: u64 = 400
+
+priv fn chat_diff_initial(dir: str) -> Option<Snapshot> needs { ProjectFs, SseHost } {
+    let ids = point_ids(dir) ?? return .None
+    let index = ids.len()
+    while index > 0 {
+        index -= 1
+        let point = read_point(dir, ids[index]) ?? return .None
+        if point.kind == "initial" { return restore_read(dir, point.id) }
+    }
+    .None
+}
+
+priv fn chat_diff_safe(text: str) -> str {
+    let safe = console_line(text)
+    if safe.len() == 0 { return "" }
+    std.bytes.to_str(safe.view_of()[..safe.len() - 1]) ?? ""
+}
+
+priv fn chat_diff_line(mut out: std.bytes.Bytes, text: str) -> bool {
+    let safe = chat_diff_safe(text)
+    if out.len() + safe.len() + 1 > CHAT_DIFF_LIMIT - 64 { return false }
+    out.push_str(safe)
+    out.push_byte('\n')
+    true
+}
+
+priv fn chat_diff_object(dir: str, mark: Option<FileMark>) -> Option<std.bytes.Bytes> needs { ProjectFs } {
+    let data = std.bytes.Bytes.new()
+    if mark is .Some(file) {
+        let key = file.digest
+        if !point_hex(key, 64) || store_read("$dir\\objects\\$key", PROJECT_BYTES, mut data) != .Present {
+            return .None
+        }
+        if journal_hash(data.view_of()) != key { return .None }
+    }
+    .Some(move data)
+}
+
+// One bounded hunk: common prefix and suffix are omitted. It is deliberately
+// not Git's minimal patch; the header and every printed line remain honest.
+priv fn chat_diff_text(mut out: std.bytes.Bytes, before: [u8], after: [u8]) -> bool {
+    if before.len > CHAT_DIFF_TEXT || after.len > CHAT_DIFF_TEXT ||
+       std.bytes.find_byte(before, 0, before.len, 0) != before.len ||
+       std.bytes.find_byte(after, 0, after.len, 0) != after.len {
+        return chat_diff_line(mut out, "[Binary or large file; content not shown.]")
+    }
+    let old_text = std.bytes.to_str(before) ?? return chat_diff_line(mut out, "[Binary or non-UTF-8 file; content not shown.]")
+    let new_text = std.bytes.to_str(after) ?? return chat_diff_line(mut out, "[Binary or non-UTF-8 file; content not shown.]")
+    let old: Vec<str> = []
+    let new: Vec<str> = []
+    for line in std.text.split(old_text, "\n") {
+        if old.len() >= CHAT_DIFF_LINES { return chat_diff_line(mut out, "[Too many lines; content not shown.]") }
+        old.push(line.clone())
+    }
+    for line in std.text.split(new_text, "\n") {
+        if new.len() >= CHAT_DIFF_LINES { return chat_diff_line(mut out, "[Too many lines; content not shown.]") }
+        new.push(line.clone())
+    }
+    let first = 0u64
+    while first < old.len() && first < new.len() && old[first] == new[first] { first += 1 }
+    let end_old = old.len()
+    let end_new = new.len()
+    while end_old > first && end_new > first && old[end_old - 1] == new[end_new - 1] {
+        end_old -= 1
+        end_new -= 1
+    }
+    if first == end_old && first == end_new { return true }
+    let removed = end_old - first
+    let added = end_new - first
+    let a = if removed == 0 { first } else { first + 1 }
+    let b = if added == 0 { first } else { first + 1 }
+    if !chat_diff_line(mut out, "@@ -$a,$removed +$b,$added @@") { return false }
+    let count = 0u64
+    for i in first..end_old {
+        let line = old[i]
+        if count >= CHAT_DIFF_ROWS || !chat_diff_line(mut out, "-$line") { return false }
+        count += 1
+    }
+    for i in first..end_new {
+        let line = new[i]
+        if count >= CHAT_DIFF_ROWS || !chat_diff_line(mut out, "+$line") { return false }
+        count += 1
+    }
+    true
+}
+
+// Returned text is terminal-safe. Caller may display it locally, but must not
+// add it to model history. The checkpoint is not necessarily the last task:
+// unprotected tasks do not produce a recovery initial point.
+priv fn chat_diff(arg: str) -> str needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost } {
+    let requested = dialog_trim(arg).replace("\\", "/")
+    let name = std.text.strip_prefix(requested, "./") ?? requested.clone()
+    if requested != "" && (name == "" || extract_parts(name) is .None) { return "Invalid project-relative diff path." }
+    let project = project_root() ?? return "Project unavailable."
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let dir = journal_directory(mut pins, false) ?? return "No accessible saved checkpoint. Use --protect for a future task."
+    let before = chat_diff_initial(dir) ?? return "No valid initial checkpoint is available."
+    let current = inventory(project, before.names.view_linear()) ?? return "Cannot inspect the current project."
+    let now = Snapshot { skipped: current.skipped.clone(), generated: current.generated.clone() }
+    for file in current.files {
+        now.names.push(file.name.clone())
+        now.files.insert(file.name.clone(), FileMark { digest: file.digest.clone(), mode: file.mode, size: file.data.len() })
+    }
+    // Prefix checks are intentionally bounded: each may call Windows path
+    // comparison for every changed file. Do not let a hostile tree turn a
+    // read-only UI command into millions of unbounded comparisons.
+    if before.generated.len() + before.skipped.len() + now.skipped.len() + now.generated.len() > 128 {
+        return "Comparison incomplete: too many skipped or generated paths."
+    }
+    let out = std.bytes.Bytes.new()
+    if !chat_diff_line(mut out, "Comparing latest saved initial checkpoint with current project (not necessarily the last task).") {
+        return "Cannot format comparison."
+    }
+    if before.skipped.len() > 0 || now.skipped.len() > 0 {
+        let _ = chat_diff_line(mut out, "[Incomplete: some entries were skipped or inaccessible.]")
+    }
+    let all = before.names.clone()
+    for item in now.names { all.push(item.clone()) }
+    all.sort()
+    all.dedup()
+    let count = 0u64
+    let clipped = false
+    let uncertain = before.skipped.len() > 0 || now.skipped.len() > 0
+    for item in all {
+        if name != "" && item != name { continue }
+        if snapshot_omitted(before, item) || snapshot_omitted(now, item) { uncertain = true; continue }
+        let old = before.files.get_cloned(item)
+        let new = now.files.get_cloned(item)
+        if same_version(old, new) { continue }
+        // A checkpoint path may have become sensitive or a reparse point.
+        if extract_source(project, item) == .Failed { uncertain = true; continue }
+        let kind = if old is .None { "A" } else if new is .None { "D" } else { "M" }
+        if !chat_diff_line(mut out, "$kind $item") { clipped = true; break }
+        count += 1
+        if name != "" {
+            let old_data = chat_diff_object(dir, old) ?? return "Checkpoint object is missing or damaged."
+            let new_data = std.bytes.Bytes.new()
+            if new is .Some(_) {
+                let found = false
+                for file in current.files {
+                    if file.name == item { new_data.push_bytes(file.data.view_of()); found = true; break }
+                }
+                if !found { return "Current file is unavailable." }
+            }
+            if !chat_diff_text(mut out, old_data.view_of(), new_data.view_of()) { clipped = true }
+        }
+        if count >= CHAT_DIFF_ROWS { clipped = true; break }
+    }
+    if count == 0 {
+        let _ = chat_diff_line(mut out, if uncertain { "No confirmed changes; comparison is incomplete." } else { "No visible changes." })
+    } else if uncertain { let _ = chat_diff_line(mut out, "[Comparison incomplete.]") }
+    if clipped { let _ = chat_diff_line(mut out, "[Comparison truncated.]") }
+    out.into_str() ?? "Cannot format comparison."
+}
+
+test "diff hunk reports actual changed lines and escapes terminal controls" {
+    let out = std.bytes.Bytes.new()
+    assert chat_diff_text(mut out, "same\nold\nlast", "same\nnew\x1b[2J\nlast")
+    let text = out.into_str() ?? ""
+    assert text.contains("-old") && text.contains("+new") && !text.contains("\x1b")
+}
+
+test "diff refuses binary data without echoing it" {
+    let out = std.bytes.Bytes.new()
+    assert chat_diff_text(mut out, "a\x00secret", "b")
+    let text = out.into_str() ?? ""
+    assert text.contains("Binary") && !text.contains("secret")
+}

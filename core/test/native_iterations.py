@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cross-check offline Windows recovery commands against the full client.
+"""Check offline Windows recovery commands and optionally cross-check a hybrid client.
 
-    python -B -X utf8 core/test/native_iterations.py path/to/standalone.exe path/to/full-hybrid.exe
+    python -B -X utf8 core/test/native_iterations.py path/to/standalone.exe [path/to/full-hybrid.exe]
 """
+import filecmp
 import json
 from pathlib import Path
 import stat
@@ -16,20 +17,33 @@ import native_recovery as recovery
 
 
 class Iterations(unittest.TestCase):
+    hybrid = None
     setUp = recovery.Recovery.setUp
     tearDown = wire.Chat.tearDown
 
     def capture(self):
-        # Only the seed writer gets the loopback endpoint. A real hybrid snapshot
-        # exercises the existing on-disk format independently of the new writer.
+        # The optional hybrid seeds an independently implemented format; without
+        # it, validate native snapshots against known bytes and content hashes.
         folder = self.store / "points"
         previous = set(folder.glob("*"))
         self.responses.append(wire.http(wire.answer(agent.FINAL)))
-        result = recovery.Recovery.run_hybrid(self, "--protect", "-p", agent.QUESTION)
+        if self.hybrid is not None:
+            result = recovery.Recovery.run_hybrid(self, "--protect", "-p", agent.QUESTION)
+        else:
+            result, _ = wire.Chat.client(self, "--protect", "-p", "-", stdin=agent.QUESTION)
         self.assertEqual(result.splitlines(), [agent.FINAL])
         self.assertFalse(self.responses)
         points = {json.loads(p.read_bytes())["kind"]: p.name for p in set(folder.iterdir()) - previous}
         self.assertEqual(set(points), {"initial", "final"})
+        for name in points.values():
+            data = (folder / name).read_bytes()
+            self.assertEqual(name.split("-", 1)[1], recovery.digest(data))
+            point = json.loads(data)
+            tree = (self.store / "trees" / point["tree"]).read_bytes()
+            self.assertEqual(recovery.digest(tree), point["tree"])
+            files, _, _ = json.loads(tree)
+            for digest in files.values():
+                self.assertEqual(recovery.digest((self.store / "objects" / digest).read_bytes()), digest)
         return points["final"]
 
     def offline(self, exe, *args, reject=False):
@@ -49,18 +63,23 @@ class Iterations(unittest.TestCase):
             return None
         return json.loads(p.stdout)
 
-    def compare_clients(self, *args, reject=False):
+    def checked_offline(self, *args, reject=False):
         before = agent.files(self.root)
-        reference = self.offline(self.hybrid, *args, reject=reject)
-        self.assertEqual(agent.files(self.root), before)
+        if self.hybrid is not None:
+            reference = self.offline(self.hybrid, *args, reject=reject)
+            self.assertEqual(agent.files(self.root), before)
         result = self.offline(self.exe, *args, reject=reject)
         self.assertEqual(agent.files(self.root), before)
-        self.assertEqual(result, reference)
+        if self.hybrid is not None:
+            self.assertEqual(result, reference)
         return result
 
     def extract(self, point, expected, *options):
         # Use distinct fresh destinations. Neither reader can reuse the other's output.
-        for exe, name in ((self.hybrid, "old copy"), (self.exe, "новая копия")):
+        pairs = [(self.exe, "новая копия")]
+        if self.hybrid is not None:
+            pairs.insert(0, (self.hybrid, "old copy"))
+        for exe, name in pairs:
             before = agent.files(self.root)
             result = self.offline(exe, "--extract", point, name, *options)
             self.assertEqual(result, {"id": point, "extracted": len(expected)})
@@ -74,7 +93,7 @@ class Iterations(unittest.TestCase):
 
     def test_empty_history_needs_no_endpoint(self):
         before = agent.files(self.work)
-        for exe in (self.exe, self.hybrid):
+        for exe in ((self.exe, self.hybrid) if self.hybrid is not None else (self.exe,)):
             self.assertEqual(self.offline(exe, "--iterations"), [])
             self.assertEqual(agent.files(self.work), before)
         self.assertFalse(self.requests)
@@ -93,19 +112,19 @@ class Iterations(unittest.TestCase):
         added.unlink()
         folder = self.store / "points"
         (folder / ".tmp-unpublished").write_bytes(b"unfinished")
-        rows = self.compare_clients("--iterations")
+        rows = self.checked_offline("--iterations")
         self.assertEqual([row["id"] for row in rows], sorted(p.name for p in folder.iterdir()
                                                            if not p.name.startswith(".tmp-")))
         self.assertEqual(len(rows), 4)
-        self.assertEqual(self.compare_clients("--compare", first, last),
+        self.assertEqual(self.checked_offline("--compare", first, last),
                          dict(before=first, after=last, ready=["gone.txt", "mode.txt"],
                               unchanged=["new.txt"], conflicts=[self.file], skipped=["settings-42.txt"]))
         self.doc.write_bytes(self.original)
         changed.chmod(stat.S_IWRITE)
-        plan = self.compare_clients("--compare", first, last)
+        plan = self.checked_offline("--compare", first, last)
         self.assertEqual(plan["unchanged"], ["mode.txt", "new.txt", self.file])
         self.env["AWS_SHARED_CREDENTIALS_FILE"] = str(self.doc)
-        self.assertEqual(self.compare_clients("--compare", first, last)["conflicts"], [self.file])
+        self.assertEqual(self.checked_offline("--compare", first, last)["conflicts"], [self.file])
 
     def test_complete_binary_and_readonly_extraction(self):
         (self.work / "settings-42.txt").unlink()
@@ -116,7 +135,7 @@ class Iterations(unittest.TestCase):
         point = self.capture()
         self.doc.unlink()
         self.extract(point, {self.file: self.original, "empty": b"", "asset": asset.read_bytes()})
-        for name in ("old copy", "новая копия"):
+        for name in (("old copy", "новая копия") if self.hybrid is not None else ("новая копия",)):
             mode = (self.work / name / "asset").stat().st_file_attributes
             self.assertTrue(mode & stat.FILE_ATTRIBUTE_READONLY)
 
@@ -126,17 +145,17 @@ class Iterations(unittest.TestCase):
         self.doc.write_bytes(b"later edit")
         select = ("--only", self.file, "--only", "a.txt", "--only", self.file)
         self.extract(point, {"a.txt": b"first", self.file: self.original}, *select)
-        self.compare_clients("--extract", point, "all", reject=True)
-        for dest in ("old copy", "missing/subdir", "../outside/copy", str(self.store / "copy")):
+        self.checked_offline("--extract", point, "all", reject=True)
+        for dest in ("новая копия", "missing/subdir", "../outside/copy", str(self.store / "copy")):
             with self.subTest(dest=dest):
-                self.compare_clients("--extract", point, dest, *select, reject=True)
+                self.checked_offline("--extract", point, dest, *select, reject=True)
         for name in ("settings-42.txt", ".env", "../a.txt", "unknown.txt"):
             with self.subTest(name=name):
-                self.compare_clients("--extract", point, "out", "--only", name, reject=True)
+                self.checked_offline("--extract", point, "out", "--only", name, reject=True)
         # Revoking access after capture blocks the whole selection, even when
         # an earlier alphabetic entry is still readable.
         self.env["AWS_SHARED_CREDENTIALS_FILE"] = str(self.doc)
-        self.compare_clients("--extract", point, "out", *select, reject=True)
+        self.checked_offline("--extract", point, "out", *select, reject=True)
 
     def test_extract_rejects_redirected_destination(self):
         import _winapi
@@ -145,7 +164,7 @@ class Iterations(unittest.TestCase):
             _winapi.CreateJunction(str(self.outside), str(self.work / "junction"))
         except PermissionError:
             self.skipTest("Host denied fixture junction creation")
-        self.compare_clients("--extract", point, "junction/out", "--only", self.file, reject=True)
+        self.checked_offline("--extract", point, "junction/out", "--only", self.file, reject=True)
 
     def test_extract_rejects_linked_object(self):
         point = self.capture()
@@ -154,7 +173,7 @@ class Iterations(unittest.TestCase):
             (self.outside / "alias").hardlink_to(obj)
         except PermissionError:
             self.skipTest("Host denied fixture hard link creation")
-        self.compare_clients("--extract", point, "out", "--only", self.file, reject=True)
+        self.checked_offline("--extract", point, "out", "--only", self.file, reject=True)
 
     def test_same_length_corruption_prevents_partial_extraction(self):
         (self.work / "a.txt").write_bytes(b"first")
@@ -173,10 +192,10 @@ class Iterations(unittest.TestCase):
                 path.write_bytes(damaged)
                 try:
                     if path == record:
-                        self.compare_clients("--iterations", reject=True)
+                        self.checked_offline("--iterations", reject=True)
                     if path != obj:
-                        self.compare_clients("--compare", point, point, reject=True)
-                    self.compare_clients("--extract", point, "out", "--only", "a.txt", "--only", self.file,
+                        self.checked_offline("--compare", point, point, reject=True)
+                    self.checked_offline("--extract", point, "out", "--only", "a.txt", "--only", self.file,
                                          reject=True)
                 finally:
                     path.write_bytes(original)
@@ -189,11 +208,15 @@ class Iterations(unittest.TestCase):
                      ("--compare", point), ("--compare", point, absent), ("--extract", point),
                      ("--extract", point, "out", "--only"), ("--extract", "../" + point, "out")):
             with self.subTest(args=args):
-                self.compare_clients(*args, reject=True)
+                self.checked_offline(*args, reject=True)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
-    Iterations.exe, Iterations.hybrid = (Path(a).resolve(strict=True) for a in sys.argv[1:])
+    Iterations.exe = Path(sys.argv[1]).resolve(strict=True)
+    if len(sys.argv) == 3:
+        Iterations.hybrid = Path(sys.argv[2]).resolve(strict=True)
+        if Iterations.hybrid == Iterations.exe or filecmp.cmp(Iterations.hybrid, Iterations.exe, shallow=False):
+            sys.exit("The hybrid executable must be a distinct reference build")
     unittest.main(argv=sys.argv[:1])

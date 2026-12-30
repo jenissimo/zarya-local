@@ -96,6 +96,7 @@ core/lua/tools.lua
 core/native/README.md
 core/native/approval.blood
 core/native/changes.blood
+core/native/chat_diff.blood
 core/native/chat_editor.blood
 core/native/chat_prompt.blood
 core/native/chat_terminal.blood
@@ -261,6 +262,7 @@ core/src/tools.rs
 core/src/tr.rs
 core/src/wall.rs
 core/standalone/README.md
+core/standalone/chat_controls.blood
 core/standalone/console.blood
 core/standalone/conversation.blood
 core/standalone/lua.blood
@@ -297,6 +299,8 @@ core/test/native_changes.py
 core/test/native_child_life.py
 core/test/native_collect.py
 core/test/native_console.py
+core/test/native_controls.py
+core/test/native_diff.py
 core/test/native_engine.py
 core/test/native_engine_stop.py
 core/test/native_events.py

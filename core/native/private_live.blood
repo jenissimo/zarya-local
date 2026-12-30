@@ -10,6 +10,33 @@ priv fn private_live_command(question: str, nested: bool) -> u8 {
     0
 }
 
+// Console menus discard keys already in flight before displaying the choice.
+// Redirected input keeps its single buffered reader and explicit script order.
+priv fn chat_control_interactive(result: ChatControlResult, mut state: ChatControlState, efforts: [str],
+                                keyboard: bool, theme: ThemeState, mut reader: std.io.StdinLineReader,
+                                mut ui: TuiScreen) -> bool
+    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env }
+{
+    if result.kind != .EffortMenu {
+        return tui_message(mut ui, if result.kind == .Error { .Fail } else { .Note }, result.message)
+    }
+    if keyboard && !review_input_ready(mut reader) { return false }
+    if !tui_message(mut ui, .Note, chat_control_menu(result, state)) { return false }
+    loop {
+        let line = if keyboard {
+            chat_prompt(ChatPast {}, theme, mut ui) catch { ChatInputError { .. } => return false }
+        } else {
+            read_prompt(mut reader) catch { ChatInputError { .. } => return false }
+        }
+        let input = chat_control_trim(line ?? return true)
+        if input == "" || input == "0" || input == "\x1b" { return tui_message(mut ui, .Note, "Effort unchanged.") }
+        let number = std.num.parse_u64(input) ?? 0
+        let chosen = chat_control_choose_effort(mut state, efforts, number)
+        if !tui_message(mut ui, if chosen.kind == .Error { .Fail } else { .Note }, chosen.message) { return false }
+        if chosen.kind == .EffortChanged { return true }
+    }
+}
+
 priv fn private_live(settings: Options, config: ChatConfig, nested: bool, private_mode: bool,
                      mut back: bool, mut theme: ThemeState) -> u8
     needs { ModelAccess, PeerCheck, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env,
@@ -30,7 +57,11 @@ priv fn private_dialog(settings: Options, config: ChatConfig, nested: bool, priv
     back = false
     let link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: true }
     defer ModelAccess.close(mut link)
-    let memory = chat_memory(config.system)
+    let active = ChatConfig { system: config.system.clone(), max_tokens: config.max_tokens, effort: config.effort.clone() }
+    let controls = ChatControlState { effort: active.effort.clone() }
+    let efforts = GLIMMER_EFFORTS
+    let reader = chat_reader()
+    let memory = chat_memory(active.system)
     let past = ChatPast {}
     if !tui_open(mut ui) { return 1 }
     let notice = "Private chat keeps no local history. The local server controls its cache and logs."
@@ -45,7 +76,7 @@ priv fn private_dialog(settings: Options, config: ChatConfig, nested: bool, priv
         if cmd == 1 { return 0 }
         if cmd == 2 { back = true; return 0 }
         if cmd == 3 {
-            memory = chat_memory(config.system)
+            memory = chat_memory(active.system)
             past = ChatPast {}
             tui_reset(mut ui)
             if !tui_add(mut ui, .Note, notice) { return 1 }
@@ -57,18 +88,24 @@ priv fn private_dialog(settings: Options, config: ChatConfig, nested: bool, priv
             if !tui_theme(mut ui, mut theme, name) { return 1 }
             continue
         }
+        let features = ChatControlFeatures { private_chat: true, nested, terminal: true, full_screen: ui.enabled }
+        if chat_controls_dispatch(question, mut controls, efforts, features) is .Some(control) {
+            if !chat_control_interactive(control, mut controls, efforts, true, theme, mut reader, mut ui) { return 1 }
+            active.effort = controls.effort.clone()
+            continue
+        }
         if blank(question) { continue }
         if !tui_add(mut ui, .User, question) || !tui_paint(mut ui) { return 1 }
         let user = chat_row("user", question)
         let turn = Budget {}
-        let issue = ModelAccess.prepare(mut link, settings.model, config.effort, true)
+        let issue = ModelAccess.prepare(mut link, settings.model, active.effort, true)
         if link.cancelled {
             link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: true }
             if !tui_message(mut ui, .Note, ENGINE_CANCELLED) { return 1 }
             continue
         }
         if issue != "" { return fail_chat(issue) }
-        let body = chat_body(memory, link, config, settings.model, question, user.len(), mut turn)
+        let body = chat_body(memory, link, active, settings.model, question, user.len(), mut turn)
         if turn.answer <= 1 {
             if !tui_message(mut ui, .Fail, "Context full. Use /clear or send a shorter message.") { return 1 }
             continue

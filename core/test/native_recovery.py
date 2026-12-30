@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check Windows Blood checkpoints against an independent reader and a loopback model.
 
-    python -B core/test/native_recovery.py path/to/standalone.exe path/to/full-hybrid.exe
+    python -B core/test/native_recovery.py path/to/standalone.exe [path/to/full-hybrid.exe]
+
+Without the optional hybrid, inspect store hashes and compare extraction with
+known original bytes. A separate hybrid adds an interoperability cross-check.
 """
 from hashlib import sha256
+import filecmp
 import json
 from pathlib import Path
 import subprocess
@@ -20,6 +24,7 @@ def digest(data):
 
 
 class Recovery(unittest.TestCase):
+    hybrid = None
     def setUp(self):
         changes.Changes.setUp(self)
         self.original = self.doc.read_bytes()
@@ -40,7 +45,16 @@ class Recovery(unittest.TestCase):
         return p.stdout.decode()
 
     def reader(self, *args):
-        return json.loads(self.run_hybrid(*args))
+        if self.hybrid is not None:
+            return json.loads(self.run_hybrid(*args))
+        env = self.env.copy()
+        env.pop("ZARYA_URL", None)
+        seen = len(self.requests)
+        p = subprocess.run([self.exe, *args], cwd=self.work, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=15)
+        self.assertEqual(p.returncode, 0, (args, p.stderr[-500:]))
+        self.assertEqual(len(self.requests), seen)
+        return json.loads(p.stdout)
 
     def audit(self, *events):
         records = [json.loads(line) for line in (self.store / "events.jsonl").read_bytes().splitlines()]
@@ -195,6 +209,8 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.doc.read_bytes(), b"short")
 
     def test_continue_hybrid_journal_without_duplicate_content(self):
+        if self.hybrid is None:
+            self.skipTest("A separate hybrid executable is required for this interoperability test")
         self.responses.append(wire.http(wire.answer(agent.FINAL)))
         self.assertEqual(self.run_hybrid("--protect", "-p", agent.QUESTION).splitlines(), [agent.FINAL])
         self.assertEqual(len(self.requests), 1)
@@ -299,7 +315,11 @@ class Recovery(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
-    Recovery.exe, Recovery.hybrid = (Path(a).resolve(strict=True) for a in sys.argv[1:])
+    Recovery.exe = Path(sys.argv[1]).resolve(strict=True)
+    if len(sys.argv) == 3:
+        Recovery.hybrid = Path(sys.argv[2]).resolve(strict=True)
+        if Recovery.hybrid == Recovery.exe or filecmp.cmp(Recovery.hybrid, Recovery.exe, shallow=False):
+            sys.exit("The hybrid executable must be a distinct reference build")
     unittest.main(argv=sys.argv[:1])

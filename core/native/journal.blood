@@ -43,11 +43,15 @@ priv fn store_roots(mut pins: Vec<u64>) -> Option<(str, str)> needs { ProjectFs,
 }
 
 priv fn journal_folder(mut pins: Vec<u64>) -> Option<str> needs { ProjectFs, ProjectWrite, std.sys.Env } {
+    journal_directory(mut pins, true)
+}
+
+priv fn journal_directory(mut pins: Vec<u64>, create: bool) -> Option<str> needs { ProjectFs, ProjectWrite, std.sys.Env } {
     let (root, state) = store_roots(mut pins) ?? return .None
     let identity = std.text.lower(root.replace("İ", "i\u{307}"))
     let dir = secret_join(secret_join(state, "iterations"), journal_hash(identity))
     for part in ["objects", "trees", "points"] {
-        if !store_folder(secret_join(dir, part), true, mut pins) { return .None }
+        if !store_folder(secret_join(dir, part), create, mut pins) { return .None }
     }
     .Some(dir)
 }

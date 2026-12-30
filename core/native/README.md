@@ -20,6 +20,8 @@ python -B core/test/native_engine_stop.py out/native/zarya.exe
 python -B core/test/native_worker.py out/native/zarya.exe
 python -B core/test/native_collect.py out/native/zarya.exe
 python -B core/test/native_console.py out/native/zarya.exe
+python -B core/test/native_controls.py out/native/zarya.exe
+python -B core/test/native_diff.py out/native/zarya.exe
 python -B core/test/native_terminal.py out/native/zarya.exe
 python -B core/test/native_changes.py out/native/zarya.exe
 python -B core/test/native_events.py out/native/zarya.exe
@@ -53,7 +55,7 @@ python -B core/test/native_network.py out/native/zarya.exe
 # Build a separate offline fixture with simulated DNS and transfer processes
 python -B core/test/native_fetch_stop.py --compiler "$compiler" --luajit out/lua/lua51.lib
 python -B core/test/native_evidence.py out/native/zarya.exe
-# Optional cross-checks with a separate build of the full hybrid client
+# Omit the second executable to run only the standalone checks.
 python -B core/test/native_recovery.py out/native/zarya.exe out/full/zarya.exe
 python -B core/test/native_iterations.py out/native/zarya.exe out/full/zarya.exe
 python -B core/test/native_sessions.py out/native/zarya.exe out/full/zarya.exe
@@ -108,6 +110,10 @@ Use `--trust-project` only after reviewing the project. At startup and when swit
 The automatic instructions go to the local model. The client does not log the system prompt or transfer it into nested private chat. Normal file reads and assistant quotations can still appear in the session journal. Trusting a guide does not grant command, network or write permissions.
 
 ## Interactive console
+
+Enter `/help` to see the commands for the current mode. Use /effort to choose a Glimmer setting, or pass one of low, medium, high or xhigh as the argument. The next request uses the selection. Private chat starts with the project setting. Changes made inside private chat end when you return to the project. Reasoning text is currently unavailable.
+
+In a project, /diff lists changes since the latest saved initial checkpoint. Use /diff FILE for a bounded text comparison. The baseline comes from --protect and can predate your last task. Binary and large files show status only. This command uses local files and never asks the model or starts Git.
 
 Set ZARYA_TUI=1 to enable the experimental full-screen conversation in a Windows terminal. The same setting works in the project's private chat. Redirected input, single tasks and JSON output keep their existing protocol. The normal prompt remains the default.
 

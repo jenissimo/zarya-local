@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise Windows session persistence across standalone Blood and the Rust host.
 
-    python -B -X utf8 core/test/native_sessions.py path/to/standalone.exe path/to/full-hybrid.exe
+    python -B -X utf8 core/test/native_sessions.py path/to/standalone.exe [path/to/full-hybrid.exe]
+
+With a second executable the two interoperability tests also run.
 """
 import _winapi
+import filecmp
 import json
 import os
 from pathlib import Path
@@ -25,6 +28,7 @@ def rows(path):
 
 
 class Sessions(unittest.TestCase):
+    hybrid = None
     def setUp(self):
         agent.NativeAgent.setUp(self)
         self.env.pop("ZARYA_NO_SESSION", None)
@@ -110,9 +114,13 @@ class Sessions(unittest.TestCase):
         self.assertEqual(rows(path)[-1]["m"]["content"], agent.FINAL)
 
     def test_native_to_hybrid_with_tool_history(self):
+        if self.hybrid is None:
+            self.skipTest("A separate hybrid executable is required for this interoperability test")
         self.roundtrip(hybrid_first=False)
 
     def test_hybrid_to_native_with_tool_history(self):
+        if self.hybrid is None:
+            self.skipTest("A separate hybrid executable is required for this interoperability test")
         self.roundtrip(hybrid_first=True)
 
     def test_last_and_explicit_session_append_to_the_selected_file(self):
@@ -286,7 +294,11 @@ class Sessions(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
-    Sessions.exe, Sessions.hybrid = (Path(a).resolve(strict=True) for a in sys.argv[1:])
+    Sessions.exe = Path(sys.argv[1]).resolve(strict=True)
+    if len(sys.argv) == 3:
+        Sessions.hybrid = Path(sys.argv[2]).resolve(strict=True)
+        if Sessions.hybrid == Sessions.exe or filecmp.cmp(Sessions.hybrid, Sessions.exe, shallow=False):
+            sys.exit("The hybrid executable must be a distinct reference build")
     unittest.main(argv=sys.argv[:1])
