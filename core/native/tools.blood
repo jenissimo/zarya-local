@@ -1,29 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0
 // Windows execution adds checked file versions to the shared inspector.
-priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput, mut versions: Versions, mut ok: bool)
+priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput, identity: str, mut versions: Versions, mut ok: bool)
     -> str needs { ProjectFs } fails { ProjectLimit }
 {
     if name != "read" { return tool_inspect(project, name, input, mut ok)? }
     let file = std.bytes.Bytes.new()
     let coverage = Coverage {}
     let result = tool_inspect_read(project, input, mut file, mut coverage)?
-    if coverage.valid && !remember_file(mut versions, input.path, file.view_of(), coverage.whole) {
+    if coverage.valid && !remember_file(mut versions, identity, file.view_of(), coverage.whole) {
         return "error: cannot establish the file version"
     }
     ok = coverage.valid
     result
 }
 
-priv fn project_tool(call: ProjectCall, settings: Options, state: Recovery, mut versions: Versions, mut ok: bool, draft: bool)
+priv fn project_tool(call: ProjectCall, settings: Options, state: Recovery, mut versions: Versions, mut ok: bool, draft: bool, child: bool)
     -> str needs { ProjectFs, ProjectWrite, std.sys.Env }
 {
     let change = call.name == "write" || call.name == "edit"
     if change && settings.read_only { return "error: read-only project access" }
     let project = project_root() ?? return "error: project access is unavailable"
+    let input = call.input
+    let path = if change { call.change.path } else { input.path }
+    if call.external {
+        if child || settings.writable.len() != 0 || (change && (draft || settings.protect || state.journal.dir != "")) {
+            return "error: external operation unavailable in this scope"
+        }
+        let (root, relative) = access_roots_resolve(settings.allowed.view_linear(), path, !change && call.name != "read")
+            ?? return "error: folder is not granted"
+        project.path = root
+        if change {
+            return change_file(project, call.change, relative, state, mut versions, mut ok, false) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
+        }
+        let routed = ToolInput { path: relative, offset: input.offset, limit: input.limit, pattern: input.pattern.clone(),
+                                 mask: input.mask.clone(), exact: input.exact, fold: input.fold, context: input.context }
+        return tool_execute(project, call.name, routed, path, mut versions, mut ok) catch { ProjectLimit {} => "error: file or directory exceeds the inspection limit" }
+    }
     if change {
         if !may_change(settings.writable.view_linear(), call.change.path) { return "error: file outside assigned write scope" }
         project.exact = draft || settings.writable.len() > 0
-        return change_file(project, call.change, state, mut versions, mut ok, draft) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
+        return change_file(project, call.change, path, state, mut versions, mut ok, draft) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
     }
-    tool_execute(project, call.name, call.input, mut versions, mut ok) catch { ProjectLimit {} => "error: project file or directory exceeds the inspection limit" }
+    tool_execute(project, call.name, input, path, mut versions, mut ok) catch { ProjectLimit {} => "error: project file or directory exceeds the inspection limit" }
 }

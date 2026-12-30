@@ -60,11 +60,12 @@ priv fn remember_file(mut versions: Versions, path: str, data: [u8], whole: bool
 
 priv const FILE_CONFLICT: str = "error: file changed or became inaccessible since the last read. Read it again before retrying."
 
-priv fn change_file(project: ProjectRoot, change: FileChange, state: Recovery, mut versions: Versions, mut ok: bool, draft: bool)
+priv fn change_file(project: ProjectRoot, change: FileChange, path: str, state: Recovery, mut versions: Versions, mut ok: bool, draft: bool)
     -> str needs { ProjectFs, ProjectWrite } fails { ProjectLimit }
 {
-    let path = change.path
-    let name = seen_name(path)
+    // The filesystem sees only components below the chosen root. Version
+    // identity includes the drive and root for every external destination.
+    let name = seen_name(change.path)
     let at = seen_index(versions, name) ?? return FILE_CONFLICT
     let seen = at < versions.files.len()
     if seen && versions.files[at].turn == versions.turn {

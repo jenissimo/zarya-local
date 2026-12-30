@@ -64,8 +64,83 @@ priv fn access_manage(mut settings: Options, arg: str) -> str {
             out.push_str("$number  Ask for one-command output approval\n")
         }
     } else { out.push_str("Sandbox commands: unavailable.\n") }
-    out.push_str("Use /access -N to revoke a listed output right until exit.")
+    out.push_str("Use /access -N to revoke a listed grant. Changes last until exit.")
     out.into_str() ?? "Cannot display access."
+}
+
+// The dialog owns the pins. Task options receive a fresh snapshot of names
+// only after a successful addition or revocation, never from saved history.
+priv fn access_snapshot(roots: AccessRoots, mut settings: Options) {
+    settings.allowed.clear()
+    for root in roots.roots.view_linear() { settings.allowed.push(root.path.clone()) }
+}
+
+priv fn access_grant(mut roots: AccessRoots, requested: str) -> str
+    needs { ProjectFs, std.sys.Env, EngineOS, WinLaunch }
+{
+    let project = project_root() ?? return ACCESS_ROOTS_ERROR
+    let path = access_roots_requested(project, requested) ?? return ACCESS_ROOTS_ERROR
+    // Project outputs are strictly below project.path, a protected boundary
+    // in both directions. External roots cannot be assigned to workers.
+    let other: Vec<str> = []
+    access_roots_add(mut roots, project, path, other.view_linear())
+}
+
+priv fn access_folder_rule(settings: Options) -> str {
+    if settings.allowed.len() == 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("\nUse relative paths in this project. For the additional folders below use absolute paths for file tools. Shell, downloads and subagents have no extra grants. ")
+    if settings.protect || settings.read_only { out.push_str("These folders are read-only. ") }
+    else { out.push_str("File tools may also edit and write in these folders after the usual reviews. ") }
+    out.push_str("Folder paths (JSON data): [")
+    for i in 0..settings.allowed.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str_bytes(mut out, settings.allowed[i])
+    }
+    out.push_byte(']')
+    out.into_str() ?? ""
+}
+
+priv fn access_command(mut roots: AccessRoots, mut settings: Options, arg: str, keyboard: bool) -> str
+    needs { ProjectFs, std.sys.Env, EngineOS, WinLaunch }
+{
+    let action = arg.clone()
+    if action != "" && !action.starts_with("-") {
+        if !keyboard || settings.writable.len() != 0 {
+            return "Only an operator in an unassigned project terminal can add a folder. For scripted use, start with --allow DIR."
+        }
+        if action.len() >= 2 && action.starts_with("\"") && action.ends_with("\"") {
+            action = action[1..action.len() - 1].clone()
+        }
+        let error = access_grant(mut roots, action)
+        if error != "" { return error }
+        access_snapshot(roots, mut settings)
+        action = ""
+    } else if action.len() > 1 {
+        let digits = action[1..].clone()
+        for ch in 0..digits.len() {
+            if digits.byte(ch) < '0' || digits.byte(ch) > '9' { return "Use /access -N with a listed number." }
+        }
+        let chosen = std.num.parse_u64(digits) ?? 0
+        if chosen >= 101 {
+            let found = roots.roots.len()
+            for i in 0..roots.roots.len() { if roots.roots[i].number == chosen { found = i; break } }
+            if !access_roots_revoke(mut roots, found) { return "No such folder grant. Use /access to list rights." }
+            access_snapshot(roots, mut settings)
+            action = ""
+        }
+    }
+    let message = access_manage(mut settings, action)
+    if roots.roots.len() > 0 {
+        let mode = if settings.protect || settings.read_only { "read only" } else { "read and write" }
+        message.push("\nExtra folders for file tools ($mode)")
+        for root in roots.roots.view_linear() {
+            let number = root.number
+            let path = root.path
+            message.push("\n$number  $path")
+        }
+    }
+    message
 }
 
 test "access revokes only listed output rights" {

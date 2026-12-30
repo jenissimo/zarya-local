@@ -63,7 +63,7 @@ priv fn plugin_action(tool: ProjectCall, settings: Options, link: ModelLink, res
                 failed = if value.starts_with("error:") { value.clone() } else { "error: $value" }
             }
         } else {
-            if name == "write" || name == "edit" { memory.published.push(c.change.path.clone()) }
+            if !c.external && (name == "write" || name == "edit") { memory.published.push(c.change.path.clone()) }
             if name != "read" && (draft || (review.spec.mode == .Auto && inspecting(name))) {
                 draft_complete(mut review, c, versions, value)
             }

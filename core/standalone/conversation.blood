@@ -137,6 +137,7 @@ priv struct Options {
     sandbox: bool = false
     protect: bool = false
     writable: Vec<str> = []
+    allowed: Vec<str> = []
     outputs: Vec<str> = []
     ask_output: bool = false
     network: bool = false
@@ -156,6 +157,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     let sandbox = false
     let protect = false
     let writable: Vec<str> = []
+    let allowed: Vec<str> = []
     let outputs: Vec<str> = []
     let ask_output = false
     let ephemeral = chat_only || (std.sys.Env.var("ZARYA_NO_SESSION") ?? "") == "1"
@@ -174,6 +176,13 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         if !chat_only && arg == "--interactive" { interactive = true; continue }
         if !chat_only && arg == "--sandbox" { sandbox = true; continue }
         if !chat_only && arg == "--protect" { protect = true; continue }
+        if !chat_only && program == "zarya" && arg == "--allow" {
+            let path = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
+            if path == "" || path.starts_with("-") || allowed.len() >= 8 { fail Exit { code: fail_chat(help) } }
+            allowed.push(move path)
+            i += 1
+            continue
+        }
         if !chat_only && arg == "--ask-output" && !ask_output { ask_output = true; continue }
         if !chat_only && arg == "--allow-output" {
             let path = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
@@ -223,6 +232,9 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     if (sandbox || protect || writable.len() > 0) && (flags.private_chat || flags.chat || read_only) {
         fail Exit { code: fail_chat(help) }
     }
+    if allowed.len() > 0 && (flags.private_chat || flags.chat || writable.len() > 0) {
+        fail Exit { code: fail_chat("--allow needs an unassigned project session.") }
+    }
     if flags.trust_project && (flags.private_chat || flags.chat || writable.len() > 0) {
         fail Exit { code: fail_chat("--trust-project requires an unscoped project session.") }
     }
@@ -262,7 +274,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         task = read_task()
         if task is .None { fail Exit { code: fail_chat("Unable to read UTF-8 input.") } }
     }
-    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, outputs, ask_output, save, resume }
+    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, allowed, outputs, ask_output, save, resume }
 }
 
 priv fn private_session(settings: Options) -> u8

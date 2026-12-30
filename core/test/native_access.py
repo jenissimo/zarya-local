@@ -117,6 +117,20 @@ class Access(unittest.TestCase):
         self.assertIn("No such revocable", err)
         self.assertEqual(self.requests, [])
 
+    def test_granted_file_tools_do_not_expand_psec_or_reuse_output_numbers(self):
+        cat = str(self.tools / "cat.exe")
+        public, private = sandbox.Sandbox.commands(
+            self, {"argv": [cat, "fixture.txt"]}, {"argv": [cat, str(self.outside / "hidden.txt")]},
+            flags=("--allow", str(self.outside), *sandbox.SANDBOX))
+        self.assertFalse(public["bad"])
+        self.assertIn("synthetic-input", public["text"])
+        self.assertTrue(private["bad"], private)
+        self.assertNotIn(agent.SECRET, str(private))
+        _, err = wire.Chat.client(self, "--sandbox", "--allow-output", "out", "--allow", str(self.outside),
+                                  "--interactive", stdin="/access\n/access -101\n/access -1\n/exit\n")
+        self.assertEqual(err.count('1  Sandbox output "out"'), 2, err)
+        self.assertEqual(err.count("101  " + str(self.outside)), 1, err)
+
 
 if __name__ == "__main__":
     Access.exe = Path(sys.argv.pop(1)).resolve(strict=True)

@@ -113,7 +113,7 @@ priv fn crew_run(request: CrewRequest, settings: Options, config: ChatConfig, li
         result = "error: invalid subagent tool batch."
         let outputs: Vec<str> = []
         let batch = instructions(stream.answer, inspect, shell, settings.writable.view_linear(), outputs.view_linear(),
-                                 false, false, .Open, false) ?? break
+                                 false, false, .Open, false, outputs.view_linear(), false) ?? break
         calls += batch.len()
         if calls > 128 { result = "error: subagent tool call limit reached."; break }
         let row = assistant_row(stream.answer, batch.view_linear())

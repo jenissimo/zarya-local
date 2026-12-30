@@ -95,6 +95,7 @@ core/lua/themes.lua
 core/lua/tools.lua
 core/native/README.md
 core/native/access.blood
+core/native/access_roots.blood
 core/native/activity.blood
 core/native/approval.blood
 core/native/changes.blood
@@ -324,6 +325,7 @@ core/test/loopback.py
 core/test/managed_probe.py
 core/test/model_meter.py
 core/test/native_access.py
+core/test/native_access_parity.py
 core/test/native_agent.py
 core/test/native_append.py
 core/test/native_approval.py

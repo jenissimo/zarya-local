@@ -2,6 +2,7 @@
 // One user task. Store only valid OpenAI message rows. Never insert a bare
 // argument fragment, tool result, file name or model delta into a JSON string.
 priv struct ProjectCall {
+    external: bool = false
     extension: bool = false
     id: str
     name: str
@@ -17,7 +18,7 @@ priv struct ProjectCall {
     error: str
 }
 
-priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str], outputs: [str], ask_output: bool, network: bool, mode: SpecMode, delegate: bool) -> Option<Vec<ProjectCall>> needs { SseHost } {
+priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str], outputs: [str], ask_output: bool, network: bool, mode: SpecMode, delegate: bool, allowed: [str], protect: bool) -> Option<Vec<ProjectCall>> needs { SseHost, ProjectFs } {
     let batch: Vec<ProjectCall> = []
     let doc = std.json.Doc.new()
     for i in 0..a.calls.len() {
@@ -58,7 +59,18 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
             else if name == "job" && sandbox && !read_only { job_args(doc.root(), mut job) }
             else { tool_arguments(name, doc.root(), mut input) }
         if name == "fetch" && error == "" { change.path = fetch.path.clone() }
-        if changing && error == "" && project_parts(change.path, false) is .None {
+        let path = if changing { change.path } else { input.path }
+        let external = (changing || inspecting(name)) && project_drive(path)
+        if error == "" && external {
+            let folder = !changing && name != "read"
+            if writable.len != 0 || access_roots_resolve(allowed, path, folder) is .None {
+                error = "error: outside granted folders. Only the operator can grant access."
+            } else if changing && protect {
+                error = "error: --protect snapshots cover only the project. External folders are read-only."
+            } else if changing && (mode == .Spec || mode == .Interview) {
+                error = "error: only the project's SPEC.md may be changed while drafting."
+            }
+        } else if changing && error == "" && project_parts(change.path, false) is .None {
             error = "error: expected an ordinary project-relative file path"
         }
         if changing && error == "" && !may_change(writable, change.path) {
@@ -81,7 +93,7 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
         // A UI decision must not change the interpretation of other calls
         // decoded in the same answer, even when it is the last call.
         if a.calls.len() > 1 && (error != "" || name == "ask_user" || workflow_requested(name)) { return .None }
-        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, job, fetch, crew, question, error })
+        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, job, fetch, crew, question, error, external })
     }
     .Some(move batch)
 }
@@ -188,6 +200,9 @@ priv fn project_schema(settings: Options, review: TaskReview) -> str {
         return tools
     }
     let base = base_schema(settings, review)
+    if settings.allowed.len() > 0 {
+        base = base.replace("Project-relative ", "Project-relative or explicitly granted absolute ")
+    }
     if !can_delegate(settings, review) { return base }
     let tools = base[..base.len() - 1].clone()
     tools.push(",")
@@ -283,7 +298,7 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
         else {
             let ok = false
             versions.result_index = result_index
-            let text = project_tool(c, settings, state, mut versions, mut ok, draft)
+            let text = project_tool(c, settings, state, mut versions, mut ok, draft, child)
             status.bad = !ok
             text
         }
@@ -306,10 +321,10 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
         }
         result.push(note)
     }
-    if live && !status.bad && !draft && (c.name == "write" || c.name == "edit") {
+    if live && !status.bad && !draft && !c.external && (c.name == "write" || c.name == "edit") {
         gloss_record(mut review.documents, c.name, c.change.path)
     }
-    if !status.bad && (c.name == "write" || c.name == "edit" || (c.name == "fetch" && c.change.path != "")) {
+    if !c.external && !status.bad && (c.name == "write" || c.name == "edit" || (c.name == "fetch" && c.change.path != "")) {
         crew_change(mut memory, c.change.path)
     }
     ""
@@ -504,7 +519,8 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             plugin_calls(review.plugin.handle, stream.answer) ?? return "Invalid calls for the selected Lua profile."
         } else {
             instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear(),
-                         settings.outputs.view_linear(), settings.ask_output, settings.network, review.spec.mode, can_delegate(settings, review))
+                         settings.outputs.view_linear(), settings.ask_output, settings.network, review.spec.mode, can_delegate(settings, review),
+                         settings.allowed.view_linear(), settings.protect)
                 ?? return "Invalid tool call batch."
         }
         if state.advice.enabled {
@@ -635,7 +651,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
 
 test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { SseHost, ProjectFs } {
             let a = new_answer()
             a.text.push_str("test\"")
             a.think.push_str("x\n")
@@ -645,7 +661,7 @@ test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs
             args.push_str("{\"path\":\"я\"}")
             a.calls.push(SseCall { id: "\"x", name, args })
             let writable: Vec<str> = []
-            let .Some(batch) = instructions(a, true, false, writable, writable, false, false, .Open, false) else { assert false; return }
+            let .Some(batch) = instructions(a, true, false, writable, writable, false, false, .Open, false, writable, false) else { assert false; return }
             assert batch[0].valid
             let row = assistant_row(a, batch.view_linear())
             let doc = std.json.Doc.new()

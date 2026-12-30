@@ -187,6 +187,13 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     let space = OutputSpace {}
     let last_job = 0u32
     defer project_release(space.pins)
+    let roots = AccessRoots {}
+    defer access_roots_release(mut roots)
+    for path in settings.allowed.view_linear() {
+        let failure = access_grant(mut roots, path)
+        if failure != "" { return fail_chat(failure) }
+    }
+    access_snapshot(roots, mut settings)
     let reader = chat_reader()
     let active = ChatConfig { system: config.system.clone(), max_tokens: config.max_tokens, effort: config.effort.clone() }
     let controls = ChatControlState { effort: active.effort.clone() }
@@ -194,6 +201,8 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     // Keep the trusted guide stable across grant revocation. Re-read the file
     // only when the operator explicitly opens a new or saved conversation.
     let base = config.system.clone()
+    base.push(access_folder_rule(settings))
+    active.system = base.clone()
     let guide = ""
     if settings.flags.trust_project && !guide_load(mut guide) { return fail_chat(GUIDE_ERROR) }
     active.system.push(guide)
@@ -250,7 +259,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             network: settings.network, terminal: keyboard, full_screen: ui.enabled }
         if chat_controls_dispatch(input, mut controls, efforts, features) is .Some(control) {
             if control.kind == .Help {
-                control.message.push("/access        review file rights and revoke sandbox outputs\n")
+                control.message.push("/access        review rights, grant DIR to file tools or revoke -N\n")
                 control.message.push("/gloss [PATH]  read a file or folder, auto toggles opening new documents\n")
                 control.message.push("/compact [FOCUS]  ask for shorter context and keep recent turns\n")
                 control.message.push("/plan  /spec-review  /skill:fix-bug  /skill:review-code  use a template\n")
@@ -287,13 +296,15 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         if task_command(input, "/access") {
             let previous = settings.outputs.len()
             let ask = settings.ask_output
-            let message = access_manage(mut settings, dialog_trim(input[7..].clone()))
-            if previous != settings.outputs.len() || ask != settings.ask_output {
+            let folders = settings.allowed.len()
+            let message = access_command(mut roots, mut settings, dialog_trim(input[7..].clone()), keyboard)
+            if previous != settings.outputs.len() || ask != settings.ask_output || folders != settings.allowed.len() {
                 // Output grants and --allow-write are mutually exclusive.
                 // Do not call output_config again on a used build tree.
                 let fresh = project_config(settings) ?? return fail_chat("Cannot update the project prompt.")
                 base = fresh.system.clone()
                 base.push(access_output_rule(settings))
+                base.push(access_folder_rule(settings))
                 active.system = base.clone()
                 active.system.push(guide)
                 history[0] = chat_row("system", active.system)

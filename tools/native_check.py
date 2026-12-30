@@ -12,7 +12,7 @@ import native_setup
 ROOT = Path(__file__).resolve().parents[1]
 # No Cargo, legacy exe, developer worktree data or model weights. The
 # reader comparisons use fixed reference data. Live comparisons run separately.
-EDITOR = ("agent blocks changes compact console controls crew crew_live diff events fold gloss guides ignore input laptop live markdown network "
+EDITOR = ("access_parity agent blocks changes compact console controls crew crew_live diff events fold gloss guides ignore input laptop live markdown network "
           "plugin_files plugin_dialog plugins "
           "private_live radio reader reader_jump rhythm scenes search stats templates terminal themes tui tui_restore workflow").split()
 ENGINE = "engine_stop engine crew_engine worker collect safety sessions iterations recovery".split()

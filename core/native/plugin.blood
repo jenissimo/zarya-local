@@ -72,6 +72,7 @@ priv fn plugin_system(review: TaskReview, settings: Options) -> str {
         out.push("\n\n")
         out.push(review.plugin.prompt)
     }
+    out.push(access_folder_rule(settings))
     out.push(review.plugin.guide)
     out
 }
@@ -142,7 +143,7 @@ priv fn plugin_calls(vm: u64, a: Answer) -> Option<Vec<ProjectCall>> needs { Sse
 // The Lua operation name is never the authority to perform it. Reuse
 // the same typed decoder as a direct model call with zero additional grants.
 priv fn plugin_operation(name: str, args: str, settings: Options, mode: SpecMode) -> Option<Vec<ProjectCall>>
-    needs { SseHost }
+    needs { SseHost, ProjectFs }
 {
     if !inspecting(name) && name != "write" && name != "edit" { return .None }
     let inner = new_answer()
@@ -152,5 +153,5 @@ priv fn plugin_operation(name: str, args: str, settings: Options, mode: SpecMode
     json.push_str(args)
     inner.calls.push(SseCall { id: "operation", name: operation, args: json })
     let empty: Vec<str> = []
-    instructions(inner, settings.read_only, false, settings.writable.view_linear(), empty.view_linear(), false, false, mode, false)
+    instructions(inner, settings.read_only, false, settings.writable.view_linear(), empty.view_linear(), false, false, mode, false, settings.allowed.view_linear(), settings.protect)
 }

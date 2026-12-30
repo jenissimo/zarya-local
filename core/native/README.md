@@ -40,6 +40,7 @@ $env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
 python -B core/test/native_sandbox.py out/native/zarya.exe
 python -B core/test/native_crew_wall.py out/native/zarya.exe
 python -B core/test/native_access.py out/native/zarya.exe
+python -B core/test/native_access_parity.py out/native/zarya.exe
 python -B core/test/native_child_life.py out/native/zarya.exe
 python -B core/test/native_jobs.py out/native/zarya.exe
 python -B core/test/native_scene_jobs.py out/native/zarya.exe
@@ -170,7 +171,11 @@ The automatic instructions go to the local model. The client does not log the sy
 
 Enter `/help` to see the commands for the current mode. Use /effort to choose a Glimmer setting, or pass one of low, medium, high or xhigh as the argument. The next request uses the selection. Private chat starts with the project setting. Changes made inside private chat end when you return to the project. Reasoning text is currently unavailable.
 
-Use /access to review the current project permissions. /access -N revokes the numbered sandbox output directory or disables --ask-output until this client exits. Existing files remain in place. The command cannot add directories, change project edit permissions or grant network access. Run it between tasks. The next task sees the revised list, including after /new or /resume.
+Use /access between tasks to list permissions. In an interactive terminal, /access DIR adds an existing local folder for file tools. Use double quotes for spaces. Scripts can pass --allow DIR at startup. The operator may use a relative path such as ../reference. The host gives the lead model the absolute folder path. File tools use absolute paths there and relative paths for the main project.
+
+Grants last until revocation or exit. /access -N revokes the displayed number. Folder numbers start at 101 and are never reused during the process. Sandbox output rights and --ask-output keep their separate small numbers. Existing files stay in place. Reopening a saved conversation does not restore past permissions. Text already read into project history remains visible in that history.
+
+Up to eight distinct folders can be active. Project overlap, protected paths, installed profiles and links are refused. Access is read-only with --read-only or --protect because recovery snapshots cover only the main project. Assigned workers cannot add folders. Grants apply to lead file tools, including those called by a trusted Lua profile. They do not widen sandbox commands, subagents, network access, private chat or the reader.
 
 Use /stats to inspect project tasks, cancellations, tool results, errors and accumulated tool time. Calls include failed attempts. Time measures how long the client waited for each tool, including job waits. A verified task is one that finished with a confirmed --protect snapshot. A completed task can still have failed checks. The Activity row counts observed transitions into thinking, code generation, answering, tool execution and review. The pulse peak is an animation intensity in thousandths. The counters reset on /new and /resume. Private chat cannot use these commands or change the counters.
 
