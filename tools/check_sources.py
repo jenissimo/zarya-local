@@ -14,6 +14,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "SOURCE_FILES.txt"
 PINS = {
+    "LICENSES/LuaJIT-COPYRIGHT.txt": "5b79fb4754728487cf43d55b213bb68369912484f2dd7ab68380435e994bce39",
     "LICENSES/Blood-Unicode-3.0.txt": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96",
     "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
     "LICENSES/Blood-MIT.txt": "b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021",

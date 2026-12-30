@@ -675,6 +675,7 @@ tools/blood_chat.py
 tools/blood_client.py
 tools/blood_themes.py
 tools/blood_tools.py
+tools/build_luajit.py
 tools/check_portability.py
 tools/check_sources.py
 tools/context_bench.py
@@ -687,6 +688,7 @@ tools/onboard.py
 tools/project.py
 tools/start.py
 tools/test_blood_tools.py
+tools/test_build_luajit.py
 tools/test_hardware.py
 tools/test_laptop.py
 tools/test_llama_runtime.py

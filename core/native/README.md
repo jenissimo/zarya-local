@@ -9,7 +9,7 @@ This development build runs a project conversation or a single task using Blood 
 Use the [same compiler and static LuaJIT library](../standalone/README.md#build-and-verify) as for chat. Choose an unused output directory. There is no Cargo or Rust library in this build. Python prepares the source tree, embeds the version from Cargo.toml and the trusted prompt and tool descriptions, and invokes the Blood compiler offline. The build removes C export annotations from the pure shared modules in the staging directory. Native process and policy code calls Blood helpers directly. The project build checks and stages the vendored [Blood regex package](../../THIRD_PARTY.md) as a local dependency. No package download is needed.
 
 ~~~powershell
-python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit C:\path\to\static\lua51.lib --prefix out/native --test
+python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit out/lua/lua51.lib --prefix out/native --test
 python -B core/test/native_agent.py out/native/zarya.exe
 python -B core/test/native_search.py out/native/zarya.exe
 python -B core/test/native_fold.py out/native/zarya.exe
@@ -43,7 +43,7 @@ python -B core/test/native_safety.py out/native/zarya.exe
 python -B core/test/native_judge.py out/native/zarya.exe
 python -B core/test/native_network.py out/native/zarya.exe
 # Build a separate offline fixture with simulated DNS and transfer processes
-python -B core/test/native_fetch_stop.py --compiler "$compiler" --luajit C:\path\to\static\lua51.lib
+python -B core/test/native_fetch_stop.py --compiler "$compiler" --luajit out/lua/lua51.lib
 python -B core/test/native_evidence.py out/native/zarya.exe
 # Optional cross-checks with a separate build of the full hybrid client
 python -B core/test/native_recovery.py out/native/zarya.exe out/full/zarya.exe

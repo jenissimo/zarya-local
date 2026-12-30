@@ -50,7 +50,7 @@ The following hashes identify the upstream inputs reviewed for this release. The
 
 [Collected MIT notices](LICENSES/Cargo-MIT.txt) reproduce the MIT license option available for each listed package. The notice for `mlua-sys` comes from the [mlua repository at the common source revision](https://github.com/mlua-rs/mlua/blob/31efd0cf727c3aee0b733a8dedac024589e1700c/LICENSE). The `unicode-ident` package also carries the [Unicode License v3](LICENSES/Unicode-3.0.txt). The Unicode tables in `regex-syntax` carry a [separate data license](LICENSES/regex-syntax-UNICODE.txt).
 
-The [client manifest](core/Cargo.toml) requests `mlua` with the `luajit` and `vendored` features. The `luajit-src` package supplies the native runtime during compilation. Its [LuaJIT notice](LICENSES/LuaJIT-COPYRIGHT.txt) includes the underlying Lua and allocator notices. Review the actual linked components and notices again when preparing a binary distribution.
+The [client manifest](core/Cargo.toml) requests `mlua` with the `luajit` and `vendored` features. The `luajit-src` package supplies the native runtime during compilation. For the standalone Blood clients, [build_luajit.py](tools/build_luajit.py) builds the same LuaJIT tree directly from the pinned source archive with MSVC. Its [LuaJIT notice](LICENSES/LuaJIT-COPYRIGHT.txt) includes the underlying Lua and allocator notices. Review the actual linked components and notices again when preparing a binary distribution.
 
 | Registry package and version | Declared license expression | Lockfiles |
 | --- | --- | --- |
