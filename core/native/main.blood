@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const AGENT_HELP: str = "zarya [-m model] [--effort level] [--read-only | --sandbox] [--json] [--protect] [--trust-project] [--allow-write FILE]... [--allow-output DIR ... | --ask-output] [-c | -r [NAME] | --no-session] [-p -|text | --interactive]\nzarya --check-engine | --stop | --unload\nzarya --worker-view (--only FILE ... | --manifest -)\nzarya --worker-collect\nzarya --workers\nzarya --reader FILE\nzarya --reader-diff | --reader-blocks\nzarya --sessions\nzarya --iterations\nzarya --compare BEFORE AFTER\nzarya --extract ID NEW_FOLDER [--only PATH]...\nIn a terminal, enter one question per line. Use --interactive for redirected lines. Use /reader FILE, /resume, /new, /private, /back or /exit.\nInteractive changes require Intent review. Use /start TASK for a menu or /intent, /spec, /interview or /build followed by a task.\nProject tasks save local sessions by default. Use --no-session to opt out.\n-c, --continue resumes the latest session. -r, --resume NAME uses a name from --sessions. Use -r alone for the menu.\n--allow-write restricts edits and writes to assigned files. Repeat for multiple files.\n--protect saves project snapshots outside the workspace.\n--trust-project includes the project root AGENTS.md or CLAUDE.md as instructions.\nRun a task with project file access. By default the model may write and edit project files.\nUse /network in a terminal to review HTTPS download permissions.\nUse --read-only for inspection or --private for tool-free chat.\n--sandbox also enables PSEC commands with read-only project access.\nWith --sandbox choose up to eight --allow-output DIR grants or use --ask-output for one command at a time in a terminal. Each directory must start empty or be a new leaf inside the project.\n--json requires -p and includes tool arguments and results. Only use it with trusted consumers.\nSet ZARYA_URL to a loopback HTTP server or ZARYA_INSTALL to a trusted QEngine installation. Use -p - for UTF-8 stdin."
+priv const AGENT_HELP: str = "zarya [-m model] [--effort level] [--read-only | --sandbox] [--json] [--protect] [--trust-project] [--allow-write FILE]... [--allow-output DIR ... | --ask-output] [-c | -r [NAME] | --no-session] [-p -|text | --interactive]\nzarya --check-engine | --stop | --unload\nzarya --worker-view (--only FILE ... | --manifest -)\nzarya --worker-collect\nzarya --workers\nzarya --reader FILE\nzarya --reader-diff | --reader-blocks\nzarya --sessions\nzarya --iterations\nzarya --compare BEFORE AFTER\nzarya --extract ID NEW_FOLDER [--only PATH]...\nIn a terminal, enter one question per line. Use --interactive for redirected lines. Use /reader FILE, /resume, /new, /private, /back or /exit.\nInteractive changes require Intent review. Use /start TASK for a menu or /intent, /spec, /interview or /build followed by a task.\nProject tasks save local sessions by default. Use --no-session to opt out.\n-c, --continue resumes the latest session. -r, --resume NAME uses a name from --sessions. Use -r alone for the menu.\n--allow-write restricts edits and writes to assigned files. Repeat for multiple files.\n--protect saves project snapshots outside the workspace.\n--trust-project includes the project root AGENTS.md or CLAUDE.md as instructions.\nRun a task with project file access. By default the model may write and edit project files.\nUse /access to review file permissions and revoke sandbox output grants. /stats shows local task and tool counts.\nUse /network in a terminal to review HTTPS download permissions.\nUse --read-only for inspection or --private for tool-free chat.\n--sandbox also enables PSEC commands with read-only project access.\nWith --sandbox choose up to eight --allow-output DIR grants or use --ask-output for one command at a time in a terminal. Each directory must start empty or be a new leaf inside the project.\n--json requires -p and includes tool arguments and results. Only use it with trusted consumers.\nSet ZARYA_URL to a loopback HTTP server or ZARYA_INSTALL to a trusted QEngine installation. Use -p - for UTF-8 stdin."
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
         provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live,
-                  std.sys.Clock.Live, ChatLua, SseHost, ProjectFs, ProjectWrite, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ClipboardOS, EngineOS, TrustedEnv } {
+                  std.sys.Clock.Live, ChatLua, UiLua, SseHost, ProjectFs, ProjectWrite, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ClipboardOS, EngineOS, TrustedEnv } {
             provide { ManagedPeer } {
                 let args = std.os.args()
                 if args.len() == 2 && args[0] == "--resolve-fetch-host" {
@@ -74,16 +74,19 @@ pub fn main() -> u8 {
                 }
                 settings.network = settings.task is .None && !settings.read_only && settings.writable.len() == 0 &&
                     std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
-                let adapter = if settings.network {
-                    if settings.ask_output || settings.outputs.len() > 0 { WEB_OUTPUT_PROMPT }
-                    else if settings.sandbox { WEB_SANDBOX_PROMPT } else { WEB_AGENT_PROMPT }
-                } else if settings.read_only { INSPECT_PROMPT } else if settings.ask_output || settings.outputs.len() > 0 { OUTPUT_PROMPT } else if settings.sandbox { SANDBOX_PROMPT } else { AGENT_PROMPT }
-                let config = prompt_config(adapter, PROMPT_SOURCE, settings.model, settings.effort, 98304)
-                    ?? return fail_chat("Invalid Lua prompt or model settings.")
+                let config = project_config(settings) ?? return fail_chat("Invalid Lua prompt or model settings.")
                 config.system.push(rule)
                 config.system.push(grants)
-                provide { ManagedAccess, std.tasks.PoolTasks } { run_project(settings, config) }
+                provide { ManagedAccess, std.tasks.PoolTasks } { run_project(mut settings, config) }
             }
         }
     }
+}
+
+priv fn project_config(settings: Options) -> Option<ChatConfig> needs { ChatLua } {
+    let adapter = if settings.network {
+        if settings.ask_output || settings.outputs.len() > 0 { WEB_OUTPUT_PROMPT }
+        else if settings.sandbox { WEB_SANDBOX_PROMPT } else { WEB_AGENT_PROMPT }
+    } else if settings.read_only { INSPECT_PROMPT } else if settings.ask_output || settings.outputs.len() > 0 { OUTPUT_PROMPT } else if settings.sandbox { SANDBOX_PROMPT } else { AGENT_PROMPT }
+    prompt_config(adapter, PROMPT_SOURCE, settings.model, settings.effort, 98304)
 }

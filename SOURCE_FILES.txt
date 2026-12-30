@@ -94,6 +94,7 @@ core/lua/shows.lua
 core/lua/themes.lua
 core/lua/tools.lua
 core/native/README.md
+core/native/access.blood
 core/native/approval.blood
 core/native/changes.blood
 core/native/chat_diff.blood
@@ -180,6 +181,9 @@ core/native/tui_mouse.blood
 core/native/tui_replay.blood
 core/native/tui_selection.blood
 core/native/turn.blood
+core/native/ui_dispatch.lua
+core/native/ui_events.blood
+core/native/ui_vm.blood
 core/native/versions.blood
 core/native/watch.blood
 core/native/worker.blood
@@ -294,6 +298,7 @@ core/test/keeper.lua
 core/test/loopback.py
 core/test/managed_probe.py
 core/test/model_meter.py
+core/test/native_access.py
 core/test/native_agent.py
 core/test/native_approval.py
 core/test/native_blocks.py
@@ -335,6 +340,7 @@ core/test/native_sandbox.py
 core/test/native_search.py
 core/test/native_sessions.py
 core/test/native_spec.py
+core/test/native_stats.py
 core/test/native_terminal.py
 core/test/native_themes.py
 core/test/native_tui.py
@@ -360,6 +366,7 @@ core/test/themes.py
 core/test/thoughts.py
 core/test/tool_progress.py
 core/test/tools.json
+core/test/ui_dispatch.lua
 core/test/verification.py
 core/test/windows_host.py
 core/vendor/regex/aho.blood

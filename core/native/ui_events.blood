@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only the project dialog owns the UI VM. The child pump, network callbacks
+// and private chat never borrow it. Copy bounded, numeric tool samples out of
+// the completed task, without arguments, paths, results or user input.
+priv struct UiSample { bad: bool, ms: u64 }
+
+priv fn ui_event(mut host: UiVm, name: str, data: str) -> bool needs { ChatLua, UiLua } {
+    ui_vm_invoke(mut host, "event", name, data) == .Some("ok")
+}
+
+priv fn ui_settled(mut host: UiVm, review: TaskReview) -> bool needs { ChatLua, UiLua } {
+    for sample in review.samples {
+        let bad = if sample.bad { "1" } else { "0" }
+        let ms = sample.ms
+        if !ui_event(mut host, "result", "$bad $ms") { return false }
+    }
+    if review.verified && !review.cancelled && !ui_event(mut host, "test_passed", "") { return false }
+    ui_event(mut host, "settled", if review.cancelled { "1" } else { "0" })
+}

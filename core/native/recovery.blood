@@ -15,6 +15,7 @@ priv struct Recovery {
     reminded: bool = false
     announced: str = ""
     concluded: bool = false
+    verified: bool = false
     checked: Snapshot = Snapshot {}
     suites: Vec<CheckHistory> = []
     reporters: Map<str, bool> = Map.new()
@@ -275,6 +276,7 @@ priv fn recovery_finish(mut state: Recovery, may_recheck: bool) -> bool
     let id = saved.id
     let incomplete = audit_bool(h.skipped)
     let uncertain = audit_bool(!h.verified)
+    state.verified = h.verified
     let verified = audit_bool(h.verified)
     let unresolved = audit_bool(h.incident)
     let warned = audit_bool(h.warned)

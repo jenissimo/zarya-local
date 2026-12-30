@@ -179,6 +179,7 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
     if !recovery_finish(mut state, false) {
         return project_end(mut head, "Cannot save the final recovery point. Check the project before proceeding.")
     }
+    review.verified = state.verified
     if state.notice != "" && state.notice != state.announced {
         if head.events {
             if !event_line(mut head, .Note, Fields {}, state.notice, "", "") { return 1 }
@@ -515,6 +516,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             if interactive || head.events || settings.save {
                 let end = std.sys.Clock.now()
                 let seconds = event_seconds(began, end)
+                if interactive && !blocked {
+                    review.samples.push(UiSample { bad: status.bad, ms: end.saturating_sub(began) / 1000000 })
+                }
                 if !session_result(mut log, reply, c, status.bad, seconds) { return SESSION_ERROR }
                 if interactive && !blocked && !dialog_tool(c.name, index, true, status.bad, end.saturating_sub(began), status.running, mut ui) {
                     return "Cannot write the task status."

@@ -10,6 +10,9 @@ priv struct TaskReview {
     cancelled: bool = false
     leave: bool = false
     private_chat: bool = false
+    // Bounded by the per-task tool-call limit. Never collect text for UI extensions.
+    samples: Vec<UiSample> = []
+    verified: bool = false
 }
 
 priv const INTENT_REQUEST: str = "Stay in read-only Intent review. Inspect only with ls, find, grep or read. End this turn with a brief proposal in the user's language, key choices, one concrete example, and how to check it. If changing stored data, include what must survive a failure. Wait for the user's approval."

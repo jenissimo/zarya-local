@@ -60,23 +60,16 @@ priv fn output_available(project: ProjectRoot, name: str) -> bool needs { Projec
 }
 
 priv fn output_config(mut dirs: Vec<str>, ask: bool) -> Option<str> needs { ProjectFs, std.sys.Env } {
-    if ask {
-        return .Some("\nFor a build, request a new or empty output directory in one bash call by itself. Each use needs fresh operator approval. Never ask for the confirmation code or repeat a declined request.")
-    }
+    if ask { return .Some(access_output_text(dirs, true)) }
     if dirs.len() == 0 { return .Some("") }
     let project = project_root() ?? return .None
     project.exact = true
-    let rule = std.bytes.Bytes.new()
-    rule.push_str("\nThe host permits output only at these exact project-relative directories (JSON data). [")
     for i in 0..dirs.len() {
         let name = output_name(dirs[i]) ?? return .None
         if output_overlap(dirs.view_linear()[..i], name) || !output_available(project, name) { return .None }
-        if i > 0 { rule.push_byte(',') }
-        std.json.push_str_bytes(mut rule, name)
         dirs[i] = move name
     }
-    rule.push_byte(']')
-    .Some(rule.into_str() ?? return .None)
+    .Some(access_output_text(dirs, false))
 }
 
 // A filtered listing alone cannot prove that a previously used directory

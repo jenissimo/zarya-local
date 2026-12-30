@@ -121,6 +121,12 @@ def stage_sources(stage, library, agent=False):
     if agent:
         from blood_themes import stage_themes
         stage_themes(stage)
+        # No project path, external plugin search or user settings in this VM.
+        adapter = (CORE / 'native/ui_dispatch.lua').read_text(encoding='utf-8')
+        rhythm = (CORE / 'lua/rhythm.lua').read_text(encoding='utf-8')
+        (stage / 'ui_sources.blood').write_text(
+            f'priv const UI_DISPATCH: str = {literal(adapter)}\n'
+            f'priv const UI_RHYTHM: str = {literal(rhythm)}\n', encoding='utf-8')
         for file in (ROOT / 'reader/blood').glob('reader_*.blood'):
             if (stage / file.name).exists():
                 raise ValueError(f'Duplicate reader module {file.name}')

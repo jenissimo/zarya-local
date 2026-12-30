@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+// Persistent project UI dispatcher for trusted, text-only Lua chunks. This is
+// not a sandbox for project/user code. The owner must never send private chat
+// content or invoke it from concurrent threads. No host callbacks are exposed.
+// The owner must close the unique linear value before leaving its scope.
+priv const UI_VM_CHUNK_LIMIT: u64 = 1024 * 1024
+priv const UI_VM_ACTION_LIMIT: u64 = 32
+priv const UI_VM_NAME_LIMIT: u64 = 64
+priv const UI_VM_DATA_LIMIT: u64 = 16 * 1024
+priv const UI_VM_REPLY_LIMIT: u64 = 16 * 1024
+
+priv extern service UiLua {
+    fn duplicate(vm: ChatVm, index: i32) = "lua_pushvalue"
+    fn top(vm: ChatVm, index: i32) = "lua_settop"
+}
+
+// Slot 1 is the sole persistent root: a dispatcher closure returned by the
+// trusted adapter. The module is a compiled function passed as its argument;
+// the adapter decides whether to invoke it. A failed open closes immediately.
+priv linear struct UiVm { vm: ChatVm }
+
+priv fn ui_vm_open(adapter: str, module: str) -> Option<UiVm> needs { ChatLua, UiLua } {
+    if adapter.len() == 0 || module.len() == 0 ||
+       adapter.len() > UI_VM_CHUNK_LIMIT || module.len() > UI_VM_CHUNK_LIMIT { return .None }
+    let vm = ChatLua.create() ?? return .None
+    ChatLua.open(vm)
+    if ChatLua.compile(vm, adapter, c"=ui-adapter", c"t") != 0 {
+        ChatLua.close(vm)
+        return .None
+    }
+    if ChatLua.compile(vm, module, c"=ui-module", c"t") != 0 {
+        ChatLua.close(vm)
+        return .None
+    }
+    if ChatLua.invoke(vm, 1, 1, 0) != 0 || ChatLua.kind(vm, 1) != 6 {
+        ChatLua.close(vm)
+        return .None
+    }
+    .Some(UiVm { vm })
+}
+
+// Action must be nonempty; name and data may be empty. All limits count UTF-8
+// bytes, not scalars. The result must be a nonempty UTF-8 Lua string. Errors,
+// other return types and oversized results are refused. An exception can have
+// mutated trusted Lua closure state, so None is not a transaction rollback.
+// Stack restoration also applies to errors and invalid replies. The copied
+// string is independent of the Lua allocation before this function returns.
+priv fn ui_vm_invoke(mut ui: UiVm, action: str, name: str, data: str) -> Option<str> needs { ChatLua, UiLua } {
+    if action.len() == 0 || action.len() > UI_VM_ACTION_LIMIT || name.len() > UI_VM_NAME_LIMIT ||
+       data.len() > UI_VM_DATA_LIMIT { return .None }
+    let vm = ui.vm
+    defer UiLua.top(vm, 1)
+    UiLua.duplicate(vm, 1)
+    ChatLua.push(vm, action)
+    ChatLua.push(vm, name)
+    ChatLua.push(vm, data)
+    if ChatLua.invoke(vm, 3, 1, 0) != 0 { return .None }
+    chat_string(vm, 2, UI_VM_REPLY_LIMIT)
+}
+
+priv fn ui_vm_close(move ui: UiVm) needs { ChatLua } {
+    let UiVm { vm } = move ui
+    ChatLua.close(vm)
+}
+
+test "persistent dispatcher keeps state and accepts empty arguments" {
+    provide { ChatLua, UiLua } {
+        let adapter = r#"
+local module = ...
+local value = module()
+local count = 0
+return function(action, name, data)
+  count = count + 1
+  return action .. ":" .. name .. ":" .. data .. ":" .. value .. ":" .. count
+end
+"#
+        let .Some(ui) = ui_vm_open(adapter, "return 'модуль'") else { assert false; return }
+        defer ui_vm_close(move ui)
+        assert ui_vm_invoke(mut ui, "emit", "", "") == .Some("emit:::модуль:1")
+        assert ui_vm_invoke(mut ui, "event", "имя", "🐈") == .Some("event:имя:🐈:модуль:2")
+    }
+}
+
+test "bad dispatcher replies and errors preserve the Lua call stack" {
+    provide { ChatLua, UiLua } {
+        let adapter = r#"
+local module = ...
+module()
+return function(action, name, data)
+  if action == "error" then error("not returned") end
+  if action == "nil" then return nil end
+  if action == "number" then return 7 end
+  if action == "empty" then return "" end
+  if action == "invalid" then return string.char(255) end
+  if action == "large" then return string.rep("x", 16385) end
+  if action == "cap" then return string.rep("x", 16384) end
+  return data
+end
+"#
+        let .Some(ui) = ui_vm_open(adapter, "return true") else { assert false; return }
+        defer ui_vm_close(move ui)
+        for action in ["error", "nil", "number", "empty", "invalid", "large"] {
+            assert ui_vm_invoke(mut ui, action, "", "") is .None
+            assert ui_vm_invoke(mut ui, "ok", "", "after") == .Some("after")
+        }
+        assert ui_vm_invoke(mut ui, "ok", "", "a\x00b") == .Some("a\x00b")
+        assert ui_vm_invoke(mut ui, "cap", "", "") == .Some(std.text.repeat("x", 16384))
+    }
+}
+
+test "input byte budgets refuse calls before touching dispatcher" {
+    provide { ChatLua, UiLua } {
+        let adapter = r#"
+local module = ...
+local count = 0
+return function(action, name, data) count = count + 1; return tostring(count) end
+"#
+        let .Some(ui) = ui_vm_open(adapter, "return true") else { assert false; return }
+        defer ui_vm_close(move ui)
+        assert ui_vm_invoke(mut ui, "", "", "") is .None
+        assert ui_vm_invoke(mut ui, std.text.repeat("a", 33), "", "") is .None
+        assert ui_vm_invoke(mut ui, "x", std.text.repeat("b", 65), "") is .None
+        assert ui_vm_invoke(mut ui, "x", "", std.text.repeat("c", 16385)) is .None
+        assert ui_vm_invoke(mut ui, std.text.repeat("a", 32), std.text.repeat("b", 64), std.text.repeat("c", 16384)) == .Some("1")
+    }
+}
+
+test "open rejects invalid source and non-function dispatcher" {
+    provide { ChatLua, UiLua } {
+        for adapter in ["", "invalid lua", "error('adapter failure')", "return nil", "return 3"] {
+            let maybe = ui_vm_open(adapter, "return true")
+            if move maybe is .Some(ui) { ui_vm_close(move ui); assert false }
+        }
+        for module in ["", "invalid lua", "\x1bLJ"] {
+            let maybe = ui_vm_open("return function() return 'ok' end", module)
+            if move maybe is .Some(ui) { ui_vm_close(move ui); assert false }
+        }
+    }
+}

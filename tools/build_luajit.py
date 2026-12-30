@@ -26,7 +26,7 @@ MAX_TREE = 32 * 1024 * 1024
 MAX_ENTRIES = 2048
 SYMBOLS = ("luaL_newstate", "luaL_openlibs", "lua_close", "luaL_loadbufferx",
            "lua_pushlstring", "lua_pushnumber", "lua_pcall", "lua_tolstring",
-           "lua_tonumber", "lua_type")
+           "lua_tonumber", "lua_type", "lua_pushvalue", "lua_settop")
 
 
 def input_bytes(path):

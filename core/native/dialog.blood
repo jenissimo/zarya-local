@@ -159,23 +159,23 @@ priv fn dialog_preview(rows: [str]) -> bool needs { std.sys.Stdio, SseHost } {
     true
 }
 
-priv fn run_project(settings: Options, config: ChatConfig) -> u8
+priv fn run_project(mut settings: Options, config: ChatConfig) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, UiLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
     let access = if settings.read_only { "read only" } else if settings.writable.len() != 0 { "assigned files" }
         else if settings.sandbox { "sandbox" } else { "project edits" }
     let save = if settings.save { "local history" } else { "in memory" }
     let ui = TuiScreen { enabled: settings.task is .None && tui_requested(), title: "ZARYA   $access   /   $save",
         hint: "/intent   /build   /spec   /private   /theme   /exit" }
-    let result = project_dialog(settings, config, mut ui)
+    let result = project_dialog(mut settings, config, mut ui)
     if !tui_close(mut ui) { let _ = tui_close(mut ui); return 1 }
     result
 }
 
-priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen) -> u8
+priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScreen) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, UiLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
     let pins: Vec<u64> = []
     defer project_release(pins)
@@ -190,7 +190,12 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
     let active = ChatConfig { system: config.system.clone(), max_tokens: config.max_tokens, effort: config.effort.clone() }
     let controls = ChatControlState { effort: active.effort.clone() }
     let efforts = GLIMMER_EFFORTS
-    if settings.flags.trust_project && !guide_load(mut active.system) { return fail_chat(GUIDE_ERROR) }
+    // Keep the trusted guide stable across grant revocation. Re-read the file
+    // only when the operator explicitly opens a new or saved conversation.
+    let base = config.system.clone()
+    let guide = ""
+    if settings.flags.trust_project && !guide_load(mut guide) { return fail_chat(GUIDE_ERROR) }
+    active.system.push(guide)
     let initial = settings.resume.clone()
     if settings.flags.pick && initial == "" {
         initial = dialog_pick("", mut reader) ?? return fail_chat("Cannot load the project session list.")
@@ -206,6 +211,9 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
         return project_task(settings, active, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
                             mut review, mut reader, mut ui)
     }
+    let .Some(extensions) = ui_vm_open(UI_DISPATCH, UI_RHYTHM) else { return fail_chat("Cannot load built-in UI modules.") }
+    defer ui_vm_close(move extensions)
+    let healthy = ui_event(mut extensions, "new", "")
     let theme = theme_initial(false, std.sys.Env.var("ZARYA_THEME"), "")
     if !ui.enabled && (!dialog_banner(settings, theme) || !dialog_preview(history.view_linear())) { return 1 }
     let enter_private = false
@@ -229,8 +237,43 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
         let features = ChatControlFeatures { read_only: settings.read_only, sessions: settings.save,
             network: settings.network, terminal: keyboard, full_screen: ui.enabled }
         if chat_controls_dispatch(input, mut controls, efforts, features) is .Some(control) {
+            if control.kind == .Help {
+                control.message.push("/access        review file rights and revoke sandbox outputs\n")
+                if healthy {
+                    let extra = ui_vm_invoke(mut extensions, "commands", "", "") ?? ""
+                    if extra.starts_with("/") { control.message.push(extra) }
+                }
+            }
             if !chat_control_interactive(control, mut controls, efforts, keyboard, theme, mut reader, mut ui) { return 1 }
             active.effort = controls.effort.clone()
+            continue
+        }
+        if task_command(input, "/access") {
+            let previous = settings.outputs.len()
+            let ask = settings.ask_output
+            let message = access_manage(mut settings, dialog_trim(input[7..].clone()))
+            if previous != settings.outputs.len() || ask != settings.ask_output {
+                // Output grants and --allow-write are mutually exclusive.
+                // Do not call output_config again on a used build tree.
+                let fresh = project_config(settings) ?? return fail_chat("Cannot update the project prompt.")
+                base = fresh.system.clone()
+                base.push(access_output_rule(settings))
+                active.system = base.clone()
+                active.system.push(guide)
+                history[0] = chat_row("system", active.system)
+                if settings.outputs.len() == 0 && !settings.ask_output {
+                    project_release(space.pins)
+                    space = OutputSpace {}
+                }
+            }
+            if !tui_message(mut ui, .Note, message) { return 1 }
+            continue
+        }
+        if task_command(input, "/stats") {
+            let message = if cmd != "/stats" { "Use /stats without arguments." }
+                else if healthy { ui_vm_invoke(mut extensions, "command", "stats", "") ?? "Statistics unavailable." }
+                else { "Statistics unavailable." }
+            if !tui_message(mut ui, .Note, message) { return 1 }
             continue
         }
         if task_command(input, "/diff") {
@@ -291,16 +334,20 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
                     if name == "" { continue }
                 } else { name = dialog_trim(input[8..].clone()) }
             }
-            let next_system = config.system.clone()
-            if settings.flags.trust_project && !guide_load(mut next_system) {
+            let next_system = base.clone()
+            let next_guide = ""
+            if settings.flags.trust_project && !guide_load(mut next_guide) {
                 if !tui_message(mut ui, .Fail, GUIDE_ERROR) { return 1 }
                 continue
             }
+            next_system.push(next_guide)
             let failure = dialog_open(next_system, false, name, mut history, mut log, mut pins, mut pending, mut ui)
             if failure != "" {
                 if !tui_message(mut ui, .Fail, failure) { return 1 }
             } else {
                 active.system = move next_system
+                guide = move next_guide
+                healthy = ui_event(mut extensions, "new", "")
                 // A new conversation must not adopt a previous build tree.
                 past = ChatPast {}
                 project_release(space.pins)
@@ -375,9 +422,11 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
             ui.status = ""
             if !tui_add(mut ui, .User, visible) || !tui_paint(mut ui) { return 1 }
         }
+        healthy = healthy && ui_event(mut extensions, "task", "")
         let status = project_task(settings, active, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
                                   mut review, mut reader, mut ui)
         if status != 0 || review.leave { return status }
+        healthy = healthy && ui_settled(mut extensions, review)
         enter_private = review.private_chat
         // A cancelled cold start did not yet journal the aborted IDs of
         // a resumed session. Carry those IDs to the first actual request.

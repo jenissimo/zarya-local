@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+// Process-local output revocation. Call only between tasks after jobs stop.
+priv fn access_output_rule(settings: Options) -> str {
+    access_output_text(settings.outputs, settings.ask_output)
+}
+
+priv fn access_output_text(dirs: [str], ask: bool) -> str {
+    if ask {
+        return "\nFor a build, request a new or empty output directory in one bash call by itself. Each use needs fresh operator approval. Never ask for the confirmation code or repeat a declined request."
+    }
+    if dirs.len == 0 { return "" }
+    let rule = std.bytes.Bytes.new()
+    rule.push_str("\nThe host permits output only at these exact project-relative directories (JSON data). [")
+    for i in 0..dirs.len {
+        if i > 0 { rule.push_byte(',') }
+        std.json.push_str_bytes(mut rule, dirs[i])
+    }
+    rule.push_byte(']')
+    rule.into_str() ?? ""
+}
+
+priv fn access_manage(mut settings: Options, arg: str) -> str {
+    let text = dialog_trim(arg)
+    if text != "" {
+        if !text.starts_with("-") || text.len() < 2 {
+            return "Access cannot be expanded here. Use /access to list rights, /access -N to revoke one."
+        }
+        let digits = text[1..].clone()
+        for i in 0..digits.len() {
+            let ch = digits.byte(i)
+            if ch < '0' || ch > '9' { return "Use /access -N with a listed number." }
+        }
+        let selected = std.num.parse_u64(digits) ?? 0
+        if selected == 0 { return "Use /access -N with a listed number." }
+        if !settings.sandbox || settings.read_only { return "No such revocable output right." }
+        if selected <= settings.outputs.len() {
+            let _ = settings.outputs.remove(selected - 1) ?? return "Cannot revoke access."
+        } else if selected == settings.outputs.len() + 1 && settings.ask_output {
+            settings.ask_output = false
+        } else { return "No such revocable output right. Use /access to list rights." }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Project reads: enabled within the existing project scope.\n")
+    if settings.read_only { out.push_str("Project writes: disabled.\n") }
+    else if settings.writable.len() == 0 { out.push_str("Project writes: enabled within the existing project scope.\n") }
+    else {
+        out.push_str("Project writes: assigned files only.\n")
+        for path in settings.writable {
+            out.push_str("  ")
+            std.json.push_str_bytes(mut out, path)
+            out.push_byte('\n')
+        }
+    }
+    if settings.sandbox && !settings.read_only {
+        out.push_str("Sandbox commands: project inputs read-only.\n")
+        for i in 0..settings.outputs.len() {
+            let number = i + 1
+            out.push_str("$number  Sandbox output ")
+            std.json.push_str_bytes(mut out, settings.outputs[i])
+            out.push_byte('\n')
+        }
+        if settings.ask_output {
+            let number = settings.outputs.len() + 1
+            out.push_str("$number  Ask for one-command output approval\n")
+        }
+    } else { out.push_str("Sandbox commands: unavailable.\n") }
+    out.push_str("Use /access -N to revoke a listed output right until exit.")
+    out.into_str() ?? "Cannot display access."
+}
+
+test "access revokes only listed output rights" {
+    let options = Options { address: "", model: "", effort: "", limit: 0, task: .None,
+                            flags: Flags {}, read_only: false, sandbox: true, outputs: ["out", "build"] }
+    let _ = access_manage(mut options, "-1")
+    assert options.outputs.len() == 1 && options.outputs[0] == "build"
+    assert !options.read_only && options.sandbox
+    let _ = access_manage(mut options, "-1")
+    assert options.outputs.len() == 0 && access_output_rule(options) == ""
+    let _ = access_manage(mut options, "../outside")
+    assert options.outputs.len() == 0 && !options.ask_output
+}

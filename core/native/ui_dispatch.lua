@@ -1,0 +1,132 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Built-in, project-only UI commands. The host supplies the trusted rhythm.lua
+-- chunk as an argument; this adapter never reads files or loads modules.
+local rhythm_chunk = ...
+local commands, handlers, states = {}, {}, {}
+local app = { active = false, phase = "wait", now = 0 }
+local zarya = { app = app, share = {} }
+
+function zarya.clamp(value)
+  return value <= 0 and 0 or value >= 1 and 1 or value
+end
+function zarya.command(name, about, run, always)
+  if type(name) ~= "string" or type(about) ~= "string" or type(run) ~= "function" then error("invalid command") end
+  commands[name] = { about = about, run = run, always = always == true }
+end
+function zarya.on(name, fn)
+  if type(name) ~= "string" or type(fn) ~= "function" then error("invalid event") end
+  handlers[name] = handlers[name] or {}
+  handlers[name][#handlers[name] + 1] = fn
+end
+function zarya.state(name, initial)
+  if type(name) ~= "string" or type(initial) ~= "table" then error("invalid state") end
+  if states[name] == nil then states[name] = initial end
+  return states[name]
+end
+
+-- The chunk has only the names rhythm.lua needs. In particular it cannot
+-- obtain _G, package, require, ffi, io, os, a loader or a model prompt.
+local env = { zarya = zarya, math = { exp = math.exp, min = math.min, max = math.max } }
+local ready = false
+if type(rhythm_chunk) == "function" then
+  local installed = pcall(setfenv, rhythm_chunk, env)
+  if installed then ready = pcall(rhythm_chunk) end
+end
+if not (ready and type(zarya.share.rhythm) == "table" and type(zarya.share.rhythm.phase) == "function") then
+  return function() return "error" end
+end
+
+local limit = 9007199254740991 -- largest exactly representable LuaJIT integer
+local stats = zarya.state("stats", {})
+local function reset()
+  stats.tasks, stats.completed, stats.cancelled = 0, 0, 0
+  stats.calls, stats.errors, stats.tool_ms, stats.passed = 0, 0, 0, 0
+end
+reset()
+local function add(a, b) return math.min(limit, a + b) end
+local function phase() return zarya.share.rhythm.phase(app) end
+
+-- Only completion events are available to this protocol: calls counts results
+-- observed by the host, including failed results, not speculative starts.
+zarya.on("task", function() stats.tasks = add(stats.tasks, 1) end)
+zarya.on("new", reset)
+zarya.on("settled", function(bad)
+  if bad then stats.cancelled = add(stats.cancelled, 1) else stats.completed = add(stats.completed, 1) end
+end)
+zarya.on("result", function(result)
+  stats.calls = add(stats.calls, 1)
+  if result.bad then stats.errors = add(stats.errors, 1) end
+  stats.tool_ms = add(stats.tool_ms, result.ms)
+end)
+zarya.on("test_passed", function() stats.passed = add(stats.passed, 1) end)
+
+zarya.command("stats", "Show local task and tool statistics", function()
+  return string.format("Tasks: %.0f\nCompleted: %.0f\nCancelled: %.0f\nTool calls: %.0f\nTool errors: %.0f\nTool time: %.0f ms\nVerified tasks: %.0f\nPhase: %s",
+    stats.tasks, stats.completed, stats.cancelled, stats.calls, stats.errors, stats.tool_ms, stats.passed, phase())
+end)
+
+local function emit(name, value)
+  for _, fn in ipairs(handlers[name] or {}) do
+    local ok = pcall(fn, value)
+    if not ok then return false end
+  end
+  return true
+end
+
+local function dispatch(action, name, data)
+  if type(action) ~= "string" or type(name) ~= "string" or type(data) ~= "string" then return "error" end
+  -- Host input is a tiny fixed protocol, never model or user-provided text.
+  if #action > 16 or #name > 32 or #data > 32 then return "error" end
+  if action == "commands" then
+    if name ~= "" or data ~= "" then return "error" end
+    local lines = {}
+    for key, command in pairs(commands) do
+      lines[#lines + 1] = "/" .. key .. "         " .. command.about
+    end
+    table.sort(lines)
+    return table.concat(lines, "\n")
+  end
+  if action == "command" then
+    if data ~= "" then return "error" end
+    local command = commands[name]
+    if not command then return "unknown" end
+    local ok, result = pcall(command.run, "")
+    if not ok or type(result) ~= "string" or #result == 0 or #result > 16384 then return "error" end
+    return result
+  end
+  if action ~= "event" then return "unknown" end
+  local value
+  if name == "result" then
+    local bad, millis = data:match("^([01]) (%d+)$")
+    if not bad or #millis > 16 then return "error" end
+    local n = tonumber(millis)
+    if not n or n > limit then return "error" end
+    value = { bad = bad == "1", ms = n }
+  elseif name == "settled" then
+    if data ~= "0" and data ~= "1" then return "error" end
+    value = data == "1"
+  elseif name == "task" or name == "new" or name == "test_passed" then
+    if data ~= "" then return "error" end
+  else
+    return "unknown"
+  end
+  if name == "task" then
+    app.active, app.phase, app.tool = true, "wait", nil
+  elseif name == "new" then
+    app.active, app.phase, app.tool = false, "wait", nil
+  elseif name == "result" then
+    -- A result marks a completed call, not an actively running tool.
+    app.phase, app.tool = "act", { mode = "done" }
+  elseif name == "settled" then
+    app.active, app.phase, app.tool = false, value and "fail" or "done", nil
+  end
+  if not emit(name, value) then return "error" end
+  return "ok"
+end
+
+-- Even an unexpected extension error must not throw through the host's C ABI.
+return function(action, name, data)
+  local ok, value = pcall(dispatch, action, name, data)
+  if not ok or type(value) ~= "string" or #value == 0 or #value > 16384 then return "error" end
+  return value
+end
