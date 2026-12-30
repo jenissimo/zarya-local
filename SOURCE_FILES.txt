@@ -166,6 +166,7 @@ core/native/tools.blood
 core/native/tools.json
 core/native/transcript.blood
 core/native/tui.blood
+core/native/tui_cascade.blood
 core/native/tui_clipboard.blood
 core/native/tui_frame.blood
 core/native/tui_history.blood

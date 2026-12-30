@@ -121,6 +121,11 @@ priv fn tui_frame(h: TuiHistory, widths: [u8], colors: ThemeColors, title: str, 
         if !tui_selection_highlight(selection, mut grid.slice_mut(width, count - width), colors.back, colors.accent) { return .None }
     }
 
+    tui_encode(grid.view_linear(), width, widths)
+}
+
+priv fn tui_encode(grid: [TerminalCell], width: u64, widths: [u8]) -> Option<str> {
+    let count = grid.len
     // Force a full frame, without touching the reserved editor row. The
     // shared encoder supports bounded resumptions when its buffer grows.
     let unknown = TerminalCell { ch: 1, fg: 0, bg: 0, attr: 0 }

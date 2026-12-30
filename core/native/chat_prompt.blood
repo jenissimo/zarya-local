@@ -126,13 +126,22 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
 }
 
 priv fn chat_prompt(past: ChatPast, theme: ThemeState, mut ui: TuiScreen) -> Option<str>
-    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } fails { ChatInputError }
+    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env } fails { ChatInputError }
 {
     let palette = theme_current(theme) ?? fail ChatInputError {}
+    let old = ui.colors
     ui.colors = palette.colors
     if !tui_open(mut ui) { fail ChatInputError {} }
     let term = ChatTerminal { mouse: ui.enabled }
     if !chat_terminal_open(mut term) { fail ChatInputError {} }
+    if ui.enabled && ui.animate {
+        ui.animate = false
+        if !ui.tiny && std.sys.Env.var("ZARYA_MOTION") != .Some("0") &&
+           !tui_transition(mut term, ui, old) {
+            let _ = chat_terminal_close(mut term)
+            fail ChatInputError {}
+        }
+    }
     let result = chat_prompt_loop(mut term, past, palette.colors, mut ui) catch { ChatInputError {} => {
         let _ = chat_terminal_close(mut term)
         fail ChatInputError {}

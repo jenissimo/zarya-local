@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure transition over aligned grids. The editor stays outside the effect.
+// The caller snaps to the destination on user input or layout changes.
+priv fn tui_cascade_frame(before: [TerminalCell], mut next: [TerminalCell], width: u64, height: u64,
+                          elapsed: u64, old_fg: u32, old_bg: u32, new_fg: u32, new_bg: u32,
+                          accent: u32, lively: bool) -> Option<bool> {
+    if width == 0 || width > 256 || height == 0 || height > 202 { return .None }
+    let count = width * height
+    if before.len != count || next.len != count || old_fg >= TERMINAL_DEFAULT || old_bg >= TERMINAL_DEFAULT ||
+       new_fg >= TERMINAL_DEFAULT || new_bg >= TERMINAL_DEFAULT { return .None }
+    let shades: Vec<u32> = []
+    let from = Vec.filled<u32>(count * 2, 0)
+    let previous = Vec.filled<u32>(count, 0)
+    let backgrounds = Vec.filled<u32>(count, 0)
+    let state = PaletteState { painted: true, painted_fg: old_fg, painted_bg: old_bg }
+    let change = PaletteChange { now: 0.0, width, height, fg: new_fg, bg: new_bg, accent, keep: 0, same: false }
+    if !palette_change(mut state, change, shades.view_linear(), before, mut from.slice_mut(0, count * 2)) { return .None }
+    // A changed glyph or style is new UI content, not a recoloring of the
+    // old cell. Its target colors take effect at once. Selection is painted
+    // *after* this pass so it always appears and clears immediately.
+    for i in 0..count {
+        previous[i] = if before[i].ch == next[i].ch && before[i].attr == next[i].attr {
+            next[i].bg
+        } else { next[i].bg ^ 1u32 }
+    }
+    let time = std.num.min(elapsed, 520u64).to_f64()
+    let action = palette_draw(mut state, width, height, time, lively, mut next,
+        shades.view_linear(), from.view_linear(), previous.view_linear(), mut backgrounds.slice_mut(0, count))
+    .Some(action == .Animate)
+}
+
+// Only between choosing a new theme and opening the next empty editor.
+// The first user event ends the transition. Hand it to the regular editor
+// with its original repeat count and keep all later buffered events intact.
+priv fn tui_transition(mut term: ChatTerminal, ui: TuiScreen, old: ThemeColors) -> bool
+    needs { WinJobs, ReaderOS, ApprovalOS, std.sys.Clock, std.sys.Stdio }
+{
+    let width = ui.history.width
+    let height = ui.history.height
+    let widths = ui.widths.view_linear()
+    let start = std.sys.Clock.now()
+    let before = tui_grid(ui.history, widths, old, ui.title, ui.status) ?? return true
+    let target = tui_grid(ui.history, widths, ui.colors, ui.title, ui.status) ?? return true
+    let count = target.len()
+    let blank: Vec<u32> = []
+    let prompt = chat_prompt_row(blank.view_linear(), 0, term.width, ui.colors)
+    loop {
+        let elapsed = std.sys.Clock.now().saturating_sub(start) / 1000000
+        if elapsed >= 520 { return true }
+        let grid = target.clone()
+        let more = tui_cascade_frame(before.view_linear(), mut grid.slice_mut(0, count), width, height + 2,
+            elapsed, old.text, old.back, ui.colors.text, ui.colors.back, ui.colors.accent, true) ?? return true
+        if !more { return true }
+        let frame = tui_encode(grid.view_linear(), width, widths) ?? return true
+        if !tui_write_frame(frame, height) || !reader_write(prompt) { return false }
+        let wait = WinJobs.wait(term.input, 16)
+        if wait == 258 { continue }
+        if wait != 0 || !chat_terminal_fill(mut term) { return false }
+        if chat_terminal_buffered(mut term) is .Some(key) {
+            term.repeated = key
+            term.remaining += 1
+            return true
+        }
+    }
+}
+
+test "cascade frame is bounded and leaves text and attributes alone" {
+    let blank = TerminalCell { ch: 65, fg: 0x808080, bg: 0x101010, attr: 1 }
+    let before: [TerminalCell; 2] = [blank; 2]
+    let target = TerminalCell { ch: 65, fg: 0xe0e0e0, bg: 0x202020, attr: 1 }
+    let first: [TerminalCell; 2] = [target; 2]
+    assert tui_cascade_frame(before, mut first, 2, 1, 0, 0x808080, 0x101010, 0xe0e0e0, 0x202020, 0x909090, true) == .Some(true)
+    assert first[0].ch == 65 && first[0].attr == 1 && first[0].fg == blank.fg && first[0].bg == blank.bg
+    let final: [TerminalCell; 2] = [target; 2]
+    assert tui_cascade_frame(before, mut final, 2, 1, 520, 0x808080, 0x101010, 0xe0e0e0, 0x202020, 0x909090, true) == .Some(false)
+    assert final[0] == target && final[1] == target
+    assert before[0] == blank
+}
+
+test "changed content and disabled animation use target immediately" {
+    let a = TerminalCell { ch: 65, fg: 0x808080, bg: 0x101010, attr: 0 }
+    let b = TerminalCell { ch: 66, fg: 0xe0e0e0, bg: 0x202020, attr: 1 }
+    let old: [TerminalCell; 1] = [a]
+    let now: [TerminalCell; 1] = [b]
+    assert tui_cascade_frame(old, mut now, 1, 1, 0, a.fg, a.bg, b.fg, b.bg, 0xffffff, true) == .Some(true)
+    assert now[0] == b
+    assert tui_cascade_frame(old, mut now, 1, 1, 0, a.fg, a.bg, b.fg, b.bg, 0xffffff, false) == .Some(false)
+    assert now[0] == b
+    assert tui_cascade_frame(old, mut now, 2, 1, 0, a.fg, a.bg, b.fg, b.bg, 0, true) is .None
+}
+
+test "rapid changes begin from the actually displayed frame" {
+    let a = TerminalCell { ch: 65, fg: 0x808080, bg: 0x101010, attr: 0 }
+    let b = TerminalCell { ch: 65, fg: 0xe0e0e0, bg: 0x202020, attr: 0 }
+    let c = TerminalCell { ch: 65, fg: 0x90a0b0, bg: 0x303030, attr: 0 }
+    let old: [TerminalCell; 1] = [a]
+    let mid: [TerminalCell; 1] = [b]
+    assert tui_cascade_frame(old, mut mid, 1, 1, 160, a.fg, a.bg, b.fg, b.bg, 0, true) == .Some(true)
+    let next: [TerminalCell; 1] = [c]
+    assert tui_cascade_frame(mid, mut next, 1, 1, 0, b.fg, b.bg, c.fg, c.bg, 0, true) == .Some(true)
+    assert next[0].fg == mid[0].fg && next[0].bg == mid[0].bg
+}

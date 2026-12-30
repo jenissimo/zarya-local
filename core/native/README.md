@@ -103,6 +103,8 @@ out/native/zarya.exe --stop
 
 Set ZARYA_TUI=1 to enable the experimental full-screen conversation in a Windows terminal. The same setting works in the project's private chat. Redirected input, single tasks and JSON output keep their existing protocol. The normal prompt remains the default.
 
+When you select a different theme, a color wave crosses the chat over 520 ms. The first input ends the effect and goes to the editor. Set ZARYA_MOTION=0 to switch instantly.
+
 Completed answers with Markdown headings, code, lists, links or tables can use the document reader's formatting and the active theme. If the bounded parser cannot format a message, the screen shows plain text instead. Selection copies visible text. The session journal keeps the original Markdown. Reflow and theme changes do not contact the model.
 
 While editing a prompt, scroll the conversation with the mouse wheel or drag across the visible history to select text. Hold Alt when starting a drag for rectangular selection if the terminal forwards that gesture. Ctrl+C copies the selection to the Windows clipboard (up to 64 KiB of UTF-8). Esc clears the selection and keeps your draft. Ctrl+C without a selection exits at the prompt. Copying is an explicit export, including in private chat. Windows clipboard history, sync and other applications may retain what you copy. The client never reads the clipboard.

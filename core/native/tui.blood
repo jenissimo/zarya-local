@@ -14,6 +14,7 @@ priv struct TuiScreen {
     widths: Vec<u8> = []
     colors: ThemeColors = theme_base()
     tiny: bool = false
+    animate: bool = false
     selection: TuiSelection = TuiSelection {}
 }
 
@@ -94,7 +95,11 @@ priv fn tui_paint(mut ui: TuiScreen) -> bool needs { ApprovalOS, std.sys.Stdio }
     if ui.tiny { return reader_write("\x1b[0m\x1b[2J\x1b[H\x1b[?25h") }
     let status = if ui.status == "" { ui.hint.clone() } else { ui.status.clone() }
     let frame = tui_frame(ui.history, ui.widths.view_linear(), ui.colors, ui.title, status, ui.selection) ?? return false
-    let bottom = ui.history.height + 3
+    tui_write_frame(frame, ui.history.height)
+}
+
+priv fn tui_write_frame(frame: str, height: u64) -> bool needs { std.sys.Stdio } {
+    let bottom = height + 3
     // Disable auto-wrap only during the frame. Native decisions, status
     // lines and the reader own the terminal between editor invocations.
     reader_write("\x1b[?25l\x1b[?7l\x1b[H$frame\x1b[0m\x1b[?7h\x1b[$bottom;1H\x1b[2K\x1b[?25h")
@@ -102,6 +107,7 @@ priv fn tui_paint(mut ui: TuiScreen) -> bool needs { ApprovalOS, std.sys.Stdio }
 
 priv fn tui_reset(mut ui: TuiScreen) {
     let _ = tui_selection_clear(mut ui.selection)
+    ui.animate = false
     ui.history = TuiHistory { width: ui.history.width, height: ui.history.height }
     ui.status = ""
 }
@@ -131,6 +137,7 @@ priv fn tui_theme(mut ui: TuiScreen, mut theme: ThemeState, name: str) -> bool
     needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
     if !ui.enabled { return theme_command(mut theme, name) }
+    let original = theme.selected
     if name == "" {
         if !theme_command(mut theme, name) { return false }
     } else if !theme_choose(mut theme, std.text.ascii_lower_str(name)) {
@@ -138,6 +145,7 @@ priv fn tui_theme(mut ui: TuiScreen, mut theme: ThemeState, name: str) -> bool
     }
     let label = theme_current_name(theme)
     ui.status = "Theme $label"
+    ui.animate = original != theme.selected
     true
 }
 

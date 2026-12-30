@@ -200,15 +200,23 @@ priv fn chat_text_key(mut high: u32, down: u32, vk: u32, scalar: u32, control: u
 
 priv fn chat_terminal_key(mut term: ChatTerminal) -> Option<ChatKey> needs { ApprovalOS, ReaderOS, std.Unsafe } {
     if term.input == 0 || !term.input_changed { let _ = chat_terminal_close(mut term); return .None }
+    loop {
+        if chat_terminal_buffered(mut term) is .Some(key) { return .Some(key) }
+        if !chat_terminal_fill(mut term) {
+            let _ = chat_terminal_close(mut term)
+            return .None
+        }
+    }
+}
+
+// Consume only previously read events. Ignored key-up and focus events must
+// not turn a timed animation tick into a blocking read.
+priv fn chat_terminal_buffered(mut term: ChatTerminal) -> Option<ChatKey> {
     if term.remaining > 0 {
         term.remaining -= 1
         return .Some(term.repeated)
     }
-    loop {
-        if term.next >= term.count && !chat_terminal_fill(mut term) {
-            let _ = chat_terminal_close(mut term)
-            return .None
-        }
+    while term.next < term.count {
         let p = term.next * 5
         term.next += 1
         let event = term.events[p..p + 5]
@@ -228,6 +236,7 @@ priv fn chat_terminal_key(mut term: ChatTerminal) -> Option<ChatKey> needs { App
         let key = chat_text_key(mut term.high, down, vk, scalar, control) ?? continue
         return chat_terminal_repeat(mut term, key, count)
     }
+    .None
 }
 
 test "ConPTY Alt numpad pairs survive intervening zero records but not editing keys" {

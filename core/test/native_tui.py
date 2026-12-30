@@ -254,6 +254,61 @@ class NativeTui(unittest.TestCase):
         self.assertEqual(self.live_requests[-1]["messages"][-1]["content"], "editing-1103")
         self.finish(app)
 
+    @staticmethod
+    def capture_title_colors():
+        import console
+        inks = set()
+        feed = console.Grid.feed
+
+        def record(grid, data):
+            feed(grid, data)
+            for ch, fg, bg, _ in grid.g[0]:
+                if ch == "Z" and fg:
+                    inks.add((fg, bg))
+                    break
+
+        return inks, patch.object(console.Grid, "feed", record)
+
+    def test_theme_wave_shows_intermediate_colors_and_keeps_the_first_key(self):
+        self.env.update(ZARYA_THEME="green", ZARYA_MOTION="1")
+        inks, capture = self.capture_title_colors()
+        stream = self.stream()
+        with capture:
+            app = self.start("--no-session")
+            app.key("/theme amber\r")
+            self.expect(app, "Theme amber")
+            self.assertTrue(app.until(lambda s: len(inks) >= 3, 3), (inks, app.screen()))
+            app.key("Живой ввод 🐾\r")
+            self.completed_answer(stream, "answer-after-wave-1137")
+            self.expect(app, "answer-after-wave-1137")
+            self.assertEqual(len(self.live_requests), 1)
+            self.assertEqual(self.live_requests[0]["messages"][-1]["content"], "Живой ввод 🐾")
+            self.finish(app)
+
+    def test_motion_disabled_switches_the_title_directly(self):
+        self.env.update(ZARYA_THEME="green", ZARYA_MOTION="0")
+        inks, capture = self.capture_title_colors()
+        with capture:
+            app = self.start("--no-session")
+            app.key("/theme amber\r")
+            self.expect(app, "Theme amber")
+            app.key("saved-draft-1138")
+            self.expect(app, "saved-draft-1138")
+            self.assertEqual(len(inks), 2, inks)
+            app.key("\x03")
+            self.assertTrue(app.ended(4000), app.screen())
+            self.assertEqual(self.requests, [])
+
+    def test_private_wave_does_not_swallow_ctrl_c(self):
+        self.env["ZARYA_MOTION"] = "1"
+        app = self.start("--private")
+        app.key("/theme amber\r")
+        self.expect(app, "Theme amber")
+        app.key("\x03")
+        self.assertTrue(app.ended(4000), app.screen())
+        self.assertEqual(self.requests, [])
+        self.assertFalse(self.files())
+
     def test_visible_tool_status_never_replays_the_arguments_or_result(self):
         (self.work / "hidden-name-1105.txt").write_text("hidden-result-1106", encoding="utf8")
         first, second = self.stream(), self.stream()
