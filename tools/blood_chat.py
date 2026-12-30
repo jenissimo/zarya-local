@@ -124,7 +124,10 @@ def ui_adapter():
 
 def stage_sources(stage, library, agent=False):
     (stage / 'lib').mkdir()
-    shutil.copy2(library, stage / 'lib' / 'luajit.lib')
+    if library is not None:
+        shutil.copy2(library, stage / 'lib' / 'luajit.lib')
+    elif agent:
+        raise ValueError('The project build requires a Windows LuaJIT library.')
     for name in MODULES + (PROJECT + WINDOWS if agent else []):
         module = CORE / ('windows' if name in WINDOWS else 'blood') / (name + '.blood')
         # An exported C entry point may not be called from a function that

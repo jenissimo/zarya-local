@@ -208,7 +208,8 @@ class Chat(unittest.TestCase):
         # A relocatable binary must ignore even a prompt placed next to it.
         install = self.root / "bin"
         install.mkdir()
-        self.exe = Path(shutil.copyfile(self.exe, install / self.exe.name))
+        # Exercise the copied executable on POSIX as well as Windows.
+        self.exe = Path(shutil.copy(self.exe, install / self.exe.name))
         self.env["ZARYA_LUA"] = str(self.work / "lua")
         marker = "untrusted-project-instruction"
         for folder in (install, install / "lua", self.work, self.work / "lua", self.home / "lua"):

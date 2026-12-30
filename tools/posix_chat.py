@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compile the standalone chat for Linux x64 or Apple Silicon without a target SDK.
+
+The first step produces relocatable objects. Only Linux x64 linking is tested.
+The inputs to the linker must come from a trusted local build.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+import blood_chat
+import posix_luajit
+
+
+TARGETS = {
+    'linux-x64': ('x86_64-unknown-linux-gnu', '-march=x86-64-v3'),
+    'macos-arm64': ('arm64-apple-macosx15.0', '-mcpu=apple-m1'),
+}
+
+
+def validate_object(path, target):
+    with path.open('rb') as stream:
+        head = stream.read(64)
+    if target == 'linux-x64' and len(head) == 64 and head[:6] == b'\x7fELF\x02\x01':
+        if struct.unpack_from('<HH', head, 16) == (1, 62):
+            return
+    if target == 'macos-arm64' and len(head) >= 32:
+        magic, cpu, _, kind = struct.unpack_from('<IIII', head)
+        if (magic, cpu, kind) == (0xfeedfacf, 0x100000c, 1):
+            return
+    raise ValueError(f'Invalid {target} object: {path.name}')
+
+
+def new_path(output):
+    if output.exists() or output.is_symlink():
+        raise ValueError('Choose a fresh output path.')
+
+
+def emit(compiler, clang, target, output):
+    new_path(output)
+    if target not in TARGETS:
+        raise ValueError('Unsupported target.')
+    compiler, clang = compiler.resolve(strict=True), clang.resolve(strict=True)
+    triple, cpu = TARGETS[target]
+    with tempfile.TemporaryDirectory(prefix='zarya-objects-') as temp:
+        root = Path(temp)
+        # The exact same private sources are used on all targets. Never stage
+        # the Windows project tools or a host-format library in this package.
+        blood_chat.stage_sources(root, None)
+        env = dict(os.environ, BLOOD_TOOLCHAIN='local', BLOOD_CC=str(clang))
+        ir = root / 'ir'
+        subprocess.run([compiler, 'build', 'main', '--offline', '--release', '--target', target,
+                        '--emit', 'ir', '-o', ir], cwd=root, check=True, env=env, stdin=subprocess.DEVNULL)
+        shards = sorted(ir.glob('*.ll'))
+        if not shards or len(shards) > 10000 or any(not re.fullmatch(r'\d{4}-[\w.-]+\.ll', p.name) for p in shards):
+            raise ValueError('Unexpected Blood IR layout.')
+        dest = root / 'objects'
+        dest.mkdir()
+
+        def compile_shard(item):
+            index, shard = item
+            obj = dest / f'{index:04d}.o'
+            subprocess.run([clang, f'--target={triple}', cpu, '-O3', '-ffp-contract=off', '-fPIC',
+                            '-Wno-override-module', '-c', shard, '-o', obj], cwd=root, check=True,
+                           stdin=subprocess.DEVNULL)
+            validate_object(obj, target)
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            list(workers.map(compile_shard, enumerate(shards)))
+        (dest / 'metadata.json').write_text(json.dumps({'target': target, 'count': len(shards)}),
+                                             encoding='ascii')
+        shutil.copytree(dest, output)
+    print(f'Built {len(shards)} {target} objects. Linking is a separate step.')
+
+
+def link_linux(objects, luajit, output):
+    new_path(output)
+    if sys.platform != 'linux' or platform.machine().lower() != 'x86_64':
+        raise ValueError('Run the linker on Linux x86_64.')
+    meta = objects / 'metadata.json'
+    if not meta.is_file() or meta.stat().st_size > 1024:
+        raise ValueError('Missing or oversized object metadata.')
+    data = json.loads(meta.read_text(encoding='ascii'))
+    if not isinstance(data, dict) or data.get('target') != 'linux-x64':
+        raise ValueError('Expected Linux x64 objects.')
+    count = data.get('count')
+    if type(count) is not int or not 1 <= count <= 10000:
+        raise ValueError('Invalid object count.')
+    parts = [objects / f'{i:04d}.o' for i in range(count)]
+    if set(objects.iterdir()) != {*parts, meta}:
+        raise ValueError('Incomplete or unexpected object set.')
+    for path in parts:
+        if not path.is_file() or path.is_symlink():
+            raise ValueError('Expected regular files.')
+        validate_object(path, 'linux-x64')
+    with tempfile.TemporaryDirectory(prefix='zarya-link-') as temp:
+        root = Path(temp)
+        env = {'PATH': '/usr/bin:/bin', 'HOME': temp, 'LC_ALL': 'C'}
+        archive = luajit.resolve(strict=True)
+        posix_luajit.verify(archive, root, env, 'x86_64')
+        exe = root / 'zarya-chat'
+        subprocess.run(['/usr/bin/gcc', '-o', exe, *(p.resolve() for p in parts), archive,
+                        '-pthread', '-ldl', '-lm'], cwd=root, check=True, env=env, stdin=subprocess.DEVNULL)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with exe.open('rb') as source, output.open('xb') as target:
+            shutil.copyfileobj(source, target)
+            os.fchmod(target.fileno(), 0o755)
+    print(f'Built Linux x64 standalone chat: {output}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest='command', required=True)
+    build = commands.add_parser('objects', allow_abbrev=False)
+    build.add_argument('--compiler', type=Path, required=True)
+    build.add_argument('--clang', type=Path, required=True)
+    build.add_argument('--target', choices=TARGETS, required=True)
+    link = commands.add_parser('link-linux', allow_abbrev=False)
+    link.add_argument('--objects', type=Path, required=True)
+    link.add_argument('--luajit', type=Path, required=True)
+    for cmd in (build, link):
+        cmd.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        if args.command == 'objects':
+            emit(args.compiler, args.clang, args.target, args.output)
+        else:
+            link_linux(args.objects, args.luajit, args.output)
+    except (ValueError, OSError, subprocess.SubprocessError) as err:
+        sys.exit(str(err))
+
+
+if __name__ == '__main__':
+    main()
