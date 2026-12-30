@@ -1,6 +1,25 @@
 # Reader code in the standalone Blood client
 
-The native Windows client includes the functions in this directory. [Interactive review](../../core/native/README.md#spec-and-interview) uses [source previews](reader_source.blood) and [range comments](reader_review.blood) to review a verified snapshot. The two offline commands below use UTF-8 JSON on stdin and stdout. Neither needs a model or writes a session. Build the [project client](../../core/native/README.md) with the `--agent` option. The Rust reader still handles full Markdown rendering, navigation and the full-screen UI.
+Build the [Windows project client](../../core/native/README.md) with `--agent`. Its reader runs inside the Blood executable. Use `zarya --reader README.md` for an offline session or `/reader README.md` at the project prompt. Neither sends the document to a model or saves a conversation. Redirecting standard I/O gives plain text wrapped to 88 cells. Links and markup never open a program or fetch content.
+
+## Reading and commenting
+
+| Keys | Action |
+| --- | --- |
+| Up, Down, `k`, `j`, wheel | Move by one displayed row. |
+| PgUp, PgDn, Home, End | Move by page or jump to an edge. |
+| Left, Right, `[`, `]` | Jump between headings in Markdown. |
+| `/`, Enter, `n`, `N` | Search text and cycle through matching rows. |
+| `v` | Toggle numbered source at the current block. |
+| `c`, Enter | In Spec review, keep a local comment on this block or source line. |
+| Esc | Cancel the active input field or leave the reader. |
+| `q` | Leave the reader when outside an input field. |
+
+In [Spec review](../../core/native/README.md#spec-and-interview), open `/reader` without a filename. It shows the verified snapshot even if another program subsequently changes the file. Use `/send` or write general feedback after closing the reader. Pending notes prevent approval. `/clear` discards them. `/view` and `/note` also work at the line prompt.
+
+The viewer accepts project-relative UTF-8 text up to 1 MiB under the project read policy. It limits Markdown to 8,192 blocks, source mode to 65,536 lines and layout to 131,072 rows. Bytes per row are bounded to prevent pathological runs of combining marks. It supports a subset of Markdown, with styled inline text, lists, code blocks, front matter and tables. It displays diagrams and wireframes as code. Reference links, complex nested containers, HTML and delimiter rules may differ from the Rust reader. Use source mode to inspect the original syntax. [Windows integration tests](../../core/test/native_markdown.py) exercise redirected output, path restrictions, terminal navigation, comment submission and changed files.
+
+The following offline comparison commands accept UTF-8 JSON on stdin and return JSON on stdout.
 
 ## Relocating a note and comparing words
 
@@ -30,4 +49,4 @@ For each new block, `fit` gives an action and a zero-based old index. Action 0 m
 
 [Text layout](reader_rows.blood) wraps code and prose, measures table columns and records UTF-8 source bounds for each row. A range encloses the source characters that generated cells. Tabs, skipped controls and spaces removed at soft breaks mean that a slice alone cannot recreate the screen. [Heading metadata](reader_sections.blood) tracks section paths and unique heading slugs. Footnote lookup still needs the document's wrap metadata. Unicode versions may differ between the Blood and Rust standard libraries.
 
-The layout, heading helpers, note editor and localized placeholder formatter have native unit tests. They still need the interactive reader's keyboard and rendering adapters.
+The [page renderer](reader_page.blood) and [layout](reader_layout.blood) are independent of console I/O. The [Windows adapter](../../core/native/reader_terminal.blood) saves and restores the terminal modes and cursor around the alternate screen.

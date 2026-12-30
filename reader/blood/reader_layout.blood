@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: Apache-2.0
+// One backing string per block. Repainting a viewport must not copy the
+// document or rescan the inline runs that precede the visible rows.
+@derive(Copy)
+priv struct ReaderPageRow {
+    block: u64
+    from: u64
+    to: u64
+    first: bool
+    tab: u64 = 0
+}
+priv struct ReaderSheet {
+    parts: Vec<ReaderPart> = []
+    rows: Vec<ReaderPageRow> = []
+    room: u64 = 0
+    source: bool = false
+}
+
+priv fn reader_unsafe(c: u32) -> bool {
+    reader_field_control(c) || c == 0x061c || c == 0x200b || c == 0x2060 || c == 0xfeff || c == 0x200e || c == 0x200f ||
+        (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+// Replace controls *before* measuring cells. Each placeholder has the same
+// encoded length as the original scalar, keeping span and table offsets valid.
+priv fn reader_display_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let start = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        if d.c != 9 && d.c != 10 && reader_unsafe(d.c) {
+            out.push_str_range(text, start, at - start)
+            out.push_str(if d.len == 1 { "?" } else if d.len == 2 { "¿" } else { "�" })
+            start = at + d.len
+        }
+        at += d.len
+    }
+    if start == 0 { return text.clone() }
+    out.push_str_range(text, start, text.len() - start)
+    out.into_str() ?? ""
+}
+
+// Only trusted renderer constants may contain terminal escapes. Use the same
+// display policy on filenames, markup, table cells and user-entered notes.
+priv fn reader_safe(mut out: str, text: str, room: u64) -> u64 {
+    let wide = 0u64
+    let at = 0u64
+    while at < text.len() && at < 8192 {
+        let d = std.text.decode_char(text, at)
+        let bad = reader_unsafe(d.c)
+        let w = if bad { 1u64 } else { std.text.char_width(d.c) }
+        if wide + w > room { break }
+        if bad { out.push("�") } else { out.push_char(d.c) }
+        at += d.len
+        wide += w
+    }
+    wide
+}
+
+priv fn reader_prefix(part: ReaderPart, source: bool, room: u64) -> str {
+    if source {
+        let n = part.line
+        return "$n │ "
+    }
+    if part.kind == 2 || part.kind == 3 || part.kind == 4 { return "│ " }
+    let out = ""
+    let _ = reader_safe(mut out, part.prefix, room / 2)
+    out
+}
+
+priv fn reader_raw(text: str) -> Option<Vec<ReaderPart>> {
+    let parts: Vec<ReaderPart> = []
+    let at = 0u64
+    while at <= text.len() {
+        if parts.len() >= 65536 { return .None }
+        let n = parts.len() + 1
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let body = ReaderInline { text: text[at..end].clone() }
+        parts.push(ReaderPart { line: n, end: n, kind: 1, body })
+        at = end + 1
+    }
+    .Some(move parts)
+}
+
+priv fn reader_sheet(text: str, width: u64, source: bool) -> Option<ReaderSheet> {
+    if text.len() > READER_MD_BYTES || text.contains("\x00") { return .None }
+    let room = std.num.max(12u64, std.num.min(width, 512u64))
+    let parts = if source { reader_raw(text) ?? return .None } else { reader_markdown(text) ?? return .None }
+    if parts.len() == 0 { parts.push(ReaderPart { line: 1, end: 1, kind: 1 }) }
+    let rows: Vec<ReaderPageRow> = []
+    let bytes = 0u64
+    for i in 0..parts.len() {
+        let prefix = reader_prefix(parts[i], source, room)
+        let scratch = ""
+        let used = reader_safe(mut scratch, prefix, room)
+        let w = std.num.max(2u64, room.saturating_sub(used))
+        let kind = parts[i].kind
+        parts[i].body.text = reader_display_text(parts[i].body.text)
+        if kind == 6 {
+            for _ in 0..w { parts[i].body.text.push("─") }
+        } else if kind == 5 {
+            if reader_table(parts[i], w) is .Some(body) { parts[i].body = move body }
+            else if reader_table_list(parts[i], w) is .Some(list) { parts[i].body = move list }
+        }
+        bytes += parts[i].body.text.len()
+        if bytes > 4 * READER_MD_BYTES { return .None }
+        let raw = source || kind >= 2
+        let lines = reader_rows(parts[i].body.text, w, raw)
+        if rows.len() + lines.len() > 131072 { return .None }
+        for j in 0..lines.len() {
+            let row = lines[j]
+            // Preserve trailing combining characters and other zero-width
+            // marks that rows::flow intentionally skips for cell accounting.
+            let end = row.to
+            let limit = if j + 1 < lines.len() { lines[j + 1].from } else { parts[i].body.text.len() }
+            while end < limit {
+                let d = std.text.decode_char(parts[i].body.text, end)
+                if d.c == 10 || d.c == 9 || std.text.char_width(d.c) != 0 { break }
+                end += d.len
+            }
+            let from = row.from
+            let floor = if j > 0 { rows[rows.len() - 1].to } else { 0u64 }
+            let hard = j == 0
+            while from > floor {
+                let prev = parts[i].body.text.floor_char_boundary(from - 1)
+                let ch = std.text.decode_char(parts[i].body.text, prev)
+                if ch.c == 10 { hard = true; break }
+                if ch.c == 9 || std.text.char_width(ch.c) > 0 { break }
+                from = prev
+            }
+            // A sea of zero-width combining marks must not force megabyte
+            // screen redraws on each key. Reject the view without truncation.
+            if end - from > 8192 { return .None }
+            let tab = if j > 0 && !hard { lines[j - 1].width } else { 0u64 }
+            rows.push(ReaderPageRow { block: i, from, to: end, first: j == 0, tab })
+        }
+    }
+    .Some(ReaderSheet { parts: move parts, rows: move rows, room, source })
+}
+
+priv fn reader_style(mut out: str, kind: u8, flags: u8, focus: bool) {
+    out.push("\x1b[0")
+    if kind == 0 { out.push(";1;96") }
+    else if kind == 6 || kind == 7 { out.push(";90") }
+    else if kind >= 2 && kind <= 4 { out.push(";95") }
+    if (flags & 1) != 0 { out.push(";1") }
+    if (flags & 2) != 0 { out.push(";3") }
+    if (flags & 4) != 0 { out.push(";93") }
+    if (flags & 8) != 0 { out.push(";9") }
+    if (flags & 16) != 0 { out.push(";35") }
+    if (flags & 32) != 0 { out.push(";4;36") }
+    if focus { out.push(";48;5;236") }
+    out.push("m")
+}
+
+priv fn reader_paint_line(mut out: str, part: ReaderPart, row: ReaderPageRow, room: u64, source: bool, color: bool, focus: bool) {
+    if color { reader_style(mut out, part.kind, 0, focus) }
+    let prefix = reader_prefix(part, source, room)
+    let scratch = ""
+    let used = reader_safe(mut scratch, prefix, room)
+    if row.first || (!source && part.kind >= 2 && part.kind <= 4) { out.push(scratch) }
+    else { for _ in 0..used { out.push(" ") } }
+    let start = 0u64
+    let high = part.body.spans.len()
+    while start < high {
+        let mid = (start + high) / 2
+        if part.body.spans[mid].to <= row.from { start = mid + 1 } else { high = mid }
+    }
+    let previous = 0u8
+    let at = row.from
+    let column = 0u64
+    while at < row.to {
+        if color {
+            while start < part.body.spans.len() && part.body.spans[start].to <= at { start += 1 }
+            let style = 0u8
+            if start < part.body.spans.len() && part.body.spans[start].from <= at {
+                style = part.body.spans[start].style
+                if part.body.spans[start].link != "" { style = style | 32 }
+            }
+            if style != previous { reader_style(mut out, part.kind, style, focus); previous = style }
+        }
+        let d = std.text.decode_char(part.body.text, at)
+        at += d.len
+        if d.c == 9 {
+            let basis = if column == 0 { row.tab } else { column }
+            let stop = std.num.min(column + 4 - basis % 4, room - used)
+            while column < stop { out.push(" "); column += 1 }
+        } else if reader_unsafe(d.c) {
+            // Never emit ANSI supplied by an input document.
+            if column + used < room { out.push("?"); column += 1 }
+        } else {
+            let w = std.text.char_width(d.c)
+            if column + w + used > room { break }
+            out.push_char(d.c)
+            column += w
+        }
+    }
+    if color { out.push("\x1b[0m") }
+}
+
+priv fn reader_plain(sheet: ReaderSheet) -> str {
+    let out = ""
+    for i in 0..sheet.rows.len() {
+        if i > 0 { out.push("\n") }
+        let row = sheet.rows[i]
+        reader_paint_line(mut out, sheet.parts[row.block], row, sheet.room, sheet.source, false, false)
+    }
+    out
+}
+
+test "reader strips terminal escapes from untrusted headings and preserves combining marks" {
+    let sheet = reader_sheet("# **Кот**\n\nе\u{301}ж\x1b]8;;file://bad\x07x\u{9b}m\u{202e}y", 88, false) ?? ReaderSheet {}
+    let plain = reader_plain(sheet)
+    assert plain.starts_with("Кот\nе\u{301}ж")
+    assert !plain.contains("\x1b") && !plain.contains("\x07") && !plain.contains("\u{9b}") && !plain.contains("\u{202e}")
+}
+
+test "reader wrap accounts for controls and restarts tabs after explicit newlines" {
+    let sheet = reader_sheet("abcdefghijk\x1bZ", 12, false) ?? ReaderSheet {}
+    assert reader_plain(sheet) == "abcdefghijk?\nZ"
+    assert reader_display_text("\u{9b}\u{202e}a").len() == 6
+    let raw = reader_sheet("~~~\nabc\n\tX\n~~~", 24, false) ?? ReaderSheet {}
+    assert reader_plain(raw) == "│ abc\n│     X"
+    let marks = reader_sheet("\u{301}a\u{200b}b", 16, false) ?? ReaderSheet {}
+    assert reader_plain(marks) == "\u{301}a�b"
+}

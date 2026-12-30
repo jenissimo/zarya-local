@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the standalone Markdown reader and specification annotations.
+
+    python -B -X utf8 core/test/native_markdown.py path/to/zarya.exe
+
+Windows ConPTY is required for the interactive cases. All files and the
+scripted loopback model are isolated by the existing native console fixture.
+"""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+import blood_chat as wire
+import native_agent as agent
+import native_console as fixture
+import native_terminal as tty
+from native_changes import Replies, write
+
+
+DOCUMENT = """# Заголовок обзора
+
+Первый **важный** текст и *курсив*, [ссылка](https://example.com).
+
+## Вторая глава
+
+Ищем уникальное_слово и `код`.
+"""
+SPEC = "# Проект решения\n\nСохранить все записи.\n\nПроверить результат.\n"
+
+
+def model_call(key, name, args):
+    return wire.http(agent.call(key, name, args))
+
+
+class Markdown(unittest.TestCase):
+    tearDown = fixture.Console.tearDown
+    terminal = tty.ConPTY.terminal
+    expect = tty.ConPTY.expect
+    finish = tty.ConPTY.finish
+    files = fixture.Console.files
+
+    def setUp(self):
+        fixture.Console.setUp(self)
+        self.responses = Replies()
+        self.work = self.work / "проект с пробелами"
+        self.work.mkdir()
+        self.name = "описание проекта.md"
+        self.doc = self.work / self.name
+        self.doc.write_text(DOCUMENT, encoding="utf8", newline="")
+
+    def run_reader(self, name, expected=0):
+        before = len(self.requests)
+        done = subprocess.run([str(self.exe), "--reader", str(name)], cwd=self.work,
+                              env=self.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)
+        self.assertEqual(done.returncode, expected, (done.stdout, done.stderr))
+        self.assertEqual(len(self.requests), before, "offline reader contacted the model")
+        self.assertFalse(self.files(), "offline reader persisted a session")
+        return done
+
+    def test_redirected_reader_is_offline_plain_text_and_sanitizes_controls(self):
+        self.doc.write_text(DOCUMENT + "\nопасно \x1b[31mкрасный\x1b[0m\x07 конец\n",
+                            encoding="utf8", newline="")
+        done = self.run_reader(self.name)
+        text = done.stdout.decode("utf8", "strict")
+        self.assertIn("Заголовок обзора", text)
+        self.assertIn("важный", text)
+        self.assertIn("ссылка", text)
+        self.assertIn("уникальное_слово", text)
+        self.assertNotIn("**", text)
+        self.assertNotIn("[ссылка](", text)
+        self.assertNotIn("`код`", text)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\x07", text)
+        self.assertGreaterEqual(len(text.splitlines()), 4)
+        self.assertTrue(all(len(line) <= 88 for line in text.splitlines()), text)
+
+    def test_reader_rejects_unavailable_unsafe_or_nonlocal_paths(self):
+        (self.work / ".env").write_text(agent.SECRET, encoding="utf8")
+        (self.work.parent / "private-reader.txt").write_text(agent.SECRET, encoding="utf8")
+        for name in ("../private-reader.txt", ".env", "missing.md", "./../private-reader.txt",
+                     "описание проекта.md:stream", str(self.doc.resolve())):
+            with self.subTest(name=name):
+                result = self.run_reader(name, expected=1)
+                self.assertNotIn(agent.SECRET.encode(), result.stdout + result.stderr)
+                self.assertFalse(result.stdout, result.stdout)
+        link = self.work / "link.md"
+        try:
+            os.symlink(self.work.parent / "private-reader.txt", link)
+        except (OSError, NotImplementedError):
+            return  # Windows may deny symlink creation without developer mode.
+        result = self.run_reader(link.name, expected=1)
+        self.assertNotIn(agent.SECRET.encode(), result.stdout + result.stderr)
+
+    def test_invalid_or_oversized_input_never_emits_a_partial_document(self):
+        for content in [b"valid\n\xff", b"# good\x00hidden", b"x" * (1024 * 1024 + 1),
+                        ("# x\n\nz" + "\u0301" * 48000).encode()]:
+            with self.subTest(size=len(content)):
+                self.doc.write_bytes(content)
+                done = self.run_reader(self.name, expected=1)
+                self.assertFalse(done.stdout)
+
+    def test_real_conpty_esc_cancels_search_before_exiting_and_restores_console(self):
+        import console
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal()
+            self.expect(app, "local history")
+            app.key("/reader " + self.name + "\r")
+            self.expect(app, "Markdown  /  " + self.name)
+            app.key("/[{}]")
+            self.expect(app, "[{}]▏")
+            app.key("\x1b")
+            self.expect(app, "q close")
+            app.key("\x1b")
+            self.expect(app, "local history")
+            self.finish(app)
+            self.assertEqual(self.requests, [])
+
+    def test_real_conpty_reader_navigation_search_source_and_quit(self):
+        # Move the final section out of the initial viewport so searches and
+        # heading navigation must actually change what is visible.
+        filler = "".join(f"\nПромежуточный абзац номер {i}.\n" for i in range(90))
+        self.doc.write_text("# Заголовок обзора\n\nНачало **жирное**.\n" + filler +
+                            "\n## Последняя глава\n\nУникальный поиск ЖУК.\n",
+                            encoding="utf8", newline="")
+        import console
+        observed = []
+        original_feed = console.Grid.feed
+
+        def capture(grid, data):
+            observed.append(data)
+            return original_feed(grid, data)
+
+        with patch.object(console, "EXE", self.exe), patch.object(console.Grid, "feed", capture):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "ZARYA")
+            self.expect(app, self.name)
+            self.expect(app, "Начало")
+            app.key("j\x1b[Bk\x1b[A")
+            self.assertTrue(app.alive(), app.screen())
+            app.key("/ЖУК\r")
+            self.expect(app, "› Уникальный поиск ЖУК")
+            app.key("[")
+            self.expect(app, "Заголовок обзора")
+            app.key("]")
+            self.expect(app, "Последняя глава")
+            app.key("v")
+            self.expect(app, "## Последняя глава")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            self.assertIn("\x1b[?1049h", "".join(observed))
+            self.assertEqual(self.requests, [])
+            self.assertFalse(self.files())
+
+    def test_project_reader_command_returns_without_starting_a_task(self):
+        import console
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal()
+            self.expect(app, "local history")
+            app.key("/reader " + self.name + "\r")
+            self.expect(app, "Заголовок обзора")
+            app.key("q")
+            self.expect(app, "local history")
+            self.assertEqual(self.requests, [])
+            self.finish(app)
+
+    def test_spec_reader_comment_is_sent_only_on_explicit_send(self):
+        import console
+        self.responses.extend([
+            model_call("draft", *write("SPEC.md", SPEC)),
+            model_call("read", "read", {"path": "SPEC.md"}),
+            wire.http(wire.answer("Черновик готов")),
+            model_call("reread", "read", {"path": "SPEC.md"}),
+            wire.http(wire.answer("Замечание получено")),
+        ])
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal()
+            self.expect(app, "local history")
+            app.key("/spec Составь план\r")
+            self.expect(app, "(0 notes)")
+            initial_requests = len(self.requests)
+            app.key("/reader\r")
+            # The draft is already printed in the normal scrollback. Wait
+            # for the alternate screen and the editor, not the help labels.
+            self.expect(app, "Markdown  /  SPEC.md")
+            app.key("c")
+            self.expect(app, "Comment   ▏")
+            app.key("Уточнить сроки\r")
+            self.expect(app, "Note saved locally")
+            app.key("q")
+            self.expect(app, "(1 notes)")
+            self.assertEqual(len(self.requests), initial_requests, "note was sent without /send")
+            app.key("/send\r")
+            self.expect(app, "Замечание получено")
+            self.expect(app, "(0 notes)")
+            bodies = [request[2] for request in self.requests[initial_requests:]]
+            self.assertTrue(bodies)
+            self.assertIn("Уточнить сроки", str(bodies[0]["messages"]))
+            self.assertIn("Проект решения", str(bodies[0]["messages"]))
+            app.key("/cancel\r")
+            self.expect(app, "local history")
+            self.finish(app)
+
+    def test_spec_reader_uses_the_reviewed_bytes_and_exit_cannot_approve(self):
+        import console
+        self.responses.extend([
+            model_call("draft", *write("SPEC.md", SPEC)),
+            model_call("read", "read", {"path": "SPEC.md"}),
+            wire.http(wire.answer("Готово")),
+            model_call("reread", "read", {"path": "SPEC.md"}),
+            wire.http(wire.answer("Fresh draft")),
+        ])
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal()
+            self.expect(app, "local history")
+            app.key("/spec design\r")
+            self.expect(app, "(0 notes)")
+            initial = len(self.requests)
+            (self.work / "SPEC.md").write_text("# Replacement\n", encoding="utf8")
+            app.key("/reader\r")
+            self.expect(app, "Markdown  /  SPEC.md")
+            self.expect(app, "Сохранить все записи.")
+            self.assertNotIn("Replacement", app.screen())
+            app.key("q/approve\r")
+            self.expect(app, "(0 notes)")
+            app.key("/view 1\r")
+            self.expect(app, "1 | # Проект решения")
+            self.assertEqual(len(self.requests), initial)
+            app.key("/approve\r")
+            self.expect(app, "SPEC.md changed during review")
+            self.expect(app, "Fresh draft")
+            self.expect(app, "# Replacement")
+            app.key("/cancel\r")
+            self.expect(app, "Spec review cancelled")
+            self.finish(app)
+
+
+if __name__ == "__main__":
+    if os.name != "nt" or len(sys.argv) != 2:
+        sys.exit(__doc__)
+    Markdown.exe = Path(sys.argv[1]).resolve(strict=True)
+    unittest.main(argv=sys.argv[:1], verbosity=2)

@@ -112,7 +112,7 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
                      mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ModelAccess, PeerCheck, EngineOS }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS }
 {
     space.declined.clear()
     fetch_reset(mut network)
@@ -195,7 +195,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                      aborted: [str], mut space: OutputSpace, mut network: FetchGrants,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ModelAccess, PeerCheck, EngineOS }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS }
 {
     let bytes = 0u64
     for i in 1..history.len() { bytes += history[i].len() }

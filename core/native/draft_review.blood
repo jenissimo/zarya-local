@@ -2,13 +2,13 @@
 // Each invocation owns notes against one immutable source. A comment alone
 // never counts as acceptance, even when it quotes a command or the document.
 priv fn draft_review_input(mut review: TaskReview, text: str, mut reader: std.io.StdinLineReader) -> Option<str>
-    needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
+    needs { std.sys.Stdio, ApprovalOS, ReaderOS, std.Unsafe }
 {
     let notes = ReaderReview {}
     if !review_input_ready(mut reader) { return .None }
     loop {
         let n = reader_review_count(notes)
-        if !say("SPEC.md   /approve   /cancel   or type feedback\n/view N   /note N-M comment   /send   /clear   ($n notes)", true) { return .None }
+        if !say("SPEC.md   /approve   /cancel   or type feedback\n/reader   /view N   /note N-M comment   /send   /clear   ($n notes)", true) { return .None }
         let line = read_prompt(mut reader) catch { ChatInputError { .. } => return .None }
         let input = dialog_trim(line ?? "")
         if review_cancelled(mut review, input, line is .None) { return .Some("") }
@@ -16,6 +16,12 @@ priv fn draft_review_input(mut review: TaskReview, text: str, mut reader: std.io
         if cmd == "/approve" {
             if n == 0 { return .Some("") }
             if !say("Send outstanding notes with /send or remove them with /clear before approval.", true) { return .None }
+            continue
+        }
+        if cmd == "/reader" {
+            if !review_input_ready(mut reader) { return .None }
+            if !reader_show("SPEC.md", text, true, mut notes) { return .None }
+            if !review_input_ready(mut reader) { return .None }
             continue
         }
         if cmd == "/clear" {

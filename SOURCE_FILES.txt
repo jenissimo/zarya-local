@@ -138,6 +138,8 @@ core/native/points.blood
 core/native/program.blood
 core/native/publish.blood
 core/native/reader_cli.blood
+core/native/reader_terminal.blood
+core/native/reader_view.blood
 core/native/recovery.blood
 core/native/report_detail.blood
 core/native/reports.blood
@@ -273,6 +275,7 @@ core/test/native_evidence.py
 core/test/native_intent.py
 core/test/native_iterations.py
 core/test/native_judge.py
+core/test/native_markdown.py
 core/test/native_network.py
 core/test/native_output.py
 core/test/native_reader.py
@@ -519,11 +522,17 @@ reader/blood/README.md
 reader/blood/reader_blocks.blood
 reader/blood/reader_difference.blood
 reader/blood/reader_field.blood
+reader/blood/reader_inline.blood
+reader/blood/reader_layout.blood
+reader/blood/reader_markdown.blood
+reader/blood/reader_page.blood
 reader/blood/reader_refit.blood
 reader/blood/reader_review.blood
 reader/blood/reader_rows.blood
 reader/blood/reader_sections.blood
 reader/blood/reader_source.blood
+reader/blood/reader_table.blood
+reader/blood/reader_table_list.blood
 reader/blood/reader_words.blood
 reader/build.rs
 reader/page/index.html

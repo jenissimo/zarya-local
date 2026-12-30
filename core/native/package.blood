@@ -12,6 +12,7 @@ Package {
             "lua_tonumber", "lua_type", "memcpy",
             "WSAStartup", "WSACleanup", "GetAddrInfoW", "FreeAddrInfoW",
             "CreateFileW", "GetFinalPathNameByHandleW",
+            "SetConsoleMode", "GetConsoleCursorInfo", "SetConsoleCursorInfo",
             "GetStdHandle", "GetConsoleMode", "GetConsoleScreenBufferInfo", "ReadConsoleInputW", "FlushConsoleInputBuffer",
             "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFullPathNameW",
             "GetSystemTimePreciseAsFileTime", "GetLocalTime", "GetCurrentProcessId",

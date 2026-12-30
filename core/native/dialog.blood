@@ -104,7 +104,7 @@ priv fn dialog_banner(settings: Options) -> bool needs { std.sys.Stdio } {
     let extra = if settings.protect { "  /  recovery on" } else { "" }
     let web = if settings.network { "/network   " } else { "" }
     let commands = if settings.save { "/resume   " } else { "" }
-    say("ZARYA   $access  /  $saved$extra\n$commands$web/new   /private   /start   /intent   /build   /spec   /interview   /exit", true)
+    say("ZARYA   $access  /  $saved$extra\n$commands$web/new   /private   /start   /intent   /build   /spec   /interview   /reader   /exit", true)
 }
 
 // The model controls the tool name and arguments. Do not print paths, URLs,
@@ -144,7 +144,7 @@ priv fn dialog_preview(rows: [str]) -> bool needs { std.sys.Stdio, SseHost } {
 
 priv fn run_project(settings: Options, config: ChatConfig) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ModelAccess, PeerCheck, EngineOS }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS }
 {
     let pins: Vec<u64> = []
     defer project_release(pins)
@@ -181,6 +181,12 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
         let input = dialog_trim(question)
         let cmd = if input.starts_with("/") { std.text.ascii_lower_str(input) } else { "" }
         if cmd == "/exit" || cmd == "/quit" { return 0 }
+        if task_command(input, "/reader") {
+            if !review_input_ready(mut reader) { return 1 }
+            if !reader_project(dialog_trim(input[7..].clone())) && !say(READER_ISSUE, true) { return 1 }
+            if !review_input_ready(mut reader) || !dialog_banner(settings) { return 1 }
+            continue
+        }
         if task_command(input, "/network") {
             let message = if settings.network {
                 fetch_manage(mut network, dialog_trim(input[8..].clone()))

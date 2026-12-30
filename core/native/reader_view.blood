@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+// Offline viewer and Spec annotation mode. No model, URL opener or write
+// capability is available in the reader. Review decisions stay in the caller.
+priv fn reader_find_page(mut page: ReaderPage, sheet: ReaderSheet, back: bool) {
+    if reader_search(sheet, page.query, page.focus, back) is .Some(index) {
+        page.focus = index
+    } else { page.message = "No matches" }
+}
+
+priv fn reader_type(mut page: ReaderPage, sheet: ReaderSheet, key: u32, text: str, mut notes: ReaderReview) {
+    if key == 27 { page.mode = 0; page.edit = ReaderField {}; return }
+    if key == 13 {
+        let value = reader_field_text(page.edit)
+        if value != "" && page.mode == 1 {
+            page.query = value.clone()
+            reader_find_page(mut page, sheet, false)
+        } else if value != "" && page.mode == 2 {
+            let block = sheet.rows[page.focus].block
+            let a = sheet.parts[block].line
+            let b = sheet.parts[block].end
+            if !reader_review_note(mut notes, text, "$a-$b $value") {
+                page.message = "Note limit or empty source. Esc to cancel."
+                return
+            }
+            page.message = "Note saved locally"
+        }
+        page.mode = 0
+        page.edit = ReaderField {}
+        return
+    }
+    let code: ReaderFieldCode = match key {
+        8 => .Back,
+        READER_HOME => .Home, READER_END => .End,
+        READER_LEFT => .Left, READER_RIGHT => .Right,
+        _ => .Char,
+    }
+    let limit = if page.mode == 1 { 128u64 } else { 960u64 }
+    if code == .Char && (key > 0x10ffff || reader_unsafe(key) || page.edit.chars.len() >= limit) { return }
+    let padding = if page.mode == 1 { 7u64 } else { 10u64 }
+    let _ = reader_field_key(mut page.edit, ReaderFieldKey { code, char: key }, sheet.room - padding)
+}
+
+priv fn reader_loop(mut term: ReaderTerminal, file: str, text: str, review: bool, mut notes: ReaderReview) -> bool
+    needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
+{
+    let page = ReaderPage {}
+    let sheet = ReaderSheet {}
+    let source = false
+    loop {
+        if !reader_size(mut term) { return false }
+        if term.width < 16 || term.height < 5 {
+            if !reader_paint("Resize / Esc") { return false }
+            let key = reader_key(mut term) ?? return false
+            if key == 3 || key == 27 || (key == 113 && page.mode == 0) { return true }
+            continue
+        }
+        let width = std.num.min(term.width - 2, 512u64)
+        let height = std.num.min(term.height - 3, 250u64)
+        if sheet.room != width || source != sheet.source {
+            let line = if sheet.rows.len() == 0 { 1u64 } else { sheet.parts[sheet.rows[page.focus].block].line }
+            if reader_sheet(text, width, source) is .Some(next) {
+                sheet = move next
+                page.focus = reader_seek_line(sheet, line)
+                page.top = page.focus.saturating_sub(height / 3)
+            } else {
+                if sheet.rows.len() == 0 { return false }
+                source = sheet.source
+                page.message = "Document exceeds view limits"
+            }
+        }
+        reader_window(mut page, sheet.rows.len(), height)
+        let frame = reader_frame(sheet, page, file, height, review, reader_review_count(notes))
+        if !reader_paint(frame) { return false }
+        let key = reader_key(mut term) ?? return false
+        if key == 3 { return true }
+        if key == READER_RESIZE { continue }
+        page.message = ""
+        if page.mode != 0 {
+            reader_type(mut page, sheet, key, text, mut notes)
+            continue
+        }
+        match key {
+            27 | 'q' => return true,
+            READER_UP | 'k' => page.focus = page.focus.saturating_sub(1),
+            READER_DOWN | 'j' => page.focus += 1,
+            READER_PGUP => page.focus = page.focus.saturating_sub(height - 1),
+            READER_PGDN | 32 => page.focus += height - 1,
+            READER_HOME | 'g' => page.focus = 0,
+            READER_END | 'G' => page.focus = sheet.rows.len() - 1,
+            '[' | ']' | READER_LEFT | READER_RIGHT => if !source {
+                page.focus = reader_heading(sheet, page.focus, key == '[' || key == READER_LEFT)
+            },
+            '/' => page.mode = 1,
+            'n' | 'N' => reader_find_page(mut page, sheet, key == 'N'),
+            'v' => source = !source,
+            'c' => if review { page.mode = 2 },
+            _ => {},
+        }
+        page.focus = std.num.min(page.focus, sheet.rows.len() - 1)
+    }
+}
+
+priv fn reader_show(file: str, text: str, review: bool, mut notes: ReaderReview) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) {
+        let sheet = reader_sheet(text, 88, false) ?? return false
+        return say(reader_plain(sheet), false)
+    }
+    let terminal = ReaderTerminal {}
+    if !reader_open(mut terminal) { return false }
+    let shown = reader_loop(mut terminal, file, text, review, mut notes)
+    if !reader_close(mut terminal) {
+        let _ = reader_close(mut terminal)
+        return false
+    }
+    shown
+}
+
+priv fn reader_project(file: str) -> bool
+    needs { ProjectFs, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    let project = project_root() ?? return false
+    let maybe = project_read(project, file) catch { ProjectLimit {} => return false }
+    let bytes = maybe ?? return false
+    if bytes.len() > READER_MD_BYTES { return false }
+    let text = bytes.into_str() ?? return false
+    let notes = ReaderReview {}
+    reader_show(file, text.replace("\r\n", "\n"), false, mut notes)
+}
+
+priv const READER_ISSUE: str = "Cannot display document. Choose a readable project-relative UTF-8 text file up to 1 MiB within the layout limits."
+
+test "reader validation keeps a failed note in the editor and never treats commands as approval" {
+    let text = "# Actual"
+    let sheet = reader_sheet(text, 60, false) ?? ReaderSheet {}
+    assert sheet.rows.len() == 1
+    let page = ReaderPage { mode: 2, edit: reader_field_new("/approve") }
+    let notes = ReaderReview {}
+    reader_type(mut page, sheet, 13, text, mut notes)
+    assert page.mode == 0 && notes.notes.len() == 1 && notes.notes[0].comment == "/approve"
+    page.mode = 2
+    page.edit = reader_field_new("retain")
+    reader_type(mut page, sheet, 13, "", mut notes)
+    assert page.mode == 2 && reader_field_text(page.edit) == "retain" && notes.notes.len() == 1
+    reader_type(mut page, sheet, 27, text, mut notes)
+    assert page.mode == 0 && notes.notes.len() == 1
+}

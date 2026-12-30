@@ -1,0 +1,579 @@
+// SPDX-License-Identifier: Apache-2.0
+// Bounded, line-oriented Markdown blocks. Inline parsing is delegated to
+// reader_inline; source line numbers are one-based and inclusive.
+priv const READER_MD_BYTES: u64 = 1024 * 1024
+priv const READER_MD_PARTS: u64 = 8192
+priv const READER_MD_COLUMNS: u64 = 64
+priv const READER_MD_CELLS: u64 = 65536
+
+priv struct ReaderPart {
+    line: u64
+    end: u64
+    kind: u8
+    level: u8 = 0
+    prefix: str = ""
+    lang: str = ""
+    body: ReaderInline = ReaderInline {}
+    columns: Vec<u8> = []
+    cells: Vec<ReaderCellRange> = []
+}
+@derive(Copy)
+priv struct ReaderMdLine { from: u64, to: u64 }
+priv struct ReaderMdLead { body: str, prefix: str = "", item: bool = false, indent: u64 = 0 }
+@derive(Copy)
+priv struct ReaderMdSlice { from: u64, to: u64 }
+
+priv fn reader_md_trim(text: str) -> str {
+    let a = 0u64
+    let b = text.len()
+    while a < b && (text.byte(a) == 32 || text.byte(a) == 9) { a += 1 }
+    while b > a && (text.byte(b - 1) == 32 || text.byte(b - 1) == 9) { b -= 1 }
+    text[a..b].clone()
+}
+
+priv fn reader_md_line(source: str, lines: [ReaderMdLine], i: u64) -> str {
+    source[lines[i].from..lines[i].to].clone()
+}
+
+// Container markers become a bounded flat visible prefix; list continuation
+// state is tracked separately by reader_md_scope.
+priv fn reader_md_prefix_add(mut target: str, text: str) {
+    if target.len() >= 256 { return }
+    let take = std.num.min(text.len(), 256 - target.len())
+    target.push(text[..text.floor_char_boundary(take)].clone())
+}
+
+priv fn reader_md_lead(line: str) -> ReaderMdLead {
+    let at = 0u64
+    while at < line.len() && at < 3 && line.byte(at) == 32 { at += 1 }
+    let prefix = ""
+    while at < line.len() && line.byte(at) == '>' {
+        reader_md_prefix_add(mut prefix, "> ")
+        at += 1
+        if at < line.len() && (line.byte(at) == 32 || line.byte(at) == 9) { at += 1 }
+        let spaces = 0u64
+        while at < line.len() && spaces < 3 && line.byte(at) == 32 { at += 1; spaces += 1 }
+    }
+    let item = false
+    if at + 1 < line.len() && (line.byte(at) == '-' || line.byte(at) == '+' || line.byte(at) == '*') &&
+       (line.byte(at + 1) == 32 || line.byte(at + 1) == 9) {
+        reader_md_prefix_add(mut prefix, "• ")
+        at += 2
+        item = true
+    } else {
+        let end = at
+        while end < line.len() && end - at < 9 && line.byte(end) >= '0' && line.byte(end) <= '9' { end += 1 }
+        if end > at && end + 1 < line.len() && (line.byte(end) == '.' || line.byte(end) == ')') &&
+           (line.byte(end + 1) == 32 || line.byte(end + 1) == 9) {
+            reader_md_prefix_add(mut prefix, line[at..end].clone())
+            reader_md_prefix_add(mut prefix, ". ")
+            at = end + 2
+            item = true
+        }
+    }
+    let indent = 0u64
+    if item {
+        while at < line.len() && (line.byte(at) == 32 || line.byte(at) == 9) { at += 1 }
+        indent = at
+        if at + 3 <= line.len() && line.byte(at) == '[' && line.byte(at + 2) == ']' &&
+           (line.byte(at + 1) == ' ' || line.byte(at + 1) == 'x' || line.byte(at + 1) == 'X') &&
+           (at + 3 == line.len() || line.byte(at + 3) == 32 || line.byte(at + 3) == 9) {
+            // Replace the bullet, but retain any quote prefix.
+            if prefix.ends_with("• ") { prefix = prefix[..prefix.len() - 4].clone() }
+            reader_md_prefix_add(mut prefix, if line.byte(at + 1) == ' ' { "☐ " } else { "☑ " })
+            at += 3
+            if at < line.len() && (line.byte(at) == 32 || line.byte(at) == 9) { at += 1 }
+        }
+    } else if at + 4 <= line.len() && line[at..].starts_with("[^") {
+        let close = std.bytes.find(line, at + 2, line.len(), "]:")
+        if close < line.len() && close > at + 2 {
+            reader_md_prefix_add(mut prefix, "[")
+            let stop = line.floor_char_boundary(std.num.min(close, at + 2 + (256 - prefix.len())))
+            reader_md_prefix_add(mut prefix, line[at + 2..stop].clone())
+            reader_md_prefix_add(mut prefix, "] ")
+            at = close + 2
+            if at < line.len() && (line.byte(at) == 32 || line.byte(at) == 9) { at += 1 }
+            item = true
+            indent = at
+        }
+    }
+    ReaderMdLead { body: line[at..].clone(), prefix, item, indent }
+}
+
+// Carry the current list item across indented continuation lines, including
+// nested items. Prefixes stay bounded even for deeply nested input.
+priv fn reader_md_scope(line: str, indent: u64, prefix: str) -> ReaderMdLead {
+    if indent > 0 && indent <= line.len() {
+        let count = 0u64
+        while count < indent && line.byte(count) == 32 { count += 1 }
+        if count == indent {
+            let nested = reader_md_lead(line[indent..].clone())
+            let combined = prefix.clone()
+            if combined.len() + nested.prefix.len() <= 256 { combined.push(nested.prefix) }
+            nested.prefix = move combined
+            if nested.item { nested.indent += indent }
+            return nested
+        }
+    }
+    reader_md_lead(line)
+}
+
+priv fn reader_md_decorate(prefix: str, alert: str, spoiler: str) -> str {
+    let out = prefix.clone()
+    if alert != "" && prefix.contains("> ") { reader_md_prefix_add(mut out, alert); reader_md_prefix_add(mut out, " ") }
+    if spoiler != "" { reader_md_prefix_add(mut out, "▾ "); reader_md_prefix_add(mut out, spoiler); reader_md_prefix_add(mut out, " ") }
+    out
+}
+
+priv fn reader_md_alert(text: str) -> str {
+    match std.text.ascii_lower_str(text) {
+        "[!note]" => "Note:", "[!tip]" => "Tip:", "[!important]" => "Important:",
+        "[!warning]" => "Warning:", "[!caution]" => "Caution:", _ => "",
+    }
+}
+
+// True for a standalone HTML-like tag, not an autolink or an unfinished tag.
+priv fn reader_md_html_tag(line: str) -> bool {
+    if line.len() < 3 || line.byte(0) != '<' || line.byte(line.len() - 1) != '>' { return false }
+    let at = 1u64
+    if line.byte(at) == '/' { at += 1 }
+    if at >= line.len() || !std.text.is_ascii_alpha(line.byte(at)) { return false }
+    while at < line.len() && (std.text.is_ascii_alnum(line.byte(at)) || line.byte(at) == '-') { at += 1 }
+    at < line.len() && (line.byte(at) == '>' || line.byte(at) == '/' || line.byte(at) == 32 || line.byte(at) == 9)
+}
+
+priv fn reader_md_summary(text: str) -> str {
+    let result = ""
+    let at = 0u64
+    let tag = false
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if c.c == '<' { tag = true }
+        else if c.c == '>' && tag { tag = false }
+        else if !tag {
+            if result.len() + c.len > 256 { break }
+            result.push_char(c.c)
+        }
+        at += c.len
+    }
+    reader_md_trim(result)
+}
+
+priv fn reader_md_append_inline(mut body: ReaderInline, line: str) {
+    let parsed = reader_inline(line)
+    let from = body.text.len()
+    body.text.push(parsed.text)
+    for span in parsed.spans {
+        body.spans.push(ReaderSpan { from: from + span.from, to: from + span.to, style: span.style, link: span.link.clone() })
+    }
+}
+
+priv fn reader_md_fence(line: str) -> Option<(u8, u64, str)> {
+    if line.len() == 0 { return .None }
+    let c = line.byte(0)
+    if c != '`' && c != '~' { return .None }
+    let n = 0u64
+    while n < line.len() && line.byte(n) == c { n += 1 }
+    if n < 3 { return .None }
+    let info = reader_md_trim(line[n..].clone())
+    if c == '`' && info.contains("`") { return .None }
+    .Some((c, n, move info))
+}
+
+// Strip only the already-open blockquote containers. Code content itself is
+// literal; list markers and additional indentation never start new blocks.
+priv fn reader_md_fenced_line(line: str, prefix: str) -> str {
+    let quotes = 0u64
+    for i in 0..prefix.len() { if prefix.byte(i) == '>' { quotes += 1 } }
+    if quotes == 0 { return line.clone() }
+    let at = 0u64
+    for _ in 0..quotes {
+        let spaces = 0u64
+        while at < line.len() && spaces < 3 && line.byte(at) == 32 { at += 1; spaces += 1 }
+        if at == line.len() || line.byte(at) != '>' { return line.clone() }
+        at += 1
+        if at < line.len() && (line.byte(at) == 32 || line.byte(at) == 9) { at += 1 }
+    }
+    line[at..].clone()
+}
+
+priv fn reader_md_heading(line: str) -> Option<(u8, str)> {
+    let n = 0u64
+    while n < line.len() && line.byte(n) == '#' { n += 1 }
+    if n == 0 || n > 6 || (n < line.len() && line.byte(n) != 32 && line.byte(n) != 9) { return .None }
+    let text = reader_md_trim(line[n..].clone())
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '#' { end -= 1 }
+    if end < text.len() && (end == 0 || text.byte(end - 1) == 32 || text.byte(end - 1) == 9) {
+        text = reader_md_trim(text[..end].clone())
+    }
+    .Some((n.to_u8(), move text))
+}
+
+priv fn reader_md_setext(line: str) -> u8 {
+    let line = reader_md_trim(line)
+    if line.len() == 0 { return 0 }
+    let c = line.byte(0)
+    if c != '=' && c != '-' { return 0 }
+    for i in 0..line.len() { if line.byte(i) != c { return 0 } }
+    if c == '=' { 1 } else { 2 }
+}
+
+priv fn reader_md_rule(line: str) -> bool {
+    let c = 0u8
+    let n = 0u64
+    for i in 0..line.len() {
+        let x = line.byte(i)
+        if x == 32 || x == 9 { continue }
+        if x != '-' && x != '*' && x != '_' { return false }
+        if c == 0 { c = x }
+        if c != x { return false }
+        n += 1
+    }
+    n >= 3
+}
+
+// Delimiters inside code spans and escaped pipes remain in the cell.
+priv fn reader_md_split(line: str) -> Vec<ReaderMdSlice> {
+    let out: Vec<ReaderMdSlice> = []
+    let text = reader_md_trim(line)
+    let lo = if text.starts_with("|") { 1u64 } else { 0u64 }
+    let end = text.len()
+    let at = lo
+    let from = lo
+    let ticks = 0u64
+    while at < end {
+        if text.byte(at) == '\\' && at + 1 < end { at += 2; continue }
+        if text.byte(at) == '`' {
+            let begin = at
+            while at < end && text.byte(at) == '`' { at += 1 }
+            let run = at - begin
+            if ticks == 0 { ticks = run } else if ticks == run { ticks = 0 }
+            continue
+        }
+        if text.byte(at) == '|' && ticks == 0 {
+            out.push(ReaderMdSlice { from, to: at })
+            from = at + 1
+        }
+        at += 1
+    }
+    if from < end || !text.ends_with("|") { out.push(ReaderMdSlice { from, to: end }) }
+    out
+}
+
+priv fn reader_md_alignment(line: str) -> Option<Vec<u8>> {
+    let line = reader_md_trim(line)
+    let cells = reader_md_split(line)
+    if cells.len() == 0 || cells.len() > READER_MD_COLUMNS { return .None }
+    let out: Vec<u8> = []
+    for cell in cells {
+        let piece = reader_md_trim(line[cell.from..cell.to].clone())
+        let a = if piece.starts_with(":") { 1u64 } else { 0u64 }
+        let b = if piece.ends_with(":") && piece.len() > a { piece.len() - 1 } else { piece.len() }
+        if a == b { return .None }
+        for i in a..b { if piece.byte(i) != '-' { return .None } }
+        out.push(if a == 1 && b < piece.len() { 2u8 } else if a == 1 { 1u8 } else if b < piece.len() { 3u8 } else { 0u8 })
+    }
+    .Some(move out)
+}
+
+priv fn reader_md_table_row(line: str, n: u64, mut part: ReaderPart) -> bool {
+    let line = reader_md_trim(line)
+    let slices = reader_md_split(line)
+    if part.cells.len() + n > READER_MD_CELLS { return false }
+    for i in 0..n {
+        let raw = if i < slices.len() { reader_md_trim(line[slices[i].from..slices[i].to].clone()) } else { "" }
+        let parsed = reader_inline(raw)
+        let from = part.body.text.len()
+        part.body.text.push(parsed.text)
+        let to = part.body.text.len()
+        for span in parsed.spans {
+            part.body.spans.push(ReaderSpan { from: from + span.from, to: from + span.to, style: span.style, link: span.link.clone() })
+        }
+        part.cells.push(ReaderCellRange { from, to })
+        part.body.text.push("\n")
+    }
+    true
+}
+
+priv fn reader_md_special(line: str) -> bool {
+    reader_md_fence(line) is .Some(_) || reader_md_heading(line) is .Some(_) || reader_md_rule(line)
+}
+
+priv fn reader_markdown(source: str) -> Option<Vec<ReaderPart>> {
+    if source.len() > READER_MD_BYTES { return .None }
+    let lines: Vec<ReaderMdLine> = []
+    let at = 0u64
+    while at < source.len() {
+        let end = std.bytes.find_byte(source, at, source.len(), '\n')
+        let stop = if end > at && source.byte(end - 1) == '\r' { end - 1 } else { end }
+        lines.push(ReaderMdLine { from: at, to: stop })
+        at = if end < source.len() { end + 1 } else { end }
+    }
+    let parts: Vec<ReaderPart> = []
+    let i = 0u64
+    let list_indent = 0u64
+    let list_prefix = ""
+    let alert = ""
+    let spoiler = ""
+    while i < lines.len() {
+        if parts.len() >= READER_MD_PARTS { return .None }
+        let raw = reader_md_line(source, lines.view_linear(), i)
+        let lead = reader_md_scope(raw, list_indent, list_prefix)
+        let line = reader_md_trim(lead.body)
+        if line == "" && !lead.item { i += 1; continue }
+        if lead.item { list_indent = lead.indent; list_prefix = lead.prefix.clone() }
+        else if list_indent > 0 && lead.prefix != list_prefix { list_indent = 0; list_prefix = "" }
+        if !lead.prefix.contains("> ") { alert = "" }
+        if lead.prefix.contains("> ") {
+            let marker = reader_md_alert(line)
+            if marker != "" { alert = marker; i += 1; continue }
+        }
+        if line == "<details>" { spoiler = "Details"; i += 1; continue }
+        if line == "</details>" { spoiler = ""; i += 1; continue }
+        if spoiler != "" && line.starts_with("<summary>") && line.ends_with("</summary>") {
+            let summary = reader_md_summary(line[9..line.len() - 10].clone())
+            if summary != "" { spoiler = summary }
+            i += 1
+            continue
+        }
+        let first = i
+        // Four-space lines form an indented code block, unless consumed as
+        // a continuation of a paragraph already in progress.
+        if lead.prefix == "" && raw.starts_with("    ") {
+            let text = std.bytes.Bytes.new()
+            while i < lines.len() {
+                let code = reader_md_line(source, lines.view_linear(), i)
+                if !code.starts_with("    ") { break }
+                if i > first { text.push_byte('\n') }
+                text.push_str(code[4..].clone())
+                i += 1
+            }
+            parts.push(ReaderPart { line: first + 1, end: i, kind: 2, body: ReaderInline { text: text.into_str() ?? return .None } })
+            continue
+        }
+        if line.starts_with("<!--") {
+            let end = i
+            let close = 0u64
+            let found = false
+            while end < lines.len() {
+                let value = reader_md_line(source, lines.view_linear(), end)
+                close = std.bytes.find(value, 0, value.len(), "-->")
+                if close < value.len() { found = true; break }
+                end += 1
+            }
+            if found {
+                let value = reader_md_line(source, lines.view_linear(), end)
+                let rest = reader_md_trim(value[close + 3..].clone())
+                if rest != "" {
+                    parts.push(ReaderPart { line: end + 1, end: end + 1, kind: 1, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body: reader_inline(rest) })
+                }
+                i = end + 1
+                continue
+            }
+            // An unfinished comment remains literal rather than disappearing.
+            let body = ReaderInline { text: source[lines[i].from..].clone() }
+            parts.push(ReaderPart { line: i + 1, end: lines.len(), kind: 1, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body })
+            break
+        }
+        if reader_md_html_tag(line) {
+            let body = ReaderInline {}
+            while i < lines.len() {
+                let value = reader_md_line(source, lines.view_linear(), i)
+                let trimmed = reader_md_trim(value)
+                if trimmed == "" { break }
+                if i > first { body.text.push("\n") }
+                reader_md_append_inline(mut body, trimmed)
+                i += 1
+            }
+            parts.push(ReaderPart { line: first + 1, end: i, kind: 1, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body })
+            continue
+        }
+        // YAML metadata only exists when a closing delimiter is present.
+        if i == 0 && line == "---" {
+            let end = 1u64
+            while end < lines.len() {
+                let v = reader_md_trim(reader_md_line(source, lines.view_linear(), end))
+                if v == "---" || v == "..." { break }
+                end += 1
+            }
+            if end < lines.len() {
+                let text = std.bytes.Bytes.new()
+                for j in 1..end {
+                    if j > 1 { text.push_byte('\n') }
+                    text.push_str(reader_md_line(source, lines.view_linear(), j))
+                }
+                let body = ReaderInline { text: text.into_str() ?? return .None }
+                parts.push(ReaderPart { line: 1, end: end + 1, kind: 7, body })
+                i = end + 1
+                continue
+            }
+        }
+        if reader_md_fence(line) is .Some((mark, count, info)) {
+            let language_end = 0u64
+            while language_end < info.len() && info.byte(language_end) != 32 && info.byte(language_end) != 9 && info.byte(language_end) != ',' && info.byte(language_end) != '{' { language_end += 1 }
+            let lang = info[..language_end].clone()
+            let low = std.text.ascii_lower_str(lang)
+            let kind = if low == "mermaid" { 3u8 } else if low == "wireframe" { 4u8 } else { 2u8 }
+            let text = std.bytes.Bytes.new()
+            i += 1
+            let last = first
+            while i < lines.len() {
+                let raw_code = reader_md_line(source, lines.view_linear(), i)
+                let unquoted = reader_md_fenced_line(raw_code, lead.prefix)
+                let value = if list_indent > 0 && lead.prefix.starts_with(list_prefix) && unquoted.starts_with(" ") {
+                    let spaces = 0u64
+                    while spaces < unquoted.len() && spaces < list_indent && unquoted.byte(spaces) == 32 { spaces += 1 }
+                    unquoted[spaces..].clone()
+                } else { unquoted }
+                let indent = 0u64
+                while indent < value.len() && indent < 4 && value.byte(indent) == 32 { indent += 1 }
+                let n = indent
+                while n < value.len() && value.byte(n) == mark { n += 1 }
+                if indent <= 3 && n - indent >= count && reader_md_trim(value[n..].clone()) == "" { last = i; i += 1; break }
+                if i > first + 1 { text.push_byte('\n') }
+                text.push_str(value)
+                last = i
+                i += 1
+            }
+            let body = ReaderInline { text: text.into_str() ?? return .None }
+            parts.push(ReaderPart { line: first + 1, end: last + 1, kind, prefix: reader_md_decorate(lead.prefix, alert, spoiler), lang, body })
+            continue
+        }
+        if reader_md_heading(line) is .Some((level, title)) {
+            parts.push(ReaderPart { line: i + 1, end: i + 1, kind: 0, level, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body: reader_inline(title) })
+            i += 1
+            continue
+        }
+        if reader_md_rule(line) {
+            parts.push(ReaderPart { line: i + 1, end: i + 1, kind: 6, prefix: lead.prefix })
+            i += 1
+            continue
+        }
+        if i + 1 < lines.len() {
+            let next = reader_md_scope(reader_md_line(source, lines.view_linear(), i + 1), list_indent, list_prefix)
+            let underline = reader_md_setext(next.body)
+            if underline != 0 && next.prefix == lead.prefix && !next.item {
+                parts.push(ReaderPart { line: i + 1, end: i + 2, kind: 0, level: underline, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body: reader_inline(line) })
+                i += 2
+                continue
+            }
+            if next.prefix == lead.prefix && !next.item && line.contains("|") {
+                if reader_md_alignment(next.body) is .Some(columns) {
+                    let head = reader_md_split(line)
+                    if head.len() == columns.len() {
+                        let part = ReaderPart { line: i + 1, end: i + 2, kind: 5, prefix: reader_md_decorate(lead.prefix, alert, spoiler), columns: move columns }
+                        if !reader_md_table_row(line, part.columns.len(), mut part) { return .None }
+                        i += 2
+                        while i < lines.len() {
+                            let row = reader_md_scope(reader_md_line(source, lines.view_linear(), i), list_indent, list_prefix)
+                            if row.item || row.prefix != lead.prefix || !row.body.contains("|") || reader_md_trim(row.body) == "" { break }
+                            if !reader_md_table_row(row.body, part.columns.len(), mut part) { return .None }
+                            part.end = i + 1
+                            i += 1
+                        }
+                        parts.push(move part)
+                        continue
+                    }
+                }
+            }
+        }
+        let text = std.bytes.Bytes.new()
+        while i < lines.len() {
+            let current = reader_md_scope(reader_md_line(source, lines.view_linear(), i), list_indent, list_prefix)
+            let value = current.body
+            let trimmed = reader_md_trim(value)
+            if i > first && (trimmed == "" || current.item || current.prefix != lead.prefix || reader_md_special(trimmed)) { break }
+            // Inline parsing owns escaped and two-space hard breaks.
+            if i > first { text.push_byte('\n') }
+            text.push_str(value)
+            i += 1
+        }
+        let content = text.into_str() ?? return .None
+        parts.push(ReaderPart { line: first + 1, end: i, kind: 1, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body: reader_inline(content) })
+    }
+    .Some(move parts)
+}
+
+test "reader markdown parses headings paragraphs and unclosed fences" {
+    let .Some(parts) = reader_markdown("# Привет\n\nhello  \nworld\n\n```rust\nlet x = 1;\n") else { assert false; return }
+    assert parts.len() == 3 && parts[0].kind == 0 && parts[0].level == 1 && parts[0].line == 1
+    assert parts[0].body.text == "Привет" && parts[1].body.text == "hello\nworld"
+    assert parts[1].line == 3 && parts[1].end == 4
+    assert parts[2].kind == 2 && parts[2].lang == "rust" && parts[2].body.text == "let x = 1;" && parts[2].end == 7
+}
+
+test "reader markdown table ranges and visible list prefixes" {
+    let .Some(parts) = reader_markdown("| a | 猫 |\n| :--- | ---: |\n| x | y |\n\n- [x] done\n") else { assert false; return }
+    assert parts.len() == 2 && parts[0].kind == 5 && parts[0].columns.len() == 2
+    assert parts[0].columns[0] == 1 && parts[0].columns[1] == 3 && parts[0].cells.len() == 4
+    assert parts[0].body.text == "a\n猫\nx\ny\n" && parts[0].cells[1].from == 2 && parts[0].cells[1].to == 5
+    assert parts[1].prefix == "☑ " && parts[1].body.text == "done" && parts[1].line == 5
+}
+
+test "reader markdown respects input and block limits" {
+    let many = std.bytes.Bytes.new()
+    for _ in 0..8193 { many.push_str("# x\n") }
+    assert reader_markdown(many.to_str() ?? "") is .None
+    let large = std.bytes.Bytes.new()
+    large.resize(READER_MD_BYTES + 1, 'x')
+    assert reader_markdown(large.to_str() ?? "") is .None
+}
+
+test "reader fenced code keeps indentation and Markdown markers literally" {
+    let .Some(parts) = reader_markdown("```text\n    leading\n> quote\n- x\n  - nested\n    ```\nend\n```\n") else { assert false; return }
+    assert parts.len() == 1 && parts[0].kind == 2
+    assert parts[0].body.text == "    leading\n> quote\n- x\n  - nested\n    ```\nend"
+    assert parts[0].line == 1 && parts[0].end == 8
+    let .Some(quoted) = reader_markdown("> ```\n>   - x\n> > literal\n> ```\n") else { assert false; return }
+    assert quoted.len() == 1 && quoted[0].prefix == "> " && quoted[0].body.text == "  - x\n> literal"
+}
+
+test "reader indented blocks are code before Markdown markers" {
+    let .Some(parts) = reader_markdown("    # foo\n    > quote\n    - x\n    ```\n") else { assert false; return }
+    assert parts.len() == 1 && parts[0].kind == 2 && parts[0].line == 1 && parts[0].end == 4
+    assert parts[0].body.text == "# foo\n> quote\n- x\n```"
+}
+
+test "reader list continuation and nested fenced code preserve source lines" {
+    let input = "- one\n  two\n\n  ```rust\n  fn main() {\n    x();\n  }\n  ```\n- next\n"
+    let .Some(parts) = reader_markdown(input) else { assert false; return }
+    assert parts.len() == 3
+    assert parts[0].kind == 1 && parts[0].line == 1 && parts[0].end == 2 && parts[0].body.text == "one two"
+    assert parts[1].kind == 2 && parts[1].line == 4 && parts[1].end == 8
+    assert parts[1].body.text == "fn main() {\n  x();\n}"
+    assert parts[2].kind == 1 && parts[2].line == 9 && parts[2].body.text == "next"
+}
+
+test "reader nested lists and alerts retain labels and line numbers" {
+    let input = "> [!WARNING]\n> Caution here.\n>\n> - first\n> - second\n\n1. top\n   - nested\n     continuation\n   - [x] done\n2. next\n"
+    let .Some(parts) = reader_markdown(input) else { assert false; return }
+    assert parts.len() == 7 && parts[0].line == 2 && parts[0].body.text == "Caution here."
+    assert parts[0].prefix.contains("Warning:") && parts[1].body.text == "first" && parts[2].body.text == "second"
+    assert parts[4].line == 8 && parts[4].end == 9 && parts[4].body.text == "nested continuation"
+    assert parts[5].prefix.contains("☑") && parts[5].body.text == "done"
+    assert parts[6].body.text == "next"
+}
+
+test "reader html blocks spoilers and comments retain visible material" {
+    let input = "<idea>\nhello\n</idea>\n\n<details>\n<summary>Plan <b>here</b></summary>\n\nInside *text*.\n\n</details>\n\n<!-- secret -->\n\nAfter.\n"
+    let .Some(parts) = reader_markdown(input) else { assert false; return }
+    assert parts.len() == 3 && parts[0].line == 1 && parts[0].end == 3
+    assert parts[0].body.text == "<idea>\nhello\n</idea>"
+    assert parts[1].line == 8 && parts[1].body.text == "Inside text." && parts[1].prefix.contains("Plan here")
+    assert parts[2].line == 14 && parts[2].body.text == "After."
+    let .Some(unclosed) = reader_markdown("<!-- unfinished\nkeep this") else { assert false; return }
+    assert unclosed.len() == 1 && unclosed[0].body.text == "<!-- unfinished\nkeep this"
+}
+
+
+test "reader caps spoiler and footnote prefixes on UTF-8 boundaries" {
+    let name = ""
+    for _ in 0..1000 { name.push("猫") }
+    let source = "[^"; source.push(name); source.push("]: value\n")
+    let .Some(parts) = reader_markdown(source) else { assert false; return }
+    assert parts.len() == 1 && parts[0].prefix.len() <= 256 && parts[0].body.text == "value"
+    let details = "<details>\n<summary>"; details.push(name); details.push("</summary>\n\nbody\n\n</details>\n")
+    let .Some(spoiler) = reader_markdown(details) else { assert false; return }
+    assert spoiler.len() == 1 && spoiler[0].prefix.len() <= 256 && spoiler[0].body.text == "body"
+}

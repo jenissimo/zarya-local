@@ -69,7 +69,7 @@ priv fn draft_reminder(mut review: TaskReview) -> str {
 }
 
 priv fn draft_response(mut review: TaskReview, summary: str, mut reader: std.io.StdinLineReader) -> Option<str>
-    needs { std.sys.Stdio, ApprovalOS, std.Unsafe, ProjectFs, std.sys.Env }
+    needs { std.sys.Stdio, ApprovalOS, ReaderOS, std.Unsafe, ProjectFs, std.sys.Env }
 {
     if spec_step(mut review.spec, .Ready, "", draft_current(review.draft)) != .Yes {
         review.reminders += 1

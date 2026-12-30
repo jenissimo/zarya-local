@@ -26,6 +26,7 @@ python -B core/test/native_intent.py out/native/zarya.exe
 python -B core/test/native_spec.py out/native/zarya.exe
 python -B core/test/native_workflow.py out/native/zarya.exe
 python -B core/test/native_workers.py out/native/zarya.exe
+python -B core/test/native_markdown.py out/native/zarya.exe
 # Offline comparison tests also need rustc on PATH
 python -B core/test/native_reader.py out/native/zarya.exe
 python -B core/test/native_blocks.py out/native/zarya.exe
@@ -116,6 +117,7 @@ The model has to write or edit the draft, read the latest full file in one call 
 
 | During document review | Action |
 | --- | --- |
+| `/reader` | Open the verified document. Press `c` to comment on the current block, or `v` then `c` for a single source line. |
 | `/view 10` | Show up to 20 numbered source lines starting at line 10. |
 | `/note 3-5 Explain what happens on failure` | Attach a comment to lines 3 through 5. A single line also works. |
 | `/send` or a line of feedback | Send the accumulated notes, quoted text and any general feedback for revision. |
@@ -325,13 +327,13 @@ The client tells the model the exact names and checks every edit and write befor
 
 Assignments limit project writes only. File tools can still read other accessible inputs. Commands with `--sandbox` still have read-only project access. `--protect` snapshots the entire eligible working copy, including shared inputs. Neither the original checkout nor a writable dependency cache belongs in a worker's view.
 
-## Reader comparison
+## Read a document
 
-The [Blood reader](../../reader/blood/README.md) provides source previews and line comments in the console, plus offline comparison and annotation tools. The Rust reader still provides full Markdown rendering and the full-screen review UI.
+Run `zarya --reader README.md` offline, or type `/reader README.md` at the project prompt. Use a path relative to the current project. The [Blood reader](../../reader/blood/README.md) renders Markdown, searches text and can switch to numbered source. In Spec review, `/reader` always reuses the displayed revision. Exit with `q` or Esc. Only the decision prompt can send your notes or approve the draft.
 
 ## Editing and limits
 
-The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for commands that write source files, background jobs, broader permissions, the reader and the terminal UI. Those features still use the Rust session host.
+The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. The [hybrid agent](../blood/README.md) still has the richer terminal UI, background jobs, additional permissions and reader features such as diagram rendering.
 
 An existing file needs a complete read in an earlier response before `write`, or a previous successful write in the same task. A partial or clipped result grants no permission to overwrite the entire file. A targeted `edit` can select a unique block directly. After an observation, both tools check the SHA-256 digest of the original bytes. Write refuses to empty a populated file. Each change is limited to 1 MiB of accumulated JSON arguments and 8 MiB of resulting text. Large calls must arrive in fragments within the event limit. Schema errors reject a multi-call response before any writes. File operations then commit individually, so a later filesystem error does not undo an earlier success.
 

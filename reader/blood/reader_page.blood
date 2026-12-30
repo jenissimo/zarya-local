@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+priv struct ReaderPage {
+    focus: u64 = 0
+    top: u64 = 0
+    query: str = ""
+    message: str = ""
+    mode: u8 = 0
+    edit: ReaderField = ReaderField {}
+}
+
+priv fn reader_seek_line(sheet: ReaderSheet, n: u64) -> u64 {
+    for i in 0..sheet.rows.len() {
+        if sheet.parts[sheet.rows[i].block].end >= n { return i }
+    }
+    sheet.rows.len() - 1
+}
+
+priv fn reader_heading(sheet: ReaderSheet, focus: u64, back: bool) -> u64 {
+    let start = sheet.rows[focus].block
+    let section = 0u64
+    let i = 0u64
+    while i <= focus {
+        let row = sheet.rows[i]
+        if row.first && sheet.parts[row.block].kind == 0 { section = i }
+        i += 1
+    }
+    if back {
+        while section > 0 {
+            section -= 1
+            let row = sheet.rows[section]
+            if row.first && sheet.parts[row.block].kind == 0 { return section }
+        }
+        return 0
+    }
+    while i < sheet.rows.len() {
+        let row = sheet.rows[i]
+        if row.first && row.block > start && sheet.parts[row.block].kind == 0 { return i }
+        i += 1
+    }
+    focus
+}
+
+// Match across soft wraps, retaining offsets into the original UTF-8 even
+// for lower-case mappings that change byte width. One search hit per row.
+priv fn reader_search(sheet: ReaderSheet, query: str, focus: u64, back: bool) -> Option<u64> {
+    if query == "" { return .None }
+    let needle = std.text.lower(query)
+    let pos = 0u64
+    let found = sheet.rows.len()
+    let distance = sheet.rows.len() + 1
+    for b in 0..sheet.parts.len() {
+        let folded = std.text.lower(sheet.parts[b].body.text)
+        let at = 0u64
+        let raw = 0u64
+        let p = 0u64
+        while at < folded.len() {
+            let hit = std.bytes.find(folded, at, folded.len(), needle)
+            if hit == folded.len() { break }
+            while p < hit && raw < sheet.parts[b].body.text.len() {
+                raw += std.text.decode_char(sheet.parts[b].body.text, raw).len
+                p += std.text.decode_char(folded, p).len
+            }
+            while pos + 1 < sheet.rows.len() &&
+                (sheet.rows[pos].block < b || (sheet.rows[pos + 1].block == b && sheet.rows[pos + 1].from <= raw)) { pos += 1 }
+            let d = if back { focus + sheet.rows.len() - pos } else { pos + sheet.rows.len() - focus }
+            if d > sheet.rows.len() { d -= sheet.rows.len() }
+            if d < distance { distance = d; found = pos }
+            at = hit + needle.len()
+        }
+    }
+    if found == sheet.rows.len() { return .None }
+    .Some(found)
+}
+
+priv fn reader_title(mut out: str, text: str, width: u64) {
+    let _ = reader_safe(mut out, text, width)
+    out.push("\x1b[0m")
+}
+
+priv fn reader_window(mut page: ReaderPage, count: u64, height: u64) {
+    page.focus = std.num.min(page.focus, count - 1)
+    if page.focus < page.top { page.top = page.focus }
+    if page.focus >= page.top + height { page.top = page.focus + 1 - height }
+    page.top = std.num.min(page.top, count.saturating_sub(height))
+}
+
+priv fn reader_frame(sheet: ReaderSheet, page: ReaderPage, file: str, height: u64, review: bool, n: u64) -> str {
+    let width = sheet.room + 2
+    let out = "\x1b[1;96m"
+    let mode = if sheet.source { "source" } else { "Markdown" }
+    reader_title(mut out, " ZARYA  /  $mode  /  $file", width)
+    for r in page.top..page.top + height {
+        out.push("\r\n")
+        if r >= sheet.rows.len() { continue }
+        let row = sheet.rows[r]
+        let focus = page.focus == r
+        if focus { out.push("\x1b[1;93m› ") } else { out.push("  ") }
+        reader_paint_line(mut out, sheet.parts[row.block], row, sheet.room, sheet.source, true, focus)
+    }
+    let block = sheet.rows[page.focus].block
+    let from = sheet.parts[block].line
+    let to = sheet.parts[block].end
+    let range = if from == to { "$from" } else { "$from-$to" }
+    let index = page.focus + 1
+    let total = sheet.rows.len()
+    let notes = if review { "   $n notes" } else { "" }
+    let info = if page.message != "" { page.message.clone() } else if page.query != "" { let q = page.query; "/$q" } else { "" }
+    out.push("\r\n\x1b[36m")
+    reader_title(mut out, " L$range   $index/$total$notes   $info", width)
+    out.push("\r\n\x1b[1m")
+    if page.mode != 0 {
+        let label = if page.mode == 1 { " Find   " } else { " Comment   " }
+        let room = std.num.max(width.saturating_sub(label.len() + 1), 2u64)
+        let field = reader_field_show(page.edit, room)
+        let text = field.rows[field.y]
+        let at = 0u64
+        let x = 0u64
+        while at < text.len() && x < field.x {
+            let d = std.text.decode_char(text, at)
+            x += std.text.char_width(d.c)
+            at += d.len
+        }
+        out.push(label)
+        let _ = reader_safe(mut out, text[..at], room)
+        out.push("\x1b[93m▏\x1b[0m")
+        let _ = reader_safe(mut out, text[at..], room.saturating_sub(x))
+    } else {
+        let annotate = if review { "c comment   " } else { "" }
+        reader_title(mut out, " q close   / find   n/N   $annotate v source   [ ] headings   PgUp PgDn", width)
+    }
+    out
+}
+
+test "reader headings and searches preserve Unicode line anchors through reflow" {
+    let text = "# Раз\n\nпервый пример\n\n## Два\n\nКот гуляет по крыше"
+    let sheet = reader_sheet(text, 12, false) ?? ReaderSheet {}
+    assert sheet.rows.len() > 4
+    let at = reader_search(sheet, "ГУЛЯЕТ ПО КРЫШЕ", 0, false) ?? 0
+    assert at > 1 && sheet.parts[sheet.rows[at].block].line == 7
+    assert reader_heading(sheet, at, true) == 0
+    assert reader_heading(sheet, 0, false) == reader_seek_line(sheet, 5)
+    assert reader_search(sheet, "тест", at, true) is .None
+    let page = ReaderPage { focus: at }
+    reader_window(mut page, sheet.rows.len(), 2)
+    assert page.top <= at && page.top + 2 > at
+    let frame = reader_frame(sheet, page, "doc\x1b]0;hi\x07", 2, true, 3)
+    assert !frame.contains("\x1b]") && !frame.contains("\x07")
+}

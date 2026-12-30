@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+// Bounded vertical table fallback. Each original cell, including the first
+// row, is copied once with its spans. Repeated labels are plain, bounded
+// excerpts, so a long or styled heading cannot multiply without limit.
+priv fn reader_table_list_push(mut out: ReaderInlineState, text: str, mut work: u64) -> bool {
+    if text.len() > READER_TABLE_BYTES - out.text.len() ||
+       text.len() > READER_TABLE_WORK - work { return false }
+    work += text.len()
+    reader_inline_emit(mut out, text, 0, "")
+    true
+}
+
+priv fn reader_table_list_nonempty(part: ReaderPart) -> bool {
+    for cell in part.cells {
+        let at = cell.from
+        while at < cell.to {
+            let c = std.text.decode_char(part.body.text, at)
+            if !std.text.is_whitespace(c.c) { return true }
+            at += c.len
+        }
+    }
+    false
+}
+
+// A label is at most 128 UTF-8 bytes from the heading, and at most 32
+// display cells. Full headings are emitted separately even when abbreviated.
+priv fn reader_table_list_label(text: str, cell: ReaderCellRange, index: u64, room: u64) -> str {
+    let number = index + 1
+    let label = "$number. "
+    if room <= label.len() + 3 { return label }
+    let limit = std.num.min(room - label.len() - 2, 32u64)
+    let at = cell.from
+    let bytes = 0u64
+    let width = 0u64
+    let excerpt = ""
+    while at < cell.to {
+        let c = std.text.decode_char(text, at)
+        if c.c == 10 || c.c == 13 { break }
+        let bad = c.c < 32 || (c.c >= 127 && c.c <= 159) || c.c == 0x061c || c.c == 0x200e || c.c == 0x200f ||
+            (c.c >= 0x2028 && c.c <= 0x202e) || (c.c >= 0x2066 && c.c <= 0x2069)
+        let w = if bad { 1u64 } else { std.text.char_width(c.c) }
+        if width + w > limit || bytes + c.len > 128 { break }
+        if bad { excerpt.push("?") } else { excerpt.push_char(c.c) }
+        width += w
+        bytes += c.len
+        at += c.len
+    }
+    if excerpt != "" { label.push(excerpt); label.push(": ") }
+    label
+}
+
+priv fn reader_table_list(part: ReaderPart, room: u64) -> Option<ReaderInline> {
+    if room == 0 || room > 4096 || !reader_table_valid(part) || !reader_table_list_nonempty(part) { return .None }
+    let cols = part.columns.len()
+    let labels: Vec<str> = []
+    for i in 0..cols { labels.push(reader_table_list_label(part.body.text, part.cells[i], i, room)) }
+    let out = ReaderInlineState {}
+    let work = 0u64
+    // Emit the full original header cells once, independent of label width.
+    for i in 0..cols {
+        if i > 0 && !reader_table_list_push(mut out, "\n", mut work) { return .None }
+        let number = i + 1
+        if !reader_table_list_push(mut out, "$number. ", mut work) { return .None }
+        let cell = part.cells[i]
+        if !reader_table_copy(part.body, cell.from, cell.to, mut out, mut work) { return .None }
+    }
+    // Every subsequent cell gets its own heading and the original value.
+    for i in cols..part.cells.len() {
+        if !reader_table_list_push(mut out, "\n", mut work) ||
+           !reader_table_list_push(mut out, labels[i % cols], mut work) { return .None }
+        let cell = part.cells[i]
+        if !reader_table_copy(part.body, cell.from, cell.to, mut out, mut work) { return .None }
+    }
+    .Some(ReaderInline { text: out.text.into_str() ?? return .None, spans: move out.spans })
+}
+
+test "reader vertical table repeats labels and preserves Unicode and spans" {
+    let .Some(parts) = reader_markdown("| **Name** | [猫](https://example.com) |\n| --- | --- |\n| Alice | привет |\n| Bob | 東京 |\n") else { assert false; return }
+    let .Some(view) = reader_table_list(parts[0], 30) else { assert false; return }
+    assert view.text == "1. Name\n2. 猫\n1. Name: Alice\n2. 猫: привет\n1. Name: Bob\n2. 猫: 東京"
+    assert view.spans.len() == 2
+    assert view.text[view.spans[0].from..view.spans[0].to] == "Name" && view.spans[0].style == 1
+    assert view.text[view.spans[1].from..view.spans[1].to] == "猫" && view.spans[1].link == "https://example.com"
+    let .Some(narrow) = reader_table_list(parts[0], 3) else { assert false; return }
+    assert narrow.text.contains("1. Alice") && narrow.text.contains("2. привет")
+    assert narrow.text.contains("1. Name") && narrow.text.contains("2. 猫")
+}
+
+test "reader vertical table bounds repeated headings and declines empty input" {
+    let empty = ReaderPart { line: 1, end: 1, kind: 5, columns: [0u8],
+        body: ReaderInline { text: "\n" }, cells: [ReaderCellRange { from: 0, to: 0 }] }
+    assert reader_table_list(empty, 20) is .None
+    let bad = ReaderPart { line: 1, end: 1, kind: 5 }
+    assert reader_table_list(bad, 20) is .None
+    let long = ""
+    for _ in 0..5000 { long.push("a") }
+    let text = long.clone(); text.push("\nx\ny")
+    let part = ReaderPart { line: 1, end: 1, kind: 5, columns: [0u8], body: ReaderInline { text },
+        cells: [ReaderCellRange { from: 0, to: 5000 }, ReaderCellRange { from: 5001, to: 5002 },
+                ReaderCellRange { from: 5003, to: 5004 }] }
+    let .Some(view) = reader_table_list(part, 20) else { assert false; return }
+    assert view.text.len() < 5100 && view.text.starts_with("1. ") && view.text.ends_with("y")
+    assert reader_table_list(part, 0) is .None
+}
