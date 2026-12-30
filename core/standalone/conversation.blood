@@ -20,15 +20,45 @@ priv service ModelAccess {
     fn close(mut link: ModelLink)
 }
 
+// Shared tool-free conversation state. A request remains provisional until
+// the caller has received and validated the complete assistant response.
+priv struct ChatMemory {
+    history: Vec<str>
+    bytes: u64
+}
+
+priv fn chat_memory(prompt: str) -> ChatMemory {
+    let row = chat_row("system", prompt)
+    let bytes = row.len()
+    ChatMemory { history: [move row], bytes }
+}
+
+priv fn chat_body(memory: ChatMemory, link: ModelLink, config: ChatConfig, model: str,
+                  question: str, user_bytes: u64, mut turn: Budget) -> std.bytes.Bytes {
+    let estimated = (memory.bytes + user_bytes) / 3 + 8 * (memory.history.len() + 1)
+    answer_budget(link.limit, estimated, 48000, mut turn)
+    if turn.answer <= 1 { return std.bytes.Bytes.new() }
+    request_json(memory.history.view_linear(), RequestOptions {
+        model: model.clone(), most: std.num.min(config.max_tokens, turn.answer),
+        question: .Some(question.clone()), effort: config.effort.clone(),
+        defaults: link.defaults.clone(), extra: link.extra.clone(),
+    })
+}
+
+priv fn chat_record(mut memory: ChatMemory, user: str, reply: str) {
+    let assistant = chat_row("assistant", reply)
+    memory.bytes += user.len() + assistant.len()
+    memory.history.push(user.clone())
+    memory.history.push(move assistant)
+}
+
 priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task: Option<str>,
                  mut reader: std.io.StdinLineReader, nested: bool, mut back: bool) -> u8
     needs { ModelAccess, PeerCheck, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost }
 {
     let link = ModelLink { address: address.clone(), limit }
     defer ModelAccess.close(mut link)
-    let system = chat_row("system", config.system)
-    let history: Vec<str> = [system.clone()]
-    let bytes = system.len()
+    let memory = chat_memory(config.system)
     if !say("Private chat keeps no local history. The local server controls its cache and logs.", true) { return 1 }
     if task is .None && !say(if nested { "ZARYA PRIVATE   /clear   /back   /exit" } else { "ZARYA   /clear   /exit" }, true) { return 1 }
     loop {
@@ -42,29 +72,21 @@ priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task:
             if cmd == "/exit" || cmd == "/quit" { return 0 }
             if nested && cmd == "/back" { back = true; return 0 }
             if cmd == "/clear" {
-                history.clear()
-                history.push(system.clone())
-                bytes = system.len()
+                memory = chat_memory(config.system)
                 continue
             }
             if blank(question) { continue }
         }
         let user = chat_row("user", question)
-        let estimated = (bytes + user.len()) / 3 + 8 * (history.len() + 1)
         let turn = Budget {}
         let issue = ModelAccess.prepare(mut link, model, config.effort, true)
         if issue != "" { return fail_chat(issue) }
-        answer_budget(link.limit, estimated, 48000, mut turn)
+        let body = chat_body(memory, link, config, model, question, user.len(), mut turn)
         if turn.answer <= 1 {
             if task is .Some(_) { return fail_chat("Input exceeds the configured context.") }
             if !say("Context full. Use /clear or send a shorter message.", true) { return 1 }
             continue
         }
-        let body = request_json(history.view_linear(), RequestOptions {
-            model: model.clone(), most: std.num.min(config.max_tokens, turn.answer),
-            question: .Some(question), effort: config.effort.clone(),
-            defaults: link.defaults.clone(), extra: link.extra.clone(),
-        })
         let stream = chat_stream(turn.thoughts)
         if !post_chat(link, body.view_of(), mut stream) {
             return fail_chat("Local model request failed. Check the server and ZARYA_URL.")
@@ -74,10 +96,7 @@ priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task:
         }
         if !say(reply, false) { return 1 }
         if task is .Some(_) { return 0 }
-        let assistant = chat_row("assistant", reply)
-        bytes += user.len() + assistant.len()
-        history.push(user)
-        history.push(assistant)
+        chat_record(mut memory, user, reply)
     }
 }
 

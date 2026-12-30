@@ -139,6 +139,7 @@ core/native/outputs.blood
 core/native/package.blood
 core/native/paths.blood
 core/native/points.blood
+core/native/private_live.blood
 core/native/program.blood
 core/native/publish.blood
 core/native/reader_cli.blood
@@ -153,6 +154,8 @@ core/native/session.blood
 core/native/session_index.blood
 core/native/setup.lua
 core/native/store.blood
+core/native/theme.blood
+core/native/theme_ui.blood
 core/native/tools.blood
 core/native/tools.json
 core/native/transcript.blood
@@ -288,6 +291,7 @@ core/test/native_live.py
 core/test/native_markdown.py
 core/test/native_network.py
 core/test/native_output.py
+core/test/native_private_live.py
 core/test/native_reader.py
 core/test/native_recovery.py
 core/test/native_safety.py
@@ -295,6 +299,7 @@ core/test/native_sandbox.py
 core/test/native_sessions.py
 core/test/native_spec.py
 core/test/native_terminal.py
+core/test/native_themes.py
 core/test/native_worker.py
 core/test/native_workers.py
 core/test/native_workflow.py
@@ -611,6 +616,7 @@ reader/vendor/unicase/Cargo.toml
 reader/vendor/unicase/src/lib.rs
 tools/blood_chat.py
 tools/blood_client.py
+tools/blood_themes.py
 tools/blood_tools.py
 tools/check_portability.py
 tools/check_sources.py

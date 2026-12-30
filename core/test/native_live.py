@@ -32,8 +32,12 @@ FINAL = "Единственный окончательный ответ"
 
 
 class Stream:
-    def __init__(self):
+    def __init__(self, hold_headers=False):
+        self.arrived = threading.Event()
         self.opened = threading.Event()
+        self.headers = threading.Event()
+        if not hold_headers:
+            self.headers.set()
         self.queue = queue.Queue()
 
     def send(self, part):
@@ -43,6 +47,7 @@ class Stream:
             raise AssertionError("loopback server did not send the SSE chunk")
 
     def finish(self):
+        self.headers.set()
         self.queue.put((None, None))
 
 
@@ -75,14 +80,19 @@ class Live(unittest.TestCase):
                 except queue.Empty:
                     self.send_error(503)
                     return
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Transfer-Encoding", "chunked")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.flush()
-                stream.opened.set()
+                stream.arrived.set()
                 try:
+                    # The default is already open; an explicit held-header
+                    # plan exercises cancellation before any HTTP response.
+                    if not stream.headers.wait(8):
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.flush()
+                    stream.opened.set()
                     while True:
                         try:
                             data, sent = stream.queue.get(timeout=12)
@@ -116,8 +126,8 @@ class Live(unittest.TestCase):
         for stream in self.all_streams:
             stream.finish()
 
-    def stream(self):
-        plan = Stream()
+    def stream(self, hold_headers=False):
+        plan = Stream(hold_headers)
         self.all_streams.append(plan)
         self.plans.put(plan)
         return plan
@@ -221,6 +231,40 @@ class Live(unittest.TestCase):
         self.assertIn("Новая задача", str(self.live_requests[-1]["messages"]))
         self.assertIn(CANCELLED_ROW, [m.get("content") for m in self.live_requests[-1]["messages"] if m["role"] == "user"])
         self.finish(app)
+
+    def test_escape_cancels_before_headers_and_discards_queued_input(self):
+        pending = self.stream(hold_headers=True)
+        follow = self.stream()
+        queued = "queued-before-headers-must-not-be-sent"
+        late = "late-preheader-answer-must-not-be-saved"
+        app = self.start()
+        app.key("Запрос до заголовков\r")
+        self.assertTrue(pending.arrived.wait(5), "loopback server did not receive the request")
+        self.assertFalse(pending.opened.is_set(), "fixture sent headers before cancellation")
+        self.expect(app, "Esc stop")
+        app.key(queued + "\r")
+        threading.Event().wait(0.15)
+        self.assertEqual(len(self.live_requests), 1)
+        app.key("\x1b")
+        self.expect(app, "Generation cancelled")
+        self.assertTrue(app.alive(), app.screen())
+        self.assertFalse(pending.opened.is_set())
+        # Release a valid late reply after cancellation. The client must not
+        # publish it or insert it into the following request/session.
+        pending.queue.put((wire.event({"content": late}) + wire.STOP + wire.DONE, threading.Event()))
+        pending.finish()
+        app.key("Новая задача после заголовков\r")
+        self.completed_answer(follow, "Ответ после ожидания")
+        self.expect(app, "Ответ после ожидания")
+        self.assertEqual(len(self.live_requests), 2)
+        messages = self.live_requests[-1]["messages"]
+        self.assertEqual(messages[-1]["content"], "Новая задача после заголовков")
+        self.assertNotIn(queued, str(messages))
+        self.assertNotIn(late, str(messages))
+        self.assertIn(CANCELLED_ROW, [m.get("content") for m in messages if m["role"] == "user"])
+        self.finish(app)
+        self.assertNotIn(queued.encode(), self.session_bytes())
+        self.assertNotIn(late.encode(), self.session_bytes())
 
     def test_ctrl_c_cancels_stream_without_saving_partial_deltas(self):
         pending, follow = self.stream(), self.stream()

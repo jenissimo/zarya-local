@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only trusted palette data goes into SGR. Prompt text and theme names
+// supplied by an operator never become terminal control sequences.
+priv fn theme_escape(fg: u32, bg: u32) -> str {
+    let r = (fg >> 16) & 255
+    let g = (fg >> 8) & 255
+    let b = fg & 255
+    let x = (bg >> 16) & 255
+    let y = (bg >> 8) & 255
+    let z = bg & 255
+    "\x1b[38;2;$r;$g;$b;48;2;$x;$y;$z\x6d"
+}
+
+priv fn theme_label(theme: ThemeState) -> bool needs { std.sys.Stdio } {
+    let name = theme_current_name(theme)
+    name != "" && say("  Theme $name", true)
+}
+
+priv fn theme_row(palette: ThemePalette, width: u64) -> str {
+    let name = palette.name
+    let about = palette.about
+    let c = palette.colors
+    let row = "\r\x1b[2K"
+    let title = "Preview $name"
+    let room = width.saturating_sub(1)
+    row.push(theme_escape(c.text, c.back))
+    row.push(title[..std.num.min(title.len(), room)])
+    let left = room.saturating_sub(title.len())
+    if left >= 12 {
+        row.push("  ")
+        for ink in [c.dim, c.accent, c.head, c.code, c.text] {
+            row.push(theme_escape(ink, c.back))
+            row.push("██")
+        }
+        left -= 12
+    }
+    if left >= 26 {
+        row.push(theme_escape(c.text, c.back))
+        if left >= 30 + about.len() { row.push("  $about") }
+        row.push("  <>  Enter set  Esc back")
+    }
+    row.push("\x1b[0m")
+    row
+}
+
+priv fn theme_preview(mut term: ChatTerminal, mut theme: ThemeState) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    theme_begin(mut theme)
+    loop {
+        let palette = theme_current(theme) ?? return false
+        if !reader_write(theme_row(palette, term.width)) { return false }
+        let key = chat_terminal_key(mut term) ?? return false
+        match key.key {
+            READER_RESIZE => if !chat_terminal_width(mut term) { return false },
+            READER_LEFT | READER_UP => theme_move(mut theme, false),
+            READER_RIGHT | READER_DOWN => theme_move(mut theme, true),
+            3 | 27 => { theme_cancel(mut theme); return true },
+            13 => return theme_accept(mut theme) is .Some(_),
+            _ => {},
+        }
+    }
+}
+
+priv fn theme_command(mut theme: ThemeState, input: str) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    if input != "" {
+        let name = std.text.ascii_lower_str(input)
+        if !theme_choose(mut theme, name) { return say("Unknown theme. Use /theme to preview available colors.", true) }
+    } else {
+        let term = ChatTerminal {}
+        if !chat_terminal_open(mut term) { return false }
+        let ok = theme_preview(mut term, mut theme)
+        let clear = reader_write("\r\x1b[0m\x1b[2K")
+        let closed = chat_terminal_close(mut term)
+        let flushed = ApprovalOS.flush(term.input) != 0
+        if !ok || !clear || !closed || !flushed { return false }
+    }
+    theme_label(theme)
+}
+
+priv fn private_live_banner(nested: bool, private_mode: bool, theme: ThemeState) -> bool needs { std.sys.Stdio } {
+    let heading = if private_mode { "ZARYA PRIVATE" } else { "ZARYA CHAT" }
+    let extra = if nested { "/back   " } else { "" }
+    say("$heading   /clear   /theme   $extra/exit", true) && theme_label(theme)
+}
+
+test "theme codes use RGB components without affecting adjacent rows" {
+    assert theme_escape(0x12abff, 0x00fe01) == "\x1b[38;2;18;171;255;48;2;0;254;1m"
+    let .Some(p) = theme_get(0, false) else { assert false; return }
+    assert theme_row(p, 6).ends_with("Previ\x1b[0m")
+    assert theme_row(p, 80).contains("Preview dawn")
+}

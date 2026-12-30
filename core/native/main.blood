@@ -36,7 +36,18 @@ pub fn main() -> u8 {
                     settings.model = profile.model.clone()
                     settings.limit = std.num.min(settings.limit, profile.limit)
                 }
-                if settings.flags.private_chat || settings.flags.chat { provide { ManagedAccess } { return private_session(settings) } }
+                if settings.flags.private_chat || settings.flags.chat {
+                    provide { ManagedAccess } {
+                        if settings.task is .None && watch_console() {
+                            let config = chat_config(PROMPT_SOURCE, settings.model, settings.effort, 98304)
+                                ?? return fail_chat("Invalid private prompt or model settings.")
+                            let back = false
+                            let theme = theme_initial(true, .None, "")
+                            return private_live(settings, config, false, settings.flags.private_chat, mut back, mut theme)
+                        }
+                        return private_session(settings)
+                    }
+                }
                 let rule = write_assignment(mut settings.writable) ?? return fail_chat("Invalid or conflicting --allow-write file paths.")
                 if !project_scope() { return fail_chat("Choose an ordinary local project folder, or use --private for tool-free chat.") }
                 if settings.task is .Some(task) {

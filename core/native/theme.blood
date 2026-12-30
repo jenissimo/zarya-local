@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: Apache-2.0
+// Catalog and base inks are generated from core/lua/themes.lua and look.lua
+// by tools/blood_themes.py into staged theme_data.blood. The caller owns UI,
+// settings persistence and separate regular/private state.
+priv struct ThemeSpec {
+    name: str
+    about: str
+    stops: Vec<u32> = []
+    named: bool = false
+    has_fail: bool = false
+    fail: u32 = 0
+}
+@derive(Copy)
+priv struct ThemeColors {
+    text: u32
+    dim: u32
+    head: u32
+    code: u32
+    user: u32
+    think: u32
+    fail: u32
+    accent: u32
+    rule: u32
+    back: u32
+}
+priv struct ThemePalette {
+    name: str = ""
+    about: str = ""
+    stops: Vec<u32> = []
+    colors: ThemeColors = theme_base()
+    shades: [u32; 256] = [0; 256]
+    ramp: bool = false
+}
+priv struct ThemeState {
+    private_chat: bool = false
+    selected: u64 = 0
+    preview: u64 = 0
+    choosing: bool = false
+}
+
+priv fn theme_count(private_chat: bool) -> u64 {
+    THEME_REGULAR_COUNT + if private_chat { 1u64 } else { 0u64 }
+}
+
+// Private mode inserts polar first, exactly as the shared Lua picker does.
+priv fn theme_index(index: u64, private_chat: bool) -> Option<u64> {
+    if index >= theme_count(private_chat) { return .None }
+    if private_chat { if index == 0 { .Some(THEME_POLAR_INDEX) } else { .Some(index - 1) } }
+    else { .Some(index) }
+}
+
+priv fn theme_get(index: u64, private_chat: bool) -> Option<ThemePalette> {
+    let spec = theme_data(theme_index(index, private_chat) ?? return .None) ?? return .None
+    let colors = theme_base()
+    if spec.named {
+        colors.dim = THEME_PALETTE_DIM
+        colors.accent = THEME_PALETTE_ACCENT
+        colors.head = THEME_PALETTE_HEAD
+        colors.code = THEME_PALETTE_CODE
+    }
+    if spec.has_fail { colors.fail = spec.fail }
+    let shades: [u32; 256] = [0; 256]
+    let ramp = spec.stops.len() > 0
+    if ramp {
+        if !palette_shades(spec.stops.view_linear(), mut shades) { return .None }
+        let fail = colors.fail
+        colors.text = palette_shade(colors.text, fail, shades)
+        colors.dim = palette_shade(colors.dim, fail, shades)
+        colors.head = palette_shade(colors.head, fail, shades)
+        colors.code = palette_shade(colors.code, fail, shades)
+        colors.user = palette_shade(colors.user, fail, shades)
+        colors.think = palette_shade(colors.think, fail, shades)
+        colors.accent = palette_shade(colors.accent, fail, shades)
+        colors.rule = palette_shade(colors.rule, fail, shades)
+        colors.back = palette_shade(colors.back, fail, shades)
+    }
+    .Some(ThemePalette { name: spec.name.clone(), about: spec.about.clone(), stops: move spec.stops, colors, shades, ramp })
+}
+
+// Map any other original role once through the same lookup. Error ink is
+// protected, as are terminal-default sentinels, by shared palette_shade.
+priv fn theme_ink(theme: ThemePalette, color: u32) -> u32 {
+    if !theme.ramp { color } else { palette_shade(color, theme.colors.fail, theme.shades) }
+}
+
+priv fn theme_find(name: str, private_chat: bool) -> Option<u64> {
+    // Explicit reset is a convenient alias, not an extra catalog entry.
+    if name == "default" { return .Some(0) }
+    for i in 0..theme_count(private_chat) {
+        let spec = theme_data(theme_index(i, private_chat) ?? return .None) ?? return .None
+        if spec.name == name { return .Some(i) }
+    }
+    .None
+}
+
+// None means the environment override was absent; Some("") is a present,
+// invalid override and falls back to dawn, matching Lua's truthy empty string.
+// Private mode ignores the regular override and uses only its own setting.
+priv fn theme_initial(private_chat: bool, forced: Option<str>, saved: str) -> ThemeState {
+    let wanted = saved.clone()
+    if !private_chat && forced is .Some(value) { wanted = value.clone() }
+    let selected = theme_find(wanted, private_chat) ?? 0
+    ThemeState { private_chat, selected, preview: selected }
+}
+
+priv fn theme_setting(private_chat: bool) -> str { if private_chat { "private_theme" } else { "theme" } }
+priv fn theme_current(state: ThemeState) -> Option<ThemePalette> {
+    theme_get(if state.choosing { state.preview } else { state.selected }, state.private_chat)
+}
+
+// /theme NAME applies immediately. Empty input is for the picker and is not
+// interpreted here. The caller persists the resulting name in theme_setting.
+priv fn theme_choose(mut state: ThemeState, name: str) -> bool {
+    let selected = theme_find(name, state.private_chat) ?? return false
+    state.selected = selected
+    state.preview = selected
+    state.choosing = false
+    true
+}
+priv fn theme_current_name(state: ThemeState) -> str {
+    let theme = theme_current(state) ?? return ""
+    theme.name.clone()
+}
+
+priv fn theme_begin(mut state: ThemeState) { state.preview = state.selected; state.choosing = true }
+priv fn theme_move(mut state: ThemeState, forward: bool) {
+    if !state.choosing { return }
+    let count = theme_count(state.private_chat)
+    state.preview = if forward { (state.preview + 1) % count } else { (state.preview + count - 1) % count }
+}
+priv fn theme_cancel(mut state: ThemeState) { state.preview = state.selected; state.choosing = false }
+priv fn theme_accept(mut state: ThemeState) -> Option<str> {
+    if !state.choosing { return .None }
+    let selected = theme_get(state.preview, state.private_chat) ?? return .None
+    state.selected = state.preview
+    state.choosing = false
+    .Some(selected.name.clone())
+}
+
+test "theme catalog and palette use source names and shared ramps" {
+    assert theme_count(false) == 17 && theme_count(true) == 18
+    let .Some(dawn) = theme_get(0, false) else { assert false; return }
+    assert dawn.name == "dawn" && !dawn.ramp && dawn.colors.back == 0x0d0b16 && dawn.colors.text == 0xf2e8dc
+    let .Some(frost) = theme_get(theme_find("frost", false) ?? 999, false) else { assert false; return }
+    assert frost.colors.back == 0xeff5fb && frost.colors.text == 0x1e283e && frost.colors.fail == 0xb21839
+    assert theme_ink(frost, frost.colors.fail) == 0xb21839
+    assert theme_ink(frost, TERMINAL_DEFAULT) == TERMINAL_DEFAULT
+    assert theme_find("polar", false) is .None && theme_current_name(theme_initial(true, .None, "")) == "polar"
+}
+
+test "theme private defaults override isolation and preview cancellation" {
+    let regular = theme_initial(false, .Some("green"), "signal")
+    assert theme_current_name(regular) == "green"
+    let empty = theme_initial(false, .Some(""), "green")
+    assert theme_current_name(empty) == "dawn"
+    let private = theme_initial(true, .Some("green"), "")
+    assert theme_current_name(private) == "polar" && theme_setting(true) == "private_theme"
+    assert theme_choose(mut private, "folio") && theme_current_name(private) == "folio"
+    theme_begin(mut private)
+    theme_move(mut private, true)
+    assert theme_current_name(private) == "frost"
+    theme_cancel(mut private)
+    assert theme_current_name(private) == "folio"
+    theme_begin(mut private)
+    theme_move(mut private, true)
+    assert theme_accept(mut private) == .Some("frost") && theme_current_name(private) == "frost"
+    assert !theme_choose(mut private, "not-a-theme") && theme_current_name(private) == "frost"
+    assert theme_choose(mut private, "default") && theme_current_name(private) == "polar"
+    assert theme_current_name(regular) == "green"
+}

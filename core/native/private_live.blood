@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+// This loop owns only its in-memory conversation. It never opens a project
+// session or passes private input to the project prompt or its history.
+priv fn private_live_command(question: str, nested: bool) -> u8 {
+    let cmd = std.text.ascii_lower_str(dialog_trim(question))
+    if cmd == "/exit" || cmd == "/quit" { return 1 }
+    if nested && cmd == "/back" { return 2 }
+    if cmd == "/clear" { return 3 }
+    if task_command(cmd, "/theme") { return 4 }
+    0
+}
+
+priv fn private_live(settings: Options, config: ChatConfig, nested: bool, private_mode: bool,
+                     mut back: bool, mut theme: ThemeState) -> u8
+    needs { ModelAccess, PeerCheck, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio,
+            SseHost, ReaderOS, ApprovalOS, std.Unsafe }
+{
+    back = false
+    let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
+    defer ModelAccess.close(mut link)
+    let memory = chat_memory(config.system)
+    let past = ChatPast {}
+    if !say("Private chat keeps no local history. The local server controls its cache and logs.", true) { return 1 }
+    if !private_live_banner(nested, private_mode, theme) { return 1 }
+    loop {
+        let line = chat_prompt(past, theme) catch {
+            ChatInputError { .. } => return fail_chat("Invalid or oversized input.")
+        }
+        let question = line ?? return 0
+        let cmd = private_live_command(question, nested)
+        if cmd == 1 { return 0 }
+        if cmd == 2 { back = true; return 0 }
+        if cmd == 3 {
+            memory = chat_memory(config.system)
+            past = ChatPast {}
+            continue
+        }
+        if cmd == 4 {
+            let trimmed = dialog_trim(question)
+            let name = dialog_trim(trimmed[6..].clone())
+            if !theme_command(mut theme, name) { return 1 }
+            continue
+        }
+        if blank(question) { continue }
+        let user = chat_row("user", question)
+        let turn = Budget {}
+        let issue = ModelAccess.prepare(mut link, settings.model, config.effort, true)
+        if issue != "" { return fail_chat(issue) }
+        let body = chat_body(memory, link, config, settings.model, question, user.len(), mut turn)
+        if turn.answer <= 1 {
+            if !say("Context full. Use /clear or send a shorter message.", true) { return 1 }
+            continue
+        }
+        let stream = chat_stream(turn.thoughts)
+        let sent = watch_post(link, body.view_of(), mut stream)
+        if stream.pulse.cancelled {
+            // Release the managed private server as well as the connection.
+            // A new request must prepare a new link; the interrupted turn is
+            // never appended to the in-memory conversation.
+            ModelAccess.close(mut link)
+            link = ModelLink { address: settings.address.clone(), limit: settings.limit }
+            if !say("  Generation cancelled", true) { return 1 }
+            continue
+        }
+        if !sent { return fail_chat("Local model request failed. Check the server and ZARYA_URL.") }
+        let .Some(reply) = chat_reply(mut stream) else {
+            return fail_chat("Incomplete or invalid model response. Nothing was added to history.")
+        }
+        if !say(reply, false) { return 1 }
+        if !dialog_trim(question).starts_with("/") { chat_editor_remember(mut past, question) }
+        chat_record(mut memory, user, reply)
+    }
+}
+
+test "private live commands stay local and back is nested only" {
+    assert private_live_command(" /EXIT ", true) == 1
+    assert private_live_command("/back", true) == 2
+    assert private_live_command("/back", false) == 0
+    assert private_live_command("/clear", false) == 3
+    assert private_live_command(" /theme Frost ", false) == 4
+    assert private_live_command("/theme", true) == 4
+    assert private_live_command("/themepark", true) == 0
+}

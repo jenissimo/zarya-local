@@ -14,7 +14,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / 'core'
 MODULES = 'agent args http request sse stream'.split()
-PROJECT = 'checks edit editor entries find head output protection read risk search secrets spec'.split()
+PROJECT = 'cascade screen checks edit editor entries find head output protection read risk search secrets spec'.split()
 WINDOWS = 'command jobs sandbox spawn trusted'.split()
 
 
@@ -101,6 +101,8 @@ def stage_sources(stage, library, agent=False):
                 raise ValueError(f'Duplicate module {file.name}')
             shutil.copy2(file, stage)
     if agent:
+        from blood_themes import stage_themes
+        stage_themes(stage)
         for file in (ROOT / 'reader/blood').glob('reader_*.blood'):
             if (stage / file.name).exists():
                 raise ValueError(f'Duplicate reader module {file.name}')

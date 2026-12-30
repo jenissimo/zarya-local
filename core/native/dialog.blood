@@ -97,14 +97,15 @@ priv fn choose_task_mode(mut reader: std.io.StdinLineReader) -> Option<str>
     }
 }
 
-priv fn dialog_banner(settings: Options) -> bool needs { std.sys.Stdio } {
+priv fn dialog_banner(settings: Options, theme: ThemeState) -> bool needs { std.sys.Stdio } {
     let access = if settings.read_only { "read only" } else if settings.writable.len() > 0 { "assigned files" }
         else { "project edits" }
     let saved = if settings.save { "local history" } else { "in memory" }
     let extra = if settings.protect { "  /  recovery on" } else { "" }
     let web = if settings.network { "/network   " } else { "" }
     let commands = if settings.save { "/resume   " } else { "" }
-    say("ZARYA   $access  /  $saved$extra\n$commands$web/new   /private   /start   /intent   /build   /spec   /interview   /reader   /exit", true)
+    if watch_console() && !theme_label(theme) { return false }
+    say("ZARYA   $access  /  $saved$extra\n$commands$web/new   /private   /start   /intent   /build   /spec   /interview   /reader   /theme   /exit", true)
 }
 
 // The model controls the tool name and arguments. Do not print paths, URLs,
@@ -169,7 +170,8 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
         return project_task(settings, config, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network,
                             mut review, mut reader)
     }
-    if !dialog_banner(settings) || !dialog_preview(history.view_linear()) { return 1 }
+    let theme = theme_initial(false, std.sys.Env.var("ZARYA_THEME"), "")
+    if !dialog_banner(settings, theme) || !dialog_preview(history.view_linear()) { return 1 }
     let enter_private = false
     let past = ChatPast {}
     let keyboard = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
@@ -178,7 +180,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             // Console events and buffered UTF-8 lines never own stdin at the
             // same time. Review prompts still flush queued answers themselves.
             reader = chat_reader()
-            chat_prompt(past) catch { ChatInputError { .. } => return fail_chat("Cannot edit the terminal input.") }
+            chat_prompt(past, theme) catch { ChatInputError { .. } => return fail_chat("Cannot edit the terminal input.") }
         } else {
             read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
         }
@@ -188,10 +190,16 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
         let input = dialog_trim(question)
         let cmd = if input.starts_with("/") { std.text.ascii_lower_str(input) } else { "" }
         if cmd == "/exit" || cmd == "/quit" { return 0 }
+        if task_command(input, "/theme") {
+            if keyboard {
+                if !theme_command(mut theme, dialog_trim(input[6..].clone())) { return 1 }
+            } else if !say("Themes require an interactive terminal.", true) { return 1 }
+            continue
+        }
         if task_command(input, "/reader") {
             if !review_input_ready(mut reader) { return 1 }
             if !reader_project(dialog_trim(input[7..].clone())) && !say(READER_ISSUE, true) { return 1 }
-            if !review_input_ready(mut reader) || !dialog_banner(settings) { return 1 }
+            if !review_input_ready(mut reader) || !dialog_banner(settings, theme) { return 1 }
             continue
         }
         if task_command(input, "/network") {
@@ -208,13 +216,17 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             let chat = chat_config(PROMPT_SOURCE, settings.model, settings.effort, 98304)
                 ?? return fail_chat("Invalid private prompt or model settings.")
             let back = false
-            let result = converse(settings.address, settings.model, chat, settings.limit, .None,
-                                  mut reader, true, mut back)
+            let result = if keyboard {
+                let local_theme = theme_initial(true, .None, "")
+                private_live(settings, chat, true, true, mut back, mut local_theme)
+            } else {
+                converse(settings.address, settings.model, chat, settings.limit, .None, mut reader, true, mut back)
+            }
             if result != 0 || !back { return result }
             // Input pasted into the private chat must never turn into a
             // project task. Only a real console crosses this input boundary.
             if keyboard && !review_input_ready(mut reader) { return 1 }
-            if !dialog_banner(settings) { return 1 }
+            if !dialog_banner(settings, theme) { return 1 }
             continue
         }
         if cmd == "/new" || cmd == "/clear" || cmd == "/resume" || cmd.starts_with("/resume ") {
@@ -238,7 +250,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
                 project_release(space.pins)
                 space = OutputSpace {}
                 network = FetchGrants {}
-                if !dialog_banner(settings) || !dialog_preview(history.view_linear()) { return 1 }
+                if !dialog_banner(settings, theme) || !dialog_preview(history.view_linear()) { return 1 }
             }
             continue
         }

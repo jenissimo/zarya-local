@@ -24,6 +24,8 @@ python -B core/test/native_output.py out/native/zarya.exe
 python -B core/test/native_approval.py out/native/zarya.exe
 python -B core/test/native_input.py out/native/zarya.exe
 python -B core/test/native_live.py out/native/zarya.exe
+python -B core/test/native_private_live.py out/native/zarya.exe
+python -B core/test/native_themes.py out/native/zarya.exe
 python -B core/test/native_interrupt.py out/native/zarya.exe
 python -B core/test/native_intent.py out/native/zarya.exe
 python -B core/test/native_spec.py out/native/zarya.exe
@@ -108,12 +110,15 @@ Input recall keeps up to 64 ordinary project questions and 128 KiB in memory. Lo
 | `/resume` or start with `-r` | Choose one of the nine most recent other sessions. Enter 0 to cancel. |
 | `/resume NAME` | Continue a named session. A rejected selection preserves the current conversation. |
 | `/new` or `/clear` | Start fresh. Previously saved conversations stay on disk. |
+| `/theme` or `/theme NAME` | Preview colors with the arrow keys, press Enter to select or Esc to cancel. A name applies directly. |
 | `/reader FILE` | Read a local document without sending it to the model. |
 | `/private` or `/incognito` | Start a separate conversation in memory with no project tools or local log. |
 | `/back` | Leave the nested private chat and return to the same project conversation. |
 | `/quit` or `/exit` | Exit the client. |
 
-In project mode, start a literal slash with `//`. The private chat has its own history. Inside it, `/clear` forgets that history. Private turns are never appended to the project log or sent back with a project request. Your terminal and the local model server may retain content.
+The Windows prompt uses the shared Lua catalog of 17 project themes. The project starts in `dawn` unless `ZARYA_THEME` selects another one. Private chat starts with a separate `polar` palette. Use `/theme default` to reset the current mode. Changing the prompt palette leaves the project, the saved conversation and existing scrollback untouched. The choice lasts only for that chat or project window.
+
+In project mode, start a literal slash with `//`. The private chat keeps its own conversation and prompt recall in memory. Esc or Ctrl+C during a private response drops the interrupted question and reply. Earlier completed pairs remain available. Inside private chat, `/clear` clears both private histories. Leaving the chat discards both. Private turns are never appended to the project log or sent back with a project request. Your terminal and the local model server may retain content.
 
 ### Intent review
 
