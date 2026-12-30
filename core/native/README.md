@@ -27,6 +27,8 @@ python -B core/test/native_sandbox.py out/native/zarya.exe
 python -B core/test/native_output.py out/native/zarya.exe
 python -B core/test/native_approval.py out/native/zarya.exe
 python -B core/test/native_input.py out/native/zarya.exe
+python -B core/test/native_tui.py out/native/zarya.exe
+python -B core/test/native_tui_restore.py out/native/zarya.exe
 python -B core/test/native_live.py out/native/zarya.exe
 python -B core/test/native_private_live.py out/native/zarya.exe
 python -B core/test/native_themes.py out/native/zarya.exe
@@ -94,6 +96,10 @@ out/native/zarya.exe --stop
 * The client checks the established TCP peer before sending a managed request. These checks limit accidental cross-session access. They do not authenticate a malicious local administrator or make untrusted model installations safe.
 
 ## Interactive console
+
+Set ZARYA_TUI=1 to enable the experimental full-screen conversation in a Windows terminal. The same setting works in the project's private chat. Redirected input, single tasks and JSON output keep their existing protocol. The normal prompt remains the default.
+
+Use Page Up or Page Down with or without Ctrl to move through the visible history. Ctrl+Home goes to the first cached row and Ctrl+End follows new replies. Home and End without modifiers still edit the draft. The screen keeps a bounded cache of up to 256 blocks, 512 KiB of text and 65,536 display rows. It replaces the middle of oversized blocks with a visible notice. Resuming a project rebuilds this cache from the original questions and completed assistant replies. The reader and review dialogs use their own controls. The project and private screens never share display history. Only completed model responses are added. Terminal scrollback, recordings and screen captures are controlled by your terminal and operating system.
 
 In a terminal, start without `-p` and enter one question per line. Answers go to stdout. Menus and status lines go to stderr. Each project question starts a new task with fresh read coverage and verification. The model receives earlier conversation turns. Use `-p` for a single task and for automation with `--json`. With redirected stdin, project mode requires `-p -` for one UTF-8 prompt or `--interactive` to explicitly interpret lines as commands and turns.
 

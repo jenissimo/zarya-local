@@ -190,13 +190,30 @@ priv fn replay_reduce(row: std.json.DocNode, mut log: ReplayLog) -> bool {
     true
 }
 
+// UI collection is opt-in and is published only after the whole journal passes.
 priv fn replay_session(data: [u8], folder: str, mut history: Vec<str>, mut aborted: Vec<str>) -> bool
+    needs { SseHost, ProjectFs }
+{
+    let unused: Vec<TuiVisible> = []
+    replay_session_view(data, folder, mut history, mut aborted, false, mut unused)
+}
+
+priv fn replay_session_ui(data: [u8], folder: str, mut history: Vec<str>, mut aborted: Vec<str>, mut visible: Vec<TuiVisible>) -> bool
+    needs { SseHost, ProjectFs }
+{
+    if visible.len() != 0 { return false }
+    replay_session_view(data, folder, mut history, mut aborted, true, mut visible)
+}
+
+priv fn replay_session_view(data: [u8], folder: str, mut history: Vec<str>, mut aborted: Vec<str>, collect: bool, mut visible: Vec<TuiVisible>) -> bool
     needs { SseHost, ProjectFs }
 {
     if history.len() != 0 || aborted.len() != 0 || folder == "" || folder.contains("\x00") { return false }
     if data.len == 0 || data.len > 32 * 1024 * 1024 || data[data.len - 1] != 10 { return false }
     let doc = std.json.Doc.new()
     let log = ReplayLog {}
+    let shown: Vec<TuiVisible> = []
+    let shown_bytes = 0u64
     let start = 0u64
     let lines = 0u64
     while start < data.len {
@@ -212,6 +229,7 @@ priv fn replay_session(data: [u8], folder: str, mut history: Vec<str>, mut abort
             if found.contains("\x00") || !program_same(found, folder) { return false }
         } else if row.get("m") is .Some(_) {
             if !replay_message(row, mut log) { return false }
+            if collect && !tui_collect(row, mut shown, mut shown_bytes) { return false }
         } else if !replay_reduce(row, mut log) { return false }
         start = end + 1
         lines += 1
@@ -222,6 +240,7 @@ priv fn replay_session(data: [u8], folder: str, mut history: Vec<str>, mut abort
         history.push(std.mem.replace(mut log.rows[i].wire, ""))
     }
     aborted = std.mem.replace(mut log.pending, [])
+    if collect { visible = move shown }
     true
 }
 
@@ -321,4 +340,24 @@ test "Replayed attachments are inline only" {
             assert history.len() == 1 && history[0].contains(image)
         }
     }
+}
+
+test "UI replay trusts asked and omits tool batches and service messages" {
+    let header = "{\"folder\":\"D:\\\\Work\"}\n"
+    let question = "{\"asked\":\"visible question\",\"m\":{\"role\":\"user\",\"content\":\"hidden wrapper\"}}\n"
+    let internal = "{\"m\":{\"role\":\"user\",\"content\":\"internal\"}}\n"
+    let call = "{\"m\":{\"role\":\"assistant\",\"content\":\"hidden\",\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}\n"
+    let result = "{\"m\":{\"role\":\"tool\",\"content\":\"tool secret\",\"tool_call_id\":\"a\"}}\n"
+    let answer = "{\"m\":{\"role\":\"assistant\",\"content\":\"final\",\"reasoning_content\":\"private\"}}\n"
+    let data = "$header$question$internal$call$result$answer"
+    let past: Vec<str> = []
+    let aborted: Vec<str> = []
+    let visible: Vec<TuiVisible> = []
+    provide { std.Unsafe } {
+        provide { SseHost, ProjectFs } {
+            assert replay_session_ui(data, "D:\\Work", mut past, mut aborted, mut visible)
+        }
+    }
+    assert visible.len() == 2 && visible[0].kind == .User && visible[0].text == "visible question"
+    assert visible[1].kind == .Answer && visible[1].text == "final"
 }

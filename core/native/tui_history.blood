@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure bounded scrollback. Cached glyphs contain no terminal control codes;
+// the host draws rows and owns input, model events and terminal lifetime.
+// Requires core/blood/screen.blood, core/blood/chat.blood, and reader_unsafe
+// from reader/blood/reader_layout.blood (with its reader dependencies).
+priv const TUI_HISTORY_BLOCKS: u64 = 256
+priv const TUI_HISTORY_BYTES: u64 = 512 * 1024
+priv const TUI_BLOCK_BYTES: u64 = 128 * 1024
+priv const TUI_OMITTED: str = "\n[... middle omitted ...]\n"
+priv const TUI_HISTORY_CELLS: u64 = 262144
+priv const TUI_HISTORY_ROWS: u64 = 65536
+priv const TUI_WIDTH_TABLE_BYTES: u64 = 0x110000 / 4
+
+@derive(Copy, Eq)
+priv enum TuiKind { User, Answer, Note, Fail, Call }
+@derive(Copy, Eq)
+priv enum TuiScroll { PageUp, PageDown, Home, End }
+
+priv struct TuiBlock {
+    kind: TuiKind
+    text: str
+    glyphs: Vec<TerminalCell> = []
+    ends: Vec<u64> = []
+}
+
+priv struct TuiHistory {
+    blocks: Vec<TuiBlock> = []
+    bytes: u64 = 0
+    cells: u64 = 0
+    rows: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+    top: u64 = 0
+}
+
+// Keep tabs and newlines for layout; use one visible replacement for every
+// control rejected by the shared reader policy.
+priv fn tui_history_clean(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let start = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c = d.c.to_u64().to_u32()
+        if c != 9 && c != 10 && reader_unsafe(c) {
+            out.push_str_range(text, start, at - start)
+            out.push_str("?")
+            start = at + d.len
+        }
+        at += d.len
+    }
+    if start == 0 { return text.clone() }
+    out.push_str_range(text, start, text.len() - start)
+    out.into_str() ?? ""
+}
+
+// Inspect and convert at most `limit` bytes regardless of input size. A
+// marker separates source prefix/suffix; both cuts are UTF-8 boundaries.
+priv fn tui_history_bounded(text: str, limit: u64) -> str {
+    if text.len() <= limit { return tui_history_clean(text) }
+    let budget = limit - TUI_OMITTED.len()
+    let head = budget / 2
+    while head > 0 && !text.is_char_boundary(head) { head -= 1 }
+    let tail = text.len() - (budget - budget / 2)
+    while tail < text.len() && !text.is_char_boundary(tail) { tail += 1 }
+    let part = text[..head].clone()
+    part.push(TUI_OMITTED)
+    part.push(text[tail..])
+    tui_history_clean(part)
+}
+
+priv fn tui_history_kind(kind: TuiKind) -> ChatKind {
+    match kind { .User => .User, .Answer => .Answer, .Note => .Note, .Fail => .Fail, .Call => .Call }
+}
+
+// The host supplies the same packed width table to layout and frame drawing:
+// four Unicode scalars per byte, two bits per scalar. Its contents must be
+// generated from the same Unicode width policy used by the terminal.
+priv fn tui_history_layout(kind: TuiKind, text: str, width: u64, widths: [u8]) -> Option<TuiBlock> {
+    if width == 0 || width > 256 || widths.len != TUI_WIDTH_TABLE_BYTES { return .None }
+    let l = ChatLayout { width, kind: tui_history_kind(kind), open: true,
+        text: 0xffffff, dim: 0xb0b0b0, head: 0xffffff, code: 0xffffff,
+        user: 0x202020, think: 0xa0a0a0, fail: 0xff5555, rule: 0x808080 }
+    let title = if kind == .Call { "Tool" } else { "" }
+    let blank = TerminalCell { ch: 32, fg: 0xff000000, bg: 0xff000000, attr: 0 }
+    let glyphs = Vec.filled<TerminalCell>(0, blank)
+    let ends = Vec.filled<u64>(0, 0)
+    chat_layout(mut l, text, title, "", "", widths, mut glyphs.slice_mut(0, 0), mut ends.slice_mut(0, 0))
+    if l.used > TUI_HISTORY_CELLS || l.count >= TUI_HISTORY_ROWS { return .None }
+    let cells = l.used
+    let rows = l.count
+    glyphs = Vec.filled<TerminalCell>(cells, blank)
+    ends = Vec.filled<u64>(rows, 0)
+    chat_layout(mut l, text, title, "", "", widths, mut glyphs.slice_mut(0, cells), mut ends.slice_mut(0, rows))
+    if l.used != cells || l.count != rows { return .None }
+    // Identical spacer contract to core/src/blood_chat.rs::Block::layout.
+    ends.push(cells)
+    .Some(TuiBlock { kind, text: text.clone(), glyphs, ends })
+}
+
+priv fn tui_history_bottom(h: TuiHistory) -> u64 { h.rows.saturating_sub(h.height) }
+
+// Bound layout work even for newline-heavy inputs. Geometric retries inspect
+// less than twice the byte quota and always advertise any shortening.
+priv fn tui_history_prepare(kind: TuiKind, text: str, width: u64, widths: [u8]) -> Option<TuiBlock> {
+    let budget = TUI_BLOCK_BYTES
+    while budget >= 256 {
+        let clean = tui_history_bounded(text, budget)
+        if tui_history_layout(kind, clean, width, widths) is .Some(block) { return .Some(block) }
+        budget /= 2
+    }
+    .None
+}
+
+// Prepare before eviction so any error leaves the old history intact.
+// FIFO eviction adjusts the viewport to keep the same remaining top row.
+priv fn tui_history_add(mut h: TuiHistory, kind: TuiKind, text: str, widths: [u8]) -> bool {
+    let block = tui_history_prepare(kind, text, h.width, widths) ?? return false
+    let follows = h.top == tui_history_bottom(h)
+    while h.blocks.len() >= TUI_HISTORY_BLOCKS || block.text.len() > TUI_HISTORY_BYTES - h.bytes ||
+          block.glyphs.len() > TUI_HISTORY_CELLS - h.cells || block.ends.len() > TUI_HISTORY_ROWS - h.rows {
+        let old = h.blocks.try_remove(0) ?? return false
+        h.bytes -= old.text.len()
+        h.cells -= old.glyphs.len()
+        h.rows -= old.ends.len()
+        h.top = h.top.saturating_sub(old.ends.len())
+    }
+    h.bytes += block.text.len()
+    h.cells += block.glyphs.len()
+    h.rows += block.ends.len()
+    h.blocks.push(move block)
+    if follows { h.top = tui_history_bottom(h) }
+    true
+}
+
+// Atomic rebuild: failure leaves the previous dimensions, cache and viewport
+// intact. A resize preserves bottom-follow, or the previous top row as closely
+// as possible; no byte range is retained across reflow.
+priv fn tui_history_resize(mut h: TuiHistory, width: u64, height: u64, widths: [u8]) -> bool {
+    if width == 0 || width > 256 || height == 0 || height > 200 || widths.len != TUI_WIDTH_TABLE_BYTES { return false }
+    let follows = h.top == tui_history_bottom(h)
+    let rebuilt: Vec<TuiBlock> = []
+    let cells = 0u64
+    let rows = 0u64
+    for old in h.blocks {
+        let block = tui_history_layout(old.kind, old.text.clone(), width, widths) ?? return false
+        if block.glyphs.len() > TUI_HISTORY_CELLS - cells || block.ends.len() > TUI_HISTORY_ROWS - rows { return false }
+        cells += block.glyphs.len()
+        rows += block.ends.len()
+        rebuilt.push(move block)
+    }
+    h.blocks = move rebuilt
+    h.cells = cells
+    h.rows = rows
+    h.width = width
+    h.height = height
+    h.top = if follows { tui_history_bottom(h) } else { std.num.min(h.top, tui_history_bottom(h)) }
+    true
+}
+
+priv fn tui_history_scroll(mut h: TuiHistory, key: TuiScroll) {
+    let bottom = tui_history_bottom(h)
+    let step = std.num.max(h.height.saturating_sub(1), 1u64)
+    h.top = match key {
+        .PageUp => h.top.saturating_sub(step),
+        .PageDown => std.num.min(bottom, h.top.saturating_add(step)),
+        .Home => 0u64,
+        .End => bottom,
+    }
+}
+
+// Row lookup borrows the cache; repeated ends denote an empty spacer row.
+// Only indices in [top, min(top + height, rows)) should be painted by the host.
+priv fn tui_history_row(h: TuiHistory, row: u64) -> Option<(u64, u64, u64)> {
+    if row >= h.rows { return .None }
+    let remaining = row
+    for i in 0..h.blocks.len() {
+        let block = h.blocks[i]
+        if remaining < block.ends.len() {
+            let start = if remaining == 0 { 0u64 } else { block.ends[remaining - 1] }
+            return .Some((i, start, block.ends[remaining]))
+        }
+        remaining -= block.ends.len()
+    }
+    .None
+}
+
+test "history controls are made inert and Unicode is retained" {
+    let clean = tui_history_clean("a\x1b[31m猫\u{0301}\x07\nX")
+    assert clean == "a?[31m猫\u{0301}?\nX"
+    assert tui_history_clean("A\u{202e}B") == "A?B"
+}
+
+test "history bounded scroll follows output and resize is atomic" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let h = TuiHistory {}
+    assert tui_history_resize(mut h, 12, 3, widths)
+    assert tui_history_add(mut h, .User, "one\ntwo\nthree", widths)
+    assert tui_history_add(mut h, .Answer, "answer", widths)
+    assert h.top == tui_history_bottom(h) && h.rows > 3
+    tui_history_scroll(mut h, .Home)
+    assert h.top == 0
+    assert tui_history_add(mut h, .Note, "later", widths) && h.top == 0
+    tui_history_scroll(mut h, .End)
+    assert h.top == tui_history_bottom(h)
+    tui_history_scroll(mut h, .PageUp)
+    assert h.top < tui_history_bottom(h)
+    tui_history_scroll(mut h, .PageDown)
+    assert h.top == tui_history_bottom(h)
+    let old = h.rows
+    assert !tui_history_resize(mut h, 0, 3, widths) && h.rows == old && h.width == 12
+    assert tui_history_resize(mut h, 7, 4, widths) && h.top == tui_history_bottom(h)
+    assert tui_history_row(h, h.rows) is .None
+}
+
+test "history measures supplied wide Unicode and truncates oversized blocks visibly" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let cat = 0x732bu64
+    let index = cat / 4
+    let shift = ((cat % 4) * 2).to_u8()
+    widths[index] = (widths[index] & (255u8 ^ (3u8 << shift))) | (2u8 << shift)
+    let h = TuiHistory {}
+    assert tui_history_resize(mut h, 5, 2, widths)
+    assert tui_history_add(mut h, .Answer, "猫猫猫", widths)
+    assert h.rows >= 3
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(TUI_BLOCK_BYTES + 1, 97)
+    let text = bytes.into_str() ?? return
+    text.push("猫end")
+    assert tui_history_add(mut h, .Fail, text, widths)
+    let last = h.blocks[h.blocks.len() - 1]
+    assert last.text.len() <= TUI_BLOCK_BYTES
+    assert last.text.starts_with("aaa") && last.text.ends_with("猫end") && last.text.contains(TUI_OMITTED)
+}
+
+test "history bounds UTF-8 cuts and replaces controls consistently" {
+    let text = "начало"
+    for _ in 0..300 { text.push("猫") }
+    text.push("\x1b\u{202e}конец")
+    let clean = tui_history_bounded(text, 256)
+    assert clean.len() <= 256 && clean.starts_with("начало") && clean.ends_with("??конец")
+    assert clean.contains(TUI_OMITTED) && !clean.contains("\x1b")
+}
+
+test "history evicts oldest blocks and retains a scrolled anchor" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let h = TuiHistory {}
+    assert tui_history_resize(mut h, 32, 2, widths)
+    assert tui_history_add(mut h, .User, "oldest", widths)
+    for _ in 1..TUI_HISTORY_BLOCKS { assert tui_history_add(mut h, .Note, "entry", widths) }
+    tui_history_scroll(mut h, .Home)
+    assert tui_history_add(mut h, .Answer, "newest", widths)
+    assert h.blocks.len() == TUI_HISTORY_BLOCKS && h.blocks[0].text == "entry"
+    assert h.blocks[h.blocks.len() - 1].text == "newest" && h.top == 0
+}
+
+test "resize that exceeds row budget preserves previous cache" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let h = TuiHistory {}
+    assert tui_history_resize(mut h, 200, 2, widths)
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(10000, 97)
+    let text = bytes.into_str() ?? return
+    for _ in 0..7 { assert tui_history_add(mut h, .Answer, text, widths) }
+    let rows = h.rows
+    let top = h.top
+    assert !tui_history_resize(mut h, 1, 2, widths)
+    assert h.width == 200 && h.rows == rows && h.top == top && h.blocks.len() == 7
+}

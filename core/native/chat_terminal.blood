@@ -25,6 +25,7 @@ priv struct ChatTerminal {
     next: u64 = 0
     count: u64 = 0
     last_text: u64 = 0
+    high: u32 = 0
 }
 
 priv fn chat_terminal_width(mut term: ChatTerminal) -> bool needs { ApprovalOS, ReaderOS } {
@@ -51,6 +52,7 @@ priv fn chat_terminal_close(mut term: ChatTerminal) -> bool needs { ReaderOS } {
     term.next = 0
     term.count = 0
     term.last_text = 0
+    term.high = 0
     ok
 }
 
@@ -137,7 +139,7 @@ priv fn chat_last_text(events: [u32], any_key: bool) -> u64 {
             let scalar = events[p + 3] >> 16
             if reader_key_event(events[p + 1], vk, scalar) {
                 if any_key && (scalar != 0 || vk == 13) { return i }
-                if scalar >= 32 && scalar != 127 && !(scalar >= 0xd800 && scalar <= 0xdfff) { return i }
+                if scalar >= 32 && scalar != 127 && !(scalar >= 0xd800 && scalar <= 0xdbff) { return i }
             }
         }
         i -= 1
@@ -169,13 +171,28 @@ priv fn chat_terminal_submit(mut term: ChatTerminal) -> bool needs { ApprovalOS,
     true
 }
 
+// Some ConPTY layouts synthesize each UTF-16 unit as an Alt release
+// separated by a sequence of zero-valued numpad events. Preserve the high
+// unit across these non-text events, but never across an editing decision.
+priv fn chat_text_key(mut high: u32, down: u32, vk: u32, scalar: u32, control: u32) -> Option<ChatKey> {
+    if !reader_key_event(down, vk, scalar) { return .None }
+    if scalar >= 0xd800 && scalar <= 0xdbff { high = scalar; return .None }
+    if scalar >= 0xdc00 && scalar <= 0xdfff {
+        let c = reader_surrogate(high, scalar)
+        high = 0
+        return chat_terminal_event(down, vk, c ?? return .None, control)
+    }
+    let key = chat_terminal_event(down, vk, scalar, control)
+    if scalar != 0 || key is .Some(_) { high = 0 }
+    key
+}
+
 priv fn chat_terminal_key(mut term: ChatTerminal) -> Option<ChatKey> needs { ApprovalOS, ReaderOS, std.Unsafe } {
     if term.input == 0 || !term.input_changed { let _ = chat_terminal_close(mut term); return .None }
     if term.remaining > 0 {
         term.remaining -= 1
         return .Some(term.repeated)
     }
-    let high = 0u32
     loop {
         if term.next >= term.count && !chat_terminal_fill(mut term) {
             let _ = chat_terminal_close(mut term)
@@ -192,16 +209,22 @@ priv fn chat_terminal_key(mut term: ChatTerminal) -> Option<ChatKey> needs { App
         let count = event[2] & 65535
         let scalar = event[3] >> 16
         let control = event[4]
-        if !reader_key_event(down, vk, scalar) { continue }
-        if scalar >= 0xd800 && scalar <= 0xdbff { high = scalar; continue }
-        let c = scalar
-        if scalar >= 0xdc00 && scalar <= 0xdfff {
-            c = reader_surrogate(high, scalar) ?? { high = 0; continue }
-            high = 0
-        } else { high = 0 }
-        let key = chat_terminal_event(down, vk, c, control) ?? continue
+        let key = chat_text_key(mut term.high, down, vk, scalar, control) ?? continue
         return chat_terminal_repeat(mut term, key, count)
     }
+}
+
+test "ConPTY Alt numpad pairs survive intervening zero records but not editing keys" {
+    let high = 0u32
+    assert chat_text_key(mut high, 0, 18, 0xd83d, 0) is .None
+    for vk in [18u32, 102, 99] {
+        assert chat_text_key(mut high, 1, vk, 0, 2) is .None
+    }
+    let .Some(pair) = chat_text_key(mut high, 0, 18, 0xdc3e, 0) else { assert false; return }
+    assert pair.key == 0x1f43e && high == 0 && !pair.alt
+    assert chat_text_key(mut high, 1, 0, 0xd83d, 0) is .None
+    assert chat_text_key(mut high, 1, 37, 0, 0) is .Some(_)
+    assert chat_text_key(mut high, 1, 0, 0xdc3e, 0) is .None
 }
 
 test "chat event bursts stop at a decision and distinguish up events from queued text" {

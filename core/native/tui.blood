@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: Apache-2.0
+// The screen owns only presentation. Tool calls, approvals and journal rows
+// stay with the same project loop used by the line terminal.
+priv struct TuiScreen {
+    enabled: bool = false
+    active: bool = false
+    changed: bool = false
+    output: u64 = 0
+    original: u32 = 0
+    title: str = ""
+    hint: str = ""
+    status: str = ""
+    history: TuiHistory = TuiHistory {}
+    widths: Vec<u8> = []
+    colors: ThemeColors = theme_base()
+    tiny: bool = false
+}
+
+priv fn tui_requested() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    watch_console() && std.sys.Env.var("ZARYA_TUI") == .Some("1")
+}
+
+// Both the layout and VT encoder read this same packed Unicode width table.
+priv fn tui_widths() -> Vec<u8> {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0)
+    for i in 0..widths.len() {
+        let bits = 0u8
+        for j in 0..4 {
+            let c = (4 * i + j).to_u32()
+            if c >= 0xd800 && c <= 0xdfff { continue }
+            let w = std.num.min(2u64, std.text.char_width(std.text.Char(c)))
+            bits = bits | (w.to_u8() << (2 * j).to_u8())
+        }
+        widths[i] = bits
+    }
+    widths
+}
+
+priv fn tui_close(mut ui: TuiScreen) -> bool needs { std.sys.Stdio, ReaderOS } {
+    let ok = true
+    if ui.active {
+        if reader_write("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l") { ui.active = false }
+        else { ok = false }
+    }
+    if ui.changed {
+        if ReaderOS.set_mode(ui.output, ui.original) != 0 { ui.changed = false }
+        else { ok = false }
+    }
+    ok
+}
+
+priv fn tui_fit(mut ui: TuiScreen) -> bool needs { ApprovalOS } {
+    let info: [u16; 11] = [0; 11]
+    if ApprovalOS.info(ui.output, mut info) == 0 { return false }
+    let (cols, rows) = reader_dimensions(info) ?? return false
+    let width = std.num.min(cols, 256u64)
+    let height = std.num.clamp(rows.saturating_sub(3), 1u64, 200u64)
+    ui.tiny = rows < 4
+    if ui.history.width == width && ui.history.height == height { return true }
+    if ui.history.width == width {
+        let follow = ui.history.top == tui_history_bottom(ui.history)
+        ui.history.height = height
+        let end = tui_history_bottom(ui.history)
+        ui.history.top = if follow { end } else { std.num.min(ui.history.top, end) }
+        return true
+    }
+    // A very narrow resize can exceed the cache budget. Keep the existing
+    // history and accept input until there is room for another layout.
+    if !tui_history_resize(mut ui.history, width, height, ui.widths.view_linear()) {
+        if ui.history.width == 0 { return false }
+        ui.tiny = true
+    }
+    true
+}
+
+priv fn tui_open(mut ui: TuiScreen) -> bool needs { ApprovalOS, ReaderOS, std.sys.Stdio, std.Unsafe } {
+    if !ui.enabled || ui.active { return true }
+    if ui.changed { return false }
+    let output = ApprovalOS.handle(-11) ?? return false
+    if output.address == 0 || ApprovalOS.mode(output.address, mut ui.original) == 0 { return false }
+    ui.output = output.address
+    if ui.widths.len() == 0 { ui.widths = tui_widths() }
+    if !tui_fit(mut ui) || ReaderOS.set_mode(ui.output, ui.original | 5u32) == 0 { return false }
+    ui.changed = true
+    ui.active = true
+    reader_write("\x1b[?1049h\x1b[0m\x1b[2J\x1b[H")
+}
+
+priv fn tui_paint(mut ui: TuiScreen) -> bool needs { ApprovalOS, std.sys.Stdio } {
+    if !ui.active { return true }
+    if !tui_fit(mut ui) { return false }
+    if ui.tiny { return reader_write("\x1b[0m\x1b[2J\x1b[H\x1b[?25h") }
+    let status = if ui.status == "" { ui.hint.clone() } else { ui.status.clone() }
+    let frame = tui_frame(ui.history, ui.widths.view_linear(), ui.colors, ui.title, status) ?? return false
+    let bottom = ui.history.height + 3
+    // Disable auto-wrap only during the frame. Native decisions, status
+    // lines and the reader own the terminal between editor invocations.
+    reader_write("\x1b[?25l\x1b[?7l\x1b[H$frame\x1b[0m\x1b[?7h\x1b[$bottom;1H\x1b[2K\x1b[?25h")
+}
+
+priv fn tui_reset(mut ui: TuiScreen) {
+    ui.history = TuiHistory { width: ui.history.width, height: ui.history.height }
+    ui.status = ""
+}
+
+priv fn tui_add(mut ui: TuiScreen, kind: TuiKind, text: str) -> bool {
+    if !ui.enabled { return true }
+    tui_history_scroll(mut ui.history, .End)
+    tui_history_add(mut ui.history, kind, text, ui.widths.view_linear())
+}
+
+priv fn tui_message(mut ui: TuiScreen, kind: TuiKind, text: str) -> bool needs { std.sys.Stdio } {
+    if !ui.enabled { return say(text, kind != .Answer) }
+    tui_add(mut ui, kind, text)
+}
+
+priv fn tui_navigation(event: ChatKey) -> Option<TuiScroll> {
+    match event.key {
+        READER_PGUP => .Some(.PageUp),
+        READER_PGDN => .Some(.PageDown),
+        READER_HOME => if event.ctrl { .Some(.Home) } else { .None },
+        READER_END => if event.ctrl { .Some(.End) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn tui_theme(mut ui: TuiScreen, mut theme: ThemeState, name: str) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    if !ui.enabled { return theme_command(mut theme, name) }
+    if name == "" {
+        if !theme_command(mut theme, name) { return false }
+    } else if !theme_choose(mut theme, std.text.ascii_lower_str(name)) {
+        return tui_add(mut ui, .Fail, "Unknown theme. Use /theme to preview available colors.")
+    }
+    let label = theme_current_name(theme)
+    ui.status = "Theme $label"
+    true
+}
+
+test "fullscreen navigation leaves draft Home and End alone" {
+    assert tui_navigation(ChatKey { key: READER_HOME }) is .None
+    assert tui_navigation(ChatKey { key: READER_HOME, ctrl: true }) == .Some(.Home)
+    assert tui_navigation(ChatKey { key: READER_PGDN, ctrl: true }) == .Some(.PageDown)
+    assert tui_navigation(ChatKey { key: READER_PGUP }) == .Some(.PageUp)
+}

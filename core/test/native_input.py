@@ -82,6 +82,14 @@ class PromptInput(unittest.TestCase):
         self.assertEqual(self.question(0), "前а界б中Z!")
         self.finish(app)
 
+    def test_non_bmp_input_survives_alt_release_and_single_backspace(self):
+        self.answers("Проверено")
+        app = self.start()
+        app.key("начало 🐾猫🐈" + BACKSPACE + " конец\r")
+        self.expect(app, "Проверено")
+        self.assertEqual(self.question(0), "начало 🐾猫 конец")
+        self.finish(app)
+
     def test_long_input_keeps_all_text_when_cursor_moves_outside_viewport(self):
         self.answers("Длинная строка получена")
         app = self.start()

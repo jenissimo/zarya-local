@@ -202,7 +202,7 @@ priv fn chat_header(mut l: ChatLayout, title: [u8], what: [u8], side: [u8], widt
 
 // Tail previews consume complete source lines backwards, then replay their
 // wrapped row ranges forwards. No placeholder allocation for earlier rows.
-priv fn chat_body(mut l: ChatLayout, text: [u8], widths: [u8], mut out: [TerminalCell], mut ends: [u64]) {
+priv fn chat_body_layout(mut l: ChatLayout, text: [u8], widths: [u8], mut out: [TerminalCell], mut ends: [u64]) {
     let card = l.kind == .Call
     if card && (text.len == 0 || (!l.open && l.limit == 0)) { return }
     if l.kind == .Think && !l.open && !l.peek { return }
@@ -279,7 +279,7 @@ pub fn chat_layout(mut l: ChatLayout, text: [u8], title: [u8], what: [u8], side:
     if l.kind == .Call { chat_header(mut l, title, what, side, widths, mut out, mut ends) }
     if l.kind == .Think { chat_end(mut l, mut ends) }
     if l.kind == .User { chat_pad(mut l, mut out, l.width, space); chat_end(mut l, mut ends) }
-    chat_body(mut l, text, widths, mut out, mut ends)
+    chat_body_layout(mut l, text, widths, mut out, mut ends)
     if l.kind == .User { chat_pad(mut l, mut out, l.width, space); chat_end(mut l, mut ends) }
     l.fold = l.kind == .Think && l.open && !l.grows && l.count > 10
 }

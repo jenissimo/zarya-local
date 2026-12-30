@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure full-screen chat background. Rows 1..height+2 are painted; the last
+// row belongs to the input editor. The caller owns the terminal and writes.
+
+priv fn tui_frame_width(c: u32, widths: [u8]) -> u64 {
+    if c >= 32 && c < 127 { return 1 }
+    ((widths[(c >> 2).to_u64()] >> ((c & 3) * 2).to_u8()) & 3).to_u64()
+}
+
+// Single-cell fallback for unsafe or invalid scalars. Never allow text from
+// the model, title or status to become a terminal control sequence.
+priv fn tui_frame_scalar(c: u32) -> u32 {
+    if c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) || reader_unsafe(c) { 63u32 } else { c }
+}
+
+priv fn tui_frame_put(mut grid: [TerminalCell], width: u64, row: u64, mut x: u64,
+                      ch: u32, fg: u32, bg: u32, attr: u32, widths: [u8]) {
+    if x >= width { return }
+    let c = tui_frame_scalar(ch)
+    let w = tui_frame_width(c, widths)
+    if w == 0 { return }
+    if w > 2 || x + w > width {
+        grid[row * width + x] = TerminalCell { ch: 63, fg, bg, attr }
+        x += 1
+        return
+    }
+    let at = row * width + x
+    grid[at] = TerminalCell { ch: c, fg, bg, attr }
+    if w == 2 { grid[at + 1] = TerminalCell { ch: 0, fg, bg, attr } }
+    x += w
+}
+
+// The caller gives an exclusive right edge in display cells. Inputs are
+// decoded only while visible; arbitrarily long labels do not cause work.
+priv fn tui_frame_text(mut grid: [TerminalCell], width: u64, row: u64, mut x: u64, end: u64,
+                       text: str, fg: u32, bg: u32, attr: u32, widths: [u8]) {
+    let at = 0u64
+    let examined = 0u64
+    while at < text.len() && x < end && examined < 2048 {
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        examined += 1
+        let c = tui_frame_scalar(d.c.to_u64().to_u32())
+        let w = tui_frame_width(c, widths)
+        if w == 0 { continue }
+        if w > 2 || x + w > end {
+            tui_frame_put(mut grid, width, row, mut x, 63, fg, bg, attr, widths)
+            break
+        }
+        tui_frame_put(mut grid, width, row, mut x, c, fg, bg, attr, widths)
+    }
+}
+
+priv fn tui_frame_ink(kind: TuiKind, colors: ThemeColors) -> u32 {
+    match kind { .User => colors.text, .Answer => colors.text, .Note => colors.dim,
+                 .Fail => colors.fail, .Call => colors.code }
+}
+
+priv fn tui_frame(h: TuiHistory, widths: [u8], colors: ThemeColors, title: str, status: str) -> Option<str> {
+    let width = h.width
+    if width == 0 || width > 256 || h.height == 0 || h.height > 200 || widths.len != TUI_WIDTH_TABLE_BYTES { return .None }
+    let height = h.height + 2
+    let count = width * height
+    let blank = TerminalCell { ch: 32, fg: colors.text, bg: colors.back, attr: 0 }
+    let grid = Vec.filled<TerminalCell>(count, blank)
+
+    // Header uses the supplied complete title, so PRIVATE is never repeated.
+    for i in 0..width { grid[i] = TerminalCell { ch: 32, fg: colors.head, bg: colors.user, attr: 1 } }
+    let x = if width > 2 { 1u64 } else { 0u64 }
+    tui_frame_text(mut grid.slice_mut(0, count), width, 0, mut x, width,
+                   if title == "" { "ZARYA" } else { title }, colors.head, colors.user, 1, widths)
+
+    for y in 0..h.height {
+        let row = h.top.saturating_add(y)
+        if row >= h.rows { break }
+        let (index, start, end) = tui_history_row(h, row) ?? return .None
+        if index >= h.blocks.len() { return .None }
+        let block = h.blocks[index]
+        if start > end || end > block.glyphs.len() { return .None }
+        let fg = tui_frame_ink(block.kind, colors)
+        let bg = if block.kind == .User { colors.user } else { colors.back }
+        let col = 0u64
+        for i in start..end {
+            if col >= width { break }
+            let cell = block.glyphs[i]
+            // Width is expanded here; cache stores one cell per scalar.
+            tui_frame_put(mut grid.slice_mut(0, count), width, y + 1, mut col, cell.ch, fg, bg, cell.attr, widths)
+        }
+    }
+
+    let y = h.height + 1
+    for i in 0..width { grid[y * width + i] = TerminalCell { ch: 32, fg: colors.dim, bg: colors.back, attr: 0 } }
+    let position = if h.rows == 0 { 0u64 } else { h.top + 1 }
+    let total = h.rows
+    let navigation = "PgUp/PgDn $position/$total"
+    if width >= navigation.len() + 3 {
+        let right = width - navigation.len()
+        let left = if width > 2 { 1u64 } else { 0u64 }
+        tui_frame_text(mut grid.slice_mut(0, count), width, y, mut left, right.saturating_sub(1), status,
+                       colors.dim, colors.back, 0, widths)
+        let right_x = right
+        tui_frame_text(mut grid.slice_mut(0, count), width, y, mut right_x, width, navigation,
+                       colors.accent, colors.back, 0, widths)
+    } else {
+        let left = 0u64
+        tui_frame_text(mut grid.slice_mut(0, count), width, y, mut left, width.saturating_sub(1), status,
+                       colors.dim, colors.back, 0, widths)
+        let mark: u8 = if h.top > 0 { '^' } else if h.rows > h.height { 'v' } else { '.' }
+        grid[y * width + width - 1] = TerminalCell { ch: mark.to_u32(), fg: colors.accent, bg: colors.back, attr: 1 }
+    }
+
+    // Force a full frame, without touching the reserved editor row. The
+    // shared encoder supports bounded resumptions when its buffer grows.
+    let unknown = TerminalCell { ch: 1, fg: 0, bg: 0, attr: 0 }
+    let shown = Vec.filled<TerminalCell>(count, unknown)
+    let out = std.bytes.Bytes.new()
+    out.resize(4096, 0)
+    let state = TerminalFrame { width, bare: true }
+    loop {
+        let capacity = out.len()
+        if terminal_frame(mut state, grid, mut shown.slice_mut(0, count), widths, mut out.slice_mut(0, capacity)) { break }
+        if out.len() >= 8388608 { return .None }
+        out.resize(std.num.min(capacity * 2, 8388608u64), 0)
+    }
+    out.resize(state.used, 0)
+    .Some(out.into_str() ?? return .None)
+}
+
+test "frame rejects invalid dimensions and never echoes terminal controls" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let colors = ThemeColors { text: 1, dim: 2, head: 3, code: 4, user: 5, think: 6, fail: 7, accent: 8, rule: 9, back: 10 }
+    let h = TuiHistory {}
+    assert tui_frame(h, widths, colors, "ZARYA", "") is .None
+    assert tui_history_resize(mut h, 40, 4, widths)
+    assert tui_history_add(mut h, .Answer, "safe\x1b]0;hostile\x07", widths)
+    let .Some(frame) = tui_frame(h, widths, colors, "ZARYA PRIVATE\x1b[2J", "ok\x1b]bad") else { assert false; return }
+    assert frame.contains("ZARYA PRIVATE?[2J") && frame.contains("safe?]0;hostile?")
+    assert !frame.contains("\x1b]0;hostile") && !frame.contains("\x1b[2J")
+    assert frame.contains("PgUp/PgDn")
+}
+
+test "frame supports one-column and wide Unicode glyphs" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let cat = 0x732bu64
+    let shift = ((cat % 4) * 2).to_u8()
+    widths[cat / 4] = (widths[cat / 4] & (255u8 ^ (3u8 << shift))) | (2u8 << shift)
+    let colors = ThemeColors { text: 1, dim: 2, head: 3, code: 4, user: 5, think: 6, fail: 7, accent: 8, rule: 9, back: 10 }
+    let h = TuiHistory {}
+    assert tui_history_resize(mut h, 1, 1, widths)
+    assert tui_history_add(mut h, .Fail, "猫", widths)
+    assert tui_frame(h, widths, colors, "Z", "") is .Some(_)
+    assert tui_history_resize(mut h, 6, 2, widths)
+    let .Some(frame) = tui_frame(h, widths, colors, "Z", "") else { assert false; return }
+    assert frame.contains("猫")
+}

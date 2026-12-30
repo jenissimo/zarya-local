@@ -117,7 +117,7 @@ priv fn result_row(id: str, content: str) -> str {
 
 priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
                      mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants,
-                     mut review: TaskReview, mut reader: std.io.StdinLineReader) -> u8
+                     mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS }
 {
@@ -142,7 +142,7 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
     }
     let answer = FinalAnswer {}
     let error = project_loop(settings, config, task, mut head, mut state, mut answer, mut history,
-                             mut log, mut session_pins, aborted, mut space, mut network, mut review, mut reader)
+                             mut log, mut session_pins, aborted, mut space, mut network, mut review, mut reader, mut ui)
     if !recovery_finish(mut state, false) {
         return project_end(mut head, "Cannot save the final recovery point. Check the project before proceeding.")
     }
@@ -152,8 +152,11 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
         } else if !say(state.notice, true) { return 1 }
     }
     if error != "" { return project_end(mut head, error) }
-    if review.cancelled { return 0 }
-    if !head.events { return if say(answer.text, false) { 0 } else { 1 } }
+    if review.cancelled {
+        if !tui_add(mut ui, .Note, "Task cancelled") { return 1 }
+        return 0
+    }
+    if !head.events { return if tui_message(mut ui, .Answer, answer.text) { 0 } else { 1 } }
     if !event_line(mut head, .Answer, answer.fields, answer.text, answer.finish, "") { return 1 }
     project_end(mut head, "")
 }
@@ -201,7 +204,7 @@ priv fn dialog_room(settings: Options, history: [str], question: str, review: Ta
 priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head: Head, mut state: Recovery,
                      mut answer: FinalAnswer, mut history: Vec<str>, mut log: SessionLog, mut pins: Vec<u64>,
                      aborted: [str], mut space: OutputSpace, mut network: FetchGrants,
-                     mut review: TaskReview, mut reader: std.io.StdinLineReader) -> str
+                     mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS }
 {
@@ -267,7 +270,8 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         let complete = received && finish_stream(mut stream)
         if live && complete {
             let label = pulse_line(stream.pulse, std.sys.Clock.now(), 96, true)
-            if !say("  $label", true) { return "Cannot write the task status." }
+            if ui.enabled { ui.status = label.clone() }
+            else if !say("  $label", true) { return "Cannot write the task status." }
         } else if interactive && complete && stream.answer.now.has_completion {
             let tokens = stream.answer.now.completion
             if !say("  $tokens tokens", true) { return "Cannot write the task status." }
@@ -289,12 +293,15 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 if !session_message(mut log, saved) { return SESSION_ERROR }
                 bytes += saved.len()
                 history.push(move saved)
+                if !tui_add(mut ui, .Answer, text) { return "Cannot display the proposal." }
+                if drafting(review) && !tui_close(mut ui) { return "Cannot release the screen for draft review." }
                 let choice = if drafting(review) {
                     draft_response(mut review, text, mut reader) ?? return "Spec review ended without a decision."
                 } else {
                     if !say(text, false) { return "Cannot show the proposal." }
                     intent_decision(mut review, mut reader) ?? return "Intent ended without a decision."
                 }
+                if !tui_open(mut ui) { return "Cannot reopen the project screen." }
                 let decision = chat_row("user", choice)
                 if !session_message(mut log, decision) { return SESSION_ERROR }
                 bytes += decision.len()
@@ -361,7 +368,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let c = batch[i]
             if head.events && !event_line(mut head, .Call, Fields {}, c.id, c.name, event_arguments(c)) { return "Cannot write the task output." }
             let index = calls - batch.len() + i + 1
-            if interactive && !blocked && !dialog_tool(c.name, index, false, false, 0) { return "Cannot write the task status." }
+            if interactive && !blocked && !dialog_tool(c.name, index, false, false, 0, mut ui) { return "Cannot write the task status." }
             let began = if interactive || head.events || settings.save { std.sys.Clock.now() } else { 0u64 }
             let status = Fields { bad: true }
             let stop = false
@@ -431,7 +438,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 let end = std.sys.Clock.now()
                 let seconds = event_seconds(began, end)
                 if !session_result(mut log, reply, c, status.bad, seconds) { return SESSION_ERROR }
-                if interactive && !blocked && !dialog_tool(c.name, index, true, status.bad, end.saturating_sub(began)) {
+                if interactive && !blocked && !dialog_tool(c.name, index, true, status.bad, end.saturating_sub(began), mut ui) {
                     return "Cannot write the task status."
                 }
                 if head.events && !event_line(mut head, .Result, status, result, "", seconds) { return "Cannot write the task output." }

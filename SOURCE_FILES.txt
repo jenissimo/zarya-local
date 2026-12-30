@@ -165,6 +165,10 @@ core/native/theme_ui.blood
 core/native/tools.blood
 core/native/tools.json
 core/native/transcript.blood
+core/native/tui.blood
+core/native/tui_frame.blood
+core/native/tui_history.blood
+core/native/tui_replay.blood
 core/native/turn.blood
 core/native/versions.blood
 core/native/watch.blood
@@ -310,6 +314,8 @@ core/test/native_sessions.py
 core/test/native_spec.py
 core/test/native_terminal.py
 core/test/native_themes.py
+core/test/native_tui.py
+core/test/native_tui_restore.py
 core/test/native_worker.py
 core/test/native_workers.py
 core/test/native_workflow.py

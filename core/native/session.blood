@@ -101,6 +101,22 @@ priv fn session_prepare(latest: bool, selected: str, mut log: SessionLog, mut pi
                         mut past: Vec<str>, mut aborted: Vec<str>) -> str
     needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
 {
+    let unused: Vec<TuiVisible> = []
+    session_prepare_view(latest, selected, mut log, mut pins, mut past, mut aborted, false, mut unused)
+}
+
+priv fn session_prepare_ui(latest: bool, selected: str, mut log: SessionLog, mut pins: Vec<u64>,
+                           mut past: Vec<str>, mut aborted: Vec<str>, mut visible: Vec<TuiVisible>) -> str
+    needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
+{
+    if visible.len() != 0 { return "Invalid nonempty visible history." }
+    session_prepare_view(latest, selected, mut log, mut pins, mut past, mut aborted, true, mut visible)
+}
+
+priv fn session_prepare_view(latest: bool, selected: str, mut log: SessionLog, mut pins: Vec<u64>,
+                             mut past: Vec<str>, mut aborted: Vec<str>, collect: bool, mut visible: Vec<TuiVisible>) -> str
+    needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
+{
     if session_home(mut log, false, mut pins) != .Present { return "Cannot find the session directory for this project." }
     let name = selected.clone()
     if latest {
@@ -119,10 +135,11 @@ priv fn session_prepare(latest: bool, selected: str, mut log: SessionLog, mut pi
             || got == 0 || got.to_u64() > log.size - at { return "Cannot read the project session." }
         at += got.to_u64()
     }
-    if !replay_session(bytes, log.folder, mut past, mut aborted) {
+    let lines = session_lines(bytes) ?? return "Session exceeds the transcript limits."
+    if !replay_session_view(bytes, log.folder, mut past, mut aborted, collect, mut visible) {
         return "Invalid, incomplete or incompatible project session. Original left unchanged."
     }
-    log.lines = session_lines(bytes) ?? return "Session exceeds the transcript limits."
+    log.lines = lines
     ""
 }
 

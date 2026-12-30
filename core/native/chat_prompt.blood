@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // One editable row in the primary screen. The scrollback above it belongs to
 // the user. Readers and decision prompts own the console only after we close.
-priv fn chat_cell(c: u32) -> u64 {
+priv fn chat_prompt_width(c: u32) -> u64 {
     if reader_unsafe(c) { 1 } else { std.text.char_width(std.text.Char(c)) }
 }
 
@@ -16,7 +16,7 @@ priv fn chat_prompt_row(chars: [u32], pos: u64, width: u64, style: ThemeColors) 
     let before = 0u64
     let budget = if at == chars.len { room } else { room * 3 / 4 }
     while left > 0 && at - left < 2048 {
-        let w = chat_cell(chars[left - 1])
+        let w = chat_prompt_width(chars[left - 1])
         if before + w > budget { break }
         before += w
         left -= 1
@@ -28,7 +28,7 @@ priv fn chat_prompt_row(chars: [u32], pos: u64, width: u64, style: ThemeColors) 
     let i = left
     while i < chars.len && i < at + 2048 {
         let c = chars[i]
-        let w = chat_cell(c)
+        let w = chat_prompt_width(c)
         if used + w > room { break }
         if c == 10 { out.push("↵") }
         else if reader_unsafe(c) { out.push("?") }
@@ -59,12 +59,17 @@ priv fn chat_action(input: ChatKey) -> Option<EditorInput> {
     }
 }
 
-priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeColors) -> Option<str>
+priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeColors, mut ui: TuiScreen) -> Option<str>
     needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } fails { ChatInputError }
 {
     let draft = chat_editor_start(past)
     let overflow = false
+    let dirty = ui.enabled
     loop {
+        if dirty {
+            if !tui_paint(mut ui) { fail ChatInputError {} }
+            dirty = false
+        }
         if term.next >= term.last_text && term.remaining == 0 {
             let row = if overflow { "\r\x1b[2KInput too long. Esc to clear." }
                 else { chat_prompt_row(draft.chars.view_linear(), chat_editor_position(draft), term.width, style) }
@@ -73,7 +78,15 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
         let event = chat_terminal_key(mut term) ?? fail ChatInputError {}
         if event.key == READER_RESIZE {
             if !chat_terminal_width(mut term) { fail ChatInputError {} }
+            dirty = ui.enabled
             continue
+        }
+        if ui.enabled {
+            if tui_navigation(event) is .Some(scroll) {
+                tui_history_scroll(mut ui.history, scroll)
+                dirty = true
+                continue
+            }
         }
         if event.key == 3 { return .None }
         if event.key == 27 {
@@ -93,17 +106,19 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
     }
 }
 
-priv fn chat_prompt(past: ChatPast, theme: ThemeState) -> Option<str>
+priv fn chat_prompt(past: ChatPast, theme: ThemeState, mut ui: TuiScreen) -> Option<str>
     needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } fails { ChatInputError }
 {
     let palette = theme_current(theme) ?? fail ChatInputError {}
+    ui.colors = palette.colors
+    if !tui_open(mut ui) { fail ChatInputError {} }
     let term = ChatTerminal {}
     if !chat_terminal_open(mut term) { fail ChatInputError {} }
-    let result = chat_prompt_loop(mut term, past, palette.colors) catch { ChatInputError {} => {
+    let result = chat_prompt_loop(mut term, past, palette.colors, mut ui) catch { ChatInputError {} => {
         let _ = chat_terminal_close(mut term)
         fail ChatInputError {}
     }}
-    let printed = reader_write("\x1b[0m\r\n")
+    let printed = reader_write(if ui.active { "\x1b[0m\r\x1b[2K" } else { "\x1b[0m\r\n" })
     let closed = chat_terminal_close(mut term)
     if !closed || !printed { fail ChatInputError {} }
     result
