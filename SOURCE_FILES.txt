@@ -110,6 +110,7 @@ core/native/evidence.blood
 core/native/extract.blood
 core/native/files.blood
 core/native/guard.blood
+core/native/intent.blood
 core/native/inventory.blood
 core/native/journal.blood
 core/native/log_text.blood
@@ -252,6 +253,7 @@ core/test/native_console.py
 core/test/native_engine.py
 core/test/native_events.py
 core/test/native_evidence.py
+core/test/native_intent.py
 core/test/native_iterations.py
 core/test/native_output.py
 core/test/native_reader.py
@@ -497,6 +499,8 @@ reader/blood/reader_blocks.blood
 reader/blood/reader_difference.blood
 reader/blood/reader_field.blood
 reader/blood/reader_refit.blood
+reader/blood/reader_rows.blood
+reader/blood/reader_sections.blood
 reader/blood/reader_words.blood
 reader/build.rs
 reader/page/index.html

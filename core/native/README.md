@@ -22,6 +22,7 @@ $env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
 python -B core/test/native_sandbox.py out/native/zarya.exe
 python -B core/test/native_output.py out/native/zarya.exe
 python -B core/test/native_approval.py out/native/zarya.exe
+python -B core/test/native_intent.py out/native/zarya.exe
 python -B core/test/native_workers.py out/native/zarya.exe
 # Offline comparison tests also need rustc on PATH
 python -B core/test/native_reader.py out/native/zarya.exe
@@ -81,6 +82,8 @@ In a terminal, start without `-p` and enter one question per line. Answers go to
 
 | Command | Action |
 | --- | --- |
+| `/intent TASK` | Ask for a proposal before starting work, even when no tool is needed. |
+| `/build TASK` | Run this task directly with the current permissions. |
 | `/resume` or start with `-r` | Choose one of the nine most recent other sessions. Enter 0 to cancel. |
 | `/resume NAME` | Continue a named session. A rejected selection preserves the current conversation. |
 | `/new` or `/clear` | Start fresh. Previously saved conversations stay on disk. |
@@ -89,6 +92,14 @@ In a terminal, start without `-p` and enter one question per line. Answers go to
 | `/quit` or `/exit` | Exit the client. |
 
 In project mode, start a literal slash with `//`. The private chat has its own history. Inside it, `/clear` forgets that history. Private turns are never appended to the project log or sent back with a project request. Your terminal and the local model server may retain content.
+
+### Intent review
+
+Ordinary interactive questions can use the inspection tools immediately. Before the first valid edit, write or shell command, the client stops the entire batch and asks the model for a proposal. Expect a concrete example and a verification plan. A plain answer to a question needs no approval.
+
+Read the proposal on stdout. At the review prompt, type feedback to request a revision or enter `/approve` to proceed with the current task. An empty line, `/cancel` or EOF cancels it. Switching to `/private` cancels the proposal before entering a separate chat. Review comments and the decision are part of the project conversation. With `--no-session` they stay in memory.
+
+The model must submit fresh tool calls after approval. File observations, sandbox restrictions, assigned paths and separate command permissions still apply. Resuming a conversation never restores an approval. On Windows the console discards input queued before the decision prompt. With redirected `--interactive` input, the script supplies the decisions. Only use trusted input. Single tasks with `-p` run directly and reject a leading `/intent`.
 
 ## Project conversations
 

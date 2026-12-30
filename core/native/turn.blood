@@ -93,7 +93,8 @@ priv fn result_row(id: str, content: str) -> str {
 }
 
 priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
-                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace) -> u8
+                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace,
+                     mut review: TaskReview, mut reader: std.io.StdinLineReader) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ModelAccess, PeerCheck }
 {
@@ -117,7 +118,7 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
     }
     let answer = FinalAnswer {}
     let error = project_loop(settings, config, task, mut head, mut state, mut answer, mut history,
-                             mut log, mut session_pins, aborted, mut space)
+                             mut log, mut session_pins, aborted, mut space, mut review, mut reader)
     if !recovery_finish(mut state, false) {
         return project_end(mut head, "Cannot save the final recovery point. Check the project before proceeding.")
     }
@@ -127,6 +128,7 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
         } else if !say(state.notice, true) { return 1 }
     }
     if error != "" { return project_end(mut head, error) }
+    if review.cancelled { return 0 }
     if !head.events { return if say(answer.text, false) { 0 } else { 1 } }
     if !event_line(mut head, .Answer, answer.fields, answer.text, answer.finish, "") { return 1 }
     project_end(mut head, "")
@@ -154,7 +156,8 @@ priv fn dialog_room(settings: Options, history: [str], question: str) -> bool {
 
 priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head: Head, mut state: Recovery,
                      mut answer: FinalAnswer, mut history: Vec<str>, mut log: SessionLog, mut pins: Vec<u64>,
-                     aborted: [str], mut space: OutputSpace) -> str
+                     aborted: [str], mut space: OutputSpace,
+                     mut review: TaskReview, mut reader: std.io.StdinLineReader) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ModelAccess, PeerCheck }
 {
@@ -209,6 +212,20 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let empty: Vec<ProjectCall> = []
             let saved = if settings.save || settings.task is .None { assistant_row(stream.answer, empty) } else { "" }
             let text = chat_reply(mut stream) ?? return "Expected a final response."
+            if review.spec.mode == .Intent {
+                if !session_message(mut log, saved) { return SESSION_ERROR }
+                bytes += saved.len()
+                history.push(move saved)
+                if !say(text, false) { return "Cannot show the proposal." }
+                let choice = intent_decision(mut review, mut reader) ?? return "Intent ended without a decision."
+                let decision = chat_row("user", choice)
+                if !session_message(mut log, decision) { return SESSION_ERROR }
+                bytes += decision.len()
+                history.push(move decision)
+                if review.cancelled { return "" }
+                trail.clear()
+                continue
+            }
             if settings.protect && settings.sandbox && !state.reminded && state.suites.len() > 0 {
                 if !recovery_finish(mut state, true) {
                     return "Cannot save the recovery point for the current project. Check the project before proceeding."
@@ -239,8 +256,12 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         let batch = instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear(),
                                  settings.outputs.view_linear(), settings.ask_output)
             ?? return "Invalid tool call batch."
+        let blocked = intent_blocked(mut review, batch.view_linear())
         calls += batch.len()
         if calls > 128 { return "Project tool call limit reached." }
+        if blocked && !say("  Intent review required. No calls in this batch ran.", true) {
+            return "Cannot write the task status."
+        }
         if head.events && !event_line(mut head, .Answer, fields, stream.answer.text.view_of(), stream.answer.finish, "") { return "Cannot write the task output." }
         let row = assistant_row(stream.answer, batch.view_linear())
         if !session_message(mut log, row) { return SESSION_ERROR }
@@ -251,11 +272,13 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let c = batch[i]
             if head.events && !event_line(mut head, .Call, Fields {}, c.id, c.name, event_arguments(c)) { return "Cannot write the task output." }
             let index = calls - batch.len() + i + 1
-            if interactive && !dialog_tool(c.name, index, false, false, 0) { return "Cannot write the task status." }
+            if interactive && !blocked && !dialog_tool(c.name, index, false, false, 0) { return "Cannot write the task status." }
             let began = if interactive || head.events || settings.save { std.sys.Clock.now() } else { 0u64 }
             let status = Fields { bad: true }
             let stop = false
-            let issue = if c.error == "" && c.name == "bash" && c.check.output != "" {
+            let issue = if blocked {
+                "error: No calls in this batch ran. $INTENT_REQUEST"
+            } else if c.error == "" && c.name == "bash" && c.check.output != "" {
                 output_permission(settings, c.check, mut space)
             } else { c.error.clone() }
             let tracked = settings.protect && issue == "" && (c.name == "edit" || c.name == "write" || c.name == "bash")
@@ -296,7 +319,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 let end = std.sys.Clock.now()
                 let seconds = event_seconds(began, end)
                 if !session_result(mut log, reply, c, status.bad, seconds) { return SESSION_ERROR }
-                if interactive && !dialog_tool(c.name, index, true, status.bad, end.saturating_sub(began)) {
+                if interactive && !blocked && !dialog_tool(c.name, index, true, status.bad, end.saturating_sub(began)) {
                     return "Cannot write the task status."
                 }
                 if head.events && !event_line(mut head, .Result, status, result, "", seconds) { return "Cannot write the task output." }

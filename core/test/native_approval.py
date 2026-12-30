@@ -43,7 +43,7 @@ class Approval(unittest.TestCase):
         self.responses.append(wire.http(wire.answer("finished task")))
         app = self.terminal(*ASK)
         self.expect(app, "local history")
-        app.key("run fixture\r" + paste)
+        app.key("/build run fixture\r" + paste)
         return app
 
     def challenge(self, app, step, args):
@@ -70,6 +70,30 @@ class Approval(unittest.TestCase):
             self.assertNotRegex(str(messages), rf"\b{code}\b")
             for _, _, body in self.requests:
                 self.assertNotRegex(str(body["messages"]), rf"\b{code}\b")
+
+    def test_intent_approval_does_not_grant_sandbox_write_access(self):
+        self.responses.extend([
+            wire.http(agent.call("attempt", "bash", WRITE)),
+            wire.http(wire.answer("I propose writing the build output")),
+            wire.http(wire.answer("Revised build proposal")),
+            wire.http(agent.call("retry", "bash", WRITE)),
+            wire.http(wire.answer("finished task")),
+        ])
+        app = self.terminal(*ASK)
+        self.expect(app, "local history")
+        app.key("run fixture\r/approve\r")
+        self.expect(app, "/approve to proceed")
+        app.key("a quick correction\r")
+        self.expect(app, lambda screen: screen.count("/approve to proceed") == 2)
+        self.assertNotIn("Write access for one command", app.screen())
+        self.assertFalse(self.result.parent.exists())
+        self.assertEqual(len(self.requests), 3)
+        app.key("/approve\r")
+        code = self.challenge(app, 3, WRITE)
+        self.assertFalse(self.result.parent.exists())
+        app.key(code + "\r")
+        self.complete(app, code)
+        self.assertEqual(self.result.read_bytes(), b"approved")
 
     def test_pasted_input_is_discarded_and_approval_expires_after_one_command(self):
         # The extra input is queued before the model even returns a tool call.
@@ -111,7 +135,7 @@ class Approval(unittest.TestCase):
         again = {"command": "printf second > build/result", "output": "build"}
         self.responses.extend([wire.http(agent.call("next-task", "bash", again)),
                                wire.http(wire.answer("finished second task"))])
-        app.key("run another fixture\r")
+        app.key("/build run another fixture\r")
         second = self.challenge(app, 2, again)
         self.assertFalse(self.result.parent.exists())
         app.key(second + "\r")

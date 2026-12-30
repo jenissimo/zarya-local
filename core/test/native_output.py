@@ -163,7 +163,7 @@ class Output(unittest.TestCase):
             self.responses.append(wire.http(agent.call(f"step-{i}", "bash", dict(command=command, output="out"))))
             self.responses.append(wire.http(wire.answer("done")))
         wire.Chat.client(self, "--sandbox", "--allow-output", "out", "--interactive",
-                         stdin="first\nsecond\n/new\nthird\n/exit\n")
+                         stdin="/build first\n/build second\n/new\n/build third\n/exit\n")
         self.assertFalse(self.responses)
         self.assertEqual((self.out / "data").read_bytes(), b"onetwo")
         self.assertTrue(self.requests[-1][2]["messages"][-1]["content"].startswith("error:"))

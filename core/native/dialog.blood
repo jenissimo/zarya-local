@@ -83,7 +83,7 @@ priv fn dialog_banner(settings: Options) -> bool needs { std.sys.Stdio } {
     let saved = if settings.save { "local history" } else { "in memory" }
     let extra = if settings.protect { "  /  recovery on" } else { "" }
     let commands = if settings.save { "/resume   " } else { "" }
-    say("ZARYA   $access  /  $saved$extra\n$commands/new   /private   /exit", true)
+    say("ZARYA   $access  /  $saved$extra\n$commands/new   /private   /intent   /build   /exit", true)
 }
 
 // The model controls the tool name and arguments. Do not print paths, URLs,
@@ -143,11 +143,17 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
         return project_end(mut head, issue)
     }
     if settings.task is .Some(task) {
-        return project_task(settings, config, task, mut history, mut log, mut pins, pending.view_linear(), mut space)
+        let review = TaskReview {}
+        return project_task(settings, config, task, mut history, mut log, mut pins, pending.view_linear(), mut space,
+                            mut review, mut reader)
     }
     if !dialog_banner(settings) || !dialog_preview(history.view_linear()) { return 1 }
+    let enter_private = false
     loop {
-        let line = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
+        let line: Option<str> = if enter_private { .Some("/private") } else {
+            read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
+        }
+        enter_private = false
         let question = line ?? return 0
         if blank(question) { continue }
         let input = dialog_trim(question)
@@ -188,17 +194,38 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             }
             continue
         }
-        if cmd.starts_with("/") && !cmd.starts_with("//") {
-            if !say("Unknown command. Use // to send a literal slash.", true) { return 1 }
-            continue
+        let review = TaskReview {}
+        if task_command(input, "/intent") || task_command(input, "/build") {
+            let intent = task_command(input, "/intent")
+            let at = if intent { 7u64 } else { 6u64 }
+            question = dialog_trim(input[at..].clone())
+            if question == "" {
+                if !say("Provide a task after /intent or /build.", true) { return 1 }
+                continue
+            }
+            if intent {
+                let _ = spec_step(mut review.spec, .StartIntent, "", false)
+                question = "$question\n\n$INTENT_REQUEST"
+            } else {
+                let _ = spec_step(mut review.spec, .Direct, "", false)
+                let _ = spec_step(mut review.spec, .Task, "", false)
+            }
+        } else {
+            if cmd.starts_with("/") && !cmd.starts_with("//") {
+                if !say("Unknown command. Use // to send a literal slash.", true) { return 1 }
+                continue
+            }
+            if cmd.starts_with("//") { question = input[1..].clone() }
+            let _ = spec_step(mut review.spec, .Ordinary, "", false)
         }
-        if cmd.starts_with("//") { question = input[1..].clone() }
         if !dialog_room(settings, history.view_linear(), question) {
             if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
             continue
         }
-        let status = project_task(settings, config, question, mut history, mut log, mut pins, pending.view_linear(), mut space)
-        if status != 0 { return status }
+        let status = project_task(settings, config, question, mut history, mut log, mut pins, pending.view_linear(), mut space,
+                                  mut review, mut reader)
+        if status != 0 || review.leave { return status }
+        enter_private = review.private_chat
         pending.clear()
     }
 }

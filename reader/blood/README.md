@@ -26,4 +26,8 @@ For each new block, `fit` gives an action and a zero-based old index. Action 0 m
 
 [Word and note tests](../../core/test/native_reader.py) and [block tests](../../core/test/native_blocks.py) compile the current Rust comparison functions with small adapters using local `rustc`. Rust is used only as a reference for these tests. Blood compares actual words in each bag and complete visual keys. The old implementation hashes them. A collision in the Rust hashes can yield a different match.
 
-The note editor and localized placeholder formatter have native unit tests. They still need the interactive reader's keyboard and rendering adapters.
+## Terminal layout and sections
+
+[Text layout](reader_rows.blood) wraps code and prose, measures table columns and records UTF-8 source bounds for each row. A range encloses the source characters that generated cells. Tabs, skipped controls and spaces removed at soft breaks mean that a slice alone cannot recreate the screen. [Heading metadata](reader_sections.blood) tracks section paths and unique heading slugs. Footnote lookup still needs the document's wrap metadata. Unicode versions may differ between the Blood and Rust standard libraries.
+
+The layout, heading helpers, note editor and localized placeholder formatter have native unit tests. They still need the interactive reader's keyboard and rendering adapters.

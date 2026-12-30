@@ -228,7 +228,7 @@ class Console(unittest.TestCase):
         read = agent.call("view", "read", {"path": self.file})
         write = agent.call("replace", "write", {"path": self.file, "content": "unexpected"})
         original = (self.work / self.file).read_bytes()
-        turns, status = self.console(["inspect", "/private", "hi", "/back", "next", "/exit"],
+        turns, status = self.console(["inspect", "/private", "hi", "/back", "/build next", "/exit"],
                                      [read, "A", "B", write, "C"], "--protect")
         self.assertNotIn("tools", turns[2])
         self.assertTrue(turns[3]["tools"])

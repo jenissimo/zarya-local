@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+// Section metadata for already parsed blocks, matching reader/src/doc.rs.
+// The host supplies 0 for ordinary blocks and 1..6 for headings.
+priv struct ReaderSectionBlock { text: str, level: u8 }
+priv struct ReaderSection { section: u32, slug: str }
+priv const READER_SECTION_NONE: u32 = 4294967295u32
+
+priv fn reader_section_slug(text: str) -> str {
+    let out = std.text.Builder.new()
+    let at = 0u64
+    while at < text.len() {
+        let ch = std.text.decode_char(text, at)
+        if std.text.is_alphanumeric(ch.c) || ch.c == 95 || ch.c == 45 {
+            // Rust's per-character full lowercase mapping expands U+0130.
+            if ch.c == 0x130 { out.push_str("i\u{0307}") }
+            else { out.push_char(std.text.lower_char(ch.c)) }
+        } else if std.text.is_whitespace(ch.c) { out.push_byte(45) }
+        at += ch.len
+    }
+    out.finish()
+}
+
+priv fn reader_sections(blocks: [ReaderSectionBlock]) -> Vec<ReaderSection> {
+    let result: Vec<ReaderSection> = []
+    let names = std.Map.new<str, u32>()
+    let section = READER_SECTION_NONE
+    for i in 0..blocks.len {
+        let name = ""
+        if blocks[i].level != 0 {
+            name = reader_section_slug(blocks[i].text)
+            if names.get_cloned(name) is .Some(last) {
+                let first = name.clone()
+                let n = last
+                while names.contains(name) {
+                    n += 1
+                    let candidate = std.text.Builder.from_str(first)
+                    candidate.push_byte(45)
+                    candidate.push_u64(n.to_u64())
+                    name = candidate.finish()
+                }
+                names.insert(first, n)
+            }
+            names.insert(name.clone(), 0u32)
+            section = i.to_u32()
+        }
+        result.push(ReaderSection { section, slug: name })
+    }
+    result
+}
+
+// Indices into blocks, ordered from outermost heading to innermost. The
+// metadata must have been produced from the same blocks in the same order.
+priv fn reader_section_path(blocks: [ReaderSectionBlock], sections: [ReaderSection], n: u64) -> Vec<u32> {
+    let path: Vec<u32> = []
+    if n >= blocks.len || n >= sections.len { return path }
+    let reverse: Vec<u32> = []
+    let at = sections[n].section
+    let level = 7u8
+    while at != READER_SECTION_NONE {
+        let i = at.to_u64()
+        if i >= blocks.len || i >= sections.len { return path }
+        let l = blocks[i].level
+        if l < level { reverse.push(at); level = l }
+        at = if i == 0 { READER_SECTION_NONE } else { sections[i - 1].section }
+    }
+    let i = reverse.len()
+    while i > 0 { i -= 1; path.push(reverse[i]) }
+    path
+}
+
+// `fn-` is reserved for footnote wraps by Document::anchor. This helper
+// only handles heading anchors; the host can resolve footnotes separately.
+priv fn reader_section_anchor(sections: [ReaderSection], name: str) -> Option<u64> {
+    if name.starts_with("fn-") { return .None }
+    let wanted = reader_section_slug(name)
+    for i in 0..sections.len {
+        let slug = sections[i].slug
+        if slug != "" && (slug == name || slug == wanted) { return .Some(i) }
+    }
+    .None
+}
+
+test "reader section paths follow heading hierarchy" {
+    let blocks: Vec<ReaderSectionBlock> = [
+        ReaderSectionBlock { text: "before", level: 0 },
+        ReaderSectionBlock { text: "One", level: 1 },
+        ReaderSectionBlock { text: "Deep", level: 3 },
+        ReaderSectionBlock { text: "body", level: 0 },
+        ReaderSectionBlock { text: "Next", level: 2 },
+        ReaderSectionBlock { text: "Other", level: 1 },
+    ]
+    let sections = reader_sections(blocks.view_linear())
+    assert sections[0].section == READER_SECTION_NONE && sections[3].section == 2
+    let first = reader_section_path(blocks.view_linear(), sections.view_linear(), 0)
+    let deep = reader_section_path(blocks.view_linear(), sections.view_linear(), 3)
+    let next = reader_section_path(blocks.view_linear(), sections.view_linear(), 4)
+    let last = reader_section_path(blocks.view_linear(), sections.view_linear(), 5)
+    assert first.len() == 0
+    assert deep.len() == 2 && deep[0] == 1 && deep[1] == 2
+    assert next.len() == 2 && next[0] == 1 && next[1] == 4
+    assert last.len() == 1 && last[0] == 5
+}
+
+test "reader slugs handle Unicode whitespace collisions and empty headings" {
+    assert reader_section_slug("İ Я Σ\tX! _-") == "i\u{0307}-я-σ-x-_-"
+    let blocks: Vec<ReaderSectionBlock> = [
+        ReaderSectionBlock { text: "A", level: 1 },
+        ReaderSectionBlock { text: "A-1", level: 1 },
+        ReaderSectionBlock { text: "A", level: 1 },
+        ReaderSectionBlock { text: "A-1", level: 1 },
+        ReaderSectionBlock { text: "!", level: 1 },
+        ReaderSectionBlock { text: "?", level: 1 },
+    ]
+    let sections = reader_sections(blocks.view_linear())
+    assert sections[0].slug == "a" && sections[1].slug == "a-1"
+    assert sections[2].slug == "a-2" && sections[3].slug == "a-1-1"
+    assert sections[4].slug == "" && sections[5].slug == "-1"
+    assert reader_section_anchor(sections.view_linear(), "A") == .Some(0u64)
+    assert reader_section_anchor(sections.view_linear(), "a-2") == .Some(2u64)
+    assert reader_section_anchor(sections.view_linear(), "") is .None
+    assert reader_section_anchor(sections.view_linear(), "fn-a") is .None
+}
