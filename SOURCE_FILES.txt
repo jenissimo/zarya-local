@@ -219,6 +219,7 @@ core/posix/files.blood
 core/posix/files.c
 core/posix/main.blood
 core/posix/package.blood
+core/posix/project_publish.c
 core/posix/session.blood
 core/posix/session_store.c
 core/prompts/check.md
@@ -406,6 +407,7 @@ core/test/orbit.lua
 core/test/orbit.py
 core/test/posix_files.py
 core/test/posix_project.py
+core/test/posix_publish.c
 core/test/posix_sessions.py
 core/test/private_switch.py
 core/test/process_meter.py

@@ -71,3 +71,19 @@ File locks are advisory. Keep the state directory away from other writers. An in
 * Use portable relative paths. Both platforms share conservative Windows filename restrictions, including reserved device names and backslash separators. Symbolic links, multiply linked files, special files and mount crossings are refused. File size is limited to 8 MiB.
 * Find and grep use case-sensitive ignore rules on these targets. Ignore rules guide discovery. They do not protect a file from an explicit read. Keep secrets outside the project even when ignored.
 * Descriptor checks and metadata comparisons can reject concurrent changes. They cannot prevent another local process from rewriting a file. Inspect a stable tree. This preview provides bounded file access only and does not provide a sandbox for running programs.
+
+## Create-only adapter experiment
+
+The project client remains read-only. A separate test exercises a candidate filesystem adapter in a temporary project. It covers a late arrival, simultaneous writers, failed flushes, credential paths, links, special files and cleanup.
+
+~~~sh
+(
+    set -eu
+    work=$(mktemp -d)
+    trap 'rm -f "$work/check" && rmdir "$work"' EXIT
+    cc -std=c11 -Wall -Wextra -Werror -O2 core/test/posix_publish.c -o "$work/check"
+    "$work/check"
+)
+~~~
+
+Linux requires anonymous temporary files and /proc/self/fd on the test system. Unsupported filesystems fail closed. The Darwin implementation uses a random named sibling and still needs native testing. Both paths require a stable parent directory. A process with the same user ID can move directories during a call. Directory and file identity checks can detect some of those changes. After the destination is linked, a failed durability or identity check returns a distinct uncertain result and preserves the destination for inspection.
