@@ -230,6 +230,46 @@ class Evidence(unittest.TestCase):
     def test_repeat_after_edit_verifies_the_latest_tree(self):
         self.exercise(check(), edit(self.file, "before", "edited"), check())
 
+    def test_task_diff_after_two_checked_psec_runs_uses_captured_endpoints(self):
+        # The script verifies the actual edited production fixture and prints
+        # the normal runner summary only on success. Both calls run under PSEC.
+        self.script("IFS= read -r line < '" + self.file + "'\n"
+                    "if [[ $line != edited* ]]; then echo '1 failed'; exit 9; fi\n" + PASS)
+        self.exercise(edit(self.file, "before", "edited"), check(), check())
+        self.assertEqual(self.doc.read_bytes(), self.original.replace(b"before", b"edited"))
+        records = [json.loads(line) for line in (self.store / "events.jsonl").read_bytes().splitlines()]
+        checked = [row for row in records if row["event"] == "after" and row["status"] == "checked"]
+        self.assertEqual(len(checked), 2)
+        for row in checked:
+            # A checked point is evidence, while captured identifies the real
+            # after snapshot even when both contain the same tree.
+            captured = row["captured"]
+            self.assertRegex(captured, r"^[0-9a-f]{32}-[0-9a-f]{64}$")
+            self.assertNotEqual(captured, row["after"])
+            after = json.loads((self.store / "points" / captured).read_bytes())
+            evidence = json.loads((self.store / "points" / row["after"]).read_bytes())
+            self.assertEqual(after["kind"], "after")
+            self.assertEqual(evidence["kind"], "checked")
+            self.assertEqual(after["tree"], evidence["tree"])
+
+        # A later outside edit distinguishes the two stored task endpoints
+        # from an accidental comparison with the current project.
+        self.doc.write_bytes(self.original.replace(b"before", b"human-later"))
+        before_store = agent.files(self.store)
+        before_project = agent.files(self.work)
+        requests = len(self.requests)
+        out, err = wire.Chat.client(self, "--interactive", "--no-session",
+                                    stdin="/diff --task " + self.file + "\n/exit\n")
+        self.assertEqual(len(self.requests), requests, "/diff must not request a model")
+        self.assertEqual(out, "")
+        self.assertIn("Saved changes during", err)
+        self.assertIn("-before", err)
+        self.assertIn("+edited", err)
+        self.assertNotIn("human-later", err)
+        self.assertNotIn(agent.SECRET, err)
+        self.assertEqual(agent.files(self.store), before_store)
+        self.assertEqual(agent.files(self.work), before_project)
+
     def test_outside_change_at_handoff_invalidates_checked_tree(self):
         external = self.original.replace(b"before", b"manual")
         self.exercise(check(), before_reply=lambda: self.doc.write_bytes(external), changed=True)

@@ -19,6 +19,8 @@ priv struct JournalPoint {
 
 priv struct Journal {
     dir: str = ""
+    task_id: str = ""
+    session_row: str = ""
     stamp: u64 = 0
     before: JournalPoint = JournalPoint {}
     after: JournalPoint = JournalPoint {}
@@ -104,11 +106,19 @@ priv fn journal_stored(path: str, expected: [u8]) -> StoreState needs { ProjectF
     state
 }
 
-priv fn journal_publish(dir: str, tree: Inventory, manifest: str, point: JournalPoint, reused: bool)
+priv fn journal_publish(dir: str, tree: Inventory, manifest: str, point: JournalPoint, reused: bool,
+                        start: bool, task: str, session: str)
     -> bool needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, SseHost }
 {
     let lock = store_lock("$dir\\lock") ?? return false
     defer { let _ = ProjectFs.close(lock) }
+    let first = ""
+    if start {
+        // Hold the same store lock for the old ID set, initial point and
+        // start record. A crash in between leaves an unpaired checkpoint.
+        let prior_ids = undo_history_base(dir) ?? ""
+        first = undo_history_start(session, task, point.id, false, prior_ids) ?? return false
+    }
     let id = point.id
     let hash = point.hash
     let record = "$dir\\points\\$id"
@@ -158,7 +168,8 @@ priv fn journal_publish(dir: str, tree: Inventory, manifest: str, point: Journal
         if !store_publish("$dir\\objects\\$key", tree.files[i].data.view_of(), false) { return false }
     }
     if prior == .Missing && !store_publish(path, manifest, false) { return false }
-    store_publish(record, point.raw, false)
+    if !store_publish(record, point.raw, false) { return false }
+    !start || store_append("$dir\\events.jsonl", "$first\n")
 }
 
 // Drop raw contents after publication. Never keep an unbounded list of older
@@ -197,7 +208,8 @@ priv fn journal_capture(mut journal: Journal, kind: str) -> Option<Snapshot>
         journal.stamp += 1
         point = journal_point(tree, kind, hash, ns, JournalClock.pid(), journal.stamp) ?? return .None
     }
-    if !journal_publish(journal.dir, tree, manifest, point, reused) { return .None }
+    if !journal_publish(journal.dir, tree, manifest, point, reused, kind == "initial",
+                        journal.task_id, journal.session_row) { return .None }
     let saved = Snapshot { id: point.id.clone(), skipped: tree.skipped.clone(), generated: tree.generated.clone(),
                            bytes: tree.bytes, entries: tree.entries }
     if kind == "before" { journal.before = point.clone() }

@@ -95,13 +95,28 @@ priv fn chat_diff_text(mut out: std.bytes.Bytes, before: [u8], after: [u8]) -> b
 // add it to model history. The checkpoint is not necessarily the last task:
 // unprotected tasks do not produce a recovery initial point.
 priv fn chat_diff(arg: str) -> str needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost } {
-    let requested = dialog_trim(arg).replace("\\", "/")
+    let task = task_command(arg, "--task")
+    let path = if task { arg[6..].clone() } else { arg.clone() }
+    let requested = dialog_trim(path).replace("\\", "/")
     let name = std.text.strip_prefix(requested, "./") ?? requested.clone()
     if requested != "" && (name == "" || extract_parts(name) is .None) { return "Invalid project-relative diff path." }
     let project = project_root() ?? return "Project unavailable."
     let pins: Vec<u64> = []
     defer project_release(pins)
     let dir = journal_directory(mut pins, false) ?? return "No accessible saved checkpoint. Use --protect for a future task."
+    if task {
+        // Read only. A missing or busy recovery lock must not be created or
+        // changed by a diff, and there is no fallback to unrelated snapshots.
+        let key = store_name("$dir\\lock") ?? return "Recovery store unavailable."
+        let lock = ProjectFs.open(key, 0x81, 0, 0, 3, 0x00200080, 0)
+        if lock == 0 || lock == std.u64.MAX { return "Recovery store busy or unavailable." }
+        defer { let _ = ProjectFs.close(lock) }
+        if store_metadata(lock, key, false) is .None { return "Recovery store unavailable." }
+        let pair = diff_history_select(dir) ?? return "No verified pair of checkpoints for the latest protected task."
+        let first = restore_read(dir, pair.initial) ?? return "Initial checkpoint unavailable."
+        let last = restore_read(dir, pair.final_id) ?? return "Final checkpoint unavailable."
+        return chat_diff_render(project, dir, name, first, last, Inventory {}, true)
+    }
     let before = chat_diff_initial(dir) ?? return "No valid initial checkpoint is available."
     let current = inventory(project, before.names.view_linear()) ?? return "Cannot inspect the current project."
     let now = Snapshot { skipped: current.skipped.clone(), generated: current.generated.clone() }
@@ -109,6 +124,11 @@ priv fn chat_diff(arg: str) -> str needs { ProjectFs, ProjectWrite, std.sys.Env,
         now.names.push(file.name.clone())
         now.files.insert(file.name.clone(), FileMark { digest: file.digest.clone(), mode: file.mode, size: file.data.len() })
     }
+    chat_diff_render(project, dir, name, before, now, current, false)
+}
+
+priv fn chat_diff_render(project: ProjectRoot, dir: str, name: str, before: Snapshot, now: Snapshot,
+                         current: Inventory, task: bool) -> str needs { ProjectFs } {
     // Prefix checks are intentionally bounded: each may call Windows path
     // comparison for every changed file. Do not let a hostile tree turn a
     // read-only UI command into millions of unbounded comparisons.
@@ -116,8 +136,11 @@ priv fn chat_diff(arg: str) -> str needs { ProjectFs, ProjectWrite, std.sys.Env,
         return "Comparison incomplete: too many skipped or generated paths."
     }
     let out = std.bytes.Bytes.new()
-    if !chat_diff_line(mut out, "Comparing latest saved initial checkpoint with current project (not necessarily the last task).") {
-        return "Cannot format comparison."
+    let title = if task { "Saved changes during the latest protected task (initial to final)." }
+        else { "Comparing latest saved initial checkpoint with current project (not necessarily the last task)." }
+    if !chat_diff_line(mut out, title) { return "Cannot format comparison." }
+    if task {
+        let _ = chat_diff_line(mut out, "This can include concurrent edits. Excluded files are absent from snapshots.")
     }
     if before.skipped.len() > 0 || now.skipped.len() > 0 {
         let _ = chat_diff_line(mut out, "[Incomplete: some entries were skipped or inaccessible.]")
@@ -126,11 +149,28 @@ priv fn chat_diff(arg: str) -> str needs { ProjectFs, ProjectWrite, std.sys.Env,
     for item in now.names { all.push(item.clone()) }
     all.sort()
     all.dedup()
+    let selected = name.clone()
+    if name != "" && !before.files.contains(name) && !now.files.contains(name) {
+        // Prefer an exact spelling even in a case-sensitive NTFS directory.
+        // Never pick arbitrarily between case-only renames or aliases.
+        let wanted = std.sys.utf8_to_utf16_nul(name)
+        let found = false
+        for item in all {
+            let actual = std.sys.utf8_to_utf16_nul(item)
+            if actual.len() != wanted.len() { continue }
+            let order = ProjectFs.compare(actual, -1, wanted, -1, 1)
+            if order == 0 { return "Cannot compare checkpoint paths." }
+            if order != 2 { continue }
+            if found { return "Ambiguous path. Use its exact spelling." }
+            selected = item.clone()
+            found = true
+        }
+    }
     let count = 0u64
     let clipped = false
     let uncertain = before.skipped.len() > 0 || now.skipped.len() > 0
     for item in all {
-        if name != "" && item != name { continue }
+        if name != "" && item != selected { continue }
         if snapshot_omitted(before, item) || snapshot_omitted(now, item) { uncertain = true; continue }
         let old = before.files.get_cloned(item)
         let new = now.files.get_cloned(item)
@@ -143,7 +183,9 @@ priv fn chat_diff(arg: str) -> str needs { ProjectFs, ProjectWrite, std.sys.Env,
         if name != "" {
             let old_data = chat_diff_object(dir, old) ?? return "Checkpoint object is missing or damaged."
             let new_data = std.bytes.Bytes.new()
-            if new is .Some(_) {
+            if task {
+                new_data = chat_diff_object(dir, new) ?? return "Checkpoint object is missing or damaged."
+            } else if new is .Some(_) {
                 let found = false
                 for file in current.files {
                     if file.name == item { new_data.push_bytes(file.data.view_of()); found = true; break }

@@ -156,7 +156,7 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
     }
     last_job = book.count
     job_release(move book)
-    if !recovery_finish(mut state, false) {
+    if !recovery_finish(mut state, false) || !recovery_close(mut state, error != "", review.cancelled) {
         return project_end(mut head, "Cannot save the final recovery point. Check the project before proceeding.")
     }
     review.verified = state.verified

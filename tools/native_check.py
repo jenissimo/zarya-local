@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EDITOR = ("access_parity agent blocks changes compact console controls crew crew_live diff events fold gloss guides ignore input laptop live markdown network "
           "plugin_files plugin_dialog plugins "
           "private_live radio reader reader_jump rhythm scenes search stats templates terminal themes tui tui_restore workflow").split()
-ENGINE = "engine_stop engine crew_engine worker collect safety sessions iterations recovery".split()
+ENGINE = "engine_stop engine crew_engine worker collect safety sessions iterations recovery undo_history".split()
 WALL = "access approval child_life crew_wall evidence intent interrupt judge output sandbox spec workers".split()
 JOBS = "jobs job_modes job_checks scene_jobs".split()
 

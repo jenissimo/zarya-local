@@ -33,6 +33,7 @@ python -B core/test/native_rhythm.py out/native/zarya.exe
 python -B core/test/native_scenes.py out/native/zarya.exe
 python -B core/test/native_laptop.py out/native/zarya.exe
 python -B core/test/native_diff.py out/native/zarya.exe
+python -B core/test/native_undo_history.py out/native/zarya.exe
 python -B core/test/native_terminal.py out/native/zarya.exe
 python -B core/test/native_changes.py out/native/zarya.exe
 python -B core/test/native_events.py out/native/zarya.exe
@@ -189,6 +190,10 @@ The [radio](../../plugins/radio/README.md) is off by default. In a project conso
 
 In a project, /diff lists changes since the latest saved initial checkpoint. Use /diff FILE for a bounded text comparison. The baseline comes from --protect and can predate your last task. Binary and large files show status only. This command uses local files and never asks the model or starts Git.
 
+Use `/diff --task` or `/diff --task FILE` to compare the initial and final snapshots of the latest protected task. Later edits stay out of the comparison. Edits made by another program during the task can appear in it. Use `./--task` to refer to a file named `--task`.
+
+The command needs a complete pair from a client that recorded both task boundaries. It refuses to substitute an earlier task if the latest one failed, was cancelled, had overlapping actions or an incident, or has incomplete or ambiguous records. Use `--iterations` and `--compare` to inspect two specific snapshots. Comparing snapshots never restores files.
+
 Set ZARYA_TUI=1 to enable the experimental full-screen conversation in a Windows terminal. The same setting works in the project's private chat. Redirected input, single tasks and JSON output keep their existing protocol. The normal prompt remains the default.
 
 When you select a different theme, a color wave crosses the chat over 520 ms. The first input ends the effect and goes to the editor. Set ZARYA_MOTION=0 to switch instantly.
@@ -323,6 +328,8 @@ The client checks each redirect before DNS and allows at most five redirects. Th
 Text previews accept up to 4 MiB and return up to 50 KiB of untrusted text. A file download requires an unused name in an existing project directory. The limit is 256 MiB, reduced under `--protect` to 8 MiB or the remaining recovery budget, whichever is smaller. The protected client rechecks the project before publication. A file that appears during transfer wins the name. As an extra Windows device-name check, the client rejects COM or LPT followed by just one non-ASCII character in a filename stem.
 
 ## Recovery
+
+Each protected project task gets a random ID in the local audit. Its opening record identifies the initial snapshot and a checksum of earlier checkpoint IDs. The closing record links the final snapshot to that task and records whether it ended normally, was cancelled or failed. The task outcome describes the host session. Test results have their own verification status. An observed file change alone does not establish who made it.
 
 For writable project tasks, `--protect` or `ZARYA_PROTECT=1` enables [project snapshots](journal.blood). The client saves the initial tree before sending the task to the server, records actions and their before and after versions, and saves a final point before delivering the answer. The shell still needs `--sandbox`. A missing input or an unresolved incident produces a warning on stderr or a JSON `note`. A successful command alone leaves `verified` false.
 

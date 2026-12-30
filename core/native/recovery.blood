@@ -3,6 +3,8 @@
 // launch anything. PSEC commands have no write access to the project.
 priv struct Recovery {
     journal: Journal = Journal {}
+    initial_id: str = ""
+    final_row: str = ""
     last: Snapshot = Snapshot {}
     initial: Map<str, bool> = Map.new()
     foreign: Map<str, bool> = Map.new()
@@ -38,11 +40,33 @@ priv fn recovery_start(mut state: Recovery, dir: str, sandbox: bool) -> bool
     needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
 {
     state.journal.dir = dir.clone()
-    state.last = journal_capture(mut state.journal, "initial") ?? return false
-    for name in state.last.names { state.initial.insert(name.clone(), true) }
+    let token = Vec.filled<u8>(16, 0)
+    if ProjectWrite.random(0, mut token.slice_mut(0, 16), 16, 2) != 0 { return false }
+    state.journal.task_id = std.text.to_hex(token)
     let psec = audit_bool(sandbox)
     let requested = audit_bool(state.advice.enabled)
-    journal_event(state.journal, "{\"event\":\"session\",\"psec\":$psec,\"private\":false,\"scope\":\"project\",\"host_ack\":false,\"judge_requested\":$requested}")
+    state.journal.session_row = "{\"event\":\"session\",\"psec\":$psec,\"private\":false,\"scope\":\"project\",\"host_ack\":false,\"judge_requested\":$requested}"
+    state.last = journal_capture(mut state.journal, "initial") ?? return false
+    state.initial_id = state.last.id.clone()
+    for name in state.last.names { state.initial.insert(name.clone(), true) }
+    true
+}
+
+// A final snapshot may have been taken while deciding whether to request
+// another check. Only the outer host knows how the task actually ended.
+priv fn recovery_close(mut state: Recovery, failed: bool, cancelled: bool) -> bool
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, SseHost }
+{
+    if state.journal.dir == "" { return true }
+    if !state.concluded || state.final_row == "" { return false }
+    let outcome = if failed { "error" } else if cancelled { "cancel" } else { "success" }
+    // Keep ordinary recovery available for exceptionally long legacy-style
+    // audit records. A row without task fields cannot authorize an undo.
+    let row = undo_history_end(state.final_row, state.journal.task_id, state.initial_id, false, outcome)
+        ?? state.final_row.clone()
+    if !journal_event(state.journal, row) { return false }
+    state.final_row = ""
+    true
 }
 
 priv fn snapshot_omitted(saved: Snapshot, path: str) -> bool needs { ProjectFs } {
@@ -155,6 +179,9 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
             std.sys.Net, std.sys.Poll, PeerCheck }
 {
     let after = journal_capture(mut state.journal, "after") ?? return .None
+    // A verified check promotes a separate capture to the effective 'after'
+    // point. Keep the original ID too so neither point becomes an orphan.
+    let captured = after.id.clone()
     let change = Change { ok }
     let paths: Vec<str> = []
     let changed = 0u64
@@ -233,7 +260,8 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
     let removed = change.removed
     let label = if suite == "" { "null" } else { "\"$suite\"" }
     let found = if tool == "bash" { audit_bool(trial.evidence) } else { "null" }
-    if !journal_event(state.journal, "{\"event\":\"after\",\"tool\":\"$tool\",\"before\":\"$old\",\"after\":\"$id\",\"ok\":$success,\"status\":\"$status\",\"changed\":$changed,\"removed\":$removed,\"overlap\":$concurrent,\"suite\":$label,\"evidence\":$found}") {
+    let extra = if id == captured { "" } else { ",\"captured\":\"$captured\"" }
+    if !journal_event(state.journal, "{\"event\":\"after\",\"tool\":\"$tool\",\"before\":\"$old\",\"after\":\"$id\"$extra,\"ok\":$success,\"status\":\"$status\",\"changed\":$changed,\"removed\":$removed,\"overlap\":$concurrent,\"suite\":$label,\"evidence\":$found}") {
         return .None
     }
     recovery_track(mut state, after)
@@ -288,15 +316,13 @@ priv fn recovery_finish(mut state: Recovery, may_recheck: bool) -> bool
     let retry = may_recheck && !state.reminded && state.suites.len() != 0 &&
         (gap == .Changed || gap == .Failed || gap == .Unconfirmed)
     let event = if retry { "review" } else { "final" }
-    if !journal_event(state.journal, "{\"event\":\"$event\",\"id\":\"$id\",\"checked\":$checkpoint,\"verified\":$verified,\"incomplete\":$incomplete,\"warned\":$warned,\"changed\":$changed,\"missing\":$names,\"pending\":0,\"failures\":$failures,\"unconfirmed\":$unconfirmed,\"unresolved\":$unresolved,\"uncertain\":$uncertain}") {
-        return false
-    }
-    if retry {
-        state.reminded = true
-        state.concluded = false
-        recovery_track(mut state, saved)
-        state.last = move saved
-    }
+    let row = "{\"event\":\"$event\",\"id\":\"$id\",\"checked\":$checkpoint,\"verified\":$verified,\"incomplete\":$incomplete,\"warned\":$warned,\"changed\":$changed,\"missing\":$names,\"pending\":0,\"failures\":$failures,\"unconfirmed\":$unconfirmed,\"unresolved\":$unresolved,\"uncertain\":$uncertain}"
+    if !retry { state.final_row = move row; return true }
+    if !journal_event(state.journal, row) { return false }
+    state.reminded = true
+    state.concluded = false
+    recovery_track(mut state, saved)
+    state.last = move saved
     true
 }
 

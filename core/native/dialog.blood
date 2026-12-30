@@ -260,6 +260,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         if chat_controls_dispatch(input, mut controls, efforts, features) is .Some(control) {
             if control.kind == .Help {
                 control.message.push("/access        review rights, grant DIR to file tools or revoke -N\n")
+                control.message.push("/diff [--task] [path]  compare live files or a saved task\n")
                 control.message.push("/gloss [PATH]  read a file or folder, auto toggles opening new documents\n")
                 control.message.push("/compact [FOCUS]  ask for shorter context and keep recent turns\n")
                 control.message.push("/plan  /spec-review  /skill:fix-bug  /skill:review-code  use a template\n")
