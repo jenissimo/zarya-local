@@ -43,7 +43,7 @@ priv struct WinJobLimits {
     tail: [u32; 31] = [0; 31]
 }
 
-priv extern service WinLaunch {
+priv shareable extern service WinLaunch {
     fn error() -> u32 = "GetLastError"
     fn close(h: u64) -> i32 = "CloseHandle"
     fn current() -> u64 = "GetCurrentProcess"

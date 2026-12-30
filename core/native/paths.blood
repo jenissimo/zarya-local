@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Windows x64, local DOS paths. Never resolve a caller-supplied absolute
 // path, device name, alternate stream or parent component.
-priv extern service ProjectFs {
+priv shareable extern service ProjectFs {
     fn seek(h: u64, offset: i64, result: u64, origin: u32) -> i32 = "SetFilePointerEx"
     fn full(@ptr path: [u16], capacity: u32, @ptr mut out: [u16], tail: u64) -> u32 = "GetFullPathNameW"
     fn final_path(h: u64, @ptr mut out: [u16], capacity: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"

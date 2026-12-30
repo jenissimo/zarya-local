@@ -29,8 +29,8 @@ def agent_constants(read_only, sandbox=False, outputs=False, network=False):
     allowed = ['read', 'ls', 'find', 'grep']
     if not read_only:
         allowed += ['edit', 'write']
-    if sandbox:
-        allowed.append('bash')
+    if sandbox and not read_only:
+        allowed.extend(['bash', 'job'])
     if network:
         allowed.append('fetch')
     groups = {'': allowed}

@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only the dialog thread holds policy leases, changes recovery state and
+// publishes results. A finished result is kept independently of test evidence.
+priv linear struct JobLease {
+    id: u32
+    wall: Sandbox
+    command: str
+    output: str
+    risk: RiskClass
+    trial: Trial
+    before: Snapshot = Snapshot {}
+    overlap: bool = false
+}
+
+priv struct JobResult {
+    id: u32
+    fields: Fields
+    text: str
+    stopped: bool
+}
+
+priv linear struct JobBook {
+    leases: Vec<JobLease>
+    done: Vec<JobResult> = []
+    count: u32 = 0
+    quiet: u64 = 0
+    patience: u64 = 0
+}
+
+priv fn job_seconds(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var(name) ?? return fallback
+    let n = std.num.parse_f64(raw) catch { std.Malformed {} => return fallback }
+    if !n.is_finite() || n < 0.0 || n > 900.0 { return fallback }
+    std.num.max(1u64, (n * 1000000000.0).to_u64())
+}
+
+priv fn job_book() -> JobBook {
+    JobBook { leases: Vec.new_linear<JobLease>() }
+}
+
+priv fn job_release(move book: JobBook) needs { Psec } {
+    let JobBook { leases, .. } = move book
+    Vec.drain_with(move leases) { move permit =>
+        let JobLease { wall, .. } = move permit
+        sandbox_close(move wall)
+    }
+}
+
+priv fn job_latest(book: JobBook) -> u32 {
+    let id = 0u32
+    for item in book.leases.view_linear() { id = std.num.max(id, item.id) }
+    for item in book.done { id = std.num.max(id, item.id) }
+    id
+}
+
+// Preserve only status for results the model did not request. Do not append
+// an arbitrary process log to a user-facing answer.
+priv fn job_summary(done: [JobResult]) -> str {
+    let stopped = 0u64
+    let failed = 0u64
+    let exited = 0u64
+    for result in done {
+        if result.stopped { stopped += 1 }
+        else if result.fields.bad { failed += 1 }
+        else { exited += 1 }
+    }
+    let text = ""
+    if stopped > 0 { text.push("\n[Unfinished sandbox jobs were stopped at task end. Their results are unverified.]") }
+    if failed > 0 { text.push("\n[Sandbox jobs failed before their results were collected: $failed.]") }
+    if exited > 0 { text.push("\n[Sandbox jobs exited successfully without a result review: $exited.]") }
+    text
+}
+
+priv fn job_conflict(book: JobBook, c: ProjectCall) -> bool {
+    if book.leases.len_linear() == 0 { return false }
+    if c.name == "edit" || c.name == "write" || (c.name == "fetch" && c.fetch.path != "") { return true }
+    if c.name != "bash" { return false }
+    // Output trees are writable by a
+    // process group and must never be offered to a concurrent sandbox.
+    if c.check.output != "" || book.leases.len_linear() >= 4 { return true }
+    for item in book.leases.view_linear() { if item.output != "" { return true } }
+    false
+}
+
+priv fn job_running(id: u32, report: ChildReport, mut fields: Fields) -> str needs { LogText } {
+    let preview = Fields { bad: true }
+    let text = if report.output.len() == 0 { "" } else { check_text(report, "", mut preview) }
+    fields = Fields { has_running: true, running: id }
+    "$text\n[Job $id is still running. Use job wait or stop. This is not a completed check.]"
+}
+
+// Mark evidence only after the worker finished draining the pipe and checked
+// the entire process tree. This exact path also handles foreground results.
+priv fn check_final(mut report: ChildReport, command: str, mut fields: Fields, mut trial: Trial) -> str needs { LogText } {
+    if report.awaiting_shell && report.error == 0 && report.code == 0 {
+        return "error: shell did not acknowledge startup. Check for partial work before retrying."
+    }
+    let ok = report.drained && report.stop == .None && report.error == 0 && report.code == 0
+    if trial.build != "" {
+        if ok && !plain_build_log(mut report.log) { trial.build = "" }
+    } else { trial.evidence = ok && trial_result(mut report.log) }
+    check_text(report, command, mut fields)
+}
+
+priv fn job_collect(bus: std.sync.Mutex<JobQueue>, mut book: JobBook, mut state: Recovery, link: ModelLink, model: str) -> bool
+    needs { Psec, LogText, ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock,
+            std.sys.Net, std.sys.Poll, PeerCheck }
+{
+    while pump_collect(bus) is .Some(slot) {
+        let index = book.leases.len_linear()
+        for i in 0..book.leases.len_linear() {
+            if book.leases[i].id == slot.id { index = i; break }
+        }
+        let lease = book.leases.swap_remove(index) catch { std.NotFound {} => return false }
+        let JobLease { id, wall, command, output, risk, trial, before, overlap } = move lease
+        sandbox_close(move wall)
+        let report = slot.report
+        if report.stop == .Unconfirmed { state.advice.enabled = false; return false }
+        let fields = Fields { bad: true }
+        let text = check_final(mut report, command, mut fields, mut trial)
+        if state.journal.dir != "" {
+            // Compare each job with its own launch snapshot even if another
+            // check finished in a different order.
+            state.last = move before
+            let note = recovery_after(mut state, "bash", risk, !fields.bad, trial, link, model, output, overlap) ?? return false
+            text.push(note)
+        }
+        book.done.push(JobResult { id, fields, text, stopped: report.cancelled })
+    }
+    true
+}
+
+priv fn job_follow(bus: std.sync.Mutex<JobQueue>, id: u32, duration: u64, stop: bool,
+                   live: bool, mut cancelled: bool) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, ChildPipe, std.sys.Clock }
+{
+    let term = LiveTerminal {}
+    if live && !live_open(mut term) { return false }
+    let until = std.sys.Clock.now().saturating_add(duration)
+    let paint = 0u64
+    let ok = true
+    while pump_pending(bus, id, stop || cancelled) {
+        let now = std.sys.Clock.now()
+        if !stop && !cancelled && now >= until { break }
+        if live && !cancelled && now >= paint {
+            let key = live_cancel(mut term)
+            if key is .None { ok = false; break }
+            if key == .Some(true) || term.escape { cancelled = true; continue }
+            let left = until.saturating_sub(now) / 1000000000
+            if !live_paint(mut term, "Job $id   $left s left   Esc stop") { ok = false; break }
+            paint = now.saturating_add(100000000)
+        }
+        ChildPipe.pause(5)
+    }
+    if live && !live_close(mut term) { ok = false }
+    ok
+}
+
+priv fn job_tool(request: JobRequest, bus: std.sync.Mutex<JobQueue>, mut book: JobBook, mut state: Recovery,
+                  link: ModelLink, model: str, mut fields: Fields, mut stop: bool, live: bool, mut cancelled: bool) -> str
+    needs { Psec, LogText, ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock,
+            std.sys.Net, std.sys.Poll, PeerCheck, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    let id = if request.id == 0 { job_latest(book) } else { request.id }
+    let duration = if request.wait_ms == 0 { 60000000000u64 } else { request.wait_ms * 1000000 }
+    if !job_follow(bus, id, duration, request.stop, live, mut cancelled) ||
+       !job_collect(bus, mut book, mut state, link, model) {
+        stop = true
+        return "error: cannot confirm job state."
+    }
+    for i in 0..book.done.len() {
+        if book.done[i].id != id { continue }
+        let item = book.done.swap_remove(i) catch { std.NotFound {} => return "error: job unavailable." }
+        fields = item.fields
+        if request.stop && item.stopped {
+            fields.bad = false
+            return "[Job $id was stopped with its descendants.]"
+        }
+        return item.text
+    }
+    for permit in book.leases.view_linear() {
+        if permit.id == id { return job_running(id, pump_tail(bus, id), mut fields) }
+    }
+    "error: no such job. The result may already have been collected."
+}

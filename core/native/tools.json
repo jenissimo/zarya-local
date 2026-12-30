@@ -66,11 +66,20 @@
     }
   },
   "bash": {
-    "about": "Run a foreground check with read-only project inputs and closed stdin. Provide either command for Git Bash or argv for a trusted local executable. Up to 50 KiB of output.",
+    "about": "Run a check with read-only project inputs and closed stdin. Long commands can return a job number. Wait for completion before relying on results. Provide either command for Git Bash or argv for a trusted local executable. Up to 50 KiB of output.",
     "properties": {
       "command": {"type": "string", "description": "Git Bash command"},
       "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 256},
       "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "description": "Seconds, defaults to 30"}
+    }
+  },
+  "job": {
+    "about": "Wait for a bash command that is still running, or stop it together with its child processes.",
+    "required": ["action"],
+    "properties": {
+      "action": {"type": "string", "enum": ["wait", "stop"]},
+      "id": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Job number in this task. Omit to select its latest job."},
+      "seconds": {"type": "number", "minimum": 0, "description": "Wait in seconds, default 60. Explicit values are clamped to 1–900."}
     }
   },
   "edit": {

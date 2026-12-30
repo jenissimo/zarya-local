@@ -16,6 +16,7 @@ EDITOR = ("agent blocks changes console controls diff events fold guides ignore 
           "private_live reader reader_jump search terminal themes tui tui_restore workflow").split()
 ENGINE = "engine_stop engine worker collect safety sessions iterations recovery".split()
 WALL = "approval child_life evidence intent interrupt judge output sandbox spec workers".split()
+JOBS = "jobs job_modes job_checks".split()
 
 
 def installed(prefix):
@@ -56,7 +57,8 @@ def run_checks(prefix, wall):
     # Keep the fake engine startup/stop tests sequential. Terminal and PSEC
     # fixtures use disposable directories, distinct local servers and consoles.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = [pool.submit(group, names) for names in (ENGINE, EDITOR + (WALL if wall else []))]
+        groups = (ENGINE + (JOBS if wall else []), EDITOR + (WALL if wall else []))
+        results = [pool.submit(group, names) for names in groups]
         for result in results:
             result.result()
 

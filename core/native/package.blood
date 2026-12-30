@@ -3,7 +3,7 @@ Package {
     name: "zarya"
     deps: [Dep { name: "regex", source: .Path { path: "../regex" }, caps: [] }]
     entry: "main"
-    caps: [.Env, .Stdio, .Net, .Clock]
+    caps: [.Env, .Stdio, .Net, .Clock, .Scheduler]
     ffi: Ffi {
         symbols: [
             "@indirect",
@@ -31,7 +31,7 @@ Package {
             "DeleteProcThreadAttributeList", "CreateProcessW", "ResumeThread", "TerminateProcess",
             "GetEnvironmentStringsW", "FreeEnvironmentStringsW",
             "LoadLibraryExW", "GetProcAddress", "FreeLibrary",
-            "GetProcessId", "WaitForSingleObject", "GetExitCodeProcess", "QueryInformationJobObject",
+            "GetProcessId", "CreateEventW", "SetEvent", "WaitForSingleObject", "GetExitCodeProcess", "QueryInformationJobObject",
             "TerminateJobObject", "CreatePipe", "PeekNamedPipe", "Sleep",
             "zarya_win_sandbox_open", "zarya_win_sandbox_close", "zarya_win_launch",
             "zarya_win_id", "zarya_win_wait", "zarya_win_active", "zarya_win_left",

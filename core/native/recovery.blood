@@ -118,13 +118,13 @@ priv fn recovery_track(mut state: Recovery, before: Snapshot) {
     state.foreign = move foreign
 }
 
-priv fn recovery_begin(mut state: Recovery, tool: str, risk: RiskClass) -> Option<Refusal>
+priv fn recovery_begin(mut state: Recovery, tool: str, risk: RiskClass, pending: bool) -> Option<Refusal>
     needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
 {
     let before = journal_capture(mut state.journal, "before") ?? return .None
     recovery_track(mut state, before)
     state.serial += 1
-    let refusal = authorize(risk, Before { incident: state.incident, incomplete: before.skipped.len() != 0 })
+    let refusal = authorize(risk, Before { pending, incident: state.incident, incomplete: before.skipped.len() != 0 })
     let label = match risk {
         .Ordinary => "Normal", .Check => "Check", .Ambiguous => "Ambiguous",
         .External => "External", .Destructive => "Destructive",
@@ -149,7 +149,7 @@ priv fn recovery_equal(first: Snapshot, last: Snapshot) -> bool {
 }
 
 priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool, trial: Trial,
-                       link: ModelLink, model: str, output: str) -> Option<str>
+                       link: ModelLink, model: str, output: str, overlap: bool) -> Option<str>
     needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock,
             std.sys.Net, std.sys.Poll, PeerCheck }
 {
@@ -180,7 +180,7 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
     if trial.reporter && trial.evidence { state.reporters.insert(trial.suite.clone(), true) }
     let suite = trial_suite(state, trial)
     change.trustworthy = trial.direct && suite != ""
-    change.stable = state.last.skipped.len() == 0 && after.skipped.len() == 0 && recovery_equal(state.last, after)
+    change.stable = !overlap && state.last.skipped.len() == 0 && after.skipped.len() == 0 && recovery_equal(state.last, after)
     change.evidence = trial.evidence
     let action = assess(risk, mut change)
     let status = "observed"
@@ -198,6 +198,7 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
         else { status = "unconfirmed" }
         trial_record(mut state, suite, status)
     }
+    let concurrent = audit_bool(overlap)
     let old = state.last.id.clone()
     let note = ""
     if status == "checked" && state.incident {
@@ -205,14 +206,14 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
     }
     if change.suspect {
         let saved = journal_capture(mut state.journal, "incident") ?? return .None
-        let same = saved.skipped.len() == 0 && state.last.skipped.len() == 0 &&
+        let same = !overlap && saved.skipped.len() == 0 && state.last.skipped.len() == 0 &&
             after.skipped.len() == 0 && recovery_equal(saved, after)
         let complete = audit_bool(same)
         let names = audit_names(paths.view_linear())
         let id = saved.id
         let opinion = record_incident(mut state, saved, same, tool, risk, change, changed, paths.view_linear(), link, model, output) ?? return .None
         let fields = advice_fields(opinion, true)
-        if !journal_event(state.journal, "{\"event\":\"incident\",\"before\":\"$old\",\"after\":\"$id\",\"paths\":$names,\"complete\":$complete,\"overlap\":false,$fields}") {
+        if !journal_event(state.journal, "{\"event\":\"incident\",\"before\":\"$old\",\"after\":\"$id\",\"paths\":$names,\"complete\":$complete,\"overlap\":$concurrent,$fields}") {
             return .None
         }
         state.incident = true
@@ -231,7 +232,7 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
     let removed = change.removed
     let label = if suite == "" { "null" } else { "\"$suite\"" }
     let found = if tool == "bash" { audit_bool(trial.evidence) } else { "null" }
-    if !journal_event(state.journal, "{\"event\":\"after\",\"tool\":\"$tool\",\"before\":\"$old\",\"after\":\"$id\",\"ok\":$success,\"status\":\"$status\",\"changed\":$changed,\"removed\":$removed,\"overlap\":false,\"suite\":$label,\"evidence\":$found}") {
+    if !journal_event(state.journal, "{\"event\":\"after\",\"tool\":\"$tool\",\"before\":\"$old\",\"after\":\"$id\",\"ok\":$success,\"status\":\"$status\",\"changed\":$changed,\"removed\":$removed,\"overlap\":$concurrent,\"suite\":$label,\"evidence\":$found}") {
         return .None
     }
     recovery_track(mut state, after)

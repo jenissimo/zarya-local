@@ -65,7 +65,11 @@ pub fn main() -> u8 {
                     let probe = Trial {}
                     let empty = OutputSpace {}
                     let cancelled = false
-                    let error = run_check(ShellCheck {}, true, mut fields, mut stop, mut probe, mut empty, false, mut cancelled)
+                    let bus = std.sync.Mutex.new(JobQueue {})
+                    let book = job_book()
+                    let error = run_check(ShellCheck {}, true, mut fields, mut stop, mut probe, mut empty, false, mut cancelled, bus, mut book, .Ordinary)
+                    let _ = std.sync.Mutex.into_inner(move bus)
+                    job_release(move book)
                     if fields.bad || stop { return fail_chat(error) }
                 }
                 settings.network = settings.task is .None && !settings.read_only && settings.writable.len() == 0 &&
@@ -78,7 +82,7 @@ pub fn main() -> u8 {
                     ?? return fail_chat("Invalid Lua prompt or model settings.")
                 config.system.push(rule)
                 config.system.push(grants)
-                provide { ManagedAccess } { run_project(settings, config) }
+                provide { ManagedAccess, std.tasks.PoolTasks } { run_project(settings, config) }
             }
         }
     }

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Synchronous Windows x64 tools. The caller has pinned the executable,
+// Protected Windows x64 tools. The caller has pinned the executable,
 // approved the paths and environment, and retains the PSEC handle. Never
-// unwall a request or release its job to the background.
-priv extern service ChildPipe {
+// detach a process or release its resources while descendants are running.
+priv shareable extern service ChildPipe {
     fn create(mut reader: u64, mut writer: u64, security: u64, size: u32) -> i32 = "CreatePipe"
     fn peek(pipe: u64, data: u64, capacity: u32, read: u64, mut available: u32, left: u64) -> i32 = "PeekNamedPipe"
     fn pause(ms: u32) = "Sleep"
+    fn wake_event(security: u64, manual: i32, signalled: i32, name: u64) -> u64 = "CreateEventW"
+    fn wake(event: u64) -> i32 = "SetEvent"
 }
 
 priv const CHILD_TAIL: u64 = 50 * 1024
@@ -113,6 +115,7 @@ priv struct ChildLife {
     ended: bool = false
     eof: bool = false
     linger: u64 = 0
+    kill_until: u64 = 0
     done: bool = false
     result: u32 = 0
     started: bool = false
@@ -275,21 +278,29 @@ priv fn child_life_abort(mut life: ChildLife, mut report: ChildReport, console_e
 priv fn child_life_finish(mut life: ChildLife, mut report: ChildReport) -> u32
     needs { ChildPipe, WinJobs, WinLaunch, std.sys.Clock }
 {
-    if life.finished { return life.result }
+    while !child_life_reap(mut life, mut report) { ChildPipe.pause(2) }
+    life.result
+}
+
+// Issue termination once. Allow the multi-job pump to visit the other
+// processes while this process group is still exiting.
+priv fn child_life_reap(mut life: ChildLife, mut report: ChildReport) -> bool
+    needs { WinJobs, WinLaunch, std.sys.Clock }
+{
+    if life.finished { return true }
     if !life.done {
         if life.started { child_life_abort(mut life, mut report, false) }
         else { life.result = 87; life.done = true }
     }
     if life.result != 0 && win_owned(life.child.job) {
-        let _ = job_kill(life.child.job)
-        let until = std.sys.Clock.now().saturating_add(2000000000)
-        while job_active(life.child.job) {
-            if std.sys.Clock.now() >= until {
-                report.stop = .Unconfirmed
-                life.result = 1067
-                break
-            }
-            ChildPipe.pause(2)
+        if life.kill_until == 0 {
+            let _ = job_kill(life.child.job)
+            life.kill_until = std.sys.Clock.now().saturating_add(2000000000)
+        }
+        if job_active(life.child.job) {
+            if std.sys.Clock.now() < life.kill_until { return false }
+            report.stop = .Unconfirmed
+            life.result = 1067
         }
     }
     if win_owned(life.writer) { let _ = WinLaunch.close(life.writer); life.writer = 0 }
@@ -297,13 +308,12 @@ priv fn child_life_finish(mut life: ChildLife, mut report: ChildReport) -> u32
     if win_owned(life.child.job) { let _ = WinLaunch.close(life.child.job); life.child.job = 0 }
     if win_owned(life.child.process) { let _ = WinLaunch.close(life.child.process); life.child.process = 0 }
     life.finished = true
-    life.result
+    true
 }
 
-// Synchronous adapter preserves the existing PSEC caller's lifetime and
-// interactive behavior. This adapter does not expose background execution.
+// Transfer only after Bash acknowledges startup and the terminal is restored.
 priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
-                  psec: u64, timeout_ms: u64, mut report: ChildReport, interactive: bool) -> u32
+                  psec: u64, timeout_ms: u64, mut report: ChildReport, interactive: bool, mut handoff: JobTransfer) -> u32
     needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.Unsafe, std.sys.Clock, ReaderOS, ApprovalOS, std.sys.Stdio }
 {
     let life = ChildLife {}
@@ -320,6 +330,7 @@ priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
     let live_opened = showing
     defer { if live_opened { let _ = live_close(mut live) } }
     child_life_start(mut life, exe, mut command, env, folder, psec, timeout_ms, mut report)
+    let heard = life.began
     let poll_at = life.began
     let paint_at = life.began.saturating_add(200000000)
     while !life.done {
@@ -340,6 +351,22 @@ priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
         }
         let before = life.received
         if child_life_poll(mut life, mut report) { break }
+        if before != life.received { heard = now }
+        if handoff.quiet != 0 && !report.awaiting_shell && !life.ended &&
+           (now.saturating_sub(heard) >= handoff.quiet || now.saturating_sub(life.began) >= handoff.patience) {
+            if live_opened {
+                let key = live_cancel(mut live)
+                if key is .None { child_life_abort(mut life, mut report, true); break }
+                if key == .Some(true) || live.escape { child_life_abort(mut life, mut report, false); break }
+                if !live_close(mut live) {
+                    child_life_abort(mut life, mut report, true)
+                    break
+                }
+                live_opened = false
+            }
+            handoff.pending = .Some(std.mem.replace(mut life, ChildLife { finished: true }))
+            return 0
+        }
         // Drain actively without an extra PeekNamedPipe. When quiet, wake
         // immediately on process exit instead of sleeping through completion.
         if before != life.received { continue }
@@ -405,7 +432,7 @@ test "child lifecycle stops on deadline before reading and finish is idempotent"
 }
 
 priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)], psec: u64, timeout_ms: u64,
-                        trial: Trial, handshake: bool, interactive: bool)
+                        trial: Trial, handshake: bool, interactive: bool, mut handoff: JobTransfer)
     -> ChildReport needs { std.sys.Clock, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio }
 {
     let bad = ChildReport { output: std.bytes.Bytes.new(), error: 87 }
@@ -423,7 +450,7 @@ priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)],
     result.log.report.explicit_only = trial.reporter
     result.log.report.go_verbose = trial.verbose
     let n = command.len()
-    let status = child_run(exe, mut command.slice_mut(0, n), env, folder, psec, timeout_ms, mut result, interactive)
+    let status = child_run(exe, mut command.slice_mut(0, n), env, folder, psec, timeout_ms, mut result, interactive, mut handoff)
     result.error = status
     child_trim(mut result)
     result
@@ -444,9 +471,10 @@ test "invalid protected requests fail before creating a child" {
         provide { std.sys.Clock.Live, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.SystemStdio } {
             let args: Vec<str> = []
             let vars: Vec<(str, str)> = []
-            let result = protected_child("X:\\tools\\test.exe", args, "X:\\fixture", vars, 0, 500, Trial {}, false, false)
+            let handoff = JobTransfer {}
+            let result = protected_child("X:\\tools\\test.exe", args, "X:\\fixture", vars, 0, 500, Trial {}, false, false, mut handoff)
             assert result.error == 87 && result.output.len() == 0
-            let malformed = protected_child("X:\\tools\\test.exe", ["a\x00b"], "X:\\fixture", vars, 44, 500, Trial {}, false, false)
+            let malformed = protected_child("X:\\tools\\test.exe", ["a\x00b"], "X:\\fixture", vars, 44, 500, Trial {}, false, false, mut handoff)
             assert malformed.error == 87 && malformed.output.len() == 0
         }
     }

@@ -137,6 +137,9 @@ core/native/incident.blood
 core/native/intent.blood
 core/native/interview.blood
 core/native/inventory.blood
+core/native/job_host.blood
+core/native/job_protocol.blood
+core/native/job_pump.blood
 core/native/journal.blood
 core/native/judge.blood
 core/native/judge_http.blood
@@ -313,6 +316,9 @@ core/test/native_input.py
 core/test/native_intent.py
 core/test/native_interrupt.py
 core/test/native_iterations.py
+core/test/native_job_checks.py
+core/test/native_job_modes.py
+core/test/native_jobs.py
 core/test/native_judge.py
 core/test/native_live.py
 core/test/native_markdown.py

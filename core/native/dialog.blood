@@ -122,11 +122,11 @@ priv fn dialog_banner(settings: Options, theme: ThemeState) -> bool needs { std.
 
 // The model controls the tool name and arguments. Do not print paths, URLs,
 // commands, reasoning or arbitrary server-provided names as status lines.
-priv fn dialog_tool(name: str, index: u64, finished: bool, bad: bool, elapsed: u64, mut ui: TuiScreen) -> bool
+priv fn dialog_tool(name: str, index: u64, finished: bool, bad: bool, elapsed: u64, running: u32, mut ui: TuiScreen) -> bool
     needs { ApprovalOS, std.sys.Stdio }
 {
     let label = match name {
-        "ls" | "read" | "grep" | "find" | "edit" | "write" | "bash" | "fetch" | "ask_user" | "start_intent" | "choose_workflow" => name.clone(),
+        "ls" | "read" | "grep" | "find" | "edit" | "write" | "bash" | "job" | "fetch" | "ask_user" | "start_intent" | "choose_workflow" => name.clone(),
         _ => "unknown",
     }
     if !finished {
@@ -134,7 +134,7 @@ priv fn dialog_tool(name: str, index: u64, finished: bool, bad: bool, elapsed: u
         ui.status = "[$index] $label ..."
         return tui_paint(mut ui)
     }
-    let result = if bad { "failed" } else { "done" }
+    let result = if running != 0 { "running job $running" } else if bad { "failed" } else { "done" }
     let ms = elapsed / 1000000
     tui_message(mut ui, if bad { .Fail } else { .Call }, "  [$index] $label  $result  $ms ms")
 }
@@ -161,7 +161,7 @@ priv fn dialog_preview(rows: [str]) -> bool needs { std.sys.Stdio, SseHost } {
 
 priv fn run_project(settings: Options, config: ChatConfig) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
     let access = if settings.read_only { "read only" } else if settings.writable.len() != 0 { "assigned files" }
         else if settings.sandbox { "sandbox" } else { "project edits" }
@@ -175,7 +175,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
 
 priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
     let pins: Vec<u64> = []
     defer project_release(pins)
@@ -184,6 +184,7 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
     let pending: Vec<str> = []
     let network = FetchGrants {}
     let space = OutputSpace {}
+    let last_job = 0u32
     defer project_release(space.pins)
     let reader = chat_reader()
     let active = ChatConfig { system: config.system.clone(), max_tokens: config.max_tokens, effort: config.effort.clone() }
@@ -202,7 +203,7 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
     }
     if settings.task is .Some(task) {
         let review = TaskReview {}
-        return project_task(settings, active, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network,
+        return project_task(settings, active, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
                             mut review, mut reader, mut ui)
     }
     let theme = theme_initial(false, std.sys.Env.var("ZARYA_THEME"), "")
@@ -374,7 +375,7 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
             ui.status = ""
             if !tui_add(mut ui, .User, visible) || !tui_paint(mut ui) { return 1 }
         }
-        let status = project_task(settings, active, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network,
+        let status = project_task(settings, active, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
                                   mut review, mut reader, mut ui)
         if status != 0 || review.leave { return status }
         enter_private = review.private_chat

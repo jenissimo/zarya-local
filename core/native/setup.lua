@@ -31,6 +31,9 @@ elseif sandbox then
 else
   api.rule("Use relative paths inside the project. You have no shell, external network or permission prompts.")
 end
+if sandbox and not read_only then
+  api.rule("If a bash check returns a running job, use job to wait for it or stop it. Omit id to select the latest job in this task. A running job is not proof of success. Jobs end with their task. Never reuse IDs from earlier tasks or resumed conversations.")
+end
 local identity = "You are Zarya, a coding assistant."
 if read_only then
   identity = "You are Zarya, a read-only coding assistant."

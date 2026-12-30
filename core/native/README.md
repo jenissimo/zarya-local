@@ -28,6 +28,9 @@ python -B core/test/native_events.py out/native/zarya.exe
 $env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
 python -B core/test/native_sandbox.py out/native/zarya.exe
 python -B core/test/native_child_life.py out/native/zarya.exe
+python -B core/test/native_jobs.py out/native/zarya.exe
+python -B core/test/native_job_modes.py out/native/zarya.exe
+python -B core/test/native_job_checks.py out/native/zarya.exe
 python -B core/test/native_output.py out/native/zarya.exe
 python -B core/test/native_approval.py out/native/zarya.exe
 python -B core/test/native_input.py out/native/zarya.exe
@@ -129,7 +132,7 @@ In a terminal, start without `-p` and enter one question per line. Answers go to
 
 At the main Windows project prompt, edit with Left, Right, Home, End, Backspace and Delete. Use Up and Down to move through a long draft and recall recent questions. Going down past the most recent question restores the draft. Esc discards the current input. Ctrl+C at this prompt exits without sending it. During an interactive project request the status line shows elapsed time and the current phase. With a compatible engine, it reports tokens per second from cumulative output token IDs across text and buffered tool arguments. It hides stale rates after two seconds. Stream fragments, reasoning and unvalidated tool arguments stay off the status line.
 
-Press Esc or Ctrl+C during model streaming, a foreground sandbox command or an HTTPS transfer to return to the project prompt. This closes the local request or stops the Windows job and skips pending calls in the batch. A cancelled transfer discards the partial download and any new grants chosen for that request. Earlier grants remain unchanged. Once the final check for cancellation has passed, saving permissions and publishing the file run to completion. A remote process behind the loopback endpoint may keep computing. Cancellation keeps completed actions and any partial changes on disk. Saved sessions record the interruption and close outstanding tool calls so that resuming the session cannot run them. Startup, permission prompts and other tools have their own input handling. Redirected and single-task runs do not use the live console.
+Press Esc or Ctrl+C during model streaming, a sandbox command, a job wait or an HTTPS transfer to return to the project prompt. This closes the local request or stops the Windows job and skips pending calls in the batch. A cancelled transfer discards the partial download and any new grants chosen for that request. Earlier grants remain unchanged. Once the final check for cancellation has passed, saving permissions and publishing the file run to completion. A remote process behind the loopback endpoint may keep computing. Cancellation keeps completed actions and any partial changes on disk. Saved sessions record the interruption and close outstanding tool calls so that resuming the session cannot run them. Startup, permission prompts and other tools have their own input handling. Redirected and single-task runs do not use the live console.
 
 Press Enter to submit. Extra lines already queued at submission are discarded with a notice to prevent an accidental second task. Use Shift+Enter to insert a newline if your terminal forwards the modifier. Interactive drafts accept up to 1 MiB of UTF-8. Clear an oversized draft with Esc. For larger prompts or multiline scripts, use redirected input.
 
@@ -267,7 +270,8 @@ With `--json`, each stdout line contains one UTF-8 JSON object. A turn emits `in
 | grep | Line-oriented regular expressions, optional case-sensitive file glob, literal and ignoreCase flags, and 0–100 lines of context |
 | edit | Up to 128 unique disjoint changes to a UTF-8 file, preserving the BOM and local line endings |
 | write | Create a UTF-8 file with parents or replace an unchanged, fully observed file |
-| bash | Optional foreground command or literal argv, requires `--sandbox` |
+| bash | Optional command or literal argv, requires `--sandbox` |
+| job | Wait for a running command or stop it with its descendants, requires `--sandbox` |
 
 Grep defaults to a case-sensitive regular expression. Set "literal" to true to match punctuation verbatim. Context lines do not count against the match limit. Long result lines show the first 500 characters. Patterns are limited to 4,096 bytes. Lookarounds, unsupported syntax and excessive repetition are refused. A separate work limit weights bytes by expression complexity and reports incomplete searches. File globs without a slash match the basename. A slash selects the path relative to the requested directory. In find, an uppercase letter makes the glob case-sensitive.
 
@@ -286,6 +290,16 @@ Only use `--sandbox` with a trusted toolchain and a disposable or version-contro
 The [launcher](guard.blood) rebuilds the file list before each command, pins the selected files and directories against replacement, and gives the job a fresh temporary area. It skips protected paths, hidden files, links, selected binaries and generated folders. More than 4,096 selected entries can prevent a check. A command can read regular project files including ignored files and run project code. Keep secrets outside the project. Use the tool only with trusted local Git and PATH directories. The process has read grants for System32 and parts of Git. An extra executable must come from a checked absolute PATH directory or System32. Its adjacent DLLs and supporting files may be unavailable. The sandbox requests denial of external traffic and retains the host loopback policy described in [SECURITY.md](../../SECURITY.md).
 
 Use exactly one of `command` for Git Bash or `argv` for an executable. Arguments remain separate, including empty and quoted values. Shell startup files are disabled. Each command has closed stdin and runs inside a Windows Job Object with a 30 second default timeout, configurable up to 300 seconds. The client retains the last 50 KiB and up to 2,000 lines of merged output and stops the job above 50 MiB. It attempts UTF-8, then the system ANSI and OEM code pages line by line. Failure to confirm job termination stops the task. The per-job temporary area is disposable. To keep build products, grant a specific project directory.
+
+### Background commands
+
+A sandboxed command can return a running ID after 10 seconds without output or 20 seconds in total. Set `ZARYA_QUIET` and `ZARYA_PATIENCE` to seconds between 0 and 900 to adjust the two thresholds. The original command deadline still applies. On a runtime with only one worker thread or without a ready background worker the same check stays in the foreground.
+
+Use `job` with `{"action":"wait","id":1,"seconds":5}` or `{"action":"stop","id":1}`. Omitting the ID selects the latest uncollected job of this task. A wait defaults to 60 seconds. An explicit duration is clamped to 1 through 900 seconds. A running reply has no exit code. The terminal result can be collected once. The client stops remaining jobs before finishing or cancelling a task. Jobs never resume from disk.
+
+The client drains pipes while waiting for model output or user input. Up to four project checks with read-only grants may remain active. Wait for the checks to finish before writing project files or using a writable output grant. A job with an output grant runs exclusively. With `--protect`, overlapping checks retain separate audit entries and cannot establish a verified checkpoint. A successful stop only confirms termination.
+
+### Command failures
 
 When commands fail, the client can add a fixed PSEC hint about launch permissions, a possible loader failure, file access or external networking. A hint leaves the reported exit status intact. It does not grant permission or trigger a replay. In particular, a silent Windows exit with `0xC0000142` alone does not establish which side effects occurred. Check the files before repeating a command.
 
@@ -393,7 +407,7 @@ Run `zarya --reader README.md` offline, or type `/reader README.md` at the proje
 
 ## Editing and limits
 
-The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. The [hybrid agent](../blood/README.md) still has the richer terminal UI, background jobs, additional permissions and reader features such as diagram rendering.
+The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. The [hybrid agent](../blood/README.md) still has the richer terminal UI, additional permissions and reader features such as diagram rendering.
 
 An existing file needs a complete read in an earlier response before `write`, or a previous successful write in the same task. A partial or clipped result grants no permission to overwrite the entire file. A targeted `edit` can select a unique block directly. After an observation, both tools check the SHA-256 digest of the original bytes. Write refuses to empty a populated file. Each change is limited to 1 MiB of accumulated JSON arguments and 8 MiB of resulting text. Large calls must arrive in fragments within the event limit. Schema errors reject a multi-call response before any writes. File operations then commit individually, so a later filesystem error does not undo an earlier success.
 

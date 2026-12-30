@@ -9,6 +9,7 @@ priv struct ProjectCall {
     input: ToolInput
     change: FileChange
     check: ShellCheck
+    job: JobRequest = JobRequest {}
     fetch: FetchArgs = FetchArgs {}
     question: InterviewQuestion
     error: str
@@ -28,6 +29,7 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
         let input = ToolInput {}
         let change = FileChange {}
         let check = ShellCheck {}
+        let job = JobRequest {}
         let question = InterviewQuestion {}
         let fetch = FetchArgs {}
         if name == "fetch" && a.calls.len() != 1 { return .None }
@@ -43,6 +45,7 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
             else if changing && read_only { "error: read-only project access" }
             else if changing { change_arguments(name, doc.root(), mut change) }
             else if name == "bash" && sandbox && !read_only { check_args(doc.root(), mut check) }
+            else if name == "job" && sandbox && !read_only { job_args(doc.root(), mut job) }
             else { tool_arguments(name, doc.root(), mut input) }
         if name == "fetch" && error == "" { change.path = fetch.path.clone() }
         if changing && error == "" && project_parts(change.path, false) is .None {
@@ -68,7 +71,7 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
         // A UI decision must not change the interpretation of other calls
         // decoded in the same answer, even when it is the last call.
         if a.calls.len() > 1 && (error != "" || name == "ask_user" || workflow_requested(name)) { return .None }
-        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, fetch, question, error })
+        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, job, fetch, question, error })
     }
     .Some(move batch)
 }
@@ -116,10 +119,10 @@ priv fn result_row(id: str, content: str) -> str {
 }
 
 priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
-                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants,
+                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants, mut last_job: u32,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
     space.declined.clear()
     fetch_reset(mut network)
@@ -141,8 +144,38 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
         }
     }
     let answer = FinalAnswer {}
-    let error = project_loop(settings, config, task, mut head, mut state, mut answer, mut history,
-                             mut log, mut session_pins, aborted, mut space, mut network, mut review, mut reader, mut ui)
+    let book = job_book()
+    book.count = last_job
+    let wake = if settings.sandbox { ChildPipe.wake_event(0, 0, 0, 0) } else { 0u64 }
+    defer { if win_owned(wake) { let _ = WinLaunch.close(wake) } }
+    let bus = std.sync.Mutex.new(JobQueue { wake })
+    let error = if settings.sandbox {
+        scope(max_concurrency = 2) {
+            let enabled = win_owned(wake) && std.tasks.Tasks.width() > 1
+            let task_pump = fork {
+                if enabled { pump_run(bus, wake) }
+                true
+            }
+            let problem = project_loop(settings, config, task, mut head, mut state, mut answer, mut history,
+                         mut log, mut session_pins, aborted, mut space, mut network, mut review, mut reader, mut ui, bus, mut book)
+            bus.with { mut queue => queue.closing = true }
+            if enabled { let _ = ChildPipe.wake(wake) }
+            let _ = std.tasks.Task.join_ok(move task_pump)
+            problem
+        }
+    } else {
+        project_loop(settings, config, task, mut head, mut state, mut answer, mut history,
+                             mut log, mut session_pins, aborted, mut space, mut network, mut review, mut reader, mut ui, bus, mut book)
+    }
+    state.advice.enabled = false
+    let unused = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: false }
+    let clean = job_collect(bus, mut book, mut state, unused, settings.model)
+    let queue = std.sync.Mutex.into_inner(move bus)
+    if !clean || queue.failed || queue.slots.len() != 0 || book.leases.len_linear() != 0 {
+        error = "Cannot confirm sandbox job shutdown and recovery."
+    }
+    last_job = book.count
+    job_release(move book)
     if !recovery_finish(mut state, false) {
         return project_end(mut head, "Cannot save the final recovery point. Check the project before proceeding.")
     }
@@ -204,7 +237,8 @@ priv fn dialog_room(settings: Options, history: [str], question: str, review: Ta
 priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head: Head, mut state: Recovery,
                      mut answer: FinalAnswer, mut history: Vec<str>, mut log: SessionLog, mut pins: Vec<u64>,
                      aborted: [str], mut space: OutputSpace, mut network: FetchGrants,
-                     mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen) -> str
+                     mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen,
+                     bus: std.sync.Mutex<JobQueue>, mut book: JobBook) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS }
 {
@@ -284,8 +318,31 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if !complete {
             return "Local model request failed or returned an incomplete response."
         }
+        if book.leases.len_linear() != 0 && !job_collect(bus, mut book, mut state, link, settings.model) {
+            return "Cannot confirm background job termination and recovery."
+        }
         let fields = Fields { first: stream.answer.stream.context, second: stream.answer.stream.previous.completion }
         if stream.answer.calls.len() == 0 {
+            if book.leases.len_linear() != 0 {
+                // No running process crosses the final checkpoint or a private
+                // transition. Shutdown at the scope boundary also covers errors.
+                bus.with { mut queue =>
+                    for j in 0..queue.slots.len() { queue.slots[j].stop = true }
+                    let _ = ChildPipe.wake(queue.wake)
+                }
+                for lease in book.leases.view_linear() {
+                    while pump_pending(bus, lease.id, false) { ChildPipe.pause(5) }
+                }
+                if !job_collect(bus, mut book, mut state, link, settings.model) {
+                    return "Cannot confirm the last background job."
+                }
+            }
+            if book.done.len() > 0 && !blank(stream.answer.text.view_of()) {
+                // Include the terminal status in the archived assistant row,
+                // never leave a stale running command in resumed context.
+                stream.answer.text.push_str(job_summary(book.done.view_linear()))
+                book.done.clear()
+            }
             let empty: Vec<ProjectCall> = []
             let saved = if settings.save || settings.task is .None { assistant_row(stream.answer, empty) } else { "" }
             let text = chat_reply(mut stream) ?? return "Expected a final response."
@@ -368,15 +425,21 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let c = batch[i]
             if head.events && !event_line(mut head, .Call, Fields {}, c.id, c.name, event_arguments(c)) { return "Cannot write the task output." }
             let index = calls - batch.len() + i + 1
-            if interactive && !blocked && !dialog_tool(c.name, index, false, false, 0, mut ui) { return "Cannot write the task status." }
+            if interactive && !blocked && !dialog_tool(c.name, index, false, false, 0, 0, mut ui) { return "Cannot write the task status." }
             let began = if interactive || head.events || settings.save { std.sys.Clock.now() } else { 0u64 }
             let status = Fields { bad: true }
             let stop = false
             let cancelled = false
+            if book.leases.len_linear() != 0 && !job_collect(bus, mut book, mut state, link, settings.model) {
+                return "Cannot confirm background check completion."
+            }
+            let overlap = book.leases.len_linear() != 0
             let issue = if refusal != "" {
                 "error: No calls in this batch ran. $refusal"
             } else if intent {
                 "error: No calls in this batch ran. $INTENT_REQUEST"
+            } else if c.error == "" && job_conflict(book, c) {
+                "error: wait for or stop the running job before changing files or starting this command."
             } else if c.error == "" && c.name == "bash" && c.check.output != "" {
                 output_permission(settings, c.check, mut space)
             } else { c.error.clone() }
@@ -390,8 +453,11 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                     if c.check.output != "" { trial.direct = false }
                 }
                 risk = recovery_risk(c)
-                let refusal = recovery_begin(mut state, c.name, risk) ?? return "Cannot save the recovery point. Tool not run."
+                let refusal = recovery_begin(mut state, c.name, risk, overlap) ?? return "Cannot save the recovery point. Tool not run."
                 accepted = refusal == .Allow
+                if accepted && overlap {
+                    for j in 0..book.leases.len_linear() { book.leases[j].overlap = true }
+                }
             }
             let result = if !accepted { "error: recovery policy refused this action. Use a focused project edit or a read-only inspection." }
                 else if issue != "" { issue.clone() }
@@ -407,7 +473,14 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                     value
                 }
                 else if c.name == "bash" && settings.sandbox && !settings.read_only {
-                    run_check(c.check, false, mut status, mut stop, mut trial, mut space, live, mut cancelled)
+                    if book.quiet == 0 && (bus.with { mut queue => queue.ready }) {
+                        book.quiet = job_seconds("ZARYA_QUIET", 10000000000)
+                        book.patience = job_seconds("ZARYA_PATIENCE", 20000000000)
+                    }
+                    run_check(c.check, false, mut status, mut stop, mut trial, mut space, live, mut cancelled, bus, mut book, risk)
+                }
+                else if c.name == "job" && settings.sandbox && !settings.read_only {
+                    job_tool(c.job, bus, mut book, mut state, link, settings.model, mut status, mut stop, live, mut cancelled)
                 }
                 else {
                     let ok = false
@@ -419,8 +492,13 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             // Always audit partial changes, but never start a new model
             // exchange on behalf of an interrupted command.
             if cancelled || stop { state.advice.enabled = false }
-            if tracked && accepted {
-                let note = recovery_after(mut state, c.name, risk, !status.bad, trial, link, settings.model, c.check.output) ?? {
+            if tracked && accepted && status.has_running {
+                let j = book.leases.len_linear() - 1
+                book.leases[j].before = state.last.clone()
+                book.leases[j].overlap = overlap
+            }
+            if tracked && accepted && !status.has_running {
+                let note = recovery_after(mut state, c.name, risk, !status.bad, trial, link, settings.model, c.check.output, overlap) ?? {
                     state.warned = true
                     return "Recovery tracking is incomplete after the last tool. Check the project before proceeding."
                 }
@@ -438,7 +516,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 let end = std.sys.Clock.now()
                 let seconds = event_seconds(began, end)
                 if !session_result(mut log, reply, c, status.bad, seconds) { return SESSION_ERROR }
-                if interactive && !blocked && !dialog_tool(c.name, index, true, status.bad, end.saturating_sub(began), mut ui) {
+                if interactive && !blocked && !dialog_tool(c.name, index, true, status.bad, end.saturating_sub(began), status.running, mut ui) {
                     return "Cannot write the task status."
                 }
                 if head.events && !event_line(mut head, .Result, status, result, "", seconds) { return "Cannot write the task output." }
@@ -454,6 +532,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                                    if c.name == "fetch" { "Download" } else { "Command" })
             }
             if review.cancelled { return "" }
+            if status.has_running { trail.clear(); continue }
             // IDs change on every retry. A committed change breaks a cycle.
             if (c.name == "edit" || c.name == "write") && !status.bad {
                 trail.clear()

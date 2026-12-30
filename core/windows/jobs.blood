@@ -2,7 +2,7 @@
 // Windows x64. The caller lends a live process or job handle throughout
 // each call and remains responsible for closing it. Never open a process
 // by PID here or let a null job select the caller's own job.
-priv extern service WinJobs {
+priv shareable extern service WinJobs {
     fn id(process: u64) -> u32 = "GetProcessId"
     fn wait(process: u64, ms: u32) -> u32 = "WaitForSingleObject"
     fn status(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
