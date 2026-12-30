@@ -504,6 +504,7 @@ docs/TERMINAL.md
 docs/TRANSFER.md
 docs/UNIFIED.md
 docs/WINDOWS.md
+docs/WINDOWS_BLOOD_CI.md
 engine/.gitattributes
 engine/.gitignore
 engine/LICENSE
@@ -785,6 +786,7 @@ tools/blood_tools.py
 tools/build_luajit.py
 tools/check_portability.py
 tools/check_sources.py
+tools/ci_windows_blood.py
 tools/context_bench.py
 tools/hardware.py
 tools/laptop.py
@@ -803,6 +805,7 @@ tools/project.py
 tools/start.py
 tools/test_blood_tools.py
 tools/test_build_luajit.py
+tools/test_ci_windows_blood.py
 tools/test_hardware.py
 tools/test_laptop.py
 tools/test_llama_runtime.py

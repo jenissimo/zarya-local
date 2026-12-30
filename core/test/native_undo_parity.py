@@ -381,7 +381,10 @@ class UndoParity(unittest.TestCase):
         app = self.start_created_file()
         self.undo_confirmation(app, self.target.name)
         app.key("\x1b")
-        self.assertTrue(app.until(lambda s: "cancel" in s.lower() and "›" in s, 6), app.screen())
+        # The active confirmation itself says "Esc cancels" and the old
+        # /undo prompt is still visible. Sending /quit at that point races
+        # the confirmation's mandatory flush of pre-existing keystrokes.
+        self.assertTrue(app.until(lambda s: s.rfind("›") > s.rfind("Undo cancelled.") >= 0, 6), app.screen())
         self.assertEqual(self.target.read_bytes(), b"AGENT-CONTENT\n")
         self.assertEqual(len(self.requests), 2)
         self.finish(app)

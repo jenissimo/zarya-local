@@ -201,14 +201,24 @@ class Jobs(unittest.TestCase):
         # The process writes >64 KiB after the running result has been sent,
         # while the next model response is deliberately held. A non-draining
         # pipe stalls before FIRE_DONE and cannot pass the following wait.
+        # The first running result may precede even the first printf. Use
+        # a two-way handoff so the flood cannot start before the model is
+        # waiting and the check does not depend on a launch-time estimate.
+        ready = self.work / "build" / "ready.txt"
+        release = self.work / "build" / "release.txt"
         drained = self.work / "build" / "drained.txt"
         observed = []
-        command = ("/usr/bin/printf FIRE_READY; /usr/bin/sleep 0.7; "
+        command = ("printf FIRE_READY > build/ready.txt; "
+                   "until test -f build/release.txt; do /usr/bin/sleep 0.05; done; "
                    "/usr/bin/head -c 160000 /dev/zero | /usr/bin/tr '\\000' X; "
                    "/usr/bin/printf drained > build/drained.txt; "
                    "/usr/bin/printf FIRE_DONE")
         def busy_model():
             deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and not ready.is_file():
+                threading.Event().wait(0.025)
+            observed.append((ready.is_file(), drained.exists()))
+            release.touch(exist_ok=False)
             while time.monotonic() < deadline and not drained.is_file():
                 threading.Event().wait(0.025)
             observed.append(drained.is_file())
@@ -216,8 +226,8 @@ class Jobs(unittest.TestCase):
                                        ("job", {"action": "wait", "id": 1, "seconds": 5})],
                                       flags=("--sandbox", "--allow-output", "build"), callbacks={1: busy_model})
         self.assert_running(first)
-        self.assertIn("FIRE_READY", first["text"])
-        self.assertEqual(observed, [True], "output did not drain until the model resumed")
+        self.assertEqual(ready.read_bytes(), b"FIRE_READY")
+        self.assertEqual(observed, [(True, False), True], "output did not drain during the held model response")
         self.assertIs(final["bad"], False, final)
         self.assertEqual(final["exit"], 0, final)
         self.assertIsNone(final["running"])
