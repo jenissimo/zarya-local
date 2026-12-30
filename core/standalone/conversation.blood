@@ -56,31 +56,30 @@ priv fn chat_record(mut memory: ChatMemory, user: str, reply: str) {
 // input is never read ahead by a second reader. 0, blank and EOF cancel.
 priv fn chat_control_console(result: ChatControlResult, mut state: ChatControlState, efforts: [str],
                              mut reader: std.io.StdinLineReader) -> bool needs { std.sys.Stdio } {
-    if result.kind != .EffortMenu { return say(result.message, true) }
+    if result.kind != .EffortMenu && result.kind != .LanguageMenu { return say(result.message, true) }
     if !say(chat_control_menu(result, state), true) { return false }
     loop {
         let line = read_prompt(mut reader) catch { ChatInputError { .. } => return false }
         let input = chat_control_trim(line ?? return true)
-        if input == "" || input == "0" || input == "\x1b" { return say("Effort unchanged.", true) }
-        let number = std.num.parse_u64(input) ?? 0
-        let chosen = chat_control_choose_effort(mut state, efforts, number)
+        let chosen = chat_control_pick(result, mut state, efforts, input)
         if !say(chosen.message, true) { return false }
-        if chosen.kind == .EffortChanged { return true }
+        if chosen.kind != .Error { return true }
     }
 }
 
 priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task: Option<str>,
-                 mut reader: std.io.StdinLineReader, nested: bool, mut back: bool) -> u8
+                 mut reader: std.io.StdinLineReader, nested: bool, mut back: bool, language: UiLanguage) -> u8
     needs { ModelAccess, PeerCheck, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost }
 {
     let link = ModelLink { address: address.clone(), limit }
     defer ModelAccess.close(mut link)
     let active = ChatConfig { system: config.system.clone(), max_tokens: config.max_tokens, effort: config.effort.clone() }
-    let controls = ChatControlState { effort: active.effort.clone() }
+    let controls = ChatControlState { effort: active.effort.clone(), language }
     let efforts = GLIMMER_EFFORTS
     let memory = chat_memory(active.system)
-    if !say("Private chat keeps no local history. The local server controls its cache and logs.", true) { return 1 }
-    if task is .None && !say(if nested { "ZARYA PRIVATE   /clear   /back   /exit" } else { "ZARYA   /clear   /exit" }, true) { return 1 }
+    if !say(ui_privacy(language), true) { return 1 }
+    let title = if nested { ui_private_title(language, true) } else { ui_word(language, "ZARYA") }
+    if task is .None && !say(if nested { "$title   /clear   /back   /exit" } else { "$title   /clear   /exit" }, true) { return 1 }
     loop {
         let question = ""
         if task is .Some(once) {
@@ -102,7 +101,7 @@ priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task:
                 continue
             }
             if nested && cmd.starts_with("/") {
-                if !say("Unknown private command. Use /help.", true) { return 1 }
+                if !say(ui_word(controls.language, "Unknown private command. Use /help."), true) { return 1 }
                 continue
             }
             if blank(question) { continue }
@@ -131,6 +130,7 @@ priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task:
 }
 
 priv struct Options {
+    language: UiLanguage = .English
     address: str
     model: str
     effort: str
@@ -299,7 +299,8 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         task = read_task()
         if task is .None { fail Exit { code: fail_chat("Unable to read UTF-8 input.") } }
     }
-    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, editable, allowed, outputs, ask_output, save, resume, record_as }
+    let language = ui_language(std.sys.Env.var("ZARYA_LANG") ?? "en") ?? .English
+    Options { language, address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, editable, allowed, outputs, ask_output, save, resume, record_as }
 }
 
 priv fn private_session(settings: Options) -> u8
@@ -309,5 +310,5 @@ priv fn private_session(settings: Options) -> u8
         ?? return fail_chat("Invalid Lua prompt or model settings.")
     let reader = chat_reader()
     let back = false
-    converse(settings.address, settings.model, config, settings.limit, settings.task, mut reader, false, mut back)
+    converse(settings.address, settings.model, config, settings.limit, settings.task, mut reader, false, mut back, settings.language)
 }

@@ -137,7 +137,19 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
     }
 }
 
-priv fn inspect_banner(file: PosixLog, read_only: bool, can_edit: bool) -> bool needs { std.sys.Stdio } {
+priv fn inspect_banner(file: PosixLog, read_only: bool, can_edit: bool, language: UiLanguage) -> bool needs { std.sys.Stdio } {
+    if language == .Russian {
+        let commands = "/new   /private   /effort   /lang   /exit"
+        if can_edit {
+            return say("ЗАРЯ   правка выбранных файлов   $commands\nИсходные файлы остаются в .zarya-recovery. История в памяти.", true)
+        }
+        if !read_only {
+            return say("ЗАРЯ   создание только назначенных файлов   $commands\nИстория в памяти. Кешем и журналами управляет локальный сервер.", true)
+        }
+        let name = file.name
+        let mode = if name == "" { "История в памяти." } else { "Запись диалога проекта в $name.jsonl." }
+        return say("ЗАРЯ   только чтение   /resume ИМЯ   $commands\n$mode Кешем и журналами управляет локальный сервер.", true)
+    }
     if can_edit {
         return say("ZARYA   assigned changes   /new   /private   /effort   /exit\nReplaced files are retained in .zarya-recovery. In-memory history.", true)
     }
@@ -176,9 +188,9 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
         return inspect_turn(settings, config, project, mut memory, chat_row("user", task), task, mut file)
     }
     let reader = chat_reader()
-    let controls = ChatControlState { effort: config.effort.clone() }
+    let controls = ChatControlState { effort: config.effort.clone(), language: settings.language }
     let efforts = GLIMMER_EFFORTS
-    if !inspect_banner(file, settings.read_only, settings.editable.len() != 0) { return 1 }
+    if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, controls.language) { return 1 }
     loop {
         let line = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
         let task = line ?? return 0
@@ -190,7 +202,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
             if cmd == "/new" || cmd == "/clear" {
                 posix_log_close(mut file)
                 memory = chat_memory(config.system)
-                if !inspect_banner(file, settings.read_only, settings.editable.len() != 0) { return 1 }
+                if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, controls.language) { return 1 }
                 continue
             }
             if cmd.starts_with("/resume ") && settings.save {
@@ -204,7 +216,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                 posix_log_close(mut file)
                 file = move next
                 memory = move restored
-                if !inspect_banner(file, settings.read_only, settings.editable.len() != 0) { return 1 }
+                if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, controls.language) { return 1 }
                 continue
             }
             if cmd == "/private" || cmd == "/incognito" {
@@ -213,19 +225,21 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                 let chat = chat_config(PROMPT_SOURCE, settings.model, config.effort, 98304)
                     ?? return fail_chat("Invalid private prompt or model settings.")
                 let back = false
-                let result = converse(settings.address, settings.model, chat, settings.limit, .None, mut reader, true, mut back)
+                let result = converse(settings.address, settings.model, chat, settings.limit, .None, mut reader, true, mut back, controls.language)
                 if result != 0 || !back { return result }
-                if !inspect_banner(file, settings.read_only, settings.editable.len() != 0) { return 1 }
+                if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, controls.language) { return 1 }
                 continue
             }
             if cmd == "/help" {
-                if !inspect_banner(file, settings.read_only, settings.editable.len() != 0) { return 1 }
+                if !say(ui_help(controls.language, "/lang          interface language"), true) { return 1 }
+                if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, controls.language) { return 1 }
                 continue
             }
             let features = ChatControlFeatures { read_only: true }
             if chat_controls_dispatch(trimmed, mut controls, efforts, features) is .Some(control) && control.kind != .Help {
                 if !chat_control_console(control, mut controls, efforts, mut reader) { return 1 }
                 config.effort = controls.effort.clone()
+                if controls.picked_language && !inspect_banner(file, settings.read_only, settings.editable.len() != 0, controls.language) { return 1 }
             } else if !say("Unknown command. Use /help.", true) { return 1 }
             continue
         }

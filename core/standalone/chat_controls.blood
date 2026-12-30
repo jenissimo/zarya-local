@@ -5,9 +5,11 @@
 priv const GLIMMER_EFFORTS: [str; 4] = ["low", "medium", "high", "xhigh"]
 
 @derive(Copy, Eq)
-priv enum ChatControlKind { Help, Error, EffortMenu, EffortChanged, ThoughtsChanged }
+priv enum ChatControlKind { Help, Error, EffortMenu, EffortChanged, ThoughtsChanged, LanguageMenu, LanguageChanged }
 
 priv struct ChatControlState {
+    language: UiLanguage = .English
+    picked_language: bool = false
     effort: str = "xhigh"
     thoughts_open: bool = false
 }
@@ -50,8 +52,8 @@ priv fn chat_control_trim(text: str) -> str {
 
 // Show commands actually available in this host/mode. Unavailable Rust
 // extension commands and keys are intentionally not advertised.
-priv fn chat_control_help(f: ChatControlFeatures) -> str {
-    let text = "/help          commands and keys\n/effort        how long the model thinks\n"
+priv fn chat_control_help(f: ChatControlFeatures, language: UiLanguage) -> str {
+    let text = "/help          commands and keys\n/lang          interface language\n/effort        how long the model thinks\n"
     if f.thoughts { text.push("/thoughts      fold or open thoughts\n") }
     else { text.push("/thoughts      thought display is not available\n") }
     if f.private_chat {
@@ -70,7 +72,7 @@ priv fn chat_control_help(f: ChatControlFeatures) -> str {
     if f.full_screen {
         text.push("\nEnter send   Shift+Enter newline   Esc stop   PgUp/PgDn scroll\n")
     }
-    text
+    ui_help(language, text)
 }
 
 priv fn chat_control_menu(result: ChatControlResult, state: ChatControlState) -> str {
@@ -78,11 +80,29 @@ priv fn chat_control_menu(result: ChatControlResult, state: ChatControlState) ->
     for i in 0..result.options.len() {
         let n = i + 1
         let name = result.options[i]
-        let marker = if name == state.effort { "  ← now" } else { "" }
+        let current = if result.kind == .LanguageMenu { ui_language(name) == .Some(state.language) } else { name == state.effort }
+        let marker = if current { ui_word(state.language, "  ← now") } else { "" }
         text.push("\n  $n  $name$marker")
     }
-    text.push("\nEnter a number, or 0 to cancel.")
+    text.push("\n")
+    text.push(ui_word(state.language, "Enter a number, or 0 to cancel."))
     text
+}
+
+priv fn chat_control_pick(result: ChatControlResult, mut state: ChatControlState, efforts: [str], input: str) -> ChatControlResult {
+    if input == "" || input == "0" || input == "\x1b" {
+        return ChatControlResult { kind: result.kind, message: if result.kind == .LanguageMenu {
+            ui_word(state.language, "Language unchanged.")
+        } else { ui_word(state.language, "Effort unchanged.") } }
+    }
+    let number = std.num.parse_u64(input) ?? 0
+    if result.kind == .LanguageMenu {
+        if number == 0 || number > result.options.len() {
+            return ChatControlResult { kind: .Error, message: ui_word(state.language, "Choose a listed number or cancel.") }
+        }
+        return ui_language_command(mut state, result.options[number - 1])
+    }
+    chat_control_choose_effort(mut state, efforts, number)
 }
 
 priv fn chat_control_effort(mut state: ChatControlState, argument: str, efforts: [str]) -> ChatControlResult {
@@ -95,12 +115,13 @@ priv fn chat_control_effort(mut state: ChatControlState, argument: str, efforts:
     if argument == "" {
         let choices: Vec<str> = []
         for effort in efforts { choices.push(effort.clone()) }
-        return ChatControlResult { kind: .EffortMenu, message: "How long should the model think?", options: move choices }
+        return ChatControlResult { kind: .EffortMenu, message: ui_word(state.language, "How long should the model think?"), options: move choices }
     }
     for effort in efforts {
         if effort == argument {
             state.effort = effort.clone()
-            return ChatControlResult { kind: .EffortChanged, message: "Effort: $argument" }
+            let label = ui_word(state.language, "Effort")
+            return ChatControlResult { kind: .EffortChanged, message: "$label: $argument" }
         }
     }
     let list = ""
@@ -108,11 +129,12 @@ priv fn chat_control_effort(mut state: ChatControlState, argument: str, efforts:
         if list != "" { list.push(", ") }
         list.push(effort)
     }
-    ChatControlResult { kind: .Error, message: "It can be: $list" }
+    let label = ui_word(state.language, "It can be")
+    ChatControlResult { kind: .Error, message: "$label: $list" }
 }
 
 priv fn chat_control_choose_effort(mut state: ChatControlState, efforts: [str], number: u64) -> ChatControlResult {
-    if number == 0 || number > efforts.len { return ChatControlResult { kind: .Error, message: "Choose a listed number or cancel." } }
+    if number == 0 || number > efforts.len { return ChatControlResult { kind: .Error, message: ui_word(state.language, "Choose a listed number or cancel.") } }
     chat_control_effort(mut state, efforts[number - 1], efforts)
 }
 
@@ -121,16 +143,20 @@ priv fn chat_control_thoughts(mut state: ChatControlState, argument: str) -> Cha
         "" => !state.thoughts_open,
         "open" => true,
         "fold" => false,
-        _ => return ChatControlResult { kind: .Error, message: "It can be: open, fold" },
+        _ => {
+            let label = ui_word(state.language, "It can be")
+            return ChatControlResult { kind: .Error, message: "$label: open, fold" }
+        },
     }
     state.thoughts_open = open
     ChatControlResult { kind: .ThoughtsChanged,
-        message: if open { "Thoughts stay open" } else { "Thoughts fold when they end" } }
+        message: if open { ui_word(state.language, "Thoughts stay open") } else { ui_word(state.language, "Thoughts fold when they end") } }
 }
 
 // Only caller-submitted prompt text is eligible. A response from a model,
 // queued input, review prompt, or tool result must never call this function.
 priv fn chat_controls_dispatch(input: str, mut state: ChatControlState, efforts: [str], features: ChatControlFeatures) -> Option<ChatControlResult> {
+    state.picked_language = false
     let text = chat_control_trim(input)
     let at = 0u64
     while at < text.len() {
@@ -141,13 +167,14 @@ priv fn chat_controls_dispatch(input: str, mut state: ChatControlState, efforts:
     let command = std.text.ascii_lower_str(text[..at].clone())
     let argument = if at == text.len() { "" } else { chat_control_trim(text[at..].clone()) }
     match command {
-        "/help" => .Some(ChatControlResult { kind: .Help, message: chat_control_help(features) }),
+        "/help" => .Some(ChatControlResult { kind: .Help, message: chat_control_help(features, state.language) }),
+        "/lang" => .Some(ui_language_command(mut state, argument)),
         "/goal" | "/model" | "/stats" | "/access" | "/diff" | "/undo" | "/redo" => if features.private_chat {
-            .Some(ChatControlResult { kind: .Error, message: "That command is available only at the project prompt." })
+            .Some(ChatControlResult { kind: .Error, message: ui_word(state.language, "That command is available only at the project prompt.") })
         } else { .None },
         "/effort" => .Some(chat_control_effort(mut state, argument, efforts)),
         "/thoughts" => if features.thoughts { .Some(chat_control_thoughts(mut state, argument)) }
-            else { .Some(ChatControlResult { kind: .Error, message: "Thought display is not available in this client." }) },
+            else { .Some(ChatControlResult { kind: .Error, message: ui_word(state.language, "Thought display is not available in this client.") }) },
         _ => .None,
     }
 }

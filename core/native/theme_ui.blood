@@ -80,8 +80,8 @@ priv fn theme_command(mut theme: ThemeState, input: str) -> bool
     theme_label(theme)
 }
 
-priv fn private_live_banner(nested: bool, private_mode: bool, theme: ThemeState) -> bool needs { std.sys.Stdio } {
-    let heading = if private_mode { "ZARYA PRIVATE" } else { "ZARYA CHAT" }
+priv fn private_live_banner(nested: bool, private_mode: bool, theme: ThemeState, language: UiLanguage) -> bool needs { std.sys.Stdio } {
+    let heading = ui_private_title(language, private_mode)
     let extra = if nested { "/back   " } else { "" }
     say("$heading   /clear   /theme   $extra/exit", true) && theme_label(theme)
 }

@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+// Operator configuration is outside the project. Never rewrite a legacy
+// settings object or read it when opening an isolated private session.
+priv fn language_saved() -> UiLanguage
+    needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
+{
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let (_, root) = store_roots(mut pins) ?? return .English
+    if open_store_folder(root, false, mut pins) != .Present { return .English }
+    let data = std.bytes.Bytes.new()
+    match store_read(secret_join(root, "interface.lang"), 3, mut data) {
+        .Present => return if std.bytes.eq(data.view_of(), b"ru\n") { .Russian } else { .English },
+        .Failed => return .English,
+        .Missing => {},
+    }
+    if store_read(secret_join(root, "settings.json"), 65536, mut data) != .Present { return .English }
+    let doc = std.json.Doc.new()
+    if decode(mut doc, data.view_of(), detached_sink()) != .Ok || !doc.root().is_object() { return .English }
+    let code = (doc.root().get("lang") ?? return .English).as_str() ?? return .English
+    ui_language(code) ?? .English
+}
+
+priv fn language_save(language: UiLanguage) -> bool
+    needs { ProjectFs, ProjectWrite, std.sys.Env, ChildPipe, std.sys.Clock }
+{
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let (_, root) = store_roots(mut pins) ?? return false
+    if !store_folder(root, true, mut pins) { return false }
+    let lock = store_lock(secret_join(root, "interface.lock")) ?? return false
+    defer { let _ = ProjectFs.close(lock) }
+    let path = secret_join(root, "interface.lang")
+    let code = if language == .Russian { "ru\n" } else { "en\n" }
+    let old = std.bytes.Bytes.new()
+    let exists = store_read(path, 3, mut old)
+    if exists == .Failed { return false }
+    if exists == .Present {
+        if std.bytes.eq(old.view_of(), code) { return true }
+        if !std.bytes.eq(old.view_of(), b"ru\n") && !std.bytes.eq(old.view_of(), b"en\n") { return false }
+    }
+    store_publish(path, code, exists == .Present)
+}
+
+priv fn language_header(settings: Options, screen: bool) -> str {
+    let lang = settings.language
+    let name = ui_word(lang, "ZARYA")
+    let access = if settings.read_only { ui_word(lang, "read only") }
+        else if settings.writable.len() != 0 { ui_word(lang, "assigned files") }
+        else if screen && settings.sandbox { ui_word(lang, "sandbox") } else { ui_word(lang, "project edits") }
+    let saved = if settings.save { ui_word(lang, "local history") } else { ui_word(lang, "in memory") }
+    if screen { "$name   $access   /   $saved" } else { "$name   $access  /  $saved" }
+}
+
+priv fn language_screen(mut ui: TuiScreen, settings: Options, motion: bool) {
+    ui.language = settings.language
+    ui.title = language_header(settings, true)
+    ui.hint = if motion { ui_word(ui.language, "/intent   /build   /spec   /private   /theme   F8 scenes   /exit") }
+        else { "/intent   /build   /spec   /private   /theme   /exit" }
+}

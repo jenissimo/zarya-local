@@ -26,7 +26,10 @@ class ConPTY(unittest.TestCase):
         # console.EXE is cached on import. A restart test can switch from
         # a fault-injection build to a regular client in this same process.
         with patch.dict(os.environ, {**self.env, "ZARYA_EXE": str(self.exe)}, clear=True):
-            import console
+            # The shared legacy console sets ZARYA_LANG on first import.
+            # Preserve the exact test environment, including an unset language.
+            with patch.dict(os.environ):
+                import console
             with patch.object(console, "EXE", Path(self.exe)):
                 app = console.Zarya(cwd=self.work, args=args, cols=cols, rows=rows)
 

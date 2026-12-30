@@ -125,6 +125,26 @@ class PosixProject(unittest.TestCase):
         self.assertNotIn(OUTSIDE, out + err + str(requests))
         return out, err, requests
 
+    def test_language_switch_and_nested_private_restore_are_local(self):
+        self.env["ZARYA_LANG"] = "en"
+        out, err, requests = self.run_interactive(
+            ["/help", "/lang ru", "/help", "/private", "/lang en", "/help", "/back",
+             "/help", "/lang en", "/help", "/exit"], [])
+        self.assertEqual(out, "")
+        self.assertEqual(requests, [])
+        russian = "Интерфейс теперь на русском"
+        english = "The interface speaks English now"
+        self.assertEqual(err.count(russian), 1, err)
+        self.assertEqual(err.count(english), 2, err)
+        first_en = err.index(english, err.index(russian) + len(russian))
+        final_en = err.index(english, first_en + len(english))
+        # Private selected English, then /back restored the project's Russian
+        # before the explicit final switch back to English.
+        after_private = err[first_en + len(english):final_en]
+        self.assertIn("ЗАРЯ", after_private)
+        self.assertIn("язык интерфейса", after_private.lower())
+        self.assertIn("interface language", err[final_en:].lower())
+
     def test_interactive_keeps_tool_and_answer_history_then_new_clears_it(self):
         out, _, requests = self.run_interactive(
             ["", "/undo", "/back", "FIRST-QUESTION-28", "", "SECOND-QUESTION-28",

@@ -2,6 +2,7 @@
 // The screen owns only presentation. Tool calls, approvals and journal rows
 // stay with the same project loop used by the line terminal.
 priv struct TuiScreen {
+    language: UiLanguage = .English
     enabled: bool = false
     plain: bool = false
     active: bool = false

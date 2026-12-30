@@ -131,6 +131,26 @@ priv fn activity_line(pulse: Pulse, now: u64, width: u64, frame: RhythmFrame) ->
     line
 }
 
+priv fn activity_localized(pulse: Pulse, now: u64, width: u64, frame: RhythmFrame, language: UiLanguage) -> str {
+    if language == .English { return activity_line(pulse, now, width, frame) }
+    let line = pulse_localized(pulse, now, width, false, language)
+    if !frame.visible || pulse_cells(line) + 13 > width { return line }
+    let bars = std.num.min(8u64, (frame.level * 6 + frame.pulse * 2 + 500) / 1000)
+    line.push("  [")
+    for i in 0u64..8 { line.push(if i < bars { "=" } else { "." }) }
+    line.push("]")
+    line
+}
+
+test "localized activity bounds its animated line in cells" {
+    let p = Pulse { phase: .Thinking, changed: 1 }
+    let frame = RhythmFrame { visible: true, level: 1000, pulse: 1000 }
+    assert activity_localized(p, 1, 120, frame, .Russian).ends_with("[========]")
+    for width in 0..80 {
+        assert pulse_cells(activity_localized(p, 1, width, frame, .Russian)) <= width
+    }
+}
+
 test "UI samples must match the requested phase and four bounded integers" {
     let .Some(frame) = activity_frame(.Think, "think 2 1000 0 9") else { assert false; return }
     assert frame.level == 2 && frame.pulse == 1000 && frame.success == 0 && frame.error == 9

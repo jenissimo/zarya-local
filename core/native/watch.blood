@@ -87,6 +87,21 @@ priv fn wait_finish(mut state: WatchState, ui: TuiScreen) -> bool
     restored
 }
 
+// Only host-owned ASCII and Cyrillic telemetry may reach the terminal.
+// Never accept controls, escapes, bidi marks, or text from model/tool output.
+priv fn watch_status(text: str, width: u64) -> Option<str> {
+    let at = 0u64
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c = d.c.to_u64().to_u32()
+        if !((c >= 32 && c <= 126) || (c >= 0x410 && c <= 0x44f) || c == 0x401 || c == 0x451) {
+            return .None
+        }
+        at += d.len
+    }
+    .Some(pulse_prefix(text, width.saturating_sub(1)))
+}
+
 priv fn watch_draw(mut state: WatchState, ui: TuiScreen, now: u64, line: str) -> bool
     needs { ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
@@ -100,7 +115,13 @@ priv fn watch_draw(mut state: WatchState, ui: TuiScreen, now: u64, line: str) ->
         state.last = ""
     }
     if state.editor.enabled && steer_visible(state.editor) {
-        let row = steer_row(state.editor, state.terminal.width, ui.colors, state.streaming, line)
+        let row = if ui.language == .Russian && state.editor.draft.bytes == 0 && state.editor.notice == "" {
+            let count = state.editor.waiting.len()
+            let prefix = if state.streaming { "В очереди $count   Enter сейчас   Вверх правка  |  " }
+                         else { "В очереди $count   Вверх правка  |  " }
+            let safe = watch_status("$prefix$line", state.terminal.width) ?? return false
+            "\r\x1b[2K$safe"
+        } else { steer_row(state.editor, state.terminal.width, ui.colors, state.streaming, line) }
         if state.last != row {
             state.terminal.painted = true
             if !live_write(row) { return false }
@@ -109,7 +130,11 @@ priv fn watch_draw(mut state: WatchState, ui: TuiScreen, now: u64, line: str) ->
         return true
     }
     if state.last != line {
-        if !live_paint(mut state.terminal, line) { return false }
+        if !state.terminal.input_changed || !state.terminal.output_changed { return false }
+        let safe = watch_status(line, state.terminal.width) ?? return false
+        // Set before writing so cleanup also erases a partially written row.
+        state.terminal.painted = true
+        if !live_write("\r\x1b[2K$safe") { return false }
         state.last = line.clone()
     }
     true
@@ -153,7 +178,7 @@ priv fn watch_sample(mut state: WatchState, mut pulse: Pulse, now: u64, final_po
     if state.overlay && pulse.has_rate && now.saturating_sub(pulse.rate_at) < 2000000000 {
         let _ = Activity.metric("rate", pulse.rate_tenths)
     }
-    let line = activity_line(pulse, now, state.terminal.width.saturating_sub(1), frame)
+    let line = activity_localized(pulse, now, state.terminal.width.saturating_sub(1), frame, ui.language)
     if !watch_draw(mut state, ui, now, line) { state.failed = true; return false }
     true
 }
@@ -225,4 +250,14 @@ priv fn cancel_task(mut review: TaskReview, mut log: SessionLog, mut history: Ve
     review.cancelled = true
     if !say("  $kind cancelled", true) { return "Cannot write cancellation status." }
     ""
+}
+
+test "live status accepts only safe bounded telemetry" {
+    assert watch_status("Думаю 20 tok/s Esc остановить", 100) is .Some(_)
+    assert watch_status("unsafe\x1b[2J", 100) is .None
+    assert watch_status("unsafe\u{202e}text", 100) is .None
+    for width in 0..50 {
+        let text = watch_status("Отвечаю 20 tok/s Esc остановить", width) ?? return
+        assert pulse_cells(text) <= width.saturating_sub(1)
+    }
 }

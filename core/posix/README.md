@@ -2,6 +2,8 @@
 
 The project build adds read, ls, find and grep to the [standalone client](../standalone/README.md). Explicit filename grants can enable write and edit. Blood shares the request parser, text editor, pagination, glob matching, filtering and context reduction code with Windows. LuaJIT provides the embedded prompt. A C adapter opens files relative to the project directory. There is no Rust runtime or launcher.
 
+For English or Russian interface text, set `ZARYA_LANG=en` or `ZARYA_LANG=ru` at startup. The `/lang` menu changes the current session. Private chat inherits the selection and discards its own changes on `/back`. The POSIX client keeps these preferences in memory.
+
 ## Build
 
 Use the same pinned Blood compiler, standard library, LLVM Clang and LuaJIT source archive as the standalone build. Choose a new output directory. Generate objects for the target you need. Both steps require the explicit project flag. The linker checks the metadata and object architecture. Only consume build products you trust.

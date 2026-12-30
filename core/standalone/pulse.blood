@@ -133,6 +133,81 @@ priv fn pulse_line(pulse: Pulse, now: u64, width: u64, finished: bool) -> str {
     out
 }
 
+// Width is measured in terminal cells, not UTF-8 bytes. The caller uses
+// this only for host-generated, control-free telemetry.
+priv fn pulse_cells(text: str) -> u64 {
+    let cells = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        cells += std.text.char_width(d.c)
+        at += d.len
+    }
+    cells
+}
+
+priv fn pulse_prefix(text: str, width: u64) -> str {
+    let cells = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let w = std.text.char_width(d.c)
+        if w > width - cells { break }
+        cells += w
+        at += d.len
+    }
+    text[..at].clone()
+}
+
+// Preserve the existing English implementation and all its numeric fields.
+// Only host-owned phase names and the fixed cancellation hint are translated.
+priv fn pulse_localized(pulse: Pulse, now: u64, width: u64, finished: bool, language: UiLanguage) -> str {
+    if language == .English { return pulse_line(pulse, now, width, finished) }
+    if width == 0 { return "" }
+    let line = pulse_line(pulse, now, 4096, finished)
+    let phase = if line.starts_with("Waiting") { "Жду" }
+        else if line.starts_with("Thinking") { "Думаю" }
+        else if line.starts_with("Writing") { "Пишу" }
+        else { "Отвечаю" }
+    let pos = line.find(" ") ?? line.len()
+    let end = line.len()
+    let hint = ""
+    if !finished {
+        if pulse.cancelled { hint = "Останавливаю"; end -= " Stopping".len() }
+        else { hint = "Esc остановить"; end -= " Esc stop".len() }
+    }
+    let body = phase.clone()
+    if pos < end { body.push(line[pos..end]) }
+    if hint == "" { return pulse_prefix(body, width) }
+    let hint_width = pulse_cells(hint)
+    if width <= hint_width { return pulse_prefix(hint, width) }
+    let prefix = pulse_prefix(body, width - hint_width - 1)
+    if prefix != "" { prefix.push(" ") }
+    prefix.push(hint)
+    prefix
+}
+
+test "localized telemetry is UTF-8 cell bounded with stable English" {
+    let p = Pulse { active: true, phase: .Thinking, started: 1, changed: 1,
+                    sequence: 12, has_rate: true, rate_tenths: 251, rate_at: 1 }
+    let text = pulse_localized(p, 2, 120, false, .Russian)
+    assert text.starts_with("Думаю") && text.contains("25.1 tok/s") && text.contains("Esc остановить")
+    assert pulse_localized(p, 2, 120, false, .English) == pulse_line(p, 2, 120, false)
+    assert pulse_localized(p, 2, 120, true, .Russian).starts_with("Думаю")
+    p.phase = .Writing
+    assert pulse_localized(p, 2, 120, false, .Russian).starts_with("Пишу")
+    p.phase = .Answering
+    assert pulse_localized(p, 2, 120, false, .Russian).starts_with("Отвечаю")
+    assert pulse_localized(p, 2000000001, 120, false, .Russian).starts_with("Жду")
+    for width in 0..120 {
+        let line = pulse_localized(p, 2, width, false, .Russian)
+        assert pulse_cells(line) <= width
+        assert !line.contains("\x1b")
+    }
+    p.cancelled = true
+    assert pulse_localized(p, 2, 120, false, .Russian).contains("Останавливаю")
+}
+
 test "pulse requires two real token samples and expires quiet rate" {
     let p = Pulse {}
     pulse_observe(mut p, 1000000000, 7, 12, 0, 0, 0, Observation {})

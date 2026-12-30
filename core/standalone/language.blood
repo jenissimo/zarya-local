@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+// Presentation only. No project path, state file, prompt, session or model
+// response is interpreted as a translation or as a language command.
+@derive(Copy, Eq)
+priv enum UiLanguage { English, Russian }
+
+// Only the command listings assembled by the host use this function.
+// Never match model output, an operator's text, paths or permission prompts.
+priv fn ui_help(language: UiLanguage, lines: str) -> str {
+    if language == .English { return lines.clone() }
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < lines.len() {
+        let end = std.bytes.find_byte(lines, at, lines.len(), '\n')
+        out.push_str(ui_word(language, lines[at..end].clone()))
+        if end < lines.len() { out.push_byte('\n') }
+        at = end + 1
+    }
+    out.into_str() ?? lines.clone()
+}
+
+priv fn ui_language(name: str) -> Option<UiLanguage> {
+    if name.len() > 64 { return .None }
+    match std.text.lower(chat_control_trim(name)) {
+        "en" | "english" => .Some(.English),
+        "ru" | "русский" => .Some(.Russian),
+        _ => .None,
+    }
+}
+
+priv fn ui_language_command(mut state: ChatControlState, argument: str) -> ChatControlResult {
+    if argument == "" {
+        let options: Vec<str> = ["English", ui_word(.Russian, "English")]
+        return ChatControlResult { kind: .LanguageMenu, message: ui_word(state.language, "Which language?"), options: move options }
+    }
+    let language = ui_language(argument) ?? return ChatControlResult {
+        kind: .Error, message: ui_word(state.language, "There is no such language. There are: {}").replace("{}", "en, ru")
+    }
+    state.language = language
+    state.picked_language = true
+    ChatControlResult { kind: .LanguageChanged, message: ui_word(language, "The interface speaks English now") }
+}
+
+priv fn ui_private_title(language: UiLanguage, private_mode: bool) -> str {
+    if private_mode { ui_word(language, "ZARYA PRIVATE") } else { ui_word(language, "ZARYA CHAT") }
+}
+
+priv fn ui_privacy(language: UiLanguage) -> str {
+    ui_word(language, "Private chat keeps no local history. The local server controls its cache and logs.")
+}
+
+test "interface selection is explicit and independent of effort and private copies" {
+    let active = ChatControlState { effort: "low" }
+    assert ui_language_command(mut active, "РУССКИЙ").kind == .LanguageChanged
+    assert active.language == .Russian && active.effort == "low"
+    assert ui_language_command(mut active, "ru.json").kind == .Error
+    assert ui_language_command(mut active, "../en").kind == .Error
+    assert ui_language_command(mut active, "en\x00").kind == .Error
+    assert ui_language_command(mut active, "").kind == .LanguageMenu
+    let local = ChatControlState { language: active.language }
+    assert ui_language_command(mut local, "English").kind == .LanguageChanged
+    assert local.language == .English && active.language == .Russian
+    assert ui_private_title(active.language, true) == "ЗАРЯ ПРИВАТНО"
+}

@@ -238,6 +238,27 @@ def stage_plugins(stage):
         f'priv const GOAL_ADAPTER: str = {literal(goal)}\n', encoding='utf-8')
 
 
+def stage_language(stage):
+    # Share the old client's reviewed dictionary without a runtime file
+    # dependency. Only literal interface labels and help lines are eligible.
+    words = json.loads((CORE / 'lang/ru.json').read_text(encoding='utf-8'))
+    keys = set()
+    for path in stage.glob('*.blood'):
+        source = path.read_text(encoding='utf-8')
+        keys.update(re.findall(r'ui_word\([\w.]+,\s*"([^"\\\n]+)"\)', source))
+    keys.update(key for key in words if key.startswith(('/', 'Enter send ', 'During a task,')) and '\n' not in key)
+    body = ['// SPDX-License-Identifier: Apache-2.0',
+            'priv fn ui_word(language: UiLanguage, key: str) -> str {',
+            '    if language == .English { return key.clone() }', '    match key {']
+    for key in sorted(keys):
+        value = words.get(key)
+        if not isinstance(value, str) or not value or not all(c.isprintable() for c in key + value):
+            raise ValueError(f'Missing or unsafe Russian interface label {key!r}')
+        body.append(f'        {literal(key)} => {literal(value)},')
+    body += ['        _ => key.clone(),', '    }', '}']
+    (stage / 'language_words.blood').write_text('\n'.join(body) + '\n', encoding='utf-8')
+
+
 def stage_sources(stage, library, agent=False, inspect=False):
     if inspect and (agent or library is not None):
         raise ValueError("The POSIX inspection target cannot link Windows tools.")
@@ -270,6 +291,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
             if (stage / file.name).exists():
                 raise ValueError(f'Duplicate module {file.name}')
             shutil.copy2(file, stage)
+    stage_language(stage)
     if inspect:
         for name in 'message replay_rows path_parts inspect grep glob ignore_rules context_fold changes'.split():
             shutil.copy2(CORE / 'native' / (name + '.blood'), stage)

@@ -185,6 +185,23 @@ class Chat(unittest.TestCase):
         self.assertIn(model, system["content"])
         self.assertEqual(user, {"role": "user", "content": text})
 
+    def test_private_language_switches_locally_without_persistence_or_model(self):
+        self.env["ZARYA_LANG"] = "en"
+        settings = self.home / "settings.json"
+        original = b'{"lang":"ru","other":"keep"}\n'
+        settings.write_bytes(original)
+        out, err = self.client("--private", stdin=(
+            "/help\n/lang ru\n/help\n/lang English\n/help\n/exit\n"))
+        self.assertEqual(out, "")
+        self.assertIn("Интерфейс теперь на русском", err)
+        self.assertIn("The interface speaks English now", err)
+        self.assertIn("язык интерфейса", err.lower())
+        self.assertIn("interface language", err.lower())
+        self.assertEqual(self.requests, [])
+        self.assertEqual(settings.read_bytes(), original)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["settings.json"])
+        self.assertEqual(list(self.work.iterdir()), [])
+
     def test_history_clear_exit_and_private_state(self):
         self.env.update(ZARYA_MODEL="local-test", ZARYA_EFFORT="medium",
                         ZARYA_TRACE=str(self.root / "trace"), ZARYA_PROTECT="1")

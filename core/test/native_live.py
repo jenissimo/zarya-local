@@ -206,6 +206,45 @@ class Live(unittest.TestCase):
         records = [row for path in self.files() for row in fixture.messages(path)]
         self.assertEqual(sum(row.get("content") == FINAL for row in records), 1)
 
+    def test_language_switch_localizes_live_progress_without_reasoning(self):
+        import console
+        captured = []
+        old_feed = console.Grid.feed
+
+        def capture(grid, data):
+            captured.append(data)
+            return old_feed(grid, data)
+
+        self.env["ZARYA_TUI"] = "0"
+        first = self.stream()
+        with patch.object(console.Grid, "feed", capture):
+            app = self.start()
+            app.key("/lang en\r")
+            self.expect(app, "The interface speaks English now")
+            app.key("/lang ru\r")
+            self.expect(app, "Интерфейс теперь на русском")
+            self.assertFalse(self.live_requests)
+            app.key("Проверь локализацию\r")
+            self.opened(first)
+            first.send(wire.event({"reasoning_content": SECRET + "\x1b[6n", "zarya_tokens": 10}))
+            self.expect(app, "Думаю")
+            self.expect(app, "Esc остановить")
+            threading.Event().wait(0.4)
+            first.send(wire.event({"reasoning_content": "more-hidden-ru", "zarya_tokens": 35}))
+            self.expect(app, lambda screen: "Думаю" in screen and "35 tok" in screen and
+                        bool(re.search(r"\b(?:[1-9]\d*)(?:\.\d+)?\s+tok/s\b", screen)))
+            self.expect(app, "Esc остановить")
+            first.send(wire.event({"content": FINAL}) + wire.STOP + wire.DONE)
+            first.finish()
+            self.expect(app, FINAL)
+            self.finish(app)
+        output = "".join(captured)
+        self.assertNotIn(SECRET, output)
+        self.assertNotIn("more-hidden-ru", output)
+        self.assertNotIn("\x1b[6n", output)
+        self.assertEqual(len(self.live_requests), 1)
+        self.assertEqual(self.live_requests[0]["messages"][-1]["content"], "Проверь локализацию")
+
     def test_escape_cancels_silent_server_then_new_task_and_resume_work(self):
         silent, next_task, resumed = self.stream(), self.stream(), self.stream()
         app = self.start()

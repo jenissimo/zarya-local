@@ -153,6 +153,7 @@ core/native/job_pump.blood
 core/native/journal.blood
 core/native/judge.blood
 core/native/judge_http.blood
+core/native/language_settings.blood
 core/native/live_terminal.blood
 core/native/log_text.blood
 core/native/main.blood
@@ -320,6 +321,7 @@ core/standalone/chat_controls.blood
 core/standalone/console.blood
 core/standalone/conversation.blood
 core/standalone/external.blood
+core/standalone/language.blood
 core/standalone/lua.blood
 core/standalone/main.blood
 core/standalone/package.blood
@@ -383,6 +385,7 @@ core/test/native_job_checks.py
 core/test/native_job_modes.py
 core/test/native_jobs.py
 core/test/native_judge.py
+core/test/native_language.py
 core/test/native_laptop.py
 core/test/native_live.py
 core/test/native_markdown.py

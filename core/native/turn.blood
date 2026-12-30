@@ -172,7 +172,7 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
     if review.cancelled {
         // Before the first model request only engine startup can be
         // cancelled. Retain its specific message across the next repaint.
-        if !tui_add(mut ui, .Note, if review.started { "Task cancelled" } else { ENGINE_CANCELLED }) { return 1 }
+        if !tui_add(mut ui, .Note, if review.started { ui_word(settings.language, "Task cancelled") } else { ENGINE_CANCELLED }) { return 1 }
         return 0
     }
     if !head.events { return if tui_message(mut ui, .Answer, answer.text) { 0 } else { 1 } }
@@ -434,7 +434,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if live && Activity.urgent() { continue }
         let complete = received && finish_stream(mut stream)
         if live && complete {
-            let label = pulse_line(stream.pulse, std.sys.Clock.now(), 96, true)
+            let label = pulse_localized(stream.pulse, std.sys.Clock.now(), 96, true, ui.language)
             if ui.enabled { ui.status = label.clone() }
             else if !say("  $label", true) { return "Cannot write the task status." }
         } else if interactive && complete && stream.answer.now.has_completion {

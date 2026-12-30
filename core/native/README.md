@@ -31,6 +31,7 @@ python -B core/test/native_stats.py out/native/zarya.exe
 python -B core/test/native_templates.py out/native/zarya.exe
 python -B core/test/native_rhythm.py out/native/zarya.exe
 python -B core/test/native_scenes.py out/native/zarya.exe
+python -B core/test/native_language.py out/native/zarya.exe
 python -B core/test/native_laptop.py out/native/zarya.exe
 python -B core/test/native_diff.py out/native/zarya.exe
 python -B core/test/native_undo_history.py out/native/zarya.exe
@@ -179,6 +180,10 @@ The automatic instructions go to the local model. The client does not log the sy
 
 Enter `/help` to see the commands for the current mode. Use /effort to choose a Glimmer setting, or pass one of low, medium, high or xhigh as the argument. The next request uses the selection. Private chat starts with the project setting. Changes made inside private chat end when you return to the project.
 
+Use `/lang` to choose a language, or enter `/lang ru` or `/lang en`. The choice applies to the interface, including help and live progress. Some diagnostics and specialized controls still use English. The client sends neither the command nor a language instruction to the model.
+
+On startup, an interactive Windows project checks `ZARYA_LANG` first, then `interface.lang` in the user store. When the latter is absent the client can import `lang` from the previous client's `settings.json`. A saved selection goes only to `interface.lang`. The two clients can then use different languages. Private chat and `--no-session` keep changes in memory. Returning from private chat restores the project's choice.
+
 In the full-screen project terminal, /thoughts open and /thoughts fold show or collapse completed reasoning blocks from the lead. A bare /thoughts toggles the setting. The display starts folded. Folding only changes the display. Saved project messages can still contain reasoning. Private chat and line mode do not offer this display.
 
 Use /goal TEXT with the built-in project tools to start a task with an independent read-only judge. Intent and Spec approvals still apply. The judge sees the operator's goal and the previous finding, and must inspect the project before its report can count. A successful inspection alone cannot establish the quality of its evidence. The judge cannot run commands. Check any requested performance or runtime claims separately.
@@ -195,7 +200,7 @@ Use /stats to inspect project tasks, cancellations, tool results, errors and acc
 
 A project dialog owns one LuaJIT state for trusted UI modules embedded at build time, including rhythm.lua. The client calls rhythm.sample during interactive generation and at tool and review boundaries. Tokens are tracked per reply. Without live token IDs, content-bearing events drive the animation without inventing a token rate. The meter appears at the end of a wide status line. Set ZARYA_MOTION=0 to hide the animation. This meter uses the same Lua rhythm as the original scenes. Neither the private chat nor the job worker can call it. It has no access to prompts or tool arguments through this interface. The adapter is not a sandbox for arbitrary Lua scripts. Only embedded UI modules run in this state.
 
-Press F8 in the project editor, during a streamed reply, or while waiting for Bash or a background job. Use Tab and Shift+Tab to cycle through the seven built-in scenes, Enter to choose from the gallery, Space for the panels and the arrow keys for navigation or aspect ratio. The /orbit command opens the globe directly. Esc backs out one level at a time. With no scene open, Esc cancels the foreground operation. Ctrl+C cancels directly from a scene. The editor keeps its draft. The overlay releases the terminal before questions, approvals and reviews. Scenes are disabled in private chat, on redirected streams and with ZARYA_MOTION=0.
+Press F8 in the project editor, during a streamed reply, while the local engine starts, or while waiting for Bash, a background job, DNS resolution or an HTTPS download. Use Tab and Shift+Tab to cycle through the seven built-in scenes, Enter to choose from the gallery, Space for the panels and the arrow keys for navigation or aspect ratio. The /orbit command opens the globe directly. Esc backs out one level at a time. With no scene open, Esc cancels the foreground operation. Ctrl+C cancels directly from a scene. The editor keeps its draft. The overlay releases the terminal before questions, approvals and reviews. Scenes are disabled in private chat, on redirected streams and with ZARYA_MOTION=0.
 
 Scene rendering uses the original embedded Lua modules. Only fixed event names, phase flags, timestamps and numeric counters cross into them. Blood checks each binary cell before emitting terminal output. F8 does not load a plugin from the project directory.
 
