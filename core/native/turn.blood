@@ -206,9 +206,19 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
     let interactive = settings.task is .None
     let live = interactive && !head.events && watch_console()
     loop {
-        let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
+        let link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: live }
         defer ModelAccess.close(mut link)
         let problem = ModelAccess.prepare(mut link, settings.model, config.effort, false)
+        if link.cancelled {
+            if first {
+                // No row was journalled and no model request was sent.
+                history.truncate(history.len() - 1)
+                review.cancelled = true
+                if !say(ENGINE_CANCELLED, true) { return "Cannot report cancellation." }
+                return ""
+            }
+            return cancel_task(mut review, mut log, mut history, [], "QEngine loading")
+        }
         if problem != "" { return problem }
         let turn = Budget {}
         let schema = project_schema(settings, review)
@@ -221,6 +231,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if first {
             let title = if review.title == "" { task.clone() } else { review.title.clone() }
             if !session_first(mut log, mut pins, title, aborted, history[history.len() - 1]) { return SESSION_ERROR }
+            review.started = true
             first = false
         }
         let body = request_json(history.view_linear(), RequestOptions {

@@ -16,7 +16,7 @@ priv fn private_live(settings: Options, config: ChatConfig, nested: bool, privat
             SseHost, ReaderOS, ApprovalOS, std.Unsafe }
 {
     back = false
-    let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
+    let link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: true }
     defer ModelAccess.close(mut link)
     let memory = chat_memory(config.system)
     let past = ChatPast {}
@@ -45,6 +45,11 @@ priv fn private_live(settings: Options, config: ChatConfig, nested: bool, privat
         let user = chat_row("user", question)
         let turn = Budget {}
         let issue = ModelAccess.prepare(mut link, settings.model, config.effort, true)
+        if link.cancelled {
+            link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: true }
+            if !say(ENGINE_CANCELLED, true) { return 1 }
+            continue
+        }
         if issue != "" { return fail_chat(issue) }
         let body = chat_body(memory, link, config, settings.model, question, user.len(), mut turn)
         if turn.answer <= 1 {
@@ -58,7 +63,7 @@ priv fn private_live(settings: Options, config: ChatConfig, nested: bool, privat
             // A new request must prepare a new link; the interrupted turn is
             // never appended to the in-memory conversation.
             ModelAccess.close(mut link)
-            link = ModelLink { address: settings.address.clone(), limit: settings.limit }
+            link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: true }
             if !say("  Generation cancelled", true) { return 1 }
             continue
         }

@@ -279,6 +279,7 @@ core/test/native_changes.py
 core/test/native_collect.py
 core/test/native_console.py
 core/test/native_engine.py
+core/test/native_engine_stop.py
 core/test/native_events.py
 core/test/native_evidence.py
 core/test/native_fetch_stop.py

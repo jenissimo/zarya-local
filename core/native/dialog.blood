@@ -318,6 +318,8 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
                                   mut review, mut reader)
         if status != 0 || review.leave { return status }
         enter_private = review.private_chat
-        pending.clear()
+        // A cancelled cold start did not yet journal the aborted IDs of
+        // a resumed session. Carry those IDs to the first actual request.
+        if review.started { pending.clear() }
     }
 }

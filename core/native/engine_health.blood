@@ -63,8 +63,16 @@ priv fn parse_health(data: [u8]) -> Option<EngineHealth> needs { SseHost } {
     .Some(EngineHealth { launcher, engine, owner, room, active: active != 0, ready })
 }
 
-priv fn engine_probe(address: str, mut info: EngineHealth) -> EngineProbe
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck }
+priv layer LoadingMonitor: ChatMonitor
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, std.sys.Clock }
+{
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64) -> bool {
+        engine_loading_tick(mut state, false)
+    }
+}
+
+priv fn engine_probe(address: str, mut info: EngineHealth, mut loading: WatchState) -> EngineProbe
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
     info = EngineHealth {}
     let endpoint = chat_endpoint(address) ?? return .Invalid
@@ -75,7 +83,11 @@ priv fn engine_probe(address: str, mut info: EngineHealth) -> EngineProbe
     let document = ChatDocument { limit: 64 * 1024 }
     let stream = chat_stream(0)
     // Winsock retries local SYNs before reporting WSAECONNREFUSED.
-    if !chat_exchange(endpoint, "", 5_000_000_000, mut stream, mut document) {
+    stream.pulse.active = loading.monitor_startup
+    let received = provide { LoadingMonitor } {
+        chat_transfer(endpoint, "", 5_000_000_000, mut stream, mut document, mut loading)
+    }
+    if !received {
         return if document.refused { .Absent } else { .Invalid }
     }
     info = parse_health(document.data.view_of()) ?? return .Invalid

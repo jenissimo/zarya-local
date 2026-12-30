@@ -6,6 +6,7 @@ priv struct TaskReview {
     draft: DraftFile = DraftFile {}
     reminders: u64 = 0
     title: str = ""
+    started: bool = false
     cancelled: bool = false
     leave: bool = false
     private_chat: bool = false

@@ -7,6 +7,9 @@ priv struct WatchState {
     draw_after: u64 = 0
     last: str = ""
     failed: bool = false
+    monitor_startup: bool = false
+    opened: bool = false
+    cancelled: bool = false
 }
 
 priv fn watch_sample(mut state: WatchState, mut pulse: Pulse, now: u64, final_poll: bool) -> bool

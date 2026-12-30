@@ -12,6 +12,7 @@ Use the [same compiler and static LuaJIT library](../standalone/README.md#build-
 python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit C:\path\to\static\lua51.lib --prefix out/native --test
 python -B core/test/native_agent.py out/native/zarya.exe
 python -B core/test/native_engine.py out/native/zarya.exe
+python -B core/test/native_engine_stop.py out/native/zarya.exe
 python -B core/test/native_worker.py out/native/zarya.exe
 python -B core/test/native_collect.py out/native/zarya.exe
 python -B core/test/native_console.py out/native/zarya.exe
@@ -86,6 +87,7 @@ out/native/zarya.exe --stop
 * `--check-engine` checks profile settings and required file paths without opening a socket, starting Python, creating state or loading weights. It cannot verify the driver, model contents or CUDA runtime. The release tag defaults to `local`. The default port is 18089. The test override `ZARYA_ENGINE_PORT` selects a loopback port from 1024 through 65535. Keep the same port for all clients of one installation.
 * The first request starts the server if needed. A file named `PAUSE` at the installation root prevents new launches. Public requests share a lease while streaming. The public server stays resident. Use `--stop` or `--unload` to stop an idle server after checking the PID file, launcher path, process relationship, health and socket owner. The context budget also respects the loaded server's reported limit.
 * Sending the first private message replaces an idle shared server with a separate Windows job. Other clients cannot join the private conversation. The job closes with the chat, including on `/back` or process termination. An abrupt exit can leave a stale PID file. A PID file alone never authorizes termination.
+* During a slow interactive launch the console shows `Loading QEngine`. Esc and Ctrl+C can interrupt a wait for the server lock, startup or a health response. The client releases its own pending job or lease. It leaves an existing shared server running. A synchronous socket connection or process cleanup can delay the return to the prompt. No unanswered startup question is sent on the next request.
 * The client checks the established TCP peer before sending a managed request. These checks limit accidental cross-session access. They do not authenticate a malicious local administrator or make untrusted model installations safe.
 
 ## Interactive console

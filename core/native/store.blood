@@ -74,19 +74,26 @@ priv fn open_store_folder(path: str, create: bool, mut pins: Vec<u64>) -> StoreS
     .Present
 }
 
+// One attempt, so an interactive server launch can poll for cancellation
+// during contention without changing the policy for other state files.
+priv fn store_try_lock(name: [u16], mut busy: bool) -> Option<u64> needs { ProjectFs } {
+    busy = false
+    // GENERIC_READ | GENERIC_WRITE, exclusive, OPEN_ALWAYS.
+    let h = ProjectFs.open(name, 0xc0000000, 0, 0, 4, 0x00200080, 0)
+    if h == std.u64.MAX { busy = ProjectFs.error() == 32; return .None }
+    if h == 0 { return .None }
+    if store_metadata(h, name, false) is .Some(_) { return .Some(h) }
+    let _ = ProjectFs.close(h)
+    .None
+}
+
 priv fn store_lock(path: str) -> Option<u64> needs { ProjectFs, ChildPipe, std.sys.Clock } {
     let name = store_name(path) ?? return .None
     let deadline = std.sys.Clock.now().saturating_add(2000000000)
     loop {
-        // GENERIC_READ | GENERIC_WRITE, exclusive, OPEN_ALWAYS.
-        let h = ProjectFs.open(name, 0xc0000000, 0, 0, 4, 0x00200080, 0)
-        if h != std.u64.MAX {
-            if h == 0 { return .None }
-            if store_metadata(h, name, false) is .Some(_) { return .Some(h) }
-            let _ = ProjectFs.close(h)
-            return .None
-        }
-        if ProjectFs.error() != 32 || std.sys.Clock.now() >= deadline { return .None }
+        let busy = false
+        if store_try_lock(name, mut busy) is .Some(h) { return .Some(h) }
+        if !busy || std.sys.Clock.now() >= deadline { return .None }
         ChildPipe.pause(5)
     }
 }
