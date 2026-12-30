@@ -2,6 +2,7 @@
 // This state belongs to one task. Never reconstruct permissions from history,
 // a tool name, a slash command in model output or a previous operator answer.
 priv struct TaskReview {
+    plugin: ToolProfile = ToolProfile {}
     documents: GlossTask = GlossTask {}
     spec: SpecState = SpecState {}
     draft: DraftFile = DraftFile {}

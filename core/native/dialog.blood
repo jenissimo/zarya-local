@@ -160,7 +160,7 @@ priv fn dialog_preview(rows: [str]) -> bool needs { std.sys.Stdio, SseHost } {
 }
 
 priv fn run_project(mut settings: Options, config: ChatConfig) -> u8
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+    needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, UiLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
     let access = if settings.read_only { "read only" } else if settings.writable.len() != 0 { "assigned files" }
@@ -175,7 +175,7 @@ priv fn run_project(mut settings: Options, config: ChatConfig) -> u8
 }
 
 priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScreen) -> u8
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+    needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, UiLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
     let pins: Vec<u64> = []
@@ -209,6 +209,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     }
     if settings.task is .Some(task) {
         let review = TaskReview {}
+        review.plugin = plugin_start() ?? return fail_chat(PLUGIN_LOAD_ERROR)
+        let handle = review.plugin.handle
+        defer plugin_close(handle)
+        review.plugin.guide = guide.clone()
         return provide { QuietActivity } {
             project_task(settings, active, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
                          mut review, mut reader, mut ui)
@@ -490,7 +494,13 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if cmd.starts_with("//") { question = input[1..].clone() }
             let _ = spec_step(mut review.spec, .Ordinary, "", false)
         }
-        if !settings.read_only {
+        review.plugin = plugin_start() ?? return fail_chat(PLUGIN_LOAD_ERROR)
+        let handle = review.plugin.handle
+        defer plugin_close(handle)
+        if handle != 0 {
+            review.plugin.guide = guide.clone()
+            history[0] = chat_row("system", plugin_system(review, settings))
+        } else if !settings.read_only {
             history[0] = chat_row("system", workflow_system(active.system, review.spec.mode))
         }
         if !dialog_room(settings, history.view_linear(), question, review) {

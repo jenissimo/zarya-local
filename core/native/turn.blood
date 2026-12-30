@@ -2,6 +2,7 @@
 // One user task. Store only valid OpenAI message rows. Never insert a bare
 // argument fragment, tool result, file name or model delta into a JSON string.
 priv struct ProjectCall {
+    extension: bool = false
     id: str
     name: str
     args: str
@@ -88,7 +89,7 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
 priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
                      mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants, mut last_job: u32,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen) -> u8
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+    needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity, std.tasks.Tasks }
 {
     space.declined.clear()
@@ -177,6 +178,15 @@ priv fn can_delegate(settings: Options, review: TaskReview) -> bool {
 }
 
 priv fn project_schema(settings: Options, review: TaskReview) -> str {
+    if review.plugin.handle != 0 {
+        let schema = review.plugin.schema
+        if !plugin_interview(review) { return schema.clone() }
+        let tools = schema[..schema.len() - 1].clone()
+        tools.push(",")
+        tools.push(INTERVIEW_TOOL)
+        tools.push("]")
+        return tools
+    }
     let base = base_schema(settings, review)
     if !can_delegate(settings, review) { return base }
     let tools = base[..base.len() - 1].clone()
@@ -310,7 +320,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                      aborted: [str], mut space: OutputSpace, mut network: FetchGrants,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen,
                      bus: std.sync.Mutex<JobQueue>, mut book: JobBook) -> str
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+    needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity }
 {
     let bytes = 0u64
@@ -348,7 +358,10 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if problem != "" { return problem }
         let turn = Budget {}
         let schema = project_schema(settings, review)
-        if interactive && !settings.read_only {
+        let custom = review.plugin.handle != 0
+        if custom {
+            history[0] = chat_row("system", plugin_system(review, settings))
+        } else if interactive && !settings.read_only {
             history[0] = chat_row("system", workflow_system(config.system, review.spec.mode))
         }
         let total = bytes + schema.len() + history[0].len()
@@ -481,19 +494,29 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             answer = FinalAnswer { text, fields, finish: stream.answer.finish.clone() }
             return ""
         }
-        let batch = instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear(),
-                                 settings.outputs.view_linear(), settings.ask_output, settings.network, review.spec.mode, can_delegate(settings, review))
-            ?? return "Invalid tool call batch."
+        // An interview decision always travels alone, directly to the host.
+        if custom && drafting(review) && stream.answer.calls.len() > 1 {
+            return "Call one Lua tool per turn while drafting. No calls ran."
+        }
+        let question = custom && plugin_interview(review) && stream.answer.calls.len() == 1 &&
+            (stream.answer.calls[0].name.to_str() ?? "") == "ask_user"
+        let batch = if custom && !question {
+            plugin_calls(review.plugin.handle, stream.answer) ?? return "Invalid calls for the selected Lua profile."
+        } else {
+            instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear(),
+                         settings.outputs.view_linear(), settings.ask_output, settings.network, review.spec.mode, can_delegate(settings, review))
+                ?? return "Invalid tool call batch."
+        }
         if state.advice.enabled {
-            let action = false
+            let action = custom
             for call in batch {
                 if call.name == "write" || call.name == "edit" || call.name == "bash" || (call.name == "fetch" && call.fetch.path != "") { action = true }
             }
             if !action && !hire { ModelAccess.close(mut link) }
         }
         let draft = drafting(review)
-        let refusal = if draft { draft_batch(mut review, batch.view_linear()) } else { "" }
-        let intent = intent_blocked(mut review, batch.view_linear())
+        let refusal = if (!custom || question) && draft { draft_batch(mut review, batch.view_linear()) } else { "" }
+        let intent = !custom && intent_blocked(mut review, batch.view_linear())
         let blocked = intent || refusal != ""
         calls += batch.len()
         if calls > 128 { return "Project tool call limit reached." }
@@ -537,8 +560,12 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             } else { c.error.clone() }
             if interactive && !blocked && approval && issue == "" { activity_mark(.Tool) }
             let result = ""
-            if c.name == "subagent" { log.crew.published.clear() }
-            let failure = if c.name == "subagent" && issue == "" {
+            if c.name == "subagent" || c.extension { log.crew.published.clear() }
+            let failure = if c.extension {
+                plugin_action(c, settings, link, history.len(), live, draft, overlap, mut versions, mut state,
+                              mut space, mut network, mut review, mut reader, ui, bus, mut book, mut log.crew,
+                              mut status, mut stop, mut cancelled, mut result)
+            } else if c.name == "subagent" && issue == "" {
                 if overlap {
                     result = "error: wait for or stop active jobs before starting a subagent."
                     ""
@@ -551,8 +578,17 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                               mut state, mut space, mut network, mut review, mut reader, ui, bus, mut book, mut log.crew,
                               mut status, mut stop, mut cancelled, mut result)
             }
-            if failure != "" { return failure }
-            if !status.bad && (draft || (review.spec.mode == .Auto && inspecting(c.name))) {
+            // A profile can fail after a committed write. Keep the normal
+            // result, session and recovery path, including published files.
+            if c.extension && failure == PLUGIN_RUN_ERROR {
+                review.plugin.failed = true
+                status.bad = true
+                result = "error: $PLUGIN_RUN_ERROR"
+                for j in 0..versions.files.len() {
+                    if versions.files[j].proof == history.len() { versions.files[j].whole = false }
+                }
+            } else if failure != "" { return failure }
+            if !c.extension && !status.bad && (draft || (review.spec.mode == .Auto && inspecting(c.name))) {
                 draft_complete(mut review, c, versions, result)
             }
             let reply = result_row(c.id, result)
@@ -583,7 +619,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             if c.name == "subagent" && issue == "" && !overlap { continuing = true }
             if status.has_running { trail.clear(); continue }
             // IDs change on every retry. A committed change breaks a cycle.
-            if (c.name == "edit" || c.name == "write") && !status.bad {
+            if (c.name == "edit" || c.name == "write" || (c.extension && log.crew.published.len() > 0)) && !status.bad {
                 trail.clear()
                 continue
             }

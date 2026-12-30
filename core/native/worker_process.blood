@@ -29,10 +29,19 @@ priv fn worker_binary(project: ProjectRoot, mut pins: Vec<u64>) -> Option<str>
     .Some(path)
 }
 
+// Workers use their own scoped project and must not inherit the lead's Lua profile.
+priv fn worker_filter(mut entries: Vec<std.sys.EnvEntryBytes>) {
+    entries.retain(|entry| {
+        let key = entry.key.view_of()
+        !std.bytes.eq_ignore_ascii_case(key, 0, key.len, "ZARYA_LUA")
+    })
+}
+
 // A different cwd must not reinterpret a relative host setting. Take the
 // same trusted snapshot as a host launcher, without manifest overrides.
 priv fn worker_environment() -> Option<Vec<u16>> needs { TrustedEnv, std.Unsafe } {
     let entries = trusted_env() ?? return .None
+    worker_filter(mut entries)
     for entry in entries {
         let key = entry.key.view_of()
         if std.bytes.eq_ignore_ascii_case(key, 0, key.len, "ZARYA_INSTALL")
@@ -164,4 +173,18 @@ test "worker preflight rejects relative launch paths and embedded NUL, close is 
             assert !worker_close(mut proc)
         }
     }
+}
+
+test "worker environment drops every case variant of the Lua profile" {
+    let entries: Vec<std.sys.EnvEntryBytes> = [
+        win_var("ZARYA_LUA", "first"),
+        win_var("zarya_lua", "second"),
+        win_var("ZaRyA_LuA", "third"),
+        win_var("ZARYA_LUAX", "keep"),
+        win_var("KEEP", "ok"),
+    ]
+    worker_filter(mut entries)
+    let vars: Vec<(str, str)> = []
+    let .Some(block) = win_env_block(move entries, vars.view_linear(), false, .None) else { assert false; return }
+    assert block == std.sys.utf8_to_utf16_nul("KEEP=ok\x00ZARYA_LUAX=keep\x00")
 }

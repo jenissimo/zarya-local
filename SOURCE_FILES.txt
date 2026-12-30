@@ -158,6 +158,11 @@ core/native/outputs.blood
 core/native/package.blood
 core/native/path_parts.blood
 core/native/paths.blood
+core/native/plugin.blood
+core/native/plugin.lua
+core/native/plugin_files.blood
+core/native/plugin_run.blood
+core/native/plugin_vm.c
 core/native/points.blood
 core/native/private_live.blood
 core/native/program.blood
@@ -358,6 +363,9 @@ core/test/native_live.py
 core/test/native_markdown.py
 core/test/native_network.py
 core/test/native_output.py
+core/test/native_plugin_dialog.py
+core/test/native_plugin_files.py
+core/test/native_plugins.py
 core/test/native_private_live.py
 core/test/native_radio.py
 core/test/native_reader.py

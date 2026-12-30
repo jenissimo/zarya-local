@@ -18,7 +18,7 @@ priv fn crew_view(paths: [str]) -> str {
 
 priv fn crew_restore_change(mut memory: CrewMemory, seen: std.json.DocNode) needs { SseHost } {
     let name = (seen.get("name") ?? return).as_str() ?? return
-    if name == "subagent" {
+    if name != "write" && name != "edit" && name != "fetch" {
         // A failed report can still have completed project writes. Read the
         // host's versioned metadata only. It never grants read/write coverage.
         let view = (seen.get("view") ?? return).as_str() ?? return
@@ -37,7 +37,6 @@ priv fn crew_restore_change(mut memory: CrewMemory, seen: std.json.DocNode) need
         for path in paths { crew_change(mut memory, path) }
         return
     }
-    if name != "write" && name != "edit" && name != "fetch" { return }
     if (seen.get("bad") ?? return).as_bool() != .Some(false) { return }
     let args = seen.get("args") ?? return
     if !args.is_object() { return }

@@ -60,6 +60,9 @@ def agent_constants(read_only, sandbox=False, outputs=False, network=False):
     if network:
         label = 'WEB_' + label
     result = f'priv const {label}_PROMPT: str = {literal(adapter)}\n'
+    if label == 'AGENT':
+        question = json.dumps(schema['ask_user'], ensure_ascii=False, separators=(',', ':'))
+        result += f'priv const INTERVIEW_TOOL: str = {literal(question)}\n'
     for mode, names in groups.items():
         wire = json.dumps([schema[name] for name in names], ensure_ascii=False, separators=(',', ':'))
         result += f'priv const {mode}{label}_SCHEMA: str = {literal(wire)}\n'
@@ -197,6 +200,24 @@ def stage_radio(stage):
                    check=True, cwd=stage, stdin=subprocess.DEVNULL)
 
 
+def stage_plugins(stage):
+    # Only the project client links the bounded Lua dispatcher. No external
+    # profile is read during the build or embedded in the executable.
+    cc, librarian = shutil.which('clang-cl.exe'), shutil.which('llvm-lib.exe')
+    if not cc or not librarian:
+        raise ValueError('Put clang-cl and llvm-lib from LLVM on PATH.')
+    native = CORE / 'native'
+    obj = stage / 'lib/plugin_vm.obj'
+    subprocess.run([cc, '/nologo', '/utf-8', '/std:c11', '/O2', '/MD', '/c',
+                    native / 'plugin_vm.c', '/Fo' + str(obj)], cwd=stage, check=True,
+                   stdin=subprocess.DEVNULL)
+    subprocess.run([librarian, '/out:' + str(stage / 'lib/zarya_plugins.lib'), obj],
+                   cwd=stage, check=True, stdin=subprocess.DEVNULL)
+    dispatcher = (native / 'plugin.lua').read_text(encoding='utf-8')
+    (stage / 'plugin_source.blood').write_text(
+        f'priv const PLUGIN_ADAPTER: str = {literal(dispatcher)}\n', encoding='utf-8')
+
+
 def stage_sources(stage, library, agent=False, inspect=False):
     if inspect and (agent or library is not None):
         raise ValueError("The POSIX inspection target cannot link Windows tools.")
@@ -236,6 +257,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
         from blood_themes import stage_themes
         stage_themes(stage)
         stage_radio(stage)
+        stage_plugins(stage)
         stage_templates(stage)
         stage_crew(stage)
         # No project path, external plugin search or user settings in this VM.

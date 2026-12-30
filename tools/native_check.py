@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # No Cargo, legacy exe, developer worktree data or model weights. The
 # reader comparisons use fixed reference data. Live comparisons run separately.
 EDITOR = ("agent blocks changes compact console controls crew crew_live diff events fold gloss guides ignore input laptop live markdown network "
+          "plugin_files plugin_dialog plugins "
           "private_live radio reader reader_jump rhythm scenes search stats templates terminal themes tui tui_restore workflow").split()
 ENGINE = "engine_stop engine crew_engine worker collect safety sessions iterations recovery".split()
 WALL = "access approval child_life crew_wall evidence intent interrupt judge output sandbox spec workers".split()
@@ -47,6 +48,11 @@ def run_checks(prefix, wall):
     python = [sys.executable, "-B", "-X", "utf8"]
     subprocess.run([*python, "-m", "unittest", "discover", "-s", "tools"],
                    cwd=ROOT, env=env, check=True, timeout=180)
+    # Scripted loopback calls exercise the same custom tool protocol as
+    # engine benchmarks. The fixture supplies synthetic usage and timings.
+    subprocess.run([*python, "-m", "unittest", "discover", "-s", "tests", "-p", "test_bench.py"],
+                   cwd=ROOT / "engine", env={**env, "ZE_BENCH_PREFIX": str(prefix)},
+                   check=True, timeout=120)
 
     def group(names):
         for name in names:

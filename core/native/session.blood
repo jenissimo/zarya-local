@@ -237,7 +237,7 @@ priv fn session_result(mut log: SessionLog, row: str, call: ProjectCall, bad: bo
     data.push_str(",\"args\":")
     data.push_str(event_arguments(call))
     data.push_str(",\"view\":")
-    if call.name == "subagent" && log.crew.published.len() != 0 {
+    if (call.name == "subagent" || call.extension) && log.crew.published.len() != 0 {
         std.json.push_str_bytes(mut data, crew_view(log.crew.published.view_linear()))
     } else { data.push_str("null") }
     data.push_str(",\"bad\":")

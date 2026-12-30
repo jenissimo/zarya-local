@@ -115,6 +115,30 @@ out/native/zarya.exe --private
 
 The default model is muse-sm86 at xhigh effort. Paths must be relative to the working directory on a supported local drive. The client rejects broad system, profile and state roots. No guide, startup script or plug-in is read automatically. By default only the final answer goes to stdout. The server receives the prompt, selected file contents, tool outputs and prior assistant turns, and can retain them. Use only a trusted loopback server.
 
+## Trusted Lua tool profiles on Windows
+
+Set `ZARYA_LUA` in the launch environment to the absolute path of a trusted local directory. Separate multiple paths with a semicolon. Keep these directories outside the project and the client state directory. Unset the variable to restore the built-in tool set. No project directory is searched. Private and tool-free chats do not load profiles.
+
+For example, save the following as `inspect.lua` in the profile directory.
+
+~~~lua
+zarya.rule("Check the ticket before proposing a change.")
+zarya.tool {
+  name = "inspect_ticket",
+  description = "Read a project ticket by relative path",
+  args = {{"path", "string", "Project-relative ticket path"}},
+  run = function(a)
+    return zarya.read {path = a.path}
+  end
+}
+~~~
+
+A project task gets a fresh LuaJIT state. Files load in directory order, then by filename within a directory. A profile replaces the model's project tools. During an interview the host also supplies its own question tool. A `zarya.prompt(function(tools, rules) ... end)` callback can return instructions in place of the default rule list. Tool callbacks return text or a table with `text` and `bad`. They may request `read`, `ls`, `find`, `grep`, `write` or `edit` through `zarya`. Blood checks each operation against the current project, role, review and recovery policies. For a full read to count toward later replacement or spec review, return the original response directly as in the example above. The host checks the content and labels it with the path. A string copy or summary does not grant replacement. While drafting a spec, call one profile tool per turn and return a write or edit directly as the last operation. The host checks the continuation before modifying the draft. Workers do not inherit the lead's profile.
+
+Only use code you trust. These profiles are not a general sandbox for untrusted programs. Their environment excludes FFI, dynamic loading, direct process and filesystem access, and Lua bytecode. Profiles are limited to 32 files (128 KiB each, 512 KiB total), 32 tools, 16 MiB of Lua allocations, 32 project operations per call and 128 per task. The instruction counter checks the time between blocks of Lua instructions. It cannot interrupt a running native library call. Invalid profiles stop the task before its first model request. A runtime failure disables further profile execution in that task. Writes already made remain subject to normal recovery.
+
+The offline checks exercise profiles against a scripted loopback server, including the engine's three benchmark fixtures. The supplied token counters and timings are synthetic.
+
 ## Managed QEngine on Windows
 
 Use a separate, operator-controlled installation and a project outside it. The embedded [server profile](../lua/servers.lua) names the venv, engine, model files, vector and sampling settings. No script or release is discovered from the project directory. A source checkout alone does not install the runtime.
@@ -150,7 +174,7 @@ Use /access to review the current project permissions. /access -N revokes the nu
 
 Use /stats to inspect project tasks, cancellations, tool results, errors and accumulated tool time. Calls include failed attempts. Time measures how long the client waited for each tool, including job waits. A verified task is one that finished with a confirmed --protect snapshot. A completed task can still have failed checks. The Activity row counts observed transitions into thinking, code generation, answering, tool execution and review. The pulse peak is an animation intensity in thousandths. The counters reset on /new and /resume. Private chat cannot use these commands or change the counters.
 
-A project dialog owns one LuaJIT state for trusted UI modules embedded at build time, including rhythm.lua. The client calls rhythm.sample during interactive generation and at tool and review boundaries. Tokens are tracked per reply. Without live token IDs, content-bearing events drive the animation without inventing a token rate. The meter appears at the end of a wide status line. Set ZARYA_MOTION=0 to hide the animation. This meter uses the same Lua rhythm as the original scenes. Neither the private chat nor the job worker can call it. It has no access to prompts or tool arguments through this interface. The adapter is not a sandbox for arbitrary Lua scripts. This build only runs the embedded UI modules.
+A project dialog owns one LuaJIT state for trusted UI modules embedded at build time, including rhythm.lua. The client calls rhythm.sample during interactive generation and at tool and review boundaries. Tokens are tracked per reply. Without live token IDs, content-bearing events drive the animation without inventing a token rate. The meter appears at the end of a wide status line. Set ZARYA_MOTION=0 to hide the animation. This meter uses the same Lua rhythm as the original scenes. Neither the private chat nor the job worker can call it. It has no access to prompts or tool arguments through this interface. The adapter is not a sandbox for arbitrary Lua scripts. Only embedded UI modules run in this state.
 
 Press F8 in the project editor, during a streamed reply, or while waiting for Bash or a background job. Use Tab and Shift+Tab to cycle through the seven built-in scenes, Enter to choose from the gallery, Space for the panels and the arrow keys for navigation or aspect ratio. The /orbit command opens the globe directly. Esc backs out one level at a time. With no scene open, Esc cancels the foreground operation. Ctrl+C cancels directly from a scene. The editor keeps its draft. The overlay releases the terminal before questions, approvals and reviews. Scenes are disabled in private chat, on redirected streams and with ZARYA_MOTION=0.
 
