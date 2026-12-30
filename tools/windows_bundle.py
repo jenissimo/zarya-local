@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build a portable Windows x64 ZIP from the reviewed Git index and pinned CPython."""
+"""Build the portable Windows x64 Blood client from the Git index and pinned local archives."""
 import argparse
 import hashlib
 import io
@@ -18,29 +18,29 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON_SHA256 = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
 APP = {
     "zarya.py", "tools/onboard.py", "tools/model_cache.py", "tools/models.json",
-    "core/get-git.ps1", "README.md", "README.ru.md", "THIRD_PARTY.md", "SECURITY.md",
+    "core/get-git.ps1", "core/native/README.md", "README.md", "README.ru.md", "THIRD_PARTY.md", "SECURITY.md",
     "LICENSE", "engine/LICENSE", "engine/README.md", "engine/THIRD_PARTY.md",
     "engine/native/LICENSE.QEngine", "engine/native/ORIGINS.md",
     "engine/native/src/models/glimmer/kernels/gsq_LICENSE.txt",
 }
 
 
-def build(src, work, offline):
-    """Build the client with the same CPU and CRT settings as core/.cargo/config.toml."""
-    cargo = Path(os.environ.get("CARGO_HOME", Path.home()/".cargo")).resolve()
-    remap = [f"--remap-path-prefix={old}=/{label}" for old, label in (
-        (Path.home(), "builder"), (cargo, "cargo"), (src, "zarya"))]
-    flags = ["-Ctarget-feature=+crt-static", "-Ctarget-cpu=x86-64-v2",
-             "--cfg", "zarya_portable", "--check-cfg=cfg(zarya_portable)", *remap]
-    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
-    subprocess.run(["rustc", "--edition=2024", "-Copt-level=s", "-Cpanic=abort", "-Cstrip=symbols",
-                    "-Ctarget-feature=+crt-static", *remap, "tools/windows_launcher.rs",
-                    "-o", work/"Zarya.exe"], cwd=src, check=True)
-    cmd = [sys.executable, "-B", "tools/project.py", "build", "--prefix", work/"client"]
-    if offline:
-        cmd.append("--offline")
-    subprocess.run(cmd, cwd=src, env=env, check=True)
-    subprocess.run([work/"client/zarya.exe", "--version"], check=True)
+def build(src, work, compiler, lua_source):
+    """Build both EXEs offline from reviewed sources, including static LuaJIT."""
+    from blood_chat import check_imports
+    from native_setup import build_client
+    env = dict(os.environ, BLOOD_TOOLCHAIN="local")
+    launcher = work / "Zarya.exe"
+    client = work / "client"
+
+    def run(args, cwd=src):
+        subprocess.run(args, cwd=cwd, env=env, check=True, stdin=subprocess.DEVNULL)
+
+    run([compiler, "build", "main", "--release", "--lto", "off", "-o", launcher,
+         "--offline"], src / "tools/launcher")
+    check_imports(launcher)
+    build_client(src, compiler, lua_source, client)
+    run([client / "zarya.exe", "--version"])
 
 
 def binary(path):
@@ -56,7 +56,11 @@ def binary(path):
 
 def package(work, sources, runtime):
     # Select resources from the inventory, never glob an installation or the build output.
-    entries = {"Zarya.exe": binary(work/"Zarya.exe"),
+    marker = (work / "client/native-blood.txt").read_bytes()
+    if marker != b"zarya-blood-v1\n":
+        raise ValueError("Expected the standalone Blood project client")
+    entries = {"app/out/zarya/native-blood.txt": marker,
+               "Zarya.exe": binary(work/"Zarya.exe"),
                "app/out/zarya/zarya.exe": binary(work/"client/zarya.exe"),
                "START.md": sources["docs/WINDOWS.md"]}
     for name in APP:
@@ -65,11 +69,15 @@ def package(work, sources, runtime):
         if name.startswith(("engine/ze/", "engine/docs/", "engine/licenses/", "LICENSES/", "docs/")) \
                 or (name.startswith("reader/vendor/") and name.endswith("/LICENSE")):
             entries["app/"+name] = data
-        if name.startswith(("core/lua/", "core/lang/", "core/prompts/", "core/agents/", "core/skills/")):
-            entries["app/out/zarya/"+name.removeprefix("core/")] = data
     with zipfile.ZipFile(io.BytesIO(runtime)) as python:
         for name in python.namelist():
             entries["runtime/"+name] = python.read(name)
+        # The Blood Windows toolchain links the dynamic VC runtime. Use
+        # the exact x64 libraries shipped in the pinned CPython archive.
+        for name in ("vcruntime140.dll", "vcruntime140_1.dll"):
+            data = python.read(name)
+            entries[name] = data
+            entries["app/out/zarya/"+name] = data
     path = work/"Zarya.zip"
     with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, data in sorted(entries.items()):
@@ -81,10 +89,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--runtime", type=Path, required=True, help="python-3.14.11-embed-amd64.zip")
     parser.add_argument("--output", type=Path, default=ROOT/"out/Zarya-windows-x64.zip")
-    parser.add_argument("--offline", action="store_true", help="Use cached Cargo dependencies only")
+    parser.add_argument("--compiler", type=Path, required=True, help="Windows x64 Blood compiler")
+    parser.add_argument("--luajit-source", type=Path, required=True, help="Pinned luajit-src .crate source archive")
+    parser.add_argument("--offline", action="store_true", help="Accepted for compatibility. Builds are always offline.")
     args = parser.parse_args()
     if sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64"):
         parser.error("Build on Windows x64 with the MSVC toolchain")
+    compiler = args.compiler.resolve(strict=True)
+    lua_source = args.luajit_source.resolve(strict=True)
     output = args.output.resolve()
     if output.exists() or output.suffix.lower() != ".zip":
         parser.error("Specify a new ZIP filename")
@@ -103,7 +115,7 @@ def main():
             path = src/name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
-        build(src, work, args.offline)
+        build(src, work, compiler, lua_source)
         archive = package(work, sources, runtime)
         archive.rename(output)
     print(f"{hashlib.sha256(output.read_bytes()).hexdigest()}  {output.name}")

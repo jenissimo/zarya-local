@@ -74,7 +74,6 @@ def make_test_source(destination, markers):
     # temporary tools directory on sys.path for sibling imports.
     for script in (ROOT / "tools").glob("*.py"):
         shutil.copy2(script, destination / "tools" / script.name)
-    shutil.copy2(ROOT / "core" / "Cargo.toml", destination / "core" / "Cargo.toml")
     for name in ("LICENSE", "THIRD_PARTY.md", "SECURITY.md"):
         shutil.copy2(ROOT / name, destination / name)
     shutil.copytree(ROOT / "LICENSES", destination / "LICENSES")

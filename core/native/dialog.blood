@@ -186,19 +186,21 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
     let space = OutputSpace {}
     defer project_release(space.pins)
     let reader = chat_reader()
+    let active = ChatConfig { system: config.system.clone(), max_tokens: config.max_tokens, effort: config.effort.clone() }
+    if settings.flags.trust_project && !guide_load(mut active.system) { return fail_chat(GUIDE_ERROR) }
     let initial = settings.resume.clone()
     if settings.flags.pick && initial == "" {
         initial = dialog_pick("", mut reader) ?? return fail_chat("Cannot load the project session list.")
     }
     if !tui_open(mut ui) { return 1 }
-    let issue = dialog_open(config.system, settings.flags.last, initial, mut history, mut log, mut pins, mut pending, mut ui)
+    let issue = dialog_open(active.system, settings.flags.last, initial, mut history, mut log, mut pins, mut pending, mut ui)
     if issue != "" {
         let head = Head { events: settings.flags.events }
         return project_end(mut head, issue)
     }
     if settings.task is .Some(task) {
         let review = TaskReview {}
-        return project_task(settings, config, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network,
+        return project_task(settings, active, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network,
                             mut review, mut reader, mut ui)
     }
     let theme = theme_initial(false, std.sys.Env.var("ZARYA_THEME"), "")
@@ -274,10 +276,16 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
                     if name == "" { continue }
                 } else { name = dialog_trim(input[8..].clone()) }
             }
-            let failure = dialog_open(config.system, false, name, mut history, mut log, mut pins, mut pending, mut ui)
+            let next_system = config.system.clone()
+            if settings.flags.trust_project && !guide_load(mut next_system) {
+                if !tui_message(mut ui, .Fail, GUIDE_ERROR) { return 1 }
+                continue
+            }
+            let failure = dialog_open(next_system, false, name, mut history, mut log, mut pins, mut pending, mut ui)
             if failure != "" {
                 if !tui_message(mut ui, .Fail, failure) { return 1 }
             } else {
+                active.system = move next_system
                 // A new conversation must not adopt a previous build tree.
                 past = ChatPast {}
                 project_release(space.pins)
@@ -340,7 +348,7 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
             let _ = spec_step(mut review.spec, .Ordinary, "", false)
         }
         if !settings.read_only {
-            history[0] = chat_row("system", workflow_system(config.system, review.spec.mode))
+            history[0] = chat_row("system", workflow_system(active.system, review.spec.mode))
         }
         if !dialog_room(settings, history.view_linear(), question, review) {
             if !tui_message(mut ui, .Fail, "Context full. Use /new or send a shorter message.") { return 1 }
@@ -352,7 +360,7 @@ priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen)
             ui.status = ""
             if !tui_add(mut ui, .User, visible) || !tui_paint(mut ui) { return 1 }
         }
-        let status = project_task(settings, config, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network,
+        let status = project_task(settings, active, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network,
                                   mut review, mut reader, mut ui)
         if status != 0 || review.leave { return status }
         enter_private = review.private_chat

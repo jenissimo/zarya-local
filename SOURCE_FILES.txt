@@ -129,6 +129,7 @@ core/native/files.blood
 core/native/glob.blood
 core/native/grep.blood
 core/native/guard.blood
+core/native/guides.blood
 core/native/ignore_file.blood
 core/native/ignore_rules.blood
 core/native/incident.blood
@@ -268,6 +269,7 @@ core/standalone/package.blood
 core/standalone/pulse.blood
 core/standalone/response.blood
 core/standalone/transport.blood
+core/standalone/version.blood
 core/test/blood_chat.py
 core/test/blood_profile.py
 core/test/blood_report.html
@@ -300,6 +302,7 @@ core/test/native_events.py
 core/test/native_evidence.py
 core/test/native_fetch_stop.py
 core/test/native_fold.py
+core/test/native_guides.py
 core/test/native_ignore.py
 core/test/native_input.py
 core/test/native_intent.py
@@ -696,9 +699,13 @@ tools/check_sources.py
 tools/context_bench.py
 tools/hardware.py
 tools/laptop.py
+tools/launcher/main.blood
+tools/launcher/package.blood
 tools/llama_runtime.py
 tools/model_cache.py
 tools/models.json
+tools/native_check.py
+tools/native_setup.py
 tools/onboard.py
 tools/project.py
 tools/start.py
@@ -708,12 +715,13 @@ tools/test_hardware.py
 tools/test_laptop.py
 tools/test_llama_runtime.py
 tools/test_model_cache.py
+tools/test_native_setup.py
 tools/test_onboard.py
 tools/test_setup.py
 tools/test_sources.py
 tools/test_trial.py
 tools/test_unified.py
+tools/test_windows_bundle.py
 tools/trial.py
 tools/windows_bundle.py
-tools/windows_launcher.rs
 zarya.py

@@ -1,5 +1,7 @@
 # Security
 
+**Windows x64 Blood build.** The [standalone client](core/native/README.md) uses IPv4 loopback for model requests. Automatic project instructions require explicit trust. Private chat has no project tools. File tools can modify project files in normal project mode. Shell commands require an explicit sandbox choice. They get read-only project access and can write in scratch space or specifically approved output directories. Failed sandbox setup stops command access. The legacy host descriptions below cover broader permissions and extension behavior.
+
 Zarya lets a model read files, write code and run shell commands. Use a disposable project copy, an unprivileged account and an independent backup. Isolate unfamiliar code in a container or VM with only the required files, tools and network access. A build or test can run arbitrary project code.
 
 ## What to trust

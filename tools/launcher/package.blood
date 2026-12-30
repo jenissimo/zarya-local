@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+Package {
+    name: "zarya-launcher"
+    toolchain: "0.0.26"
+    entry: "main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["GetModuleFileNameW", "GetEnvironmentStringsW", "FreeEnvironmentStringsW",
+                  "CreateFileW", "GetConsoleCP", "GetStdHandle", "GetCurrentProcess", "DuplicateHandle", "CloseHandle",
+                  "LocalAlloc", "LocalFree", "InitializeProcThreadAttributeList",
+                  "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList", "CreateProcessW",
+                  "WaitForSingleObject", "GetExitCodeProcess", "GetLastError", "FormatMessageW"]
+    }
+}

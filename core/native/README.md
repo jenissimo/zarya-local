@@ -6,11 +6,12 @@ This development build runs a project conversation or a single task using Blood 
 
 ## Build and verify
 
-Use the [same compiler and static LuaJIT library](../standalone/README.md#build-and-verify) as for chat. Choose an unused output directory. There is no Cargo or Rust library in this build. Python prepares the source tree, embeds the version from Cargo.toml and the trusted prompt and tool descriptions, and invokes the Blood compiler offline. The build removes C export annotations from the pure shared modules in the staging directory. Native process and policy code calls Blood helpers directly. The project build checks and stages the vendored [Blood regex package](../../THIRD_PARTY.md) as a local dependency. No package download is needed.
+Use the [same compiler and static LuaJIT library](../standalone/README.md#build-and-verify) as for chat. Choose an unused output directory. There is no Cargo or Rust library in this build. Python prepares the source tree, embeds the trusted prompt and tool descriptions, and invokes the Blood compiler offline. The build removes C export annotations from the pure shared modules in the staging directory. Native process and policy code calls Blood helpers directly. The project build checks and stages the vendored [Blood regex package](../../THIRD_PARTY.md) as a local dependency. No package download is needed.
 
 ~~~powershell
 python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit out/lua/lua51.lib --prefix out/native --test
 python -B core/test/native_agent.py out/native/zarya.exe
+python -B core/test/native_guides.py out/native/zarya.exe
 python -B core/test/native_search.py out/native/zarya.exe
 python -B core/test/native_fold.py out/native/zarya.exe
 python -B core/test/native_ignore.py out/native/zarya.exe
@@ -98,6 +99,12 @@ out/native/zarya.exe --stop
 * Sending the first private message replaces an idle shared server with a separate Windows job. Other clients cannot join the private conversation. The job closes with the chat, including on `/back` or process termination. An abrupt exit can leave a stale PID file. A PID file alone never authorizes termination.
 * During a slow interactive launch the console shows `Loading QEngine`. Esc and Ctrl+C can interrupt a wait for the server lock, startup or a health response. The client releases its own pending job or lease. It leaves an existing shared server running. A synchronous socket connection or process cleanup can delay the return to the prompt. No unanswered startup question is sent on the next request.
 * The client checks the established TCP peer before sending a managed request. These checks limit accidental cross-session access. They do not authenticate a malicious local administrator or make untrusted model installations safe.
+
+## Project instructions
+
+Use `--trust-project` only after reviewing the project. At startup and when switching conversations, the unscoped project client checks the root AGENTS.md or, only if that file is absent, CLAUDE.md. Only regular UTF-8 files up to 1 MiB are eligible. The system message includes the first 60,000 bytes of trimmed text at a UTF-8 boundary, with a notice when shortened. There is no automatic search of ancestors, nested directories or user guides. This flag also works for read-only inspection. A private chat or a worker limited to assigned files rejects it.
+
+The automatic instructions go to the local model. The client does not log the system prompt or transfer it into nested private chat. Normal file reads and assistant quotations can still appear in the session journal. Trusting a guide does not grant command, network or write permissions.
 
 ## Interactive console
 

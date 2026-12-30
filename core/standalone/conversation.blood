@@ -168,7 +168,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         match argument_step(mut flags, arg, false) {
             .Next => {
                 if (flags.events && (chat_only || flags.chat || flags.private_chat)) ||
-                   (chat_only && (flags.last || flags.pick)) || flags.trust_project || flags.unload {
+                   (chat_only && (flags.last || flags.pick || flags.trust_project)) || flags.unload {
                     fail Exit { code: fail_chat(help) }
                 }
                 if arg == "-r" || arg == "--resume" {
@@ -196,6 +196,9 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     }
     if (sandbox || protect || writable.len() > 0) && (flags.private_chat || flags.chat || read_only) {
         fail Exit { code: fail_chat(help) }
+    }
+    if flags.trust_project && (flags.private_chat || flags.chat || writable.len() > 0) {
+        fail Exit { code: fail_chat("--trust-project requires an unscoped project session.") }
     }
     if (outputs.len() > 0 || ask_output) && (!sandbox || writable.len() > 0) {
         fail Exit { code: fail_chat(help) }

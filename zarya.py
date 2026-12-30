@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 
@@ -21,7 +23,7 @@ import model_cache
 
 USAGE = """Zarya — local source preview
 
-  python zarya.py setup [--offline]          Build the Rust client and test without weights
+  python zarya.py setup [--offline]          Build the client and test without weights
   python zarya.py setup --download           Build the client and provision the selected model
   python zarya.py app [--check]              Windows first run for an installed client
   python zarya.py check --offline            Check an installed client
@@ -35,6 +37,8 @@ USAGE = """Zarya — local source preview
 directory, with access to project files and commands. Use a trusted project.
 Pass --library and --library-sha256 to select a trusted native Glimmer build.
 Read docs/UNIFIED.md before downloading weights or running an agent.
+On Windows x64, setup/build use Blood. The flags --compiler and --luajit-source select
+local inputs. For the legacy Rust builder use python tools/project.py directly.
 """
 
 
@@ -54,9 +58,14 @@ def run_client(session, prefix, args, port=0, *, cwd=None, bash=None):
         raise ValueError("Build the client first: python zarya.py setup")
     if any(s in ("-m","--model") or s.startswith("--model=") for s in args):
         raise ValueError("This launcher controls the local model")
+    from onboard import native_blood
+    blood = native_blood(prefix)
     with Server(session, port) as server:
         server.timeout = .15
         env = client_env(server.server_port, session.plan.context)
+        if blood:
+            # The native client itself enters the TUI only for a real console.
+            env["ZARYA_TUI"] = "1"
         if "--chat" in args:
             env.pop("ZARYA_PROTECT",None)
         if bash is not None:
@@ -112,6 +121,18 @@ def acquire_native(a,p):
     model_cache.ensure(a.model.parent,download=True)
 
 
+def prepare_selected(args, profile):
+    """Prepare the exact profile selected after the client passes setup."""
+    print(json.dumps(profile.json(), ensure_ascii=False, indent=2), flush=True)
+    cfg = cli.config(args, profile)
+    if profile.backend == "native":
+        native.checked_environment(cfg)
+    else:
+        portable.prepare(cfg, download=args.download)
+    print("Files verified, no inference performed.")
+    return 0
+
+
 def run(a, args):
     if not (a.prefix/PROGRAM).is_file():
         raise ValueError("Run python zarya.py setup before starting the local client")
@@ -128,6 +149,42 @@ def run(a, args):
         return run_client(session,a.prefix,args,a.port)
 
 
+def windows_native():
+    return sys.platform == "win32" and platform.machine().lower() in ("amd64", "x86_64")
+
+
+def native_build(action, options):
+    import native_setup
+    parser = argparse.ArgumentParser(prog=f"zarya.py {action}", allow_abbrev=False)
+    parser.add_argument("--compiler", type=Path, help="Blood compiler; defaults to ZARYA_BLOOD_COMPILER or PATH")
+    parser.add_argument("--luajit-source", type=Path,
+                        default=Path(os.environ.get("ZARYA_LUAJIT_SOURCE", str(ROOT / "out/luajit-src.crate"))))
+    parser.add_argument("--prefix", type=Path, default=CLIENT)
+    parser.add_argument("--offline", action="store_true", help="Build offline (always enabled)")
+    parser.add_argument("--test", action="store_true", help="Run native Blood unit tests during build")
+    parser.add_argument("--download", action="store_true", help="After setup, provision selected model")
+    args, remaining = parser.parse_known_args(options)
+    if args.download and action != "setup":
+        parser.error("--download is only supported by setup")
+    if args.download and args.offline:
+        parser.error("--download and --offline cannot be combined")
+    parsed = None
+    if args.download:
+        parsed = cli.parser().parse_args(["prepare", "--download", *remaining])
+        parsed.prefix = args.prefix
+    elif remaining:
+        parser.error("unrecognized arguments: " + " ".join(remaining))
+    prefix = native_setup.build_client(ROOT, args.compiler, args.luajit_source, args.prefix, tests=args.test)
+    if action == "setup":
+        native_setup.smoke(prefix)
+    if parsed is not None:
+        paths(parsed)
+        selected = select(parsed)
+        acquire_native(parsed, selected)
+        return prepare_selected(parsed, selected)
+    return 0
+
+
 def main(argv):
     if not argv or argv[0] in ("-h","--help"):
         print(USAGE)
@@ -136,6 +193,11 @@ def main(argv):
     if action=="app":
         import onboard
         return onboard.start(CLIENT,run_client,options)
+    if action in ("doctor", "demo", "check") and windows_native():
+        import native_check
+        return native_check.main(action, options)
+    if action in ("setup", "build") and windows_native():
+        return native_build(action, options)
     if action=="setup" and "--download" in options:
         # Keep a single profile selection for provisioning and interactive use.
         parsed=cli.parser().parse_args(["prepare",*options])

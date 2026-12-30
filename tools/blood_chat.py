@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / 'core'
@@ -128,9 +127,7 @@ def stage_sources(stage, library, agent=False):
             shutil.copy2(file, stage)
     prompt = (CORE / 'lua/prompt.lua').read_text(encoding='utf-8')
     servers = (CORE / 'lua/servers.lua').read_text(encoding='utf-8') if agent else ''
-    version = tomllib.loads((CORE / 'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
     (stage / 'info.blood').write_text(
-        f'priv const VERSION: str = {literal(version)}\n'
         f'priv const PROMPT_SOURCE: str = {literal(prompt)}\n'
         + (f'priv const SERVERS_SOURCE: str = {literal(servers)}\n'
            + agent_constants(True) + agent_constants(False) + agent_constants(False, True)
@@ -181,6 +178,8 @@ def build(args):
     for name in ('LICENSE', 'THIRD_PARTY.md', 'SECURITY.md'):
         shutil.copy2(ROOT / name, prefix)
     shutil.copytree(ROOT / 'LICENSES', prefix / 'LICENSES')
+    if args.agent:
+        (prefix / 'native-blood.txt').write_bytes(b'zarya-blood-v1\n')
     print('Installed', prefix / exe.name, flush=True)
 
 

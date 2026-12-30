@@ -2,19 +2,19 @@
 
 [Working with short contexts, project trust and test results](docs/HARNESS.md)
 
-Zarya is a terminal coding agent for a local model. It reads a project, edits files, runs commands, and checks its work. The Rust client owns file access, process tracking and recovery. LuaJIT extensions control the tools, prompts and reminders.
+Zarya is a terminal coding agent for a local model. On this branch Windows x64 uses the [Blood and LuaJIT client](core/native/README.md). The Rust host remains available for comparison and other platforms.
 
-**Source preview.** One checkout contains the Rust and LuaJIT client, the document reader and [Zarya Engine](engine/README.md). The 16 GiB NVIDIA and Apple Silicon profiles are experimental. The first exercise runs without weights or credentials.
+**Source preview.** One checkout contains the client, the document reader and [Zarya Engine](engine/README.md). The 16 GiB profiles are experimental.
 
-Start with `python zarya.py setup` to test the client without a GPU. On macOS use `python3` and install the Xcode Command Line Tools. Read the [unified setup guide](docs/UNIFIED.md) before downloading models or starting an agent in a trusted project.
+Check the [Windows build prerequisites](docs/WINDOWS.md#developer-build) before running setup. On macOS use python3 and install the Xcode Command Line Tools.
 
-On Windows x64 with NVIDIA, try `python zarya.py app` after setup. The [first-run wizard](docs/WINDOWS.md) shows the proposed profile, asks where to work and requests permission to download missing files. The repository includes the source for a Rust launcher and a portable build with an embedded Python runtime. No prebuilt app is published yet.
+With NVIDIA on Windows x64, try `python zarya.py app` after setup. The [first-run wizard](docs/WINDOWS.md) shows the profile and asks before downloading files. The portable build includes a Blood launcher and an embedded Python runtime.
 
 [Русская инструкция](README.ru.md) · [Security boundaries](SECURITY.md) · [Recovery](docs/RECOVERY.md) · [Model setup](docs/MODELS.md) · [Hardware](docs/HARDWARE.md) · [Evaluation](docs/EVALUATION.md)
 
 ## Try the client in a temporary project
 
-Install Python 3.11 or newer, Rust 1.88 or newer with Cargo, Git and Bash. For Windows use the MSVC Rust toolchain and Visual Studio C++ build tools with the Windows SDK. On Linux install a C compiler and Make. LuaJIT builds with the Rust dependencies. The first build needs the crates in `core/Cargo.lock`, either in the Cargo cache or available for download.
+Use Python 3.11+ and Git. Windows x64 requires a compatible Blood compiler, LuaJIT sources, LLVM, MSVC and the Windows SDK. Other platforms require Rust 1.88+ with Cargo and Bash. On Linux install a C compiler and Make.
 
 Run from the top of this checkout.
 
@@ -22,11 +22,11 @@ Run from the top of this checkout.
 python zarya.py setup
 ~~~
 
-Setup builds a **new** directory at `out/zarya`, reports hardware resources and runs a scripted demo. Repeating setup on this installation runs the checks again. Use `--prefix PATH` to choose another location. You can move that directory as a unit. Use `setup --offline` if the dependencies are cached. On systems with only `python3` use that executable throughout.
+Setup builds a new directory at out/zarya and runs a scripted loopback demo. Use `--prefix PATH` for another location. Use `python zarya.py demo` to test an existing installation.
 
 For a hardware report without compilation, run `python tools/hardware.py`. The [16 GiB profiles](docs/HARDWARE.md) are experimental. No model is downloaded by default. The [optional model cache](docs/CACHE.md) can check existing files or fetch missing files where available. The native engine requires a local build.
 
-The demo runs the installed client against a scripted loopback server. It writes and reads a greeting, then extracts a saved version to another folder and compares the bytes. It reports whether Windows process isolation is active and removes the disposable workspace on exit. The demo does not measure a model's ability to solve tasks.
+The Windows demo checks a private reply from a scripted server. Run `python zarya.py check --offline` for the wider client tests. Add `--wall` for protected shell tests. The extensions, advanced recovery UI and visual scenes below still refer to the Rust host. For the legacy client use `python tools/project.py` directly.
 
 ## Run Glimmer locally
 

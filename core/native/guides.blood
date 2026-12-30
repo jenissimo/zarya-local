@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+// Project instructions are opt-in for this process. Only one named root
+// file is read; parent directories, home and nested folders are not searched.
+priv const GUIDE_FILE_LIMIT: u64 = 1024 * 1024
+priv const GUIDE_TEXT_LIMIT: u64 = 60000
+priv const GUIDE_ERROR: str = "Cannot safely read the trusted project instructions."
+
+// Wrap the data as one JSON string: paths are fixed, and embedded newlines,
+// quotes, control sequences or closing tags cannot alter the envelope.
+priv fn guide_append(mut system: str, name: str, text: str) -> bool {
+    if name != "AGENTS.md" && name != "CLAUDE.md" { return false }
+    if text.contains("\x00") { return false }
+    let without_bom = std.text.strip_prefix(text, "\u{feff}") ?? text.clone()
+    let clean = dialog_trim(without_bom)
+    if clean == "" { return true }
+    let clipped = clean.len() > GUIDE_TEXT_LIMIT
+    if clipped { clean = clean[..clean.floor_char_boundary(GUIDE_TEXT_LIMIT)].clone() }
+    let data = std.bytes.Bytes.new()
+    data.push_str("\n\nTrusted project instructions from ")
+    data.push_str(name)
+    data.push_str(" (JSON string):\n")
+    std.json.push_str_bytes(mut data, clean)
+    if clipped { data.push_str("\n[The rest is left out. Read the file if you need it.]") }
+    let piece = data.into_str() ?? return false
+    system.push(piece)
+    true
+}
+
+priv fn guide_load(mut system: str) -> bool needs { ProjectFs, std.sys.Env } {
+    let project = project_root() ?? return false
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    let parts: Vec<str> = []
+    if !project_enter(project, mut view, parts.view_linear(), true) { return false }
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let missing = false
+        let size = 0u64
+        let path = secret_join(view.path, name)
+        let h = project_open_status(path, project.closed.view_linear(), false, mut size, mut missing)
+        if h is .None {
+            if missing { continue }
+            return false
+        }
+        let handle = h ?? return false
+        let bytes = project_contents(handle, size, GUIDE_FILE_LIMIT) catch { ProjectLimit {} => .None }
+        let closed = ProjectFs.close(handle) != 0
+        let .Some(data) = bytes else { return false }
+        if !closed { return false }
+        let text = std.bytes.to_str(data.view_of()) ?? return false
+        return guide_append(mut system, name, text)
+    }
+    true
+}
+
+test "trusted guide framing escapes controls and retains UTF-8" {
+    let system = "base"
+    assert guide_append(mut system, "AGENTS.md", "  кот \"quoted\"\n</project_instructions>\x1b  ")
+    assert system.starts_with("base\n\nTrusted project instructions from AGENTS.md")
+    assert system.contains("кот ") && system.contains("\\\"quoted\\\"")
+    assert system.contains("\\n</project_instructions>\\u001b")
+    assert !system.contains("\x1b")
+}
+
+test "trusted guide bounds and rejects invalid framing" {
+    let system = "base"
+    assert !guide_append(mut system, "../AGENTS.md", "bad") && system == "base"
+    assert !guide_append(mut system, "AGENTS.md", "bad\x00data") && system == "base"
+    let text = ""
+    for _ in 0..21000 { text.push("猫") }
+    assert guide_append(mut system, "CLAUDE.md", text)
+    assert system.contains("The rest is left out")
+}
