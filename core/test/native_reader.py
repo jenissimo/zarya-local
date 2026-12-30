@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare the native reader CLI with the actual Rust reader implementation.
+"""Compare the native reader CLI with a frozen Rust reference corpus.
 
     python -B core/test/native_reader.py path/to/zarya.exe
 
-Requires rustc on PATH. The temporary reference has no external dependencies.
+Set ZARYA_RUST_ORACLE=1 to additionally compile and compare the current Rust
+reference; this optional cross-check requires rustc, not the ordinary tests.
 """
 import json
 import os
@@ -12,7 +13,6 @@ import random
 import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
 
 
@@ -104,38 +104,37 @@ def cases():
 class NativeReader(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        compiler = shutil.which("rustc")
-        if not compiler:
-            raise unittest.SkipTest("rustc is required for the Rust parity oracle")
-        cls.temp = tempfile.TemporaryDirectory(prefix="zarya-reader-reference-")
-        cls.addClassCleanup(cls.temp.cleanup)
-        root = Path(cls.temp.name)
-        source = root / "reference.rs"
-        cls.reference = root / ("reference.exe" if os.name == "nt" else "reference")
-        source.write_text(reference_source(), encoding="utf8")
-        subprocess.run([compiler, "--edition=2021", "-O", str(source), "-o", str(cls.reference)],
-                       check=True, capture_output=True, timeout=90)
+        document = json.loads((Path(__file__).parent / "native_reader_oracle.json").read_text(encoding="utf-8"))
+        if document.get("schema") != 1 or len(document.get("cases", [])) != 413:
+            raise ValueError("Invalid reader reference corpus")
+        cls.corpus = document["cases"]
 
     def client(self, data):
         return subprocess.run([self.exe, "--reader-diff"], input=data, capture_output=True, timeout=45)
 
-    def test_matches_actual_rust_for_unicode_edits_and_thresholds(self):
-        samples = cases()
-        rows = []
-        for item in samples:
-            fields = [item["old"].encode().hex(), item["new"].encode().hex(), str(item["from"]),
-                      str(item["to"]), item["quote"].encode().hex()]
-            rows.append("\t".join(fields))
-        reference = subprocess.run([self.reference], input=("\n".join(rows) + "\n").encode(),
-                                   capture_output=True, check=True, timeout=45)
-        expected = [json.loads(line) for line in reference.stdout.splitlines()]
+    def test_matches_frozen_rust_for_unicode_edits_and_thresholds(self):
+        samples = [item["input"] for item in self.corpus]
+        expected = [item["expected"] for item in self.corpus]
         payload = json.dumps(samples, ensure_ascii=False, separators=(",", ":")).encode()
         result = self.client(payload)
         self.assertEqual(result.returncode, 0, result.stderr)
         actual = json.loads(result.stdout)
         self.assertEqual(len(actual), len(samples))
         for i, (got, want) in enumerate(zip(actual, expected)):
-            with self.subTest(index=i, sample=samples[i]):
+            with self.subTest(index=i):
+                self.assertEqual(got, want)
+
+    @unittest.skipUnless(os.getenv("ZARYA_RUST_ORACLE") == "1", "Optional current-Rust cross-check")
+    def test_frozen_corpus_against_current_rust(self):
+        import native_reader_oracle_generate as generate
+        compiler = shutil.which("rustc")
+        if not compiler:
+            self.fail("ZARYA_RUST_ORACLE=1 requires rustc on PATH")
+        samples = [item["input"] for item in self.corpus]
+        expected = [item["expected"] for item in self.corpus]
+        actual = generate.oracle(sys.modules[__name__], samples, generate.reader_wire(samples), compiler)
+        for i, (got, want) in enumerate(zip(actual, expected)):
+            with self.subTest(index=i):
                 self.assertEqual(got, want)
 
     def test_invalid_envelopes_and_offsets_have_no_output(self):

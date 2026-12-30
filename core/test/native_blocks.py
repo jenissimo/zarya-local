@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare --reader-blocks against the real Rust reader block algorithms.
+"""Compare --reader-blocks against a frozen Rust reference corpus.
 
     python -B core/test/native_blocks.py path/to/zarya.exe
 
-The temporary Rust oracle uses only rustc and the standard library.
+Set ZARYA_RUST_ORACLE=1 to additionally compare against current Rust;
+that optional cross-check requires rustc, not the ordinary tests.
 """
 import json
 import os
@@ -12,7 +13,6 @@ import random
 import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
 
 
@@ -142,33 +142,35 @@ def encode_oracle(sample):
 class NativeBlocks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        compiler = shutil.which("rustc")
-        if not compiler:
-            raise unittest.SkipTest("rustc is required for the Rust parity oracle")
-        cls.temp = tempfile.TemporaryDirectory(prefix="zarya-blocks-reference-")
-        cls.addClassCleanup(cls.temp.cleanup)
-        root = Path(cls.temp.name)
-        source = root / "reference.rs"
-        cls.reference = root / ("reference.exe" if os.name == "nt" else "reference")
-        source.write_text(reference_source(), encoding="utf8")
-        subprocess.run([compiler, "--edition=2021", "-O", str(source), "-o", str(cls.reference)],
-                       check=True, capture_output=True, timeout=90)
+        document = json.loads((Path(__file__).parent / "native_blocks_oracle.json").read_text(encoding="utf-8"))
+        if document.get("schema") != 1 or len(document.get("cases", [])) != 54:
+            raise ValueError("Invalid blocks reference corpus")
+        cls.corpus = document["cases"]
 
     def client(self, data):
         return subprocess.run([self.exe, "--reader-blocks"], input=data, capture_output=True, timeout=45)
 
-    def test_matches_rust_block_compare_and_locate(self):
-        cases = samples()
-        wire = "".join(encode_oracle(sample) for sample in cases).encode()
-        oracle = subprocess.run([self.reference], input=wire, capture_output=True, check=True, timeout=45)
-        expected = [json.loads(line) for line in oracle.stdout.splitlines()]
-        self.assertEqual(len(expected), len(cases))
-        for i, (sample, want) in enumerate(zip(cases, expected)):
+    def test_matches_frozen_rust_block_compare_and_locate(self):
+        for i, item in enumerate(self.corpus):
             with self.subTest(index=i):
-                payload = json.dumps(sample, ensure_ascii=False, separators=(",", ":")).encode()
+                payload = json.dumps(item["input"], ensure_ascii=False, separators=(",", ":")).encode()
                 result = self.client(payload)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout), want)
+                self.assertEqual(json.loads(result.stdout), item["expected"])
+
+    @unittest.skipUnless(os.getenv("ZARYA_RUST_ORACLE") == "1", "Optional current-Rust cross-check")
+    def test_frozen_corpus_against_current_rust(self):
+        import native_reader_oracle_generate as generate
+        compiler = shutil.which("rustc")
+        if not compiler:
+            self.fail("ZARYA_RUST_ORACLE=1 requires rustc on PATH")
+        samples = [item["input"] for item in self.corpus]
+        expected = [item["expected"] for item in self.corpus]
+        wire = "".join(encode_oracle(sample) for sample in samples).encode()
+        actual = generate.oracle(sys.modules[__name__], samples, wire, compiler)
+        for i, (got, want) in enumerate(zip(actual, expected)):
+            with self.subTest(index=i):
+                self.assertEqual(got, want)
 
     def test_invalid_input_is_rejected_without_output(self):
         valid = fixture([block("a")], [block("b")], ("a", 0))

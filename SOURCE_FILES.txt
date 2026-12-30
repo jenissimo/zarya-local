@@ -292,6 +292,7 @@ core/test/model_meter.py
 core/test/native_agent.py
 core/test/native_approval.py
 core/test/native_blocks.py
+core/test/native_blocks_oracle.json
 core/test/native_changes.py
 core/test/native_child_life.py
 core/test/native_collect.py
@@ -316,6 +317,8 @@ core/test/native_output.py
 core/test/native_private_live.py
 core/test/native_reader.py
 core/test/native_reader_jump.py
+core/test/native_reader_oracle.json
+core/test/native_reader_oracle_generate.py
 core/test/native_recovery.py
 core/test/native_safety.py
 core/test/native_sandbox.py

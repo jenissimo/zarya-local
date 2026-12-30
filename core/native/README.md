@@ -43,7 +43,8 @@ python -B core/test/native_workflow.py out/native/zarya.exe
 python -B core/test/native_workers.py out/native/zarya.exe
 python -B core/test/native_markdown.py out/native/zarya.exe
 python -B core/test/native_reader_jump.py out/native/zarya.exe
-# Offline comparison tests also need rustc on PATH
+# Compare 467 saved cases without a second client or compiler.
+# For an optional live reference check set ZARYA_RUST_ORACLE=1 and supply rustc.
 python -B core/test/native_reader.py out/native/zarya.exe
 python -B core/test/native_blocks.py out/native/zarya.exe
 python -B core/test/native_safety.py out/native/zarya.exe
