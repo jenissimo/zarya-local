@@ -103,12 +103,12 @@ class MacBuilder(unittest.TestCase):
             if description == 'Dependency check': return args[-1] + ':\n\t' + dependency + ' (compatibility version 1.0)\n'
             return 'ok'
         def extract(data, tree): (tree / 'src').mkdir(parents=True)
-        patches = [patch.object(mac.sys, 'platform', 'darwin'), patch.object(mac.platform, 'machine', return_value='arm64'),
-                   patch.object(mac.platform, 'mac_ver', return_value=('15.2', ('', '', ''), 'arm64')),
+        patches = [patch.object(mac.sys, 'platform', 'darwin'), patch.object(mac.posix_chat.platform, 'machine', return_value='arm64'),
+                   patch.object(mac.posix_chat.platform, 'mac_ver', return_value=('15.2', ('', '', ''), 'arm64')),
                    patch.object(mac.pinned, 'input_bytes', return_value=b'checked'),
                    patch.object(mac.pinned, 'extract', side_effect=extract),
                    patch.object(mac, 'verify_archive'), patch.object(mac, 'command', side_effect=command),
-                   patch.object(mac.os, 'fchmod', create=True)]
+                   patch.object(mac.posix_chat.os, 'fchmod', create=True)]
         for p in patches: p.start(); self.addCleanup(p.stop)
         return calls
 
@@ -170,6 +170,21 @@ class MacBuilder(unittest.TestCase):
         self.assertNotIn('Chat link', [name for _, _, name in calls])
         self.assertFalse(self.output.exists())
 
+    def test_invalid_built_archive_never_links_or_publishes(self):
+        calls = self.mock_build()
+        with patch.object(mac, 'verify_archive', side_effect=ValueError('bad archive')):
+            with self.assertRaises(ValueError):
+                mac.build(self.source, self.objects, self.output)
+        self.assertNotIn('Chat link', [name for _, _, name in calls])
+        self.assertFalse(self.output.exists())
+
+    def test_source_route_uses_shared_linker(self):
+        self.mock_build()
+        with patch.object(mac.posix_chat, 'finish_macos', wraps=mac.posix_chat.finish_macos) as finish:
+            mac.build(self.source, self.objects, self.output)
+        finish.assert_called_once()
+        self.assertEqual(self.output.read_bytes(), b'signed executable')
+
     def test_dynamic_lua_never_publishes(self):
         self.mock_build('/usr/local/lib/libluajit-5.1.dylib')
         with self.assertRaises(ValueError): mac.build(self.source, self.objects, self.output)
@@ -181,10 +196,10 @@ class MacBuilder(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_wrong_platform_or_version_fails_before_build(self):
-        with patch.object(mac.sys, 'platform', 'darwin'), patch.object(mac.platform, 'machine', return_value='x86_64'):
+        with patch.object(mac.sys, 'platform', 'darwin'), patch.object(mac.posix_chat.platform, 'machine', return_value='x86_64'):
             with self.assertRaises(ValueError): mac.build(self.source, self.objects, self.output)
-        with patch.object(mac.sys, 'platform', 'darwin'), patch.object(mac.platform, 'machine', return_value='arm64'), \
-             patch.object(mac.platform, 'mac_ver', return_value=('14.7', ('', '', ''), 'arm64')):
+        with patch.object(mac.sys, 'platform', 'darwin'), patch.object(mac.posix_chat.platform, 'machine', return_value='arm64'), \
+             patch.object(mac.posix_chat.platform, 'mac_ver', return_value=('14.7', ('', '', ''), 'arm64')):
             with self.assertRaises(ValueError): mac.build(self.source, self.objects, self.output)
         self.assertFalse(self.output.exists())
 

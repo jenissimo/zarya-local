@@ -230,5 +230,137 @@ class EarlyRejection(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
 
+class MacLink(unittest.TestCase):
+    def setUp(self):
+        import macos_chat
+        self.mac = macos_chat
+        self.tmp = tempfile.TemporaryDirectory(prefix="zarya-mac-link-test-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.objects = self.root / "objects"
+        self.objects.mkdir()
+        self.meta(False)
+        (self.objects / "0000.o").write_bytes(macho_object())
+        self.output = self.root / "result"
+        self.archive = self.root / "luajit.a"
+        payload = macho_object() + bytes(1024)
+        head = (f'{"object.o/":<16}{0:<12}{0:<6}{0:<6}{0:<8}{len(payload):<10}`\n').encode('ascii')
+        self.archive.write_bytes(b'!<arch>\n' + head + payload + (b'\n' if len(payload) % 2 else b''))
+
+    def meta(self, project):
+        info = {"target": "macos-arm64", "count": 1}
+        if project:
+            info["project"] = True
+        (self.objects / "metadata.json").write_text(json.dumps(info), encoding="ascii")
+
+    def platform(self, machine="arm64", version="15.2"):
+        for fixture in (patch.object(sys, "platform", "darwin"),
+                        patch.object(platform, "machine", return_value=machine),
+                        patch.object(platform, "mac_ver", return_value=(version, ("", "", ""), machine))):
+            fixture.start()
+            self.addCleanup(fixture.stop)
+
+    def commands(self, *, dynamic=False, fail=None):
+        calls = []
+        def execute(args, cwd, env, description):
+            args = [str(arg) for arg in args]
+            calls.append((args, dict(env), description))
+            if description == fail:
+                raise ValueError("fixture failure")
+            if description == 'LuaJIT symbol check':
+                return '\n'.join('000 T _' + name for name in self.mac.pinned.SYMBOLS)
+            if description == 'macOS SDK lookup':
+                return str(self.root)
+            if description == 'Project source compile':
+                source = Path(args[args.index('-c') + 1])
+                if source.name == 'files.c':
+                    self.assertTrue((source.parent / 'project_publish.c').is_file())
+                Path(args[args.index('-o') + 1]).write_bytes(macho_object())
+            if description == 'Chat link':
+                Path(args[args.index('-o') + 1]).write_bytes(b'fixture executable')
+            if description == 'Dependency check':
+                dependency = '/usr/local/lib/libluajit.dylib' if dynamic else '/usr/lib/libSystem.B.dylib'
+                return args[-1] + ':\n\t' + dependency + ' (compatibility version 1.0)\n'
+            return 'ok'
+        fixture = patch.object(posix_chat, 'macos_command', side_effect=execute)
+        fixture.start()
+        self.addCleanup(fixture.stop)
+        fixture = patch.object(posix_chat.os, 'fchmod', create=True)
+        fixture.start()
+        self.addCleanup(fixture.stop)
+        return calls
+
+    def test_platform_and_profile_rejected_before_commands(self):
+        with patch.object(posix_chat, 'macos_command', side_effect=AssertionError('unexpected command')):
+            with patch.object(sys, 'platform', 'win32'), self.assertRaises(ValueError):
+                posix_chat.link_macos(self.objects, self.archive, self.output)
+            with patch.object(sys, 'platform', 'darwin'), patch.object(platform, 'machine', return_value='x86_64'), self.assertRaises(ValueError):
+                posix_chat.link_macos(self.objects, self.archive, self.output)
+            with patch.object(sys, 'platform', 'darwin'), patch.object(platform, 'machine', return_value='arm64'), \
+                 patch.object(platform, 'mac_ver', return_value=('14.7', ('', '', ''), 'arm64')), self.assertRaises(ValueError):
+                posix_chat.link_macos(self.objects, self.archive, self.output)
+            self.platform()
+            with self.assertRaises(ValueError):
+                posix_chat.link_macos(self.objects, self.archive, self.output, project=True)
+            self.assertFalse(self.output.exists())
+
+    def test_private_and_project_link_compile_expected_inputs(self):
+        self.platform()
+        calls = self.commands()
+        posix_chat.link_macos(self.objects, self.archive, self.output)
+        self.assertEqual(self.output.read_bytes(), b'fixture executable')
+        self.assertNotIn('Project source compile', [name for _, _, name in calls])
+        self.assertIn('LuaJIT symbol check', [name for _, _, name in calls])
+        self.assertIn('Code signature check', [name for _, _, name in calls])
+        with self.assertRaises(ValueError):
+            posix_chat.link_macos(self.objects, self.archive, self.output)
+        self.output.unlink()
+        calls.clear()
+        self.meta(True)
+        posix_chat.link_macos(self.objects, self.archive, self.output, project=True)
+        sources = [Path(args[args.index('-c') + 1]).name for args, _, desc in calls if desc == 'Project source compile']
+        self.assertEqual(sources, ['files.c', 'session_store.c'])
+        linked = next(args for args, _, desc in calls if desc == 'Chat link')
+        self.assertIn('-mmacosx-version-min=15.0', linked)
+        self.assertTrue(any(arg.endswith('files.o') for arg in linked))
+        self.assertTrue(any(arg.endswith('session_store.o') for arg in linked))
+        self.assertFalse(any(arg.endswith('project_publish.o') for arg in linked))
+
+    def test_prebuilt_route_uses_shared_linker(self):
+        self.platform()
+        self.commands()
+        with patch.object(posix_chat, 'finish_macos', wraps=posix_chat.finish_macos) as finish:
+            posix_chat.link_macos(self.objects, self.archive, self.output)
+        finish.assert_called_once()
+        self.assertEqual(self.output.read_bytes(), b'fixture executable')
+
+    def test_bad_archive_or_dynamic_lua_never_published(self):
+        self.platform()
+        calls = self.commands(dynamic=True)
+        self.archive.write_bytes(b'not an archive')
+        with self.assertRaises(ValueError):
+            posix_chat.link_macos(self.objects, self.archive, self.output)
+        self.assertEqual(calls, [])
+        self.assertFalse(self.output.exists())
+        payload = macho_object() + bytes(1024)
+        head = (f'{"object.o/":<16}{0:<12}{0:<6}{0:<6}{0:<8}{len(payload):<10}`\n').encode('ascii')
+        self.archive.write_bytes(b'!<arch>\n' + head + payload)
+        with self.assertRaises(ValueError):
+            posix_chat.link_macos(self.objects, self.archive, self.output)
+        self.assertFalse(self.output.exists())
+        self.assertNotIn('Ad hoc code signing', [name for _, _, name in calls])
+
+    def test_failed_signature_and_missing_symbols_never_publish(self):
+        self.platform()
+        self.commands(fail='Code signature check')
+        with self.assertRaises(ValueError):
+            posix_chat.link_macos(self.objects, self.archive, self.output)
+        self.assertFalse(self.output.exists())
+        with patch.object(posix_chat, 'macos_command', return_value=''):
+            with self.assertRaises(ValueError):
+                posix_chat.link_macos(self.objects, self.archive, self.output)
+        self.assertFalse(self.output.exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

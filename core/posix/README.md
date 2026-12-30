@@ -19,17 +19,39 @@ python3 -B tools/posix_luajit.py --source luajit-src.crate --output out/inspect/
 python3 -B tools/posix_chat.py link-linux --project --objects out/inspect/linux-x64 --luajit out/inspect/libluajit.a --output out/inspect/zarya-posix
 ~~~
 
-On Apple Silicon use macOS 15 or newer with Xcode Command Line Tools and Python 3.11 or newer. This path has object generation and host-independent tests. Linking and execution still need verification on macOS.
+On an Apple Silicon Mac, use native arm64 Python 3.11 or newer, macOS 15 or newer and Xcode Command Line Tools. Transfer the trusted project objects, this checkout and the pinned `luajit-src-210.5.12+a4f56a4` source archive to the Mac. The source builder verifies its pinned SHA-256 and builds LuaJIT in a temporary directory; it does not download or install anything. From the repository root, choose a fresh executable path:
 
 ~~~sh
 python3 -B tools/macos_chat.py --project --source luajit-src.crate --objects out/inspect/macos-arm64 --output out/inspect/zarya-posix
 ~~~
 
-## Verify and run
+For a separate tool-free private client, generate another object set **without** `--project` and build it without that flag. The private and project object manifests are not interchangeable:
 
-From the repository root, run the local tests. The second suite starts a temporary loopback server.
+~~~powershell
+python -B tools/posix_chat.py objects --compiler "$compiler" --clang "$clang" --target macos-arm64 --output out/private/macos-arm64
+~~~
 
 ~~~sh
+python3 -B tools/macos_chat.py --source luajit-src.crate --objects out/private/macos-arm64 --output out/private/zarya-chat
+~~~
+
+Alternatively, if you already have a trusted static macOS arm64 LuaJIT archive, link the matching object set on the Mac. This route checks the archive's Mach-O members and required symbols; it does not establish provenance or verify the source archive's pinned hash. `macos_chat.py` builds its own library in a temporary directory and does not export it for reuse.
+
+~~~sh
+python3 -B tools/posix_chat.py link-macos --luajit /trusted/path/libluajit.a --objects out/private/macos-arm64 --output out/private/zarya-chat
+python3 -B tools/posix_chat.py link-macos --project --luajit /trusted/path/libluajit.a --objects out/inspect/macos-arm64 --output out/inspect/zarya-posix
+~~~
+
+Both macOS routes check object metadata and architecture, compile the project C adapters when requested, check for a dynamic Lua dependency, sign the executable ad hoc, verify the signature and run `--version` before publishing it. They require a new output path. Object generation and host-independent tests have run; native linking, signing, file access and conversations still need verification on a physical Apple Silicon Mac. No Mac sandbox for command execution is provided.
+
+## Verify and run
+
+From the repository root, run the local tests. The private and project integration suites use disposable loopback model fixtures; they do not test a real model or GPU. On macOS these are verification steps to perform on the target Mac, not previously demonstrated results.
+
+~~~sh
+python3 -B -m unittest discover -s tools -p 'test_posix_chat.py'
+python3 -B -m unittest discover -s tools -p 'test_macos_chat.py'
+python3 -B core/test/blood_chat.py "$PWD/out/private/zarya-chat"
 python3 -B core/test/posix_files.py
 python3 -B core/test/posix_project.py "$PWD/out/inspect/zarya-posix"
 python3 -B core/test/posix_sessions.py "$PWD/out/inspect/zarya-posix"
@@ -41,11 +63,16 @@ Launch from a project you want the local model to inspect. Use a trusted externa
 
 ~~~sh
 export ZARYA_URL=http://127.0.0.1:18089/v1
-out/inspect/zarya-posix --read-only -p 'Where are command line options parsed?'
-out/inspect/zarya-posix --read-only --interactive
-out/inspect/zarya-posix --allow-write notes.md -p 'Read the project and create notes.md with build instructions.'
-out/inspect/zarya-posix --allow-edit README.md --allow-write notes.md -p 'Fix typos in README.md and summarize the changes in notes.md.'
-out/inspect/zarya-posix --private
+# Save absolute executable paths before changing into the project.
+PROJECT_CLIENT="$PWD/out/inspect/zarya-posix"
+PRIVATE_CLIENT="$PWD/out/private/zarya-chat"
+"$PRIVATE_CLIENT" -p 'Hello'
+cd /path/to/trusted/project
+"$PROJECT_CLIENT" --read-only -p 'Where are command line options parsed?'
+"$PROJECT_CLIENT" --read-only --interactive
+"$PROJECT_CLIENT" --allow-write notes.md -p 'Read the project and create notes.md with build instructions.'
+"$PROJECT_CLIENT" --allow-edit README.md --allow-write notes.md -p 'Fix typos in README.md and summarize the changes in notes.md.'
+"$PROJECT_CLIENT" --private
 ~~~
 
 Use `-p` for one task. For an ongoing read-only conversation, start at a terminal without `-p` or pass `--interactive` for line-based input. Each line starts a task. The project history includes past answers and tool results. It lasts until `/new`, `/clear` or exit. Use `/effort low`, `medium`, `high` or `xhigh` to adjust reasoning effort.
@@ -77,8 +104,8 @@ The exchange is atomic for a pair of names. The surrounding checks cannot preven
 Choose an explicit name to record a new conversation or resume an existing one in the same project. Use 1 to 64 ASCII letters, digits, underscores or hyphens, without a leading hyphen or extension.
 
 ~~~sh
-out/inspect/zarya-posix --read-only --save-session parser -p 'Find the parser tests.'
-out/inspect/zarya-posix --read-only --resume parser --interactive
+"$PROJECT_CLIENT" --read-only --save-session parser -p 'Find the parser tests.'
+"$PROJECT_CLIENT" --read-only --resume parser --interactive
 ~~~
 
 `/resume NAME` switches to a validated project session. A failed switch keeps the current conversation. `/new` and `/clear` close the project journal and start an in-memory conversation. Inside `/private` these commands affect only private memory. The client never records private messages. `--no-session` or `ZARYA_NO_SESSION=1` disables all project history on disk, including resume.
