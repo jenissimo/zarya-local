@@ -204,6 +204,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
     let trail: Vec<u64> = []
     let calls = 0u64
     let interactive = settings.task is .None
+    let live = interactive && !head.events && watch_console()
     loop {
         let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
         defer ModelAccess.close(mut link)
@@ -231,14 +232,21 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         stream.allow_tools = true
         stream.events = head.events
         if !settings.read_only { stream.argument_limit = CHANGE_ARGS }
-        if interactive && !say("  Thinking ...", true) { return "Cannot write the task status." }
+        if interactive && !live && !say("  Thinking ...", true) { return "Cannot write the task status." }
         let start = if head.events { std.sys.Clock.now() } else { 0u64 }
-        let received = post_chat(link, body.view_of(), mut stream)
+        let received = if live { watch_post(link, body.view_of(), mut stream) }
+            else { post_chat(link, body.view_of(), mut stream) }
         // Keep the peer lease for an advisory exchange during a tool batch.
         // Release it before a human review or a turn with no tool calls.
-        if !state.advice.enabled || stream.answer.calls.len() == 0 { ModelAccess.close(mut link) }
+        if !received || !state.advice.enabled || stream.answer.calls.len() == 0 { ModelAccess.close(mut link) }
+        if stream.pulse.cancelled {
+            return cancel_task(mut review, mut log, mut history, [], false)
+        }
         let complete = received && finish_stream(mut stream)
-        if interactive && complete && stream.answer.now.has_completion {
+        if live && complete {
+            let label = pulse_line(stream.pulse, std.sys.Clock.now(), 96, true)
+            if !say("  $label", true) { return "Cannot write the task status." }
+        } else if interactive && complete && stream.answer.now.has_completion {
             let tokens = stream.answer.now.completion
             if !say("  $tokens tokens", true) { return "Cannot write the task status." }
         }
@@ -333,6 +341,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let began = if interactive || head.events || settings.save { std.sys.Clock.now() } else { 0u64 }
             let status = Fields { bad: true }
             let stop = false
+            let cancelled = false
             let issue = if refusal != "" {
                 "error: No calls in this batch ran. $refusal"
             } else if intent {
@@ -366,13 +375,18 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                     status.bad = review.cancelled
                     value
                 }
-                else if c.name == "bash" && settings.sandbox && !settings.read_only { run_check(c.check, false, mut status, mut stop, mut trial, mut space) }
+                else if c.name == "bash" && settings.sandbox && !settings.read_only {
+                    run_check(c.check, false, mut status, mut stop, mut trial, mut space, live, mut cancelled)
+                }
                 else {
                     let ok = false
                     let text = project_tool(c, settings, state, mut versions, mut ok, draft)
                     status.bad = !ok
                     text
                 }
+            // Always audit partial changes, but never start a new model
+            // exchange on behalf of an interrupted command.
+            if cancelled || stop { state.advice.enabled = false }
             if tracked && accepted {
                 let note = recovery_after(mut state, c.name, risk, !status.bad, trial, link, settings.model, c.check.output) ?? {
                     state.warned = true
@@ -397,9 +411,12 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 }
                 if head.events && !event_line(mut head, .Result, status, result, "", seconds) { return "Cannot write the task output." }
             }
-            if stop { return "Cannot confirm that all sandbox processes stopped." }
+            if stop { return "Cannot confirm that all sandbox processes stopped or the console was restored." }
             bytes += reply.len()
             history.push(move reply)
+            if cancelled {
+                return cancel_task(mut review, mut log, mut history, batch.view_linear()[i + 1..], true)
+            }
             if review.cancelled { return "" }
             // IDs change on every retry. A committed change breaks a cycle.
             if (c.name == "edit" || c.name == "write") && !status.bad {

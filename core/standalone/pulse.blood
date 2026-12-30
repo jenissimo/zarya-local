@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+// Content-free live generation telemetry. Times are monotonic nanoseconds;
+// byte counts and sequence are cumulative for this request, never SSE chunks.
+@repr(u8) @derive(Copy, Eq)
+priv enum PulsePhase { Waiting, Thinking, Writing, Answering }
+priv struct Pulse {
+    active: bool = false
+    cancelled: bool = false
+    started: u64 = 0
+    changed: u64 = 0
+    observed_at: u64 = 0
+    observed: bool = false
+    phase: PulsePhase = .Waiting
+    thought: u64 = 0
+    text: u64 = 0
+    args: u64 = 0
+    draft: u64 = 0
+    hint_bytes: u64 = 0
+    hint_tokens: u64 = 0
+    sequence: u64 = 0
+    sample_at: u64 = 0
+    sample_tokens: u64 = 0
+    sampled: bool = false
+    rate_tenths: u64 = 0
+    rate_at: u64 = 0
+    has_rate: bool = false
+    completion: u64 = 0
+    has_completion: bool = false
+}
+
+priv fn pulse_observe(mut pulse: Pulse, now: u64, sequence: u64, thought_bytes: u64,
+                     text_bytes: u64, argument_bytes: u64, draft_bytes: u64, observation: Observation) {
+    if !pulse.active {
+        pulse.active = true
+        pulse.started = now
+        pulse.changed = now
+    }
+    if pulse.observed && now < pulse.observed_at { return }
+    pulse.observed = true
+    pulse.observed_at = now
+    let thinking = thought_bytes > pulse.thought
+    let answering = text_bytes > pulse.text
+    let writing = argument_bytes > pulse.args || draft_bytes > pulse.draft ||
+        (observation.has_bytes && observation.bytes > pulse.hint_bytes && observation.bytes <= 1073741824) ||
+        (observation.has_tokens && observation.tokens > pulse.hint_tokens && observation.tokens <= 1073741824)
+    pulse.thought = std.num.max(pulse.thought, thought_bytes)
+    pulse.text = std.num.max(pulse.text, text_bytes)
+    pulse.args = std.num.max(pulse.args, argument_bytes)
+    pulse.draft = std.num.max(pulse.draft, draft_bytes)
+    if observation.has_bytes && observation.bytes <= 1073741824 { pulse.hint_bytes = std.num.max(pulse.hint_bytes, observation.bytes) }
+    if observation.has_tokens && observation.tokens <= 1073741824 { pulse.hint_tokens = std.num.max(pulse.hint_tokens, observation.tokens) }
+    // Native Glimmer sends total IDs as zarya_tokens for words, but
+    // tool_progress.tokens for buffered arguments. draft_tokens is local
+    // to that call. Generic token/byte hints alone are not stream totals.
+    let total = sequence
+    if observation.has_tokens && observation.has_draft_tokens &&
+       observation.draft_tokens > 0 && observation.draft_tokens <= observation.tokens &&
+       observation.tokens <= 1073741824 {
+        total = std.num.max(total, observation.tokens)
+    }
+    let progressed = total > pulse.sequence && total <= 1073741824
+    if progressed {
+        pulse.sequence = total
+        if !pulse.sampled {
+            pulse.sampled = true
+            pulse.sample_at = now
+            pulse.sample_tokens = total
+        } else if now > pulse.sample_at && now - pulse.sample_at >= 300000000 {
+            let span = now - pulse.sample_at
+            let delta = total - pulse.sample_tokens
+            // sequence is capped at 2^30, so this product fits u64.
+            let rate = delta * 10000000000u64 / span
+            pulse.has_rate = rate > 0 && rate <= 100000000
+            pulse.rate_tenths = rate
+            pulse.rate_at = now
+            pulse.sample_at = now
+            pulse.sample_tokens = total
+        }
+    }
+    if writing { pulse.phase = .Writing }
+    else if answering { pulse.phase = .Answering }
+    else if thinking { pulse.phase = .Thinking }
+    else if progressed && pulse.phase == .Waiting { pulse.phase = .Thinking }
+    if writing || answering || thinking || progressed { pulse.changed = now }
+    // Only actual usage is eligible to replace the provisional stream count
+    // on completion. It never becomes a rate sample.
+    if observation.has_completion && observation.completion <= 1073741824 {
+        pulse.completion = observation.completion
+        pulse.has_completion = true
+    }
+}
+
+// Keep the cancellation hint visible whenever it can fit. All content is
+// fixed ASCII plus numbers, with no model text and no terminal control codes.
+priv fn pulse_line(pulse: Pulse, now: u64, width: u64, finished: bool) -> str {
+    if width == 0 { return "" }
+    let quiet = now.saturating_sub(pulse.changed) >= 2000000000
+    let phase = if !finished && quiet { PulsePhase.Waiting } else { pulse.phase }
+    let name = match phase {
+        .Waiting => "Waiting", .Thinking => "Thinking", .Writing => "Writing", .Answering => "Answering",
+    }
+    let seconds = now.saturating_sub(pulse.started) / 1000000000
+    let line = "$name $seconds"; line.push("s")
+    let tokens = if finished && pulse.has_completion { pulse.completion } else { pulse.sequence }
+    if tokens > 0 || (finished && pulse.has_completion) { line.push(" $tokens tok") }
+    if finished && pulse.has_completion && pulse.sequence > 0 && pulse.sequence != pulse.completion {
+        let streamed = pulse.sequence
+        line.push(" ($streamed streamed)")
+    }
+    if pulse.has_rate && now.saturating_sub(pulse.rate_at) < 2000000000 {
+        let whole = pulse.rate_tenths / 10
+        let fraction = pulse.rate_tenths % 10
+        line.push(" $whole.$fraction tok/s")
+    }
+    if pulse.args > 0 { let bytes = pulse.args; line.push(" $bytes args B") }
+    else if pulse.draft > 0 { let bytes = pulse.draft; line.push(" $bytes draft B") }
+    else if pulse.text > 0 { let bytes = pulse.text; line.push(" $bytes text B") }
+    else if pulse.thought > 0 { let bytes = pulse.thought; line.push(" $bytes thought B") }
+    else if pulse.hint_bytes > 0 { let bytes = pulse.hint_bytes; line.push(" $bytes args B") }
+    let hint = if finished { "" } else if pulse.cancelled { "Stopping" } else { "Esc stop" }
+    if hint == "" { return line[..std.num.min(width, line.len())].clone() }
+    if width <= hint.len() { return hint[..width].clone() }
+    let available = width - hint.len() - 1
+    let used = std.num.min(available, line.len())
+    let out = line[..used].clone()
+    if out != "" { out.push(" ") }
+    out.push(hint)
+    out
+}
+
+test "pulse requires two real token samples and expires quiet rate" {
+    let p = Pulse {}
+    pulse_observe(mut p, 1000000000, 7, 12, 0, 0, 0, Observation {})
+    let first = pulse_line(p, 1000000000, 120, false)
+    assert first.contains("Thinking") && first.contains("7 tok") && !first.contains("tok/s") && first.contains("Esc stop")
+    pulse_observe(mut p, 1500000000, 17, 16, 0, 0, 0, Observation {})
+    let next = pulse_line(p, 1500000000, 120, false)
+    assert next.contains("17 tok") && next.contains("20.0 tok/s") && next.contains("16 thought B")
+    let quiet = pulse_line(p, 3500000000, 120, false)
+    assert quiet.starts_with("Waiting") && !quiet.contains("tok/s")
+}
+
+test "pulse phase changes and final usage do not invent speed" {
+    let p = Pulse {}
+    pulse_observe(mut p, 100, 0, 2, 0, 0, 0, Observation {})
+    assert pulse_line(p, 100, 120, false).starts_with("Thinking")
+    pulse_observe(mut p, 200, 0, 2, 0, 4, 0, Observation {})
+    assert pulse_line(p, 200, 120, false).starts_with("Writing")
+    pulse_observe(mut p, 300, 0, 2, 3, 4, 0, Observation {})
+    assert pulse_line(p, 300, 120, false).starts_with("Answering")
+    pulse_observe(mut p, 400, 0, 2, 3, 4, 0, Observation { has_completion: true, completion: 13, finished: true })
+    let done = pulse_line(p, 400, 120, true)
+    assert done.contains("13 tok") && !done.contains("tok/s") && !done.contains("Esc stop")
+}
+
+test "pulse ignores clock and counter regressions and bounds output" {
+    let p = Pulse {}
+    pulse_observe(mut p, 1000000000, 10, 9, 0, 0, 0, Observation {})
+    pulse_observe(mut p, 900000000, 99, 99, 99, 99, 99, Observation { has_completion: true, completion: 99 })
+    pulse_observe(mut p, 1500000000, 2, 2, 0, 0, 0, Observation {})
+    assert p.sequence == 10 && p.thought == 9 && !p.has_completion && !p.has_rate
+    for width in 0..121 {
+        let line = pulse_line(p, 1500000000, width, false)
+        assert line.len() <= width
+        for i in 0..line.len() { assert line.byte(i) >= 32 && line.byte(i) < 127 }
+    }
+    p.cancelled = true
+    assert pulse_line(p, 1500000000, 120, false).contains("Stopping")
+}
+
+test "pulse follows Glimmer tool progress across calls without adding a local counter" {
+    let p = Pulse {}
+    pulse_observe(mut p, 1000000000, 10, 5, 0, 0, 0, Observation {})
+    pulse_observe(mut p, 1500000000, 10, 5, 0, 0, 0,
+        Observation { has_tokens: true, tokens: 50, has_draft_tokens: true, draft_tokens: 32 })
+    assert p.sequence == 50 && pulse_line(p, 1500000000, 90, false).contains("80.0 tok/s")
+    pulse_observe(mut p, 2000000000, 10, 5, 0, 6, 0,
+        Observation { has_tokens: true, tokens: 60, has_draft_tokens: true, draft_tokens: 1 })
+    assert p.sequence == 60 && pulse_line(p, 2000000000, 90, false).contains("20.0 tok/s")
+}
+
+test "pulse reconciles usage with streamed count without treating bare hints as tokens" {
+    let p = Pulse {}
+    pulse_observe(mut p, 1000000000, 0, 0, 0, 0, 0, Observation { has_tokens: true, tokens: 50, has_bytes: true, bytes: 90 })
+    let live = pulse_line(p, 1000000000, 120, false)
+    assert live.starts_with("Writing") && live.contains("90 args B") && !live.contains("50 tok") && !live.contains("tok/s")
+    pulse_observe(mut p, 1200000000, 12, 0, 0, 0, 0, Observation { has_completion: true, completion: 10 })
+    let done = pulse_line(p, 1200000000, 120, true)
+    assert done.contains("10 tok") && done.contains("12 streamed") && !done.contains("tok/s")
+}

@@ -3,6 +3,9 @@
 // ZARYA_URL is explicit because the external server owns its own cache.
 priv const CHAT_HELP: str = "zarya-chat [--private] [--chat] [-m model] [--effort level] [-p -|text]\nPrivate local chat. Set ZARYA_URL to http://127.0.0.1:18089/v1.\nUse -p - to read stdin. Literal arguments may be saved in shell history.\nWithout -p, enter one message per line. /clear resets the conversation. /exit quits."
 
+// There is no Windows console adapter or terminal capability in this build.
+priv struct WatchState {}
+
 priv struct ModelLink {
     address: str
     limit: u64

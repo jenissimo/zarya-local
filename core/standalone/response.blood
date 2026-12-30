@@ -13,6 +13,8 @@ priv struct ChatStream {
     events: bool = false
     first_delta: Option<u64> = .None
     timings: Vec<ChatTiming> = []
+    pulse: Pulse = Pulse {}
+    observed_at: u64 = 0
 }
 
 priv struct ChatTiming {
@@ -65,6 +67,13 @@ priv fn chat_event(mut stream: ChatStream, line: [u8]) -> bool needs { SseHost }
     let status = sse_line(mut stream.answer, sink, mut doc, missing.root(), thoughts, line[..end])
     stream.status = status
     if status != .More && status != .Ok { return false }
+    if stream.pulse.active {
+        // Only counts cross the UI boundary. One socket receive can hold
+        // several SSE events, including a progress hint followed by usage.
+        pulse_observe(mut stream.pulse, stream.observed_at, stream.answer.stream.tokens,
+                      stream.answer.think.len(), stream.answer.text.len(), stream.answer.args,
+                      stream.answer.draft.len(), stream.answer.now)
+    }
     if stream.events && doc.root().get("timings") is .Some(values) { collect_timings(mut stream, values) }
     if stream.allow_tools {
         let finish = stream.answer.finish

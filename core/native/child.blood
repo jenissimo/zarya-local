@@ -12,7 +12,7 @@ priv const CHILD_TAIL: u64 = 50 * 1024
 priv const CHILD_FLOOD: u64 = 50 * 1024 * 1024
 
 @derive(Copy, Eq)
-priv enum ChildStop { None, Timeout, Flood, Descendants, Unconfirmed }
+priv enum ChildStop { None, Timeout, Flood, Descendants, Cancelled, Console, Unconfirmed }
 
 priv struct ChildReport {
     output: std.bytes.Bytes
@@ -25,6 +25,7 @@ priv struct ChildReport {
     drained: bool = false
     stop: ChildStop = .None
     truncated: bool = false
+    cancelled: bool = false
 }
 
 priv fn child_valid(program: str, cwd: str, psec: u64, timeout_ms: u64) -> bool {
@@ -86,11 +87,23 @@ priv fn child_launch(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
     win_start(.Protected, true, exe, mut command, env, folder, input, writer, psec, mut child)
 }
 
+priv fn child_console_error(mut report: ChildReport) -> u32 {
+    report.stop = .Console
+    31
+}
+
+priv fn child_cancel(mut report: ChildReport) -> u32 {
+    report.cancelled = true
+    report.stop = .Cancelled
+    995 // ERROR_OPERATION_ABORTED
+}
+
 // Check the deadline and process status even while the pipe is continuously
 // readable. Only this thread owns the read side. No blocking read waits for
 // a full buffer or for EOF from an inherited writer.
-priv fn child_collect(child: WinChild, reader: u64, deadline: u64, mut report: ChildReport) -> u32
-    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.sys.Clock }
+priv fn child_collect(child: WinChild, reader: u64, deadline: u64, mut report: ChildReport,
+                      mut live: LiveTerminal, showing: bool, began: u64) -> u32
+    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.sys.Clock, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
     let data: [u8; 16384] = [0; 16384]
     let received = 0u64
@@ -98,8 +111,20 @@ priv fn child_collect(child: WinChild, reader: u64, deadline: u64, mut report: C
     let ended = false
     let linger = 0u64
     let wait_ms = 0u64
+    let poll_at = began
+    let paint_at = began.saturating_add(200000000)
     loop {
         let now = std.sys.Clock.now()
+        if showing && now >= poll_at {
+            let choice = live_cancel(mut live) ?? return child_console_error(mut report)
+            if choice { return child_cancel(mut report) }
+            poll_at = now.saturating_add(50000000)
+            if now >= paint_at {
+                let seconds = now.saturating_sub(began) / 1000000000
+                if !live_paint(mut live, "Running bash  $seconds s  Esc stop") { return child_console_error(mut report) }
+                paint_at = now.saturating_add(200000000)
+            }
+        }
         if now >= deadline { report.stop = .Timeout; return 1460 }
         if !ended {
             let status = process_wait(child.process, wait_ms, mut report.code)
@@ -129,7 +154,16 @@ priv fn child_collect(child: WinChild, reader: u64, deadline: u64, mut report: C
             }
         }
         if ended {
-            if eof && !job_active(child.job) { report.drained = true; return 0 }
+            if eof && !job_active(child.job) {
+                // A single Esc first seen at the completion boundary has not
+                // yet aged through a second live_cancel tick; it still cancels.
+                if showing {
+                    let choice = live_cancel(mut live) ?? return child_console_error(mut report)
+                    if choice || live.escape { return child_cancel(mut report) }
+                }
+                report.drained = true
+                return 0
+            }
             if now >= linger { report.stop = .Descendants; return 128 }
             ChildPipe.pause(2)
         } else {
@@ -139,18 +173,34 @@ priv fn child_collect(child: WinChild, reader: u64, deadline: u64, mut report: C
 }
 
 priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
-                  psec: u64, timeout_ms: u64, mut report: ChildReport) -> u32
-    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.Unsafe, std.sys.Clock }
+                  psec: u64, timeout_ms: u64, mut report: ChildReport, interactive: bool) -> u32
+    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.Unsafe, std.sys.Clock, ReaderOS, ApprovalOS, std.sys.Stdio }
 {
     let reader = 0u64
     let writer = 0u64
     if ChildPipe.create(mut reader, mut writer, 0, 65536) == 0 { return win_failure() }
     defer { let _ = WinLaunch.close(reader) }
+    let writer_open = true
+    defer { if writer_open { let _ = WinLaunch.close(writer) } }
     let child = WinChild {}
-    let deadline = std.sys.Clock.now().saturating_add(timeout_ms * 1000000)
+    let live = LiveTerminal {}
+    let showing = interactive && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+    if showing && !live_open(mut live) { return child_console_error(mut report) }
+    let live_opened = showing
+    defer { if live_opened { let _ = live_close(mut live) } }
+    let began = std.sys.Clock.now()
+    let deadline = began.saturating_add(timeout_ms * 1000000)
     let started = child_launch(exe, mut command, env, folder, writer, psec, mut child)
     let closed = WinLaunch.close(writer)
-    if started != 0 { report.launch_error = true; return started }
+    if closed != 0 { writer_open = false }
+    if started != 0 {
+        if live_opened {
+            if !live_close(mut live) { return child_console_error(mut report) }
+            live_opened = false
+        }
+        report.launch_error = true
+        return started
+    }
     // Closing the last job handle always retains KILL_ON_JOB_CLOSE. A failed
     // cancellation must not be able to use the successful completion path.
     defer {
@@ -162,7 +212,7 @@ priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
         report.stop = .Unconfirmed
         return 6
     }
-    let result = if closed == 0 { win_failure() } else { child_collect(child, reader, deadline, mut report) }
+    let result = if closed == 0 { win_failure() } else { child_collect(child, reader, deadline, mut report, mut live, showing, began) }
     if result != 0 {
         let _ = job_kill(child.job)
         let until = std.sys.Clock.now().saturating_add(2000000000)
@@ -171,12 +221,16 @@ priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
             ChildPipe.pause(2)
         }
     }
+    if live_opened {
+        if !live_close(mut live) { return child_console_error(mut report) }
+        live_opened = false
+    }
     result
 }
 
 priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)], psec: u64, timeout_ms: u64,
-                        trial: Trial, handshake: bool)
-    -> ChildReport needs { std.sys.Clock, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs }
+                        trial: Trial, handshake: bool, interactive: bool)
+    -> ChildReport needs { std.sys.Clock, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio }
 {
     let bad = ChildReport { output: std.bytes.Bytes.new(), error: 87 }
     if !child_valid(program, cwd, psec, timeout_ms) { return bad }
@@ -193,7 +247,7 @@ priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)],
     result.log.report.explicit_only = trial.reporter
     result.log.report.go_verbose = trial.verbose
     let n = command.len()
-    let status = child_run(exe, mut command.slice_mut(0, n), env, folder, psec, timeout_ms, mut result)
+    let status = child_run(exe, mut command.slice_mut(0, n), env, folder, psec, timeout_ms, mut result, interactive)
     result.error = status
     child_trim(mut result)
     result
@@ -211,12 +265,12 @@ test "protected tools require an absolute path, a PSEC handle and a finite deadl
 
 test "invalid protected requests fail before creating a child" {
     provide { std.Unsafe } {
-        provide { std.sys.Clock.Live, ChildPipe, WinJobs, WinLaunch, ProjectFs } {
+        provide { std.sys.Clock.Live, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.SystemStdio } {
             let args: Vec<str> = []
             let vars: Vec<(str, str)> = []
-            let result = protected_child("X:\\tools\\test.exe", args, "X:\\fixture", vars, 0, 500, Trial {}, false)
+            let result = protected_child("X:\\tools\\test.exe", args, "X:\\fixture", vars, 0, 500, Trial {}, false, false)
             assert result.error == 87 && result.output.len() == 0
-            let malformed = protected_child("X:\\tools\\test.exe", ["a\x00b"], "X:\\fixture", vars, 44, 500, Trial {}, false)
+            let malformed = protected_child("X:\\tools\\test.exe", ["a\x00b"], "X:\\fixture", vars, 44, 500, Trial {}, false, false)
             assert malformed.error == 87 && malformed.output.len() == 0
         }
     }
@@ -273,4 +327,13 @@ test "a shell marker is removed before clipping and evidence, preserving all rea
     assert !r.awaiting_shell && trial_result(mut r.log)
     assert child_payload(mut r, mut n, b"\x00data")
     assert r.output.view_of() == b"warning\n1 test passed\n\x00data" && n == r.output.len()
+}
+
+test "child cancellation remains a failure and cannot retry the shell" {
+    let report = ChildReport { output: std.bytes.Bytes.new(), awaiting_shell: true, drained: true, code: 0xc0000142 }
+    assert child_cancel(mut report) == 995
+    assert report.cancelled && report.stop == .Cancelled && !shell_not_started(report)
+    // Failure to confirm termination must keep the caller's cancellation bit.
+    report.stop = .Unconfirmed
+    assert report.cancelled && !shell_not_started(report)
 }

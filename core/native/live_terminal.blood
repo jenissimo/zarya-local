@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+// One temporary status line on the ordinary screen. During a running task,
+// keyboard input belongs exclusively to this poller and is never queued for
+// a subsequent task or an approval prompt.
+priv struct LiveTerminal {
+    width: u64 = 0
+    input: u64 = 0
+    output: u64 = 0
+    input_mode: u32 = 0
+    output_mode: u32 = 0
+    input_changed: bool = false
+    output_changed: bool = false
+    painted: bool = false
+    // Escape is delayed one poll to distinguish a bare Esc from a split
+    // VT cursor-key sequence. Neither sequence text nor other input survives.
+    escape: bool = false
+    sequence: u32 = 0
+}
+
+priv fn live_width(mut term: LiveTerminal) -> bool needs { ApprovalOS } {
+    if term.output == 0 { return false }
+    let info: [u16; 11] = [0; 11]
+    if ApprovalOS.info(term.output, mut info) == 0 { return false }
+    let (width, _) = reader_dimensions(info) ?? return false
+    term.width = width
+    width > 0
+}
+
+priv fn live_write(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes_no_sigpipe(text) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+// Always attempt every cleanup step, even when a prior one fails. Keep mode
+// flags on failure so the owner can retry. Flush after restoring modes too,
+// so queued keys cannot become an approval or the next cooked prompt.
+priv fn live_close(mut term: LiveTerminal) -> bool needs { ReaderOS, ApprovalOS, std.sys.Stdio } {
+    let ok = true
+    if term.painted {
+        if live_write("\r\x1b[2K") { term.painted = false } else { ok = false }
+    }
+    if term.output_changed {
+        if ReaderOS.set_mode(term.output, term.output_mode) != 0 { term.output_changed = false }
+        else { ok = false }
+    }
+    if term.input_changed {
+        if ReaderOS.set_mode(term.input, term.input_mode) != 0 { term.input_changed = false }
+        else { ok = false }
+    }
+    if term.input != 0 && ApprovalOS.flush(term.input) == 0 { ok = false }
+    term.escape = false
+    term.sequence = 0
+    ok
+}
+
+priv fn live_open(mut term: LiveTerminal) -> bool needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } {
+    if term.input_changed || term.output_changed || term.painted { return false }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return false }
+    let input = ApprovalOS.handle(-10) ?? return false
+    let output = ApprovalOS.handle(-12) ?? return false
+    let stdout = ApprovalOS.handle(-11) ?? return false
+    let in_mode = 0u32
+    let out_mode = 0u32
+    let stdout_mode = 0u32
+    if input.address == 0 || output.address == 0 || stdout.address == 0 ||
+       ApprovalOS.mode(input.address, mut in_mode) == 0 ||
+       ApprovalOS.mode(output.address, mut out_mode) == 0 ||
+       ApprovalOS.mode(stdout.address, mut stdout_mode) == 0 { return false }
+    term.input = input.address
+    term.output = output.address
+    term.input_mode = in_mode
+    term.output_mode = out_mode
+    term.escape = false
+    term.sequence = 0
+    if !live_width(mut term) { return false }
+    // Extended/window input, no mouse, quick edit, line, echo, processed
+    // Ctrl+C or VT-input translation. Preserve all other mode bits.
+    let raw = (in_mode | 0x88u32) & 0xfffffda8u32
+    if ReaderOS.set_mode(term.input, raw) == 0 { return false }
+    term.input_changed = true
+    // Status never wraps even when the console reaches the last column.
+    let vt = (out_mode | 5u32) & 0xfffffffdu32
+    if ReaderOS.set_mode(term.output, vt) == 0 { let _ = live_close(mut term); return false }
+    term.output_changed = true
+    true
+}
+
+// Caller supplies an ASCII, control-free status. Truncate to the currently
+// visible width, reserving the last cell and never adding a newline.
+priv fn live_line(line: str, width: u64) -> Option<str> {
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c < 32 || c > 126 { return .None }
+    }
+    let end = std.num.min(line.len(), width.saturating_sub(1))
+    .Some(line[..end].clone())
+}
+
+priv fn live_paint(mut term: LiveTerminal, line: str) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio }
+{
+    if !term.input_changed || !term.output_changed {
+        let _ = live_close(mut term)
+        return false
+    }
+    let text = live_line(line, term.width) ?? { let _ = live_close(mut term); return false }
+    // Mark before writing: a failed write may have emitted a partial prefix.
+    term.painted = true
+    if !live_write("\r\x1b[2K$text") { let _ = live_close(mut term); return false }
+    true
+}
+
+// Examine a key-down only. Window/mouse events are ignored by this helper.
+// A prefix ESC [ / ESC O is consumed as one VT key, not as cancellation.
+priv fn live_key(mut term: LiveTerminal, vk: u32, c: u32, flags: u32) -> bool {
+    if ((flags & 0x0c) != 0 && (flags & 3) == 0 && vk == 67) || c == 3 { return true }
+    if term.escape {
+        term.escape = false
+        if c == '[' || c == 'O' { term.sequence = 1; return false }
+        return true
+    }
+    if vk == 27 || c == 27 { term.sequence = 0; term.escape = true; return false }
+    if term.sequence != 0 {
+        if c >= 0x40 && c <= 0x7e { term.sequence = 0 }
+        else {
+            term.sequence += 1
+            if term.sequence > 32 { term.sequence = 0 }
+        }
+    }
+    false
+}
+
+// Poll without blocking. Up to 4096 queued INPUT_RECORDs per tick bound work
+// while allowing Esc/Ctrl+C behind ordinary bursts to be reached quickly.
+// Input left in the queue is discarded by close, never sent to the model.
+priv fn live_cancel(mut term: LiveTerminal) -> Option<bool>
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    if !term.input_changed || !term.output_changed || !live_width(mut term) {
+        let _ = live_close(mut term)
+        return .None
+    }
+    let was_escape = term.escape
+    let event: [u32; 320] = [0; 320]
+    let batches = 0u64
+    while batches < 64 {
+        let available = 0u32
+        if ReaderOS.peek(term.input, mut event, 64, mut available) == 0 || available > 64 {
+            let _ = live_close(mut term)
+            return .None
+        }
+        if available == 0 { break }
+        let got = 0u32
+        if ApprovalOS.read(term.input, mut event, available, mut got) == 0 || got == 0 || got > available {
+            let _ = live_close(mut term)
+            return .None
+        }
+        for i in 0..got.to_u64() {
+            let pos = i * 5
+            let kind = event[pos] & 65535
+            if kind == 4 {
+                if !live_width(mut term) { let _ = live_close(mut term); return .None }
+                continue
+            }
+            if kind != 1 || event[pos + 1] == 0 { continue }
+            let vk = event[pos + 2] >> 16
+            let c = event[pos + 3] >> 16
+            if c == 0 && vk != 27 && vk != 67 { continue }
+            if live_key(mut term, vk, c, event[pos + 4]) { return .Some(true) }
+        }
+        batches += 1
+    }
+    // An isolated Esc must survive one full poll; queued VT bytes arriving
+    // in the meantime can still disambiguate it. No other input cancels.
+    if was_escape && term.escape { term.escape = false; return .Some(true) }
+    .Some(false)
+}
+
+test "live status is bounded to one ASCII console line" {
+    assert live_line("Downloading 42%", 12) == .Some("Downloading")
+    assert live_line("ok", 1) == .Some("")
+    assert live_line("bad\nescape", 80) is .None
+    assert live_line("\x1b[2J", 80) is .None
+    assert live_line("кот", 80) is .None
+}
+
+test "live cancel distinguishes arrows, modifiers and direct cancellation" {
+    let t = LiveTerminal {}
+    assert !live_key(mut t, 27, 27, 0) && t.escape
+    assert !live_key(mut t, 219, '[', 0) && !t.escape && t.sequence == 1
+    assert !live_key(mut t, 65, 'A', 0) && t.sequence == 0
+    assert !live_key(mut t, 67, 'c', 9)
+    assert live_key(mut t, 67, 3, 8)
+    assert !live_key(mut t, 27, 27, 0) && t.escape
+    assert live_key(mut t, 88, 'x', 0)
+}

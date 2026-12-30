@@ -23,6 +23,8 @@ python -B core/test/native_sandbox.py out/native/zarya.exe
 python -B core/test/native_output.py out/native/zarya.exe
 python -B core/test/native_approval.py out/native/zarya.exe
 python -B core/test/native_input.py out/native/zarya.exe
+python -B core/test/native_live.py out/native/zarya.exe
+python -B core/test/native_interrupt.py out/native/zarya.exe
 python -B core/test/native_intent.py out/native/zarya.exe
 python -B core/test/native_spec.py out/native/zarya.exe
 python -B core/test/native_workflow.py out/native/zarya.exe
@@ -86,7 +88,9 @@ out/native/zarya.exe --stop
 
 In a terminal, start without `-p` and enter one question per line. Answers go to stdout. Menus and status lines go to stderr. Each project question starts a new task with fresh read coverage and verification. The model receives earlier conversation turns. Use `-p` for a single task and for automation with `--json`. With redirected stdin, project mode requires `-p -` for one UTF-8 prompt or `--interactive` to explicitly interpret lines as commands and turns.
 
-At the main Windows project prompt, edit with Left, Right, Home, End, Backspace and Delete. Use Up and Down to move through a long draft and recall recent questions. Going down past the most recent question restores the draft. Esc discards the current input. Ctrl+C at this prompt exits without sending it. These keys describe idle input only.
+At the main Windows project prompt, edit with Left, Right, Home, End, Backspace and Delete. Use Up and Down to move through a long draft and recall recent questions. Going down past the most recent question restores the draft. Esc discards the current input. Ctrl+C at this prompt exits without sending it. During an interactive project request the status line shows elapsed time and the current phase. With a compatible engine, it reports tokens per second from cumulative output token IDs across text and buffered tool arguments. It hides stale rates after two seconds. Stream fragments, reasoning and unvalidated tool arguments stay off the status line.
+
+Press Esc or Ctrl+C during model streaming or a foreground sandbox command to return to the project prompt. This closes the local request or stops the command's Windows job and skips pending calls in the batch. A remote process behind the loopback endpoint may keep computing. Cancellation keeps completed actions and any partial changes on disk. Saved sessions record the interruption and close outstanding tool calls so that resuming the session cannot run them. Startup, permission prompts and other tools have their own input handling. Redirected and single-task runs do not use the live console.
 
 Press Enter to submit. Extra lines already queued at submission are discarded with a notice to prevent an accidental second task. Use Shift+Enter to insert a newline if your terminal forwards the modifier. Interactive drafts accept up to 1 MiB of UTF-8. Clear an oversized draft with Esc. For larger prompts or multiline scripts, use redirected input.
 

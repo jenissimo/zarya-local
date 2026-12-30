@@ -197,6 +197,33 @@ priv service PeerCheck {
     fn accepted(server: u32, client: u32, pid: u32) -> bool
 }
 
+// Health checks, CLI requests and the minimal chat build retain the same
+// deadline and require no terminal service. The project console supplies
+// its own observer only for the duration of an interactive POST.
+priv service ChatMonitor {
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64) -> bool
+}
+
+priv layer QuietMonitor: ChatMonitor {
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64) -> bool { true }
+}
+
+priv fn chat_ready(mut poll: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>, deadline: u64,
+                   mut state: WatchState, mut pulse: Pulse) -> bool
+    needs { std.sys.Poll, std.sys.Clock, ChatMonitor }
+{
+    if !pulse.active { return chat_wait(mut poll, mut ready, deadline) }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || !ChatMonitor.tick(mut state, mut pulse, now) { return false }
+        let wait = std.num.min(40_000_000u64, deadline - now)
+        match (try std.sys.Poll.wait(mut poll, mut ready, .Some(wait))) {
+            .Ok(n) => { if n > 0 { return true } },
+            .Err(e) => { if !e.is_interrupted() { return false } },
+        }
+    }
+}
+
 priv struct ChatDocument {
     pid: u32 = 0
     limit: u64 = 0
@@ -207,6 +234,16 @@ priv struct ChatDocument {
 priv fn chat_exchange(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
     mut stream: ChatStream, mut document: ChatDocument) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck }
+{
+    let state = WatchState {}
+    provide { QuietMonitor } {
+        chat_transfer(endpoint, body, timeout_ns, mut stream, mut document, mut state)
+    }
+}
+
+priv fn chat_transfer(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
+    mut stream: ChatStream, mut document: ChatDocument, mut state: WatchState) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck, ChatMonitor }
 {
     if body.len() > CHAT_BODY_LIMIT || timeout_ns == 0 { return false }
     let post = document.limit == 0
@@ -238,14 +275,15 @@ priv fn chat_exchange(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
     std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Writable)) catch { std.sys.IoError { .. } => return false }
     let sent = 0u64
     while sent < size + body.len() {
-        if std.sys.Clock.now() >= deadline { return false }
+        let now = std.sys.Clock.now()
+        if now >= deadline || (stream.pulse.active && !ChatMonitor.tick(mut state, mut stream.pulse, now)) { return false }
         let header_at = std.num.min(sent, size)
         let body_at = sent - header_at
         match (try std.sys.Net.send_vectored2(fd, head[header_at..size], body[body_at..])) {
             .Ok(n) => { if n == 0 { return false }; sent += n },
             .Err(e) => {
                 if e.is_interrupted() { continue }
-                if !(e.kind is .WouldBlock) || !chat_wait(mut poll, mut ready, deadline) { return false }
+                if !(e.kind is .WouldBlock) || !chat_ready(mut poll, mut ready, deadline, mut state, mut stream.pulse) { return false }
             },
         }
     }
@@ -254,11 +292,13 @@ priv fn chat_exchange(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
     let line = std.bytes.Bytes.new()
     let part = std.bytes.Bytes.new()
     while !frame.complete {
-        if std.sys.Clock.now() >= deadline { return false }
+        let now = std.sys.Clock.now()
+        if now >= deadline || (stream.pulse.active && !ChatMonitor.tick(mut state, mut stream.pulse, now)) { return false }
         part.clear()
         match (try std.sys.Net.recv_upto(fd, mut part, 32 * 1024)) {
             .Ok(n) => {
                 if n == 0 { return chat_eof(mut frame) }
+                if stream.pulse.active { stream.observed_at = std.sys.Clock.now() }
                 let at = 0u64
                 while at < n && !frame.complete {
                     let data = chat_part(mut frame, mut line, part.view_of(), mut at) ?? return false
@@ -282,7 +322,7 @@ priv fn chat_exchange(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
             },
             .Err(e) => {
                 if e.is_interrupted() { continue }
-                if !(e.kind is .WouldBlock) || !chat_wait(mut poll, mut ready, deadline) { return false }
+                if !(e.kind is .WouldBlock) || !chat_ready(mut poll, mut ready, deadline, mut state, mut stream.pulse) { return false }
             },
         }
     }

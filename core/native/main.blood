@@ -53,7 +53,8 @@ pub fn main() -> u8 {
                     let stop = false
                     let probe = Trial {}
                     let empty = OutputSpace {}
-                    let error = run_check(ShellCheck {}, true, mut fields, mut stop, mut probe, mut empty)
+                    let cancelled = false
+                    let error = run_check(ShellCheck {}, true, mut fields, mut stop, mut probe, mut empty, false, mut cancelled)
                     if fields.bad || stop { return fail_chat(error) }
                 }
                 settings.network = settings.task is .None && !settings.read_only && settings.writable.len() == 0 &&

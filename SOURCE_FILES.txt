@@ -132,6 +132,7 @@ core/native/inventory.blood
 core/native/journal.blood
 core/native/judge.blood
 core/native/judge_http.blood
+core/native/live_terminal.blood
 core/native/log_text.blood
 core/native/main.blood
 core/native/outputs.blood
@@ -157,6 +158,7 @@ core/native/tools.json
 core/native/transcript.blood
 core/native/turn.blood
 core/native/versions.blood
+core/native/watch.blood
 core/native/worker.blood
 core/native/worker_plan.blood
 core/native/worker_process.blood
@@ -245,6 +247,7 @@ core/standalone/conversation.blood
 core/standalone/lua.blood
 core/standalone/main.blood
 core/standalone/package.blood
+core/standalone/pulse.blood
 core/standalone/response.blood
 core/standalone/transport.blood
 core/test/blood_chat.py
@@ -277,8 +280,10 @@ core/test/native_events.py
 core/test/native_evidence.py
 core/test/native_input.py
 core/test/native_intent.py
+core/test/native_interrupt.py
 core/test/native_iterations.py
 core/test/native_judge.py
+core/test/native_live.py
 core/test/native_markdown.py
 core/test/native_network.py
 core/test/native_output.py

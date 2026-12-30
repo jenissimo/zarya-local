@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: Apache-2.0
+// TTY ownership is restricted to a single project generation. Neither the
+// socket code nor the renderer receives permission to run a tool.
+priv struct WatchState {
+    terminal: LiveTerminal = LiveTerminal {}
+    poll_after: u64 = 0
+    draw_after: u64 = 0
+    last: str = ""
+    failed: bool = false
+}
+
+priv fn watch_sample(mut state: WatchState, mut pulse: Pulse, now: u64, final_poll: bool) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    if state.failed || pulse.cancelled { return false }
+    if !final_poll && now < state.poll_after { return true }
+    state.poll_after = now.saturating_add(30_000_000)
+    let key = live_cancel(mut state.terminal) ?? { state.failed = true; return false }
+    // A bare Esc on the final receive must still prevent dispatch of a
+    // completed tool batch. There will be no subsequent idle poll.
+    if key || (final_poll && state.terminal.escape) {
+        pulse.cancelled = true
+        return false
+    }
+    if final_poll || now < state.draw_after { return true }
+    state.draw_after = now.saturating_add(90_000_000)
+    let line = pulse_line(pulse, now, state.terminal.width.saturating_sub(1), false)
+    if state.last != line {
+        if !live_paint(mut state.terminal, line) { state.failed = true; return false }
+        state.last = move line
+    }
+    true
+}
+
+priv layer ProjectMonitor: ChatMonitor needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } {
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64) -> bool {
+        watch_sample(mut state, mut pulse, now, false)
+    }
+}
+
+priv fn watch_console() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+}
+
+priv fn watch_post(link: ModelLink, body: [u8], mut stream: ChatStream) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck,
+            ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    let endpoint = chat_endpoint(link.address) ?? return false
+    let document = ChatDocument { pid: link.pid }
+    let state = WatchState {}
+    if !live_open(mut state.terminal) { return false }
+    let now = std.sys.Clock.now()
+    stream.pulse = Pulse { active: true, started: now, changed: now }
+    let sent = false
+    if watch_sample(mut state, mut stream.pulse, now, false) {
+        sent = provide { ProjectMonitor } {
+            chat_transfer(endpoint, body, CHAT_TIMEOUT_NS, mut stream, mut document, mut state)
+        }
+    }
+    let keep = watch_sample(mut state, mut stream.pulse, std.sys.Clock.now(), true)
+    if !live_close(mut state.terminal) {
+        let _ = live_close(mut state.terminal)
+        // Losing control of the console is fatal even after a cancellation.
+        stream.pulse.cancelled = false
+        return false
+    }
+    sent && keep
+}
+
+// Keep completed tool results and the operator's request. There is no
+// partial assistant row on an interrupted generation. Close pending tool
+// IDs in order before writing an explicit cancellation into the transcript.
+priv fn cancel_task(mut review: TaskReview, mut log: SessionLog, mut history: Vec<str>,
+                    pending: [ProjectCall], command: bool) -> str
+    needs { ProjectFs, ProjectWrite, std.sys.Stdio }
+{
+    for call in pending {
+        let result = result_row(call.id, "Operation aborted")
+        if !session_message(mut log, result) { return SESSION_ERROR }
+        history.push(move result)
+    }
+    let kind = if command { "Command" } else { "Generation" }
+    let row = chat_row("user", "[$kind cancelled by the operator. Do not resume that task without a new request.]")
+    if !session_message(mut log, row) { return SESSION_ERROR }
+    history.push(move row)
+    review.cancelled = true
+    if !say("  $kind cancelled", true) { return "Cannot write cancellation status." }
+    ""
+}

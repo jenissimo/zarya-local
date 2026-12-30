@@ -86,8 +86,8 @@ priv const CHECK_RUNNER: str = "builtin printf '\\0' && builtin eval -- \"unset 
 
 priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], command: str,
                     timeout: u64, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial,
-                    output: str, mut space: OutputSpace)
-    -> str needs { ProjectFs, ProjectWrite, ProgramFs, Psec, std.sys.Clock, std.sys.Env, std.Unsafe, ChildPipe, WinJobs, WinLaunch, LogText }
+                    output: str, mut space: OutputSpace, interactive: bool, mut cancelled: bool)
+    -> str needs { ProjectFs, ProjectWrite, ProgramFs, Psec, std.sys.Clock, std.sys.Env, std.Unsafe, ChildPipe, WinJobs, WinLaunch, LogText, ReaderOS, ApprovalOS, std.sys.Stdio }
 {
     let system = program_system() ?? return CHECK_CLOSED
     if !check_install(project, git.root) || !check_install(project, system) { return CHECK_CLOSED }
@@ -126,8 +126,9 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
     let deadline = std.sys.Clock.now().saturating_add(timeout * 1000000)
     let budget = timeout
     for i in 0..count {
-        let result = protected_child(exe, args, project.path, vars, sandbox_handle(sandbox), budget, trial, handshake)
-        if result.stop == .Unconfirmed { stop = true }
+        let result = protected_child(exe, args, project.path, vars, sandbox_handle(sandbox), budget, trial, handshake, interactive && !probe)
+        if result.cancelled { cancelled = true }
+        if result.stop == .Unconfirmed || result.stop == .Console { stop = true }
         if !probe {
             if i + 1 < count && shell_not_started(result) {
                 let now = std.sys.Clock.now()
@@ -163,8 +164,9 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
     CHECK_CLOSED
 }
 
-priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial, mut space: OutputSpace)
-    -> str needs { ProjectWrite, std.sys.Env, std.sys.Clock, std.Unsafe, ProjectFs, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText }
+priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial, mut space: OutputSpace,
+                   interactive: bool, mut cancelled: bool)
+    -> str needs { ProjectWrite, std.sys.Env, std.sys.Clock, std.Unsafe, ProjectFs, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, ReaderOS, ApprovalOS, std.sys.Stdio }
 {
     if (std.sys.Env.var("ZARYA_WALL") ?? "") == "0" { return "error: PSEC disabled by ZARYA_WALL." }
     if !probe {
@@ -179,9 +181,9 @@ priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: 
     if !probe && check.words.len() > 0 {
         let program = resolve_program(project, check.words[0]) ?? return "error: executable not available from a trusted path. Use a regular executable in a host PATH folder outside the project. Links and aliases may be blocked."
         defer project_release(program.handles)
-        return run_checked(project, git, program.path, check.words.view_linear()[1..], "", check.timeout, false, mut fields, mut stop, mut trial, check.output, mut space)
+        return run_checked(project, git, program.path, check.words.view_linear()[1..], "", check.timeout, false, mut fields, mut stop, mut trial, check.output, mut space, interactive, mut cancelled)
     }
     let command = if probe { CHECK_PROBE } else { CHECK_RUNNER }
     let args: Vec<str> = ["--noprofile", "--norc", "-c", command]
-    run_checked(project, git, git.path, args, check.command, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop, mut trial, check.output, mut space)
+    run_checked(project, git, git.path, args, check.command, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop, mut trial, check.output, mut space, interactive, mut cancelled)
 }

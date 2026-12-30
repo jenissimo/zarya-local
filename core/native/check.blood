@@ -58,6 +58,8 @@ priv fn check_intent(check: ShellCheck) -> Intent needs { LocalMode } {
 }
 
 priv fn check_text(report: ChildReport, command: str, mut fields: Fields) -> str needs { LogText } {
+    if report.cancelled || report.stop == .Cancelled || report.stop == .Unconfirmed { fields.bad = true }
+    if report.stop == .Console { fields.bad = true; return "error: lost control of the interactive console." }
     let raw = report.output.view_of()
     let first = 0u64
     if report.truncated {
@@ -73,6 +75,7 @@ priv fn check_text(report: ChildReport, command: str, mut fields: Fields) -> str
     let text = std.bytes.to_str(buffer.view_of()[span.first..span.end]) ?? return "error: invalid command output"
     if report.truncated || span.first > 0 { text = "[Output truncated to the final lines]\n$text" }
     let error = report.error
+    if report.stop == .Cancelled { fields.bad = true; return "error: command cancelled. The sandbox job was stopped.\n$text" }
     if report.stop == .Timeout { return "error: command timeout. The sandbox job was stopped.\n$text" }
     if report.stop == .Flood { return "error: command exceeded the output limit.\n$text" }
     if report.stop == .Descendants { return "error: command left background processes. The sandbox job was stopped.\n$text" }
@@ -132,6 +135,17 @@ test "loader and start diagnostics never change process status or infer launch f
             fields = Fields { bad: true }
             assert check_text(report, "", mut fields).contains(PSEC_START_HINT)
             assert fields.bad && !fields.has_exit
+        }
+    }
+}
+
+test "cancelled command cannot be reported as successful" {
+    provide { std.Unsafe } {
+        provide { LogText } {
+            let report = ChildReport { output: std.bytes.Bytes.new(), stop: .Cancelled, cancelled: true }
+            let fields = Fields { bad: false }
+            let text = check_text(report, "", mut fields)
+            assert fields.bad && !fields.has_exit && text.starts_with("error: command cancelled")
         }
     }
 }
