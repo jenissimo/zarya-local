@@ -202,6 +202,13 @@ class Chat(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["settings.json"])
         self.assertEqual(list(self.work.iterdir()), [])
 
+    def test_private_never_sends_image_commands_as_messages(self):
+        out, err = self.client("--private", stdin="/image sensitive-private-name.png\n/IMAGE off\n/exit\n")
+        self.assertEqual(out, "")
+        self.assertEqual(err.count("only at the project prompt"), 2)
+        self.assertFalse(self.requests)
+        self.assertNotIn("sensitive-private-name", err)
+
     def test_history_clear_exit_and_private_state(self):
         self.env.update(ZARYA_MODEL="local-test", ZARYA_EFFORT="medium",
                         ZARYA_TRACE=str(self.root / "trace"), ZARYA_PROTECT="1")

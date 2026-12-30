@@ -142,6 +142,7 @@ core/native/guard.blood
 core/native/guides.blood
 core/native/ignore_file.blood
 core/native/ignore_rules.blood
+core/native/image_attach.blood
 core/native/incident.blood
 core/native/inspect.blood
 core/native/intent.blood
@@ -379,6 +380,7 @@ core/test/native_gloss.py
 core/test/native_goal.py
 core/test/native_guides.py
 core/test/native_ignore.py
+core/test/native_images.py
 core/test/native_input.py
 core/test/native_intent.py
 core/test/native_interrupt.py

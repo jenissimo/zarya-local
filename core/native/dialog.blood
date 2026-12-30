@@ -241,6 +241,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     let radio = keyboard && ui_vm_invoke(extensions, "terminal", "open", "") == .Some("ok")
     let automatic_documents = true
     let goal = GoalState {}
+    let image = ""
     let refresh = false
     let motion = std.sys.Env.var("ZARYA_MOTION") != .Some("0")
     loop {
@@ -269,6 +270,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 continue
             }
             if control.kind == .Help {
+                if keyboard { control.message.push("/image FILE     attach a project image to the next task, /image off clears it\n") }
                 control.message.push("/model [NAME|off]  select the managed model or free the GPU\n")
                 control.message.push("/goal [TEXT|off]  show, start with an independent judge, or clear a goal\n")
                 control.message.push("/access        review rights, grant DIR to file tools or revoke -N\n")
@@ -432,7 +434,34 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !tui_message(mut ui, .Note, message) { return 1 }
             continue
         }
+        if task_command(input, "/image") {
+            if !keyboard {
+                if !tui_message(mut ui, .Fail, ui_word(settings.language, "Images require an interactive project terminal.")) { return 1 }
+                continue
+            }
+            let path = dialog_trim(input[6..].clone())
+            if path == "" {
+                let message = if image == "" { ui_word(settings.language, "No image selected. Use /image FILE.") }
+                    else { ui_word(settings.language, "An image is selected for the next task. Use /image off to clear it.") }
+                if !tui_message(mut ui, .Note, message) { return 1 }
+                continue
+            }
+            image = ""
+            if path == "off" {
+                if !tui_message(mut ui, .Note, ui_word(settings.language, "Image cleared.")) { return 1 }
+                continue
+            }
+            let selected = image_read(path)
+            if selected is .None {
+                if !tui_message(mut ui, .Fail, ui_word(settings.language, "Cannot attach this project image. Check the path, format and size.")) { return 1 }
+                continue
+            }
+            image = selected ?? ""
+            if !tui_message(mut ui, .Note, ui_word(settings.language, "Image selected for the next task.")) { return 1 }
+            continue
+        }
         if cmd == "/private" || cmd == "/incognito" {
+            image = ""
             if radio && ui_vm_invoke(extensions, "command", "radio", "off") != .Some("Radio off") {
                 return fail_chat("Unable to close the project radio.")
             }
@@ -457,6 +486,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             continue
         }
         if cmd == "/new" || cmd == "/clear" || cmd == "/resume" || cmd.starts_with("/resume ") {
+            image = ""
             let name = ""
             if cmd.starts_with("/resume") {
                 if !settings.save {
@@ -599,7 +629,9 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if review.title == "" { review.title = question.clone() }
             question = "[Local history changed the workspace. Read current files before relying on earlier tool results.]\n\n$question"
         }
+        review.image = std.mem.replace(mut image, "")
         if !dialog_room(settings, history.view_linear(), question, review) {
+            image = std.mem.replace(mut review.image, "")
             if !tui_message(mut ui, .Fail, ui_word(settings.language, "Context full. Use /new or send a shorter message.")) { return 1 }
             continue
         }
@@ -621,7 +653,11 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !tui_close(mut ui) || !steer_recover(leftover) { return 1 }
         }
         if status != 0 || review.leave { return status }
-        if goal_vm != 0 && !review.cancelled && !review.private_chat {
+        // A later task cannot prove a visual goal from a text-only journal.
+        if goal_vm != 0 && review.image != "" && (!review.goal_met || review.cancelled || review.private_chat) {
+            goal_reset(mut goal)
+            if !tui_message(mut ui, .Fail, ui_word(settings.language, "Image goal unconfirmed and cleared. Attach the image again before restarting the goal.")) { return 1 }
+        } else if goal_vm != 0 && !review.cancelled && !review.private_chat {
             if review.goal_met { goal_reset(mut goal) }
             else { goal.found = plugin_step(goal_vm, "finding", "", "", 6000) ?? return fail_chat(GOAL_ERROR) }
             let outcome = if review.goal_met { "Goal confirmed by the judge." }

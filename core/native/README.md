@@ -32,6 +32,7 @@ python -B core/test/native_templates.py out/native/zarya.exe
 python -B core/test/native_rhythm.py out/native/zarya.exe
 python -B core/test/native_scenes.py out/native/zarya.exe
 python -B core/test/native_language.py out/native/zarya.exe
+python -B core/test/native_images.py out/native/zarya.exe
 python -B core/test/native_laptop.py out/native/zarya.exe
 python -B core/test/native_diff.py out/native/zarya.exe
 python -B core/test/native_undo_history.py out/native/zarya.exe
@@ -179,6 +180,10 @@ The automatic instructions go to the local model. The client does not log the sy
 ## Interactive console
 
 Enter `/help` to see the commands for the current mode. Use /effort to choose a Glimmer setting, or pass one of low, medium, high or xhigh as the argument. The next request uses the selection. Private chat starts with the project setting. Changes made inside private chat end when you return to the project.
+
+In a project terminal, use `/image FILE` to select one project image for the next task. Use `/image` to check the selection or `/image off` to clear it. The client takes a snapshot when selected. PNG, JPEG, GIF, WebP and BMP signatures are recognized up to 8 MiB. The local server must accept vision input. It handles decoding and can reject the request. For Glimmer, the client reserves up to 1,024 image positions plus the start and end markers. The serialized request must also fit the separate HTTP limit.
+
+The primary agent and the independent judge for an active `/goal` can see the image during this task. An unconfirmed visual goal ends when the task ends. Attach the image again to start a new attempt. The journal contains a note that an image was omitted. Model replies may still describe the picture. Starting a new conversation, resuming one or entering private chat clears the selection.
 
 Use `/lang` to choose a language, or enter `/lang ru` or `/lang en`. The choice applies to the interface, including help and live progress. Some diagnostics and specialized controls still use English. The client sends neither the command nor a language instruction to the model.
 

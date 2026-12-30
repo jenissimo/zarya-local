@@ -2,6 +2,7 @@
 // This state belongs to one task. Never reconstruct permissions from history,
 // a tool name, a slash command in model output or a previous operator answer.
 priv struct TaskReview {
+    image: str = ""
     // Borrowed only by the lead for a single, operator-initiated task.
     goal_vm: u64 = 0
     goal_case: str = ""

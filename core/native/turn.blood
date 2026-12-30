@@ -112,7 +112,7 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
     if settings.save && log.dir == "" && session_home(mut log, true, mut session_pins) != .Present {
         return project_end(mut head, "Cannot open the project session directory.")
     }
-    history.push(chat_row("user", task))
+    history.push(image_history_row(task, review.image))
     let state = Recovery {}
     if settings.protect {
         // Tool-free private chat never enters this function.
@@ -243,7 +243,11 @@ priv fn dialog_room(settings: Options, history: [str], question: str, review: Ta
     for row in history { bytes += row.len() }
     let turn = Budget {}
     let edits: Vec<ContextReplacement> = []
-    context_budget(history, schema, bytes, chat_row("user", question).len(), 1, settings.limit, mut turn, mut edits)
+    let extra = image_history_row(question, review.image).len()
+    if !context_budget(history, schema, bytes, extra + image_budget(review.image), 1, settings.limit, mut turn, mut edits) { return false }
+    if review.image == "" { return true }
+    for edit in edits { bytes -= history[edit.index].len() - edit.wire.len() }
+    bytes + extra + review.image.len() + 4096 <= CHAT_BODY_LIMIT
 }
 
 // Shared execution path for the lead and the one active role. A role cannot
@@ -344,7 +348,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
     needs { ChatLua, PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity }
 {
-    let bytes = 0u64
+    let image_index = history.len() - 1
+    let image_wire = if review.image == "" { "" } else { image_user_row(task, review.image) }
+    let bytes = image_budget(review.image)
     for i in 1..history.len() { bytes += history[i].len() }
     let first = true
     let versions = Versions {}
@@ -407,11 +413,12 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             review.started = true
             first = false
         }
-        let body = request_view(history.view_linear(), RequestOptions {
+        let body = image_request(history.view_linear(), RequestOptions {
             model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
             effort: config.effort.clone(), tools: schema.clone(),
             defaults: link.defaults.clone(),
-        }, edits.view_linear())
+        }, edits.view_linear(), image_index, image_wire)
+        if body.len() > CHAT_BODY_LIMIT { return "Project request exceeds the local server body limit." }
         let stream = chat_stream(turn.thoughts)
         stream.allow_tools = true
         stream.events = head.events

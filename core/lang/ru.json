@@ -1,5 +1,13 @@
 {
  "English": "Русский",
+ "Image goal unconfirmed and cleared. Attach the image again before restarting the goal.": "Цель с изображением не подтверждена и сброшена. Приложи изображение заново перед повторным запуском цели.",
+ "/image FILE     attach a project image to the next task, /image off clears it": "/image ФАЙЛ     приложить изображение к следующей задаче, /image off отменяет выбор",
+ "Images require an interactive project terminal.": "Изображения доступны в интерактивном терминале проекта.",
+ "No image selected. Use /image FILE.": "Изображение не выбрано. Используй /image ФАЙЛ.",
+ "An image is selected for the next task. Use /image off to clear it.": "Изображение выбрано для следующей задачи. Отменить выбор можно через /image off.",
+ "Image cleared.": "Выбор изображения отменён.",
+ "Cannot attach this project image. Check the path, format and size.": "Не удалось прикрепить изображение проекта. Проверь путь, формат и размер.",
+ "Image selected for the next task.": "Изображение выбрано для следующей задачи.",
  "ZARYA PRIVATE": "ЗАРЯ ПРИВАТНО",
  "ZARYA CHAT": "ЗАРЯ ЧАТ",
  "Private chat keeps no local history. The local server controls its cache and logs.": "В приватном чате локальная история не сохраняется. Кешем и журналами управляет локальный сервер.",
