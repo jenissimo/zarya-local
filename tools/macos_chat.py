@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build an offline standalone private chat on macOS 15+ Apple Silicon.
+"""Build an offline standalone chat or read-only project client on macOS 15+ Apple Silicon.
 
 python3 -B tools/macos_chat.py --source luajit-src.crate --objects macos-objects --output /new/zarya-chat
 The pinned source and Blood objects must already be available locally.
 """
 import argparse
-import json
 import os
 from pathlib import Path
 import platform
@@ -25,24 +24,8 @@ def command(args, cwd, env, description):
     return pinned.command([str(x) for x in args], cwd, env, description)
 
 
-def objects_for(directory):
-    meta = directory / 'metadata.json'
-    if not meta.is_file() or meta.is_symlink() or meta.stat().st_size > 1024:
-        raise ValueError('Missing or invalid object metadata.')
-    info = json.loads(meta.read_text(encoding='ascii'))
-    if not isinstance(info, dict) or info.get('target') != 'macos-arm64':
-        raise ValueError('Expected macOS arm64 objects.')
-    count = info.get('count')
-    if type(count) is not int or not 1 <= count <= 10000:
-        raise ValueError('Invalid object count.')
-    parts = [directory / f'{i:04d}.o' for i in range(count)]
-    if set(directory.iterdir()) != {*parts, meta}:
-        raise ValueError('Incomplete or unexpected object set.')
-    for part in parts:
-        if part.is_symlink() or not part.is_file():
-            raise ValueError('Expected regular object files.')
-        posix_chat.validate_object(part, 'macos-arm64')
-    return parts
+def objects_for(directory, project=False):
+    return posix_chat.objects_for(directory, 'macos-arm64', project)
 
 
 def verify_archive(path, cwd, env):
@@ -88,7 +71,7 @@ def verify_archive(path, cwd, env):
         raise ValueError('LuaJIT archive missing symbols: ' + ', '.join(missing))
 
 
-def build(source, objects, output):
+def build(source, objects, output, project=False):
     posix_chat.new_path(output)
     if sys.platform != 'darwin' or platform.machine().lower() != 'arm64':
         raise ValueError('This build requires native macOS Apple Silicon.')
@@ -96,7 +79,7 @@ def build(source, objects, output):
     except ValueError: version = 0
     if version < 15:
         raise ValueError('macOS 15 or newer is required.')
-    parts = objects_for(objects)
+    parts = objects_for(objects, project)
     data = pinned.input_bytes(source)
     with tempfile.TemporaryDirectory(prefix='zarya-macos-chat-') as temp:
         root = Path(temp)
@@ -114,6 +97,18 @@ def build(source, objects, output):
                  'libluajit.a'], src, env, 'LuaJIT static build')
         archive = src / 'libluajit.a'
         verify_archive(archive, root, env)
+        if project:
+            project_c = Path(__file__).resolve().parents[1] / 'core' / 'posix' / 'files.c'
+            if not project_c.is_file() or project_c.is_symlink():
+                raise ValueError('Missing trusted POSIX project source.')
+            staged = root / 'files.c'
+            shutil.copyfile(project_c, staged)
+            project_obj = root / 'files.o'
+            command(['/usr/bin/xcrun', '--sdk', 'macosx', 'clang', '-arch', 'arm64',
+                     '-mmacosx-version-min=15.0', '-std=c11', '-O2', '-c', staged,
+                     '-o', project_obj], root, env, 'Project source compile')
+            posix_chat.validate_object(project_obj, 'macos-arm64')
+            parts.append(project_obj)
         exe = root / 'zarya-chat'
         command(['/usr/bin/xcrun', '--sdk', 'macosx', 'clang', '-arch', 'arm64',
                  '-mmacosx-version-min=15.0', '-o', exe, *(p.resolve() for p in parts), archive,
@@ -141,7 +136,8 @@ def build(source, objects, output):
                 if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino): output.unlink()
             except OSError: pass
             raise
-    print(f'Built macOS arm64 private chat: {output}')
+    profile = 'read-only project client' if project else 'private chat'
+    print(f'Built macOS arm64 {profile}: {output}')
 
 
 def main():
@@ -149,9 +145,10 @@ def main():
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--objects', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--project', action='store_true', help='Link the read-only project profile')
     args = parser.parse_args()
     try:
-        build(args.source, args.objects, args.output)
+        build(args.source, args.objects, args.output, project=args.project)
     except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:
         print(f'macos_chat: {exc}', file=sys.stderr)
         return 1

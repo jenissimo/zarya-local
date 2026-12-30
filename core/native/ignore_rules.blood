@@ -65,9 +65,8 @@ priv fn ignore_add(mut rules: IgnoreRules, base: str, data: [u8]) -> bool {
         let encoded = Vec.filled<u8>(size, 0)
         if compile_glob(pattern, false, mut plan, mut encoded.slice_mut(0, size)) != size { return false }
         let expression = std.bytes.to_str(encoded.view_linear()) ?? return false
-        // Rust cfg!(windows) applies Unicode case-insensitive ignore rules.
-        let insensitive = "(?i:$expression)"
-        let matcher = regex.Matcher.compile(insensitive, regex.CompileOptions { budget: .Runtime }) catch {
+        let syntax = if IGNORE_FOLD { "(?i:$expression)" } else { expression }
+        let matcher = regex.Matcher.compile(syntax, regex.CompileOptions { budget: .Runtime }) catch {
             regex.Refused { .. } => return false
         }
         added.push(IgnoreRule { base: base.clone(), pattern, path, keep, folder, simple: plan, matcher })
@@ -95,7 +94,7 @@ priv fn ignore_skips(rules: IgnoreRules, relative: str, directory: bool) -> bool
         let slash = subpath.rfind("/") ?? subpath.len()
         let value = if rule.path { subpath.clone() } else if slash < subpath.len() { subpath[slash + 1..].clone() } else { subpath.clone() }
         let matched = if rule.simple.simple && path_glob_ascii(rule.pattern) && path_glob_ascii(value) {
-            match_glob(rule.simple, rule.pattern, value, true)
+            match_glob(rule.simple, rule.pattern, value, IGNORE_FOLD)
         } else { regex.is_match(rule.matcher, value) }
         if matched { return !rule.keep }
     }
@@ -110,14 +109,14 @@ test "ignore uses ordered negation and exact subtree bases" {
     assert !ignore_skips(rules, "src/keep.tmp", false)
     assert ignore_skips(rules, "build", false) && !ignore_skips(rules, "src/build", false)
     assert ignore_skips(rules, "cache", true) && !ignore_skips(rules, "cache", false)
-    assert ignore_skips(rules, "src/secret/A.RS", false)
+    assert ignore_skips(rules, "src/secret/A.RS", false) == IGNORE_FOLD
     assert !ignore_skips(rules, "other/secret/a.rs", false)
 }
 
 test "ignore supports stars classes escapes and literal braces" {
     let rules = IgnoreRules {}
     assert ignore_add(mut rules, "", "**/*.rs\n\\#name\n\\!name\nx.{rs,py}\n[ab]?.txt\n")
-    assert ignore_skips(rules, "a.rs", false) && ignore_skips(rules, "deep/A.RS", false)
+    assert ignore_skips(rules, "a.rs", false) && ignore_skips(rules, "deep/A.RS", false) == IGNORE_FOLD
     assert ignore_skips(rules, "#name", false) && ignore_skips(rules, "!name", false)
     assert ignore_skips(rules, "x.{rs,py}", false) && !ignore_skips(rules, "x.py", false)
     assert ignore_skips(rules, "a1.txt", false) && !ignore_skips(rules, "c1.txt", false)

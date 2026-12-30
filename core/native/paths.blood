@@ -18,51 +18,6 @@ priv shareable extern service ProjectFs {
     fn error() -> u32 = "GetLastError"
 }
 
-priv fn project_name(raw: str) -> bool {
-    if raw == "" || raw.starts_with(".") || raw.ends_with(".") || raw.ends_with(" ") { return false }
-    for i in 0..raw.len() {
-        let c = raw.byte(i)
-        if c < 32 || c == 127 { return false }
-        match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => return false,
-            // A DOS short name could alias a forbidden long name.
-            '~' => if i + 1 < raw.len() && raw.byte(i + 1) >= '0' && raw.byte(i + 1) <= '9' { return false },
-            _ => {},
-        }
-    }
-    let name = std.text.ascii_lower_str(raw)
-    let stem = name[..name.find(".") ?? name.len()].clone()
-    if stem.ends_with(" ") { return false }
-    match stem {
-        "aux" | "con" | "conin$" | "conout$" | "nul" | "prn" | "clock$"
-        | "credentials" | "secrets" | "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519" | "_netrc" => return false,
-        _ => {},
-    }
-    if stem.starts_with("com") || stem.starts_with("lpt") {
-        let digit = stem[3..]
-        if digit == "¹" || digit == "²" || digit == "³"
-            || (digit.len() == 1 && digit.byte(0) >= '0' && digit.byte(0) <= '9') { return false }
-    }
-    !name.ends_with(".key") && !name.ends_with(".pem") && !name.ends_with(".p12")
-        && !name.ends_with(".pfx") && !name.ends_with(".kdbx") && !name.ends_with(".env")
-}
-
-priv fn project_parts(path: str, folder: bool) -> Option<Vec<str>> {
-    if path == "" || path.len() > 32767 { return .None }
-    let clean = path.replace("\\", "/")
-    if clean.starts_with("/") || clean.contains("//") { return .None }
-    let parts: Vec<str> = []
-    if folder && (clean == "." || clean == "./") { return .Some(parts) }
-    let relative = std.text.strip_prefix(clean, "./") ?? clean.clone()
-    let n = if folder && relative.ends_with("/") { relative.len() - 1 } else { relative.len() }
-    if n == 0 { return .None }
-    for name in std.text.split(relative[..n].clone(), "/") {
-        if !project_name(name) { return .None }
-        parts.push(name.clone())
-    }
-    .Some(parts)
-}
-
 priv fn project_drive(path: str) -> bool {
     if path.len() < 3 || path.byte(1) != ':' || (path.byte(2) != '\\' && path.byte(2) != '/') { return false }
     let drive = std.text.ascii_lower(path.byte(0))
@@ -256,15 +211,4 @@ priv fn project_allowed(name: [u16], closed: [Vec<u16>]) -> bool needs { Project
         if status == 0 || status == 2 { return false }
     }
     true
-}
-
-test "Project paths accept only ordinary relative components" {
-    assert project_parts(".", true) is .Some(_)
-    assert project_parts("./src/код.rs", false) is .Some(_)
-    assert project_parts("src\\dir/", true) is .Some(_)
-    for path in ["", ".", "../x", "a/../b", "\\\\host\\share", "X:foo", "/x", "a//b", "NUL.dat",
-                 "LPT²", "con .txt", "a\\PRN", "a.", "a ", "b:stream", "x\x00y", ".git/config", ".env",
-                 "GIT~1/config", "x/.ssh/key", "private.pem", "id_ed25519", "credentials.json"] {
-        assert project_parts(path, false) is .None
-    }
 }

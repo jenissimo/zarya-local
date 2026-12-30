@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+priv const POSIX_HELP: str = "zarya-posix --read-only -p TEXT [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Read-only project tools use the current directory. Use -p - for stdin. No session files. Use --private for tool-free chat."
+
+priv struct ProjectCall {
+    id: str
+    name: str
+    args: str
+    valid: bool = true
+    input: ToolInput
+}
+
+// Reject the entire batch before any file access if the request includes
+// duplicate IDs, malformed arguments or capabilities outside this profile.
+priv fn inspection_batch(answer: Answer) -> Option<Vec<ProjectCall>> needs { SseHost } {
+    let calls: Vec<ProjectCall> = []
+    let doc = std.json.Doc.new()
+    for i in 0..answer.calls.len() {
+        let call = answer.calls[i]
+        let name = call.name.to_str() ?? return .None
+        if !replay_label(call.id, 512) || call.args.len() > 65536 { return .None }
+        for j in 0..calls.len() { if calls[j].id == call.id { return .None } }
+        let args = call.args.to_str() ?? return .None
+        if decode(mut doc, args, detached_sink()) != .Ok || !doc.root().is_object() { return .None }
+        let input = ToolInput {}
+        if tool_arguments(name, doc.root(), mut input) != "" { return .None }
+        calls.push(ProjectCall { id: call.id.clone(), name, args, input })
+    }
+    .Some(move calls)
+}
+
+priv fn inspect_session(settings: Options, task: str, project: ProjectRoot) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua }
+{
+    let config = prompt_config(INSPECT_PROMPT, PROMPT_SOURCE, settings.model, settings.effort, 98304)
+        ?? return fail_chat("Invalid Lua prompt or model settings.")
+    let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
+    let history: Vec<str> = [chat_row("system", config.system), chat_row("user", task)]
+    let bytes = history[0].len() + history[1].len() + INSPECT_SCHEMA.len()
+    let count = 0u64
+    let trail: Vec<u64> = []
+    loop {
+        let turn = Budget {}
+        let edits: Vec<ContextReplacement> = []
+        if !context_budget(history.view_linear(), INSPECT_SCHEMA, bytes, 0, 0, link.limit, mut turn, mut edits) {
+            return fail_chat("Project context full.")
+        }
+        let body = request_view(history.view_linear(), RequestOptions {
+            model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
+            effort: config.effort.clone(), tools: INSPECT_SCHEMA,
+        }, edits.view_linear())
+        if body.len() > CHAT_BODY_LIMIT { return fail_chat("Project request too large.") }
+        let stream = chat_stream(turn.thoughts)
+        stream.allow_tools = true
+        if !post_chat(link, body.view_of(), mut stream) || !finish_stream(mut stream) {
+            return fail_chat("Incomplete project response.")
+        }
+        if stream.answer.calls.len() == 0 {
+            let reply = chat_reply(mut stream) ?? return fail_chat("No complete answer.")
+            return if say(reply, false) { 0 } else { 1 }
+        }
+        count += stream.answer.calls.len()
+        if count > 128 { return fail_chat("Project tool call limit reached.") }
+        let batch = inspection_batch(stream.answer) ?? return fail_chat("Invalid read-only tool batch.")
+        let row = assistant_row(stream.answer, batch.view_linear())
+        bytes += row.len()
+        history.push(move row)
+        for i in 0..batch.len() {
+            let c = batch[i]
+            let ok = false
+            let result = tool_inspect(project, c.name, c.input, mut ok) catch {
+                ProjectLimit {} => "error: project file or directory exceeds the inspection limit"
+            }
+            let name = c.name
+            let args = c.args
+            let key = "$name\x00$args\x00$result"
+            trail.push(key.hash())
+            trail.push(1)
+            if stalled(trail.view_linear(), 0) { return fail_chat("Repeated inspection with no progress.") }
+            let response = result_row(c.id, result)
+            bytes += response.len()
+            history.push(move response)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live,
+                  std.sys.Clock.Live, ChatLua, SseHost, ExternalAccess } {
+            let settings = options("zarya-posix", POSIX_HELP, false) catch { Exit { code } => return code }
+            if settings.address == "" || settings.flags.events || settings.flags.trust_project ||
+               settings.flags.last || settings.flags.pick { return fail_chat(POSIX_HELP) }
+            if settings.flags.private_chat || settings.flags.chat {
+                if settings.read_only { return fail_chat(POSIX_HELP) }
+                return private_session(settings)
+            }
+            if !settings.read_only { return fail_chat(POSIX_HELP) }
+            let task = settings.task ?? return fail_chat(POSIX_HELP)
+            if blank(task) { return fail_chat(POSIX_HELP) }
+            provide { ProjectFs } {
+                let project = project_root() ?? return fail_chat("Cannot open this project.")
+                defer { let _ = project_close(project) }
+                inspect_session(settings, task, project)
+            }
+        }
+    }
+}

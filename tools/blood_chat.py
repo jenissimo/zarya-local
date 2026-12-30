@@ -197,28 +197,41 @@ def stage_radio(stage):
                    check=True, cwd=stage, stdin=subprocess.DEVNULL)
 
 
-def stage_sources(stage, library, agent=False):
+def stage_sources(stage, library, agent=False, inspect=False):
+    if inspect and (agent or library is not None):
+        raise ValueError("The POSIX inspection target cannot link Windows tools.")
     (stage / 'lib').mkdir()
     if library is not None:
         shutil.copy2(library, stage / 'lib' / 'luajit.lib')
     elif agent:
         raise ValueError('The project build requires a Windows LuaJIT library.')
-    for name in MODULES + (PROJECT + WINDOWS if agent else []):
+    inspection = "compact talk entries find read search".split()
+    for name in MODULES + (PROJECT + WINDOWS if agent else inspection if inspect else []):
         module = CORE / ('windows' if name in WINDOWS else 'blood') / (name + '.blood')
         # An exported C entry point may not be called from a function that
         # requires services. The native agent calls these modules directly.
-        if agent and name not in WINDOWS and name != 'risk':
+        if (agent or inspect) and name not in WINDOWS and name != 'risk':
             src = re.sub(r'(?m)^@export\("zarya_\w+"\)\n', '', module.read_text(encoding='utf-8'))
             (stage / module.name).write_text(src, encoding='utf-8')
         else:
             shutil.copy2(module, stage)
-    for source in (['standalone', 'native'] if agent else ['standalone']):
+    sources = ['standalone']
+    if inspect:
+        sources.append('posix')
+    if agent:
+        sources.append('native')
+    for source in sources:
         for file in (CORE / source).glob('*.blood'):
-            if agent and source == 'standalone' and file.name in ('main.blood', 'package.blood'):
+            if inspect and source == 'standalone' and file.name in ('main.blood', 'package.blood'):
+                continue
+            if agent and source == 'standalone' and file.name in ('main.blood', 'package.blood', 'external.blood'):
                 continue
             if (stage / file.name).exists():
                 raise ValueError(f'Duplicate module {file.name}')
             shutil.copy2(file, stage)
+    if inspect:
+        for name in 'message path_parts inspect grep glob ignore_rules context_fold'.split():
+            shutil.copy2(CORE / 'native' / (name + '.blood'), stage)
     if agent:
         from blood_themes import stage_themes
         stage_themes(stage)
@@ -244,7 +257,7 @@ def stage_sources(stage, library, agent=False):
            + agent_constants(False, True, True)
            + agent_constants(False, network=True) + agent_constants(False, True, network=True)
            + agent_constants(False, True, True, network=True) + draft_constants()
-           if agent else ''), encoding='utf-8')
+           if agent else agent_constants(True) if inspect else ''), encoding='utf-8')
 
 
 def check_imports(exe):

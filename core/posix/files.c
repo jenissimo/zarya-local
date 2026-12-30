@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: Apache-2.0
+// Descriptor-rooted project reads for Linux and macOS. No shell, network,
+// filesystem writes or path-based reopen after validation.
+#define _GNU_SOURCE 1
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <pwd.h>
+#include <stdio.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+struct z_open_how { uint64_t flags, mode, resolve; };
+#define Z_NO_XDEV 0x01u
+#define Z_NO_SYMLINKS 0x04u
+#define Z_BENEATH 0x08u
+#elif defined(__APPLE__)
+#include <sys/mount.h>
+#else
+#error Unsupported operating system
+#endif
+
+#define Z_PATH_MAX 4096u
+#define Z_DEPTH_MAX 128u
+#define Z_ENTRIES_MAX 16384u
+
+static int same_id(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+static int unchanged(const struct stat *a, const struct stat *b) {
+    if (!same_id(a,b) || a->st_mode != b->st_mode || a->st_nlink != b->st_nlink || a->st_size != b->st_size) return 0;
+#ifdef __APPLE__
+    return a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec &&
+           a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec && a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
+#else
+    return a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+#endif
+}
+static int mount_ok(int root, int fd) {
+    struct stat a,b;
+    if (fstat(root,&a) || fstat(fd,&b) || a.st_dev != b.st_dev) return 0;
+#ifdef __APPLE__
+    struct statfs x,y;
+    if (fstatfs(root,&x) || fstatfs(fd,&y) || strcmp(x.f_mntonname,y.f_mntonname)) return 0;
+#endif
+    return 1;
+}
+static int open_child(int root, int parent, const char *name, int folder) {
+    struct stat before;
+    if (fstatat(parent,name,&before,AT_SYMLINK_NOFOLLOW)) return -1;
+    if (folder ? !S_ISDIR(before.st_mode) : (!S_ISREG(before.st_mode) || before.st_nlink != 1)) {
+        errno = EACCES; return -1;
+    }
+    int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (folder ? O_DIRECTORY : 0);
+    int fd;
+#ifdef __linux__
+    struct z_open_how how = { (uint64_t)flags, 0, Z_NO_XDEV | Z_NO_SYMLINKS | Z_BENEATH };
+    fd = (int)syscall(SYS_openat2, parent, name, &how, sizeof(how));
+#else
+    fd = openat(parent, name, flags);
+#endif
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd,&st) || !same_id(&before,&st) || !mount_ok(root,fd) ||
+        (folder ? !S_ISDIR(st.st_mode) : (!S_ISREG(st.st_mode) || st.st_nlink != 1))) {
+        close(fd); errno = EACCES; return -1;
+    }
+    return fd;
+}
+
+// Defend the ABI even when called directly rather than through Blood.
+static int component(const char *p, size_t n) {
+    if (!n || n > 255 || p[0] == '.') return 0;
+    for (size_t i=0; i<n; i++) {
+        unsigned char c=(unsigned char)p[i];
+        if (c < 32 || c == 127 || c == '\\' || c == '/') return 0;
+        if (c == 0xc2 && i+1<n && (unsigned char)p[i+1] >= 0x80 && (unsigned char)p[i+1] <= 0x9f) return 0;
+    }
+    return 1;
+}
+// Do not hand undecodable names across the UTF-8 ABI.
+static int utf8(const unsigned char *s, size_t n) {
+    for (size_t i=0; i<n;) {
+        unsigned c=s[i++], need=0; uint32_t v=0, min=0;
+        if (c < 0x80) continue;
+        if (c >= 0xc2 && c <= 0xdf) { need=1; v=c&31; min=0x80; }
+        else if (c >= 0xe0 && c <= 0xef) { need=2; v=c&15; min=0x800; }
+        else if (c >= 0xf0 && c <= 0xf4) { need=3; v=c&7; min=0x10000; }
+        else return 0;
+        if (i+need > n) return 0;
+        while (need--) { unsigned x=s[i++]; if ((x&0xc0)!=0x80) return 0; v=(v<<6)|(x&63); }
+        if (v < min || v > 0x10ffff || (v >= 0xd800 && v <= 0xdfff)) return 0;
+    }
+    return 1;
+}
+#define Z_SECRETS_MAX 32u
+struct policy { char root[Z_PATH_MAX+1], secret[Z_SECRETS_MAX][Z_PATH_MAX+1]; size_t n; };
+
+static unsigned char fold_ascii(unsigned char c) { return c >= 'A' && c <= 'Z' ? (unsigned char)(c+32) : c; }
+static int within(const char *path, const char *base) {
+    size_t i=0;
+    while (base[i] && path[i] && fold_ascii((unsigned char)base[i])==fold_ascii((unsigned char)path[i])) i++;
+    if (base[i]) return 0;
+    return i==1 || path[i]==0 || path[i]=='/';
+}
+static int hidden_ancestor(const char *path) {
+    for (size_t i=1; path[i]; i++) if (path[i]=='.' && path[i-1]=='/') return 1;
+    return 0;
+}
+static int clean_absolute(const char *path) {
+    size_t n=strlen(path), part=1;
+    if (!n || n>Z_PATH_MAX || path[0]!='/') return 0;
+    for (size_t i=1; i<=n; i++) {
+        unsigned char c=(unsigned char)path[i];
+        if (c && (c<32 || c==127 || c=='\\')) return 0;
+        if (c=='/' || !c) {
+            size_t len=i-part;
+            if (!len || (len==1 && path[part]=='.') || (len==2 && path[part]=='.' && path[part+1]=='.')) return 0;
+            part=i+1;
+        }
+    }
+    return 1;
+}
+// Resolve an existing sensitive path, or an absent final leaf whose parent
+// can be resolved. Anything more ambiguous denies the whole operation.
+static int add_secret(struct policy *p, const char *raw) {
+    if (!raw || !*raw) return 1;
+    if (!clean_absolute(raw) || p->n+2>Z_SECRETS_MAX) return 0;
+    char resolved[Z_PATH_MAX+1];
+    if (!realpath(raw,resolved)) {
+        if (errno!=ENOENT) return 0;
+        char parent[Z_PATH_MAX+1]; size_t n=strlen(raw);
+        memcpy(parent,raw,n+1);
+        char *last=strrchr(parent,'/');
+        if (!last || last==parent || !last[1]) return 0;
+        const char *leaf=raw+(last-parent)+1;
+#ifdef __APPLE__
+        // A missing non-ASCII leaf cannot be compared reliably on a
+        // normalization- and case-insensitive volume without opening it.
+        for (const unsigned char *c=(const unsigned char *)leaf; *c; c++) if (*c>=128) return 0;
+#endif
+        *last=0;
+        if (!realpath(parent,resolved)) return 0;
+        size_t at=strlen(resolved), len=strlen(leaf);
+        if (at+1+len>Z_PATH_MAX) return 0;
+        resolved[at++]='/'; memcpy(resolved+at,leaf,len+1);
+    }
+    strcpy(p->secret[p->n++],raw);
+    strcpy(p->secret[p->n++],resolved);
+    return 1;
+}
+static int blocked(const struct policy *p, const char *path) {
+    for (size_t i=0; i<p->n; i++) if (within(path,p->secret[i])) return 1;
+    return 0;
+}
+static int fd_path(int fd, char *path) {
+    struct stat current, observed;
+    if (fstat(fd,&current)) return 0;
+#ifdef __APPLE__
+    if (fcntl(fd,F_GETPATH,path)<0) return 0;
+#else
+    char link[64]; int len=snprintf(link,sizeof link,"/proc/self/fd/%d",fd);
+    if (len<0 || (size_t)len>=sizeof link) return 0;
+    ssize_t got=readlink(link,path,Z_PATH_MAX);
+    if (got<=0 || got>=Z_PATH_MAX) return 0;
+    path[got]=0;
+#endif
+    return clean_absolute(path) && !stat(path,&observed) && same_id(&current,&observed);
+}
+static int policy_root(int fd, struct policy *p) {
+    p->n=0;
+    struct stat current;
+    if (fstat(fd,&current) || !S_ISDIR(current.st_mode) || !fd_path(fd,p->root) || hidden_ancestor(p->root)) return 0;
+    char scratch[16384], home_real[Z_PATH_MAX+1]; struct passwd rec, *pw=NULL;
+    if (getpwuid_r(getuid(),&rec,scratch,sizeof scratch,&pw) || !pw || !pw->pw_dir || !realpath(pw->pw_dir,home_real)) return 0;
+    if (within(home_real,p->root)) return 0;
+    char env_home[Z_PATH_MAX+1] = "";
+    const char *home=getenv("HOME");
+    if (home && *home) {
+        if (!clean_absolute(home) || !realpath(home,env_home) || within(env_home,p->root)) return 0;
+    }
+    const char *vars[]={"XDG_CONFIG_HOME","GH_CONFIG_DIR","GOOGLE_APPLICATION_CREDENTIALS",
+        "AWS_SHARED_CREDENTIALS_FILE","CLOUDSDK_CONFIG","DOCKER_CONFIG","NETRC","NPM_CONFIG_USERCONFIG","ZARYA_HOME"};
+    for (size_t i=0; i<sizeof vars/sizeof vars[0]; i++) if (!add_secret(p,getenv(vars[i]))) return 0;
+#ifdef __APPLE__
+    const char *mac[]={"/Library/Keychains","/Library/Application Support"};
+    const char *homes[]={home_real,env_home};
+    for (size_t h=0; h<sizeof homes/sizeof homes[0]; h++) {
+        if (!homes[h][0] || (h==1 && !strcmp(homes[0],homes[1]))) continue;
+        char library[Z_PATH_MAX+1]; struct stat st;
+        int ln=snprintf(library,sizeof library,"%s/Library",homes[h]);
+        if (ln<0 || (size_t)ln>=sizeof library) return 0;
+        int missing=stat(library,&st)!=0;
+        if (missing && errno!=ENOENT) return 0;
+        for (size_t i=0; i<sizeof mac/sizeof mac[0]; i++) {
+            char path[Z_PATH_MAX+1];
+            int n=snprintf(path,sizeof path,"%s%s",homes[h],mac[i]);
+            if (n<0 || (size_t)n>=sizeof path) return 0;
+            if (missing) {
+                // Home is resolved; no Library exists to redirect these yet.
+                // Re-evaluate on every operation, including after creation.
+                if (p->n>=Z_SECRETS_MAX) return 0;
+                strcpy(p->secret[p->n++],path);
+            } else if (!add_secret(p,path)) return 0;
+        }
+    }
+#endif
+    return !blocked(p,p->root);
+}
+static int policy_fd(const struct policy *p, int fd) {
+    char path[Z_PATH_MAX+1];
+    return fd_path(fd,path) && within(path,p->root) && !blocked(p,path);
+}
+int32_t zarya_root(void) {
+    int fd=open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct policy p;
+    if (!policy_root(fd,&p)) { close(fd); return -1; }
+    return fd;
+}
+int32_t zarya_release(int32_t fd) { return close(fd) == 0 ? 0 : -1; }
+
+struct walk { int fd[Z_DEPTH_MAX+1]; char name[Z_DEPTH_MAX][256]; size_t count; };
+static void close_walk(struct walk *w) { while (w->count) close(w->fd[--w->count]); }
+static int walk_ok(const struct walk *w) {
+    for (size_t i=1; i<w->count; i++) {
+        struct stat a,b;
+        if (fstat(w->fd[i],&a) || fstatat(w->fd[i-1],w->name[i-1],&b,AT_SYMLINK_NOFOLLOW) || !same_id(&a,&b)) return 0;
+    }
+    return 1;
+}
+static int descend(struct walk *w, const char *p, size_t n, int folder) {
+    if (w->count > Z_DEPTH_MAX || !component(p,n) || !utf8((const unsigned char *)p,n)) return 0;
+    memcpy(w->name[w->count-1],p,n); w->name[w->count-1][n]=0;
+    int fd=open_child(w->fd[0],w->fd[w->count-1],w->name[w->count-1],folder);
+    if (fd < 0) return 0;
+    w->fd[w->count++]=fd;
+    return walk_ok(w);
+}
+static int64_t read_file(int fd, uint8_t *out, size_t cap) {
+    struct stat before,after;
+    if (fstat(fd,&before) || !S_ISREG(before.st_mode) || before.st_nlink != 1 || before.st_size < 0) return -1;
+    if ((uint64_t)before.st_size > cap) return -2;
+    size_t used=0;
+    while (used < cap) {
+        ssize_t n=read(fd,out+used,cap-used);
+        if (n < 0) { if (errno==EINTR) continue; return -1; }
+        if (!n) break;
+        used+=(size_t)n;
+    }
+    unsigned char extra;
+    ssize_t n;
+    do { n=read(fd,&extra,1); } while (n<0 && errno==EINTR);
+    if (n<0) return -1;
+    if (n>0) return -2;
+    if (fstat(fd,&after) || !unchanged(&before,&after) || (uint64_t)after.st_size != used) return -1;
+    return (int64_t)used;
+}
+static int64_t list_dir(int root, int dir, uint8_t *out, size_t cap, const struct policy *policy) {
+    struct stat before,after;
+    if (fstat(dir,&before) || !S_ISDIR(before.st_mode)) return -1;
+    // A new open file description: dup() would share and advance root's offset.
+    int copy=open_child(root,dir,".",1);
+    if (copy<0) return -1;
+    DIR *d=fdopendir(copy);
+    if (!d) { close(copy); return -1; }
+    size_t used=0, scanned=0; int64_t result=-1;
+    for (;;) {
+        errno=0; struct dirent *e=readdir(d);
+        if (!e) { if (errno) goto done; break; }
+        if (++scanned > Z_ENTRIES_MAX) { result=-2; goto done; }
+        size_t len=strlen(e->d_name);
+        if (!component(e->d_name,len) || !utf8((const unsigned char *)e->d_name,len)) continue;
+        struct stat info;
+        if (fstatat(dir,e->d_name,&info,AT_SYMLINK_NOFOLLOW)) goto done;
+        int folder=S_ISDIR(info.st_mode);
+        if (!folder && (!S_ISREG(info.st_mode) || info.st_nlink != 1)) continue;
+        int child=open_child(root,dir,e->d_name,folder);
+        if (child<0) continue;
+        struct stat got;
+        int ok=!fstat(child,&got) && same_id(&got,&info);
+        int allowed=ok && policy_fd(policy,child);
+        close(child);
+        if (!ok) goto done;
+        if (!allowed) continue;
+        size_t needed=len+(size_t)folder+1;
+        if (needed > cap-used) { result=-2; goto done; }
+        memcpy(out+used,e->d_name,len); used+=len;
+        if (folder) out[used++]='/';
+        out[used++]=0;
+    }
+    if (fstat(dir,&after) || !unchanged(&before,&after)) goto done;
+    result=(int64_t)used;
+done:
+    closedir(d); return result;
+}
+int64_t zarya_inspect(int32_t root, uint32_t mode, const uint8_t *path, uint64_t path_len, uint8_t *out, uint64_t cap) {
+    if (mode>2 || !path || !path_len || path_len>Z_PATH_MAX || cap>SIZE_MAX || cap>INT64_MAX || (!out && cap)) return -1;
+    struct policy policy;
+    if (!policy_root(root,&policy)) return -1;
+    struct walk w={0};
+    // open_child accepts "." only internally. It anchors an independent fd.
+    int base=open_child(root,root,".",1);
+    if (base<0) return -1;
+    w.fd[w.count++]=base;
+    int64_t result=-1;
+    if (!(path_len==1 && path[0]=='.')) {
+        size_t begin=0;
+        for (size_t i=0; i<=path_len; i++) {
+            if (i<path_len && path[i]!='/') continue;
+            int folder=(i<path_len || mode!=0);
+            if (!descend(&w,(const char *)path+begin,i-begin,folder)) goto done;
+            if (!policy_fd(&policy,w.fd[w.count-1])) goto done;
+            begin=i+1;
+        }
+    } else if (mode==0) goto done;
+    if (!walk_ok(&w)) goto done;
+    if (mode==1) result=list_dir(w.fd[0],w.fd[w.count-1],out,(size_t)cap,&policy);
+    else if (mode==0) result=read_file(w.fd[w.count-1],out,(size_t)cap);
+    else {
+        int file=open_child(w.fd[0],w.fd[w.count-1],".gitignore",0);
+        if (file<0) { if (errno==ENOENT) result=-3; goto done; }
+        struct stat a,b;
+        if (policy_fd(&policy,file) && fstat(file,&a)==0) {
+            result=read_file(file,out,(size_t)cap);
+            if (fstatat(w.fd[w.count-1],".gitignore",&b,AT_SYMLINK_NOFOLLOW) || !same_id(&a,&b)) result=-1;
+        }
+        close(file);
+    }
+    if (!walk_ok(&w) || !policy_fd(&policy,w.fd[0])) result=-1;
+done:
+    close_walk(&w); return result;
+}

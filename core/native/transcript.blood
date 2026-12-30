@@ -18,34 +18,6 @@ priv fn replay_work_fits(work: u64, count: u64) -> bool {
     work <= REPLAY_WORK_LIMIT && count <= REPLAY_WORK_LIMIT - work
 }
 
-// Reject unknown fields and repeated keys, including escaped spellings.
-// The field list is small and supplied by this module, never by the file.
-priv fn replay_keys(node: std.json.DocNode, keys: [str]) -> bool {
-    if !node.is_object() || node.len() > keys.len { return false }
-    let fields = node.fields()
-    let seen = 0u64
-    while fields.next(node) is .Some(field) {
-        let bit = 0u64
-        for i in 0..keys.len {
-            if std.bytes.eq(field.key(), keys[i]) { bit = 1u64 << i; break }
-        }
-        if bit == 0 || (seen & bit) != 0 { return false }
-        seen = seen | bit
-    }
-    true
-}
-
-priv fn replay_label(s: str, limit: u64) -> bool {
-    if s.len() == 0 || s.len() > limit { return false }
-    let i = 0u64
-    while i < s.len() {
-        let d = std.text.decode_char(s, i)
-        if d.c < 32 || (d.c >= 127 && d.c <= 159) || std.text.is_whitespace(d.c) { return false }
-        i += d.len
-    }
-    true
-}
-
 // Rust stores pictures inline. Reject URL schemes that could turn replay
 // into a request for a new local file or a remote resource.
 priv fn replay_picture(url: str) -> bool {

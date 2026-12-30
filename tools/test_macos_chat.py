@@ -50,6 +50,21 @@ class MacBuilder(unittest.TestCase):
         (self.objects / '0000.o').write_bytes(obj(0x1000007))
         with self.assertRaises(ValueError): mac.objects_for(self.objects)
 
+    def test_object_profile_requires_explicit_matching_flag(self):
+        meta = self.objects / 'metadata.json'
+        for marker in (None, False, 1, 'true'):
+            meta.write_text(json.dumps({'target': 'macos-arm64', 'count': 1, 'project': marker}))
+            with self.subTest(marker=marker):
+                with self.assertRaises(ValueError): mac.objects_for(self.objects)
+                with self.assertRaises(ValueError): mac.objects_for(self.objects, project=True)
+        meta.write_text(json.dumps({'target': 'macos-arm64', 'count': 1, 'project': True}))
+        self.assertEqual(len(mac.objects_for(self.objects, project=True)), 1)
+        with self.assertRaises(ValueError): mac.objects_for(self.objects)
+        meta.write_text(json.dumps({'target': 'macos-arm64', 'count': 1}))
+        with self.assertRaises(ValueError): mac.objects_for(self.objects, project=True)
+        meta.write_text('{"target":"macos-arm64","count":1,"project":true,"project":false}')
+        with self.assertRaises(ValueError): mac.objects_for(self.objects, project=True)
+
     def test_archive_checks_every_object_and_required_symbols(self):
         path = self.root / 'lib.a'
         symbols = '\n'.join('000 T _' + s for s in mac.pinned.SYMBOLS)
@@ -71,6 +86,7 @@ class MacBuilder(unittest.TestCase):
             calls.append((args, dict(env), description))
             if failing == description: raise ValueError('fixture failure')
             if description == 'macOS SDK lookup': return str(self.root)
+            if description == 'Project source compile': Path(args[args.index('-o') + 1]).write_bytes(obj())
             if description == 'Chat link': Path(args[args.index('-o') + 1]).write_bytes(b'signed executable')
             if description == 'Dependency check': return args[-1] + ':\n\t' + dependency + ' (compatibility version 1.0)\n'
             return 'ok'
@@ -89,6 +105,7 @@ class MacBuilder(unittest.TestCase):
         mac.build(self.source, self.objects, self.output)
         self.assertEqual(self.output.read_bytes(), b'signed executable')
         by_name = {name: (args, env) for args, env, name in calls}
+        self.assertNotIn('Project source compile', by_name)
         make, env = by_name['LuaJIT static build']
         self.assertIn('BUILDMODE=static', make)
         self.assertIn('CC=/usr/bin/clang', make)
@@ -99,6 +116,42 @@ class MacBuilder(unittest.TestCase):
         self.assertEqual(by_name['Local version check'][0][-1], '--version')
         with self.assertRaises(ValueError): mac.build(self.source, self.objects, self.output)
         self.assertEqual(self.output.read_bytes(), b'signed executable')
+
+    def test_project_profile_compiles_and_links_checked_native_source(self):
+        meta = self.objects / 'metadata.json'
+        meta.write_text(json.dumps({'target': 'macos-arm64', 'count': 1, 'project': True}))
+        calls = self.mock_build()
+        mac.build(self.source, self.objects, self.output, project=True)
+        by_name = {name: args for args, _, name in calls}
+        compile_args = by_name['Project source compile']
+        self.assertEqual(compile_args[1:4], ['--sdk', 'macosx', 'clang'])
+        self.assertIn('-arch', compile_args)
+        self.assertIn('arm64', compile_args)
+        self.assertIn('-mmacosx-version-min=15.0', compile_args)
+        self.assertIn('-std=c11', compile_args)
+        self.assertIn('-c', compile_args)
+        project_obj = compile_args[compile_args.index('-o') + 1]
+        self.assertIn(project_obj.casefold(), [arg.casefold() for arg in by_name['Chat link']])
+        self.assertIn('Dependency check', by_name)
+        self.assertIn('Code signature check', by_name)
+        self.assertIn('Local version check', by_name)
+        self.assertEqual(self.output.read_bytes(), b'signed executable')
+
+    def test_bad_project_object_never_links_or_publishes(self):
+        meta = self.objects / 'metadata.json'
+        meta.write_text(json.dumps({'target': 'macos-arm64', 'count': 1, 'project': True}))
+        calls = self.mock_build()
+        with patch.object(mac.posix_chat, 'validate_object', side_effect=[None, ValueError('bad project object')]):
+            with self.assertRaises(ValueError): mac.build(self.source, self.objects, self.output, project=True)
+        self.assertNotIn('Chat link', [name for _, _, name in calls])
+        self.assertFalse(self.output.exists())
+
+    def test_project_compile_failure_does_not_link(self):
+        (self.objects / 'metadata.json').write_text(json.dumps({'target': 'macos-arm64', 'count': 1, 'project': True}))
+        calls = self.mock_build(failing='Project source compile')
+        with self.assertRaises(ValueError): mac.build(self.source, self.objects, self.output, project=True)
+        self.assertNotIn('Chat link', [name for _, _, name in calls])
+        self.assertFalse(self.output.exists())
 
     def test_dynamic_lua_never_publishes(self):
         self.mock_build('/usr/local/lib/libluajit-5.1.dylib')

@@ -85,48 +85,6 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
     .Some(move batch)
 }
 
-priv fn assistant_row(a: Answer, batch: [ProjectCall]) -> str {
-    let data = std.bytes.Bytes.new()
-    data.push_str("{\"role\":\"assistant\",\"content\":")
-    if blank(a.text.view_of()) {
-        data.push_str("null")
-    } else {
-        std.json.push_str_bytes(mut data, a.text.view_of())
-    }
-    if !blank(a.think.view_of()) {
-        data.push_str(",\"reasoning_content\":")
-        std.json.push_str_bytes(mut data, a.think.view_of())
-    }
-    if batch.len == 0 {
-        data.push_byte('}')
-        return data.into_str() ?? ""
-    }
-    data.push_str(",\"tool_calls\":[")
-    for i in 0..batch.len() {
-        let c = batch[i]
-        if i != 0 { data.push_byte(',') }
-        data.push_str("{\"id\":")
-        std.json.push_str_bytes(mut data, c.id)
-        data.push_str(",\"type\":\"function\",\"function\":{\"name\":")
-        std.json.push_str_bytes(mut data, c.name)
-        data.push_str(",\"arguments\":")
-        if c.valid { std.json.push_str_bytes(mut data, c.args) } else { data.push_str("\"{}\"") }
-        data.push_str("}}")
-    }
-    data.push_str("]}")
-    data.into_str() ?? ""
-}
-
-priv fn result_row(id: str, content: str) -> str {
-    let data = std.bytes.Bytes.new()
-    data.push_str("{\"role\":\"tool\",\"tool_call_id\":")
-    std.json.push_str_bytes(mut data, id)
-    data.push_str(",\"content\":")
-    std.json.push_str_bytes(mut data, content)
-    data.push_byte('}')
-    data.into_str() ?? ""
-}
-
 priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
                      mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants, mut last_job: u32,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen) -> u8

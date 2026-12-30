@@ -21,7 +21,7 @@ priv fn context_fold_read(args: str) -> bool {
     if !replay_keys(root, ["path", "offset", "limit"]) { return false }
     let path = (root.get("path") ?? return false).as_str() ?? return false
     let lower = std.text.ascii_lower_str(path)
-    path != "" && !draft_target(path) && lower != "spec.md" &&
+    path != "" && lower != "spec.md" &&
         lower != "./spec.md" && lower != ".\\spec.md"
 }
 

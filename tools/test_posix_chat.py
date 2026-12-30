@@ -122,6 +122,20 @@ class EarlyRejection(unittest.TestCase):
             posix_chat.link_linux(self.objects, self.luajit, self.output)
         self.assertFalse(self.output.exists())
 
+    def test_project_profile_is_explicit_and_cannot_be_ambiguous(self):
+        self.linux()
+        meta = self.objects / "metadata.json"
+        with self.assertRaises(ValueError):
+            posix_chat.link_linux(self.objects, self.luajit, self.output, project=True)
+        for value in ("false", "1", "null", 'false, "project":true'):
+            meta.write_text('{"target":"linux-x64","count":2,"project":' + value + '}', encoding="ascii")
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                posix_chat.link_linux(self.objects, self.luajit, self.output, project=True)
+        meta.write_text('{"target":"linux-x64","count":2,"project":true}', encoding="ascii")
+        self.assert_link_rejected()
+        parts = posix_chat.objects_for(self.objects, "linux-x64", True)
+        self.assertEqual([p.name for p in parts], ["0000.o", "0001.o"])
+
     def test_existing_output_is_not_overwritten(self):
         self.output.write_bytes(b"do not touch")
         with self.assertRaises(ValueError):

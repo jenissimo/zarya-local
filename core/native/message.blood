@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+// Reject unknown fields and repeated keys, including escaped spellings.
+// The field list is small and supplied by this module, never by the file.
+priv fn replay_keys(node: std.json.DocNode, keys: [str]) -> bool {
+    if !node.is_object() || node.len() > keys.len { return false }
+    let fields = node.fields()
+    let seen = 0u64
+    while fields.next(node) is .Some(field) {
+        let bit = 0u64
+        for i in 0..keys.len {
+            if std.bytes.eq(field.key(), keys[i]) { bit = 1u64 << i; break }
+        }
+        if bit == 0 || (seen & bit) != 0 { return false }
+        seen = seen | bit
+    }
+    true
+}
+
+priv fn replay_label(s: str, limit: u64) -> bool {
+    if s.len() == 0 || s.len() > limit { return false }
+    let i = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if d.c < 32 || (d.c >= 127 && d.c <= 159) || std.text.is_whitespace(d.c) { return false }
+        i += d.len
+    }
+    true
+}
+
+priv fn assistant_row(a: Answer, batch: [ProjectCall]) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"role\":\"assistant\",\"content\":")
+    if blank(a.text.view_of()) {
+        data.push_str("null")
+    } else {
+        std.json.push_str_bytes(mut data, a.text.view_of())
+    }
+    if !blank(a.think.view_of()) {
+        data.push_str(",\"reasoning_content\":")
+        std.json.push_str_bytes(mut data, a.think.view_of())
+    }
+    if batch.len == 0 {
+        data.push_byte('}')
+        return data.into_str() ?? ""
+    }
+    data.push_str(",\"tool_calls\":[")
+    for i in 0..batch.len() {
+        let c = batch[i]
+        if i != 0 { data.push_byte(',') }
+        data.push_str("{\"id\":")
+        std.json.push_str_bytes(mut data, c.id)
+        data.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+        std.json.push_str_bytes(mut data, c.name)
+        data.push_str(",\"arguments\":")
+        if c.valid { std.json.push_str_bytes(mut data, c.args) } else { data.push_str("\"{}\"") }
+        data.push_str("}}")
+    }
+    data.push_str("]}")
+    data.into_str() ?? ""
+}
+
+priv fn result_row(id: str, content: str) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"role\":\"tool\",\"tool_call_id\":")
+    std.json.push_str_bytes(mut data, id)
+    data.push_str(",\"content\":")
+    std.json.push_str_bytes(mut data, content)
+    data.push_byte('}')
+    data.into_str() ?? ""
+}

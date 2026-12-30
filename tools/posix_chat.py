@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compile the standalone chat for Linux x64 or Apple Silicon without a target SDK.
+"""Compile the private or read-only client for Linux x64 or Apple Silicon without a target SDK.
 
 The first step produces relocatable objects. Only Linux x64 linking is tested.
 The inputs to the linker must come from a trusted local build.
@@ -45,7 +45,7 @@ def new_path(output):
         raise ValueError('Choose a fresh output path.')
 
 
-def emit(compiler, clang, target, output):
+def emit(compiler, clang, target, output, project=False):
     new_path(output)
     if target not in TARGETS:
         raise ValueError('Unsupported target.')
@@ -53,13 +53,16 @@ def emit(compiler, clang, target, output):
     triple, cpu = TARGETS[target]
     with tempfile.TemporaryDirectory(prefix='zarya-objects-') as temp:
         root = Path(temp)
-        # The exact same private sources are used on all targets. Never stage
-        # the Windows project tools or a host-format library in this package.
-        blood_chat.stage_sources(root, None)
+        stage = root
+        if project:
+            blood_chat.stage_regex(root)
+            stage = root / 'project'
+            stage.mkdir()
+        blood_chat.stage_sources(stage, None, inspect=project)
         env = dict(os.environ, BLOOD_TOOLCHAIN='local', BLOOD_CC=str(clang))
         ir = root / 'ir'
         subprocess.run([compiler, 'build', 'main', '--offline', '--release', '--target', target,
-                        '--emit', 'ir', '-o', ir], cwd=root, check=True, env=env, stdin=subprocess.DEVNULL)
+                        '--emit', 'ir', '-o', ir], cwd=stage, check=True, env=env, stdin=subprocess.DEVNULL)
         shards = sorted(ir.glob('*.ll'))
         if not shards or len(shards) > 10000 or any(not re.fullmatch(r'\d{4}-[\w.-]+\.ll', p.name) for p in shards):
             raise ValueError('Unexpected Blood IR layout.')
@@ -76,45 +79,70 @@ def emit(compiler, clang, target, output):
 
         with ThreadPoolExecutor(max_workers=4) as workers:
             list(workers.map(compile_shard, enumerate(shards)))
-        (dest / 'metadata.json').write_text(json.dumps({'target': target, 'count': len(shards)}),
-                                             encoding='ascii')
+        metadata = {'target': target, 'count': len(shards)}
+        if project:
+            metadata['project'] = True
+        (dest / 'metadata.json').write_text(json.dumps(metadata), encoding='ascii')
         shutil.copytree(dest, output)
     print(f'Built {len(shards)} {target} objects. Linking is a separate step.')
 
 
-def link_linux(objects, luajit, output):
+def objects_for(directory, target, project=False):
+    meta = directory / 'metadata.json'
+    if not meta.is_file() or meta.is_symlink() or meta.stat().st_size > 1024:
+        raise ValueError('Missing or invalid object metadata.')
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('Duplicate object metadata key.')
+            result[key] = value
+        return result
+    info = json.loads(meta.read_text(encoding='ascii'), object_pairs_hook=unique)
+    if not isinstance(info, dict) or info.get('target') != target:
+        raise ValueError(f'Expected {target} objects.')
+    if (project and info.get('project') is not True) or (not project and 'project' in info):
+        raise ValueError('Object profile does not match --project.')
+    count = info.get('count')
+    if type(count) is not int or not 1 <= count <= 10000:
+        raise ValueError('Invalid object count.')
+    parts = [directory / f'{i:04d}.o' for i in range(count)]
+    if set(directory.iterdir()) != {*parts, meta}:
+        raise ValueError('Incomplete or unexpected object set.')
+    for part in parts:
+        if part.is_symlink() or not part.is_file():
+            raise ValueError('Expected regular object files.')
+        validate_object(part, target)
+    return parts
+
+
+def link_linux(objects, luajit, output, project=False):
     new_path(output)
     if sys.platform != 'linux' or platform.machine().lower() != 'x86_64':
         raise ValueError('Run the linker on Linux x86_64.')
-    meta = objects / 'metadata.json'
-    if not meta.is_file() or meta.stat().st_size > 1024:
-        raise ValueError('Missing or oversized object metadata.')
-    data = json.loads(meta.read_text(encoding='ascii'))
-    if not isinstance(data, dict) or data.get('target') != 'linux-x64':
-        raise ValueError('Expected Linux x64 objects.')
-    count = data.get('count')
-    if type(count) is not int or not 1 <= count <= 10000:
-        raise ValueError('Invalid object count.')
-    parts = [objects / f'{i:04d}.o' for i in range(count)]
-    if set(objects.iterdir()) != {*parts, meta}:
-        raise ValueError('Incomplete or unexpected object set.')
-    for path in parts:
-        if not path.is_file() or path.is_symlink():
-            raise ValueError('Expected regular files.')
-        validate_object(path, 'linux-x64')
+    parts = objects_for(objects, 'linux-x64', project)
     with tempfile.TemporaryDirectory(prefix='zarya-link-') as temp:
         root = Path(temp)
         env = {'PATH': '/usr/bin:/bin', 'HOME': temp, 'LC_ALL': 'C'}
         archive = luajit.resolve(strict=True)
         posix_luajit.verify(archive, root, env, 'x86_64')
-        exe = root / 'zarya-chat'
+        if project:
+            boundary = blood_chat.CORE / 'posix' / 'files.c'
+            if not boundary.is_file() or boundary.is_symlink():
+                raise ValueError('Missing trusted POSIX project source.')
+            obj = root / 'files.o'
+            subprocess.run(['/usr/bin/gcc', '-std=c11', '-O2', '-fPIC', '-c', boundary, '-o', obj],
+                           cwd=root, check=True, env=env, stdin=subprocess.DEVNULL)
+            validate_object(obj, 'linux-x64')
+            parts.append(obj)
+        exe = root / ('zarya-posix' if project else 'zarya-chat')
         subprocess.run(['/usr/bin/gcc', '-o', exe, *(p.resolve() for p in parts), archive,
                         '-pthread', '-ldl', '-lm'], cwd=root, check=True, env=env, stdin=subprocess.DEVNULL)
         output.parent.mkdir(parents=True, exist_ok=True)
         with exe.open('rb') as source, output.open('xb') as target:
             shutil.copyfileobj(source, target)
             os.fchmod(target.fileno(), 0o755)
-    print(f'Built Linux x64 standalone chat: {output}')
+    print(f'Built Linux x64 standalone client: {output}')
 
 
 def main():
@@ -129,12 +157,13 @@ def main():
     link.add_argument('--luajit', type=Path, required=True)
     for cmd in (build, link):
         cmd.add_argument('--output', type=Path, required=True)
+        cmd.add_argument('--project', action='store_true', help='Include the read-only project tools.')
     args = parser.parse_args()
     try:
         if args.command == 'objects':
-            emit(args.compiler, args.clang, args.target, args.output)
+            emit(args.compiler, args.clang, args.target, args.output, args.project)
         else:
-            link_linux(args.objects, args.luajit, args.output)
+            link_linux(args.objects, args.luajit, args.output, args.project)
     except (ValueError, OSError, subprocess.SubprocessError) as err:
         sys.exit(str(err))
 

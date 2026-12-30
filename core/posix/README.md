@@ -1,0 +1,52 @@
+# Read-only project client for Linux and Apple Silicon
+
+The project build adds read, ls, find and grep to the [standalone client](../standalone/README.md). The Blood code for interpreting requests, reading pages, matching globs, filtering results and shortening large tool messages is shared with Windows. LuaJIT provides the embedded prompt. A small C adapter opens files relative to the project directory. There is no Rust runtime or launcher.
+
+## Build
+
+Use the same pinned Blood compiler, standard library, LLVM Clang and LuaJIT source archive as the standalone build. Choose a new output directory. Generate objects for the target you need. Both steps require the explicit project flag. The linker checks the metadata and object architecture. Only consume build products you trust.
+
+~~~powershell
+$clang = (Get-Command clang.exe).Source
+python -B tools/posix_chat.py objects --project --compiler "$compiler" --clang "$clang" --target linux-x64 --output out/inspect/linux-x64
+python -B tools/posix_chat.py objects --project --compiler "$compiler" --clang "$clang" --target macos-arm64 --output out/inspect/macos-arm64
+~~~
+
+Linux requires x86-64-v3, glibc, GCC, binutils, Make and Python 3.11 or newer. File operations require openat2 and an accessible /proc/self/fd. Build the LuaJIT archive once or reuse your existing pinned Linux archive.
+
+~~~sh
+python3 -B tools/posix_luajit.py --source luajit-src.crate --output out/inspect/libluajit.a
+python3 -B tools/posix_chat.py link-linux --project --objects out/inspect/linux-x64 --luajit out/inspect/libluajit.a --output out/inspect/zarya-posix
+~~~
+
+On Apple Silicon use macOS 15 or newer with Xcode Command Line Tools and Python 3.11 or newer. This path has object generation and host-independent tests. Linking and execution still need verification on macOS.
+
+~~~sh
+python3 -B tools/macos_chat.py --project --source luajit-src.crate --objects out/inspect/macos-arm64 --output out/inspect/zarya-posix
+~~~
+
+## Verify and run
+
+From the repository root, run the local tests. The second suite starts a temporary loopback server.
+
+~~~sh
+python3 -B core/test/posix_files.py
+python3 -B core/test/posix_project.py "$PWD/out/inspect/zarya-posix"
+~~~
+
+Launch from a project you want the local model to inspect. Use a trusted external server bound to loopback. The server can retain prompts, tool results and cache entries. This client keeps no session journal. A literal prompt can remain in shell history. Use -p - to read it from standard input.
+
+~~~sh
+export ZARYA_URL=http://127.0.0.1:18089/v1
+out/inspect/zarya-posix --read-only -p 'Where are command line options parsed?'
+out/inspect/zarya-posix --private
+~~~
+
+Project mode accepts a single task. The model can request multiple batches during that task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. Private mode has no tools. Neither mode provides shell commands, file writes, downloads, managed inference or project plug-ins.
+
+## File access
+
+* Start in an ordinary, visible project directory. The filesystem root, home directories and their parents, hidden directories and configured credential locations are unsuitable. Relative or unresolvable credential overrides can deny access.
+* Use portable relative paths. Both platforms share conservative Windows filename restrictions, including reserved device names and backslash separators. Symbolic links, multiply linked files, special files and mount crossings are refused. File size is limited to 8 MiB.
+* Find and grep use case-sensitive ignore rules on these targets. Ignore rules guide discovery. They do not protect a file from an explicit read. Keep secrets outside the project even when ignored.
+* Descriptor checks and metadata comparisons can reject concurrent changes. They cannot prevent another local process from rewriting a file. Inspect a stable tree. This preview provides bounded file access only and does not provide a sandbox for running programs.

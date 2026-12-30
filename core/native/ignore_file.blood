@@ -22,17 +22,3 @@ priv fn ignore_load(project: ProjectRoot, base: str, mut rules: IgnoreRules) -> 
     let .Some(bytes) = data else { return false }
     ignore_add(mut rules, base, bytes.view_of())
 }
-
-// Load parents once when starting below the project root. Never interpret
-// a negation inside a pruned directory. Explicit file reads skip discovery.
-priv fn ignore_start(project: ProjectRoot, root: str, mut rules: IgnoreRules) -> Option<str> needs { ProjectFs } {
-    let parts = project_parts(root, true) ?? return .None
-    let base = ""
-    for part in parts {
-        if !ignore_load(project, base, mut rules) { return .None }
-        if base != "" { base.push("/") }
-        base.push(part)
-        if ignore_skips(rules, base, true) { return .None }
-    }
-    .Some(base)
-}

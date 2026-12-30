@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+Package {
+    name: "zarya"
+    deps: [Dep { name: "regex", source: .Path { path: "../regex" }, caps: [] }]
+    entry: "main"
+    caps: [.Env, .Stdio, .Net, .Clock]
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "zarya_root", "zarya_inspect", "zarya_release",
+            "luaL_newstate", "luaL_openlibs", "lua_close", "luaL_loadbufferx",
+            "lua_pushlstring", "lua_pushnumber", "lua_pcall", "lua_tolstring",
+            "lua_tonumber", "lua_type", "memcpy"
+        ]
+    }
+}

@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: Apache-2.0
+// Native project tools only receive bytes and child names from the project
+// boundary. Paths passed back to it are checked again on every access.
+priv const TOOL_BYTES: u64 = 51200
+priv const TOOL_ENTRIES: u64 = 4096
+priv const TOOL_SCAN: u64 = 67108864
+
+priv fn tool_binary(data: [u8]) -> bool {
+    let breaks = 0u64
+    literal_page(data, true, true, mut breaks) == std.u64.MAX
+}
+
+@derive(Copy)
+priv struct Coverage {
+    valid: bool = false
+    whole: bool = false
+}
+
+priv fn tool_read(data: [u8], offset: u64, limit: u64) -> str {
+    let seen = Coverage {}
+    read_coverage(data, offset, limit, mut seen)
+}
+
+priv fn read_coverage(data: [u8], offset: u64, limit: u64, mut seen: Coverage) -> str {
+    if tool_binary(data) { return "error: binary file, read expects UTF-8 text" }
+    let start = offset - 1
+    let window = ReadWindow { start, stop: start + limit, lines: limit }
+    let out: [u8; 51200] = [0; 51200]
+    read_block(mut window, data, mut out)
+    read_block(mut window, "", mut out)
+    let total = window.breaks + 1
+    if offset > total { return "error: offset $offset is past the end of the file ($total lines)" }
+    if window.first > TOOL_BYTES { return "error: line $offset exceeds the 50 KiB read limit" }
+    let text = std.bytes.to_str(out[..window.used]) ?? return "error: invalid UTF-8 in read range"
+    seen = Coverage { valid: true, whole: offset == 1 && total <= limit && !window.clipped }
+    let shown = if window.clipped { std.bytes.count_byte(out[..window.used], '\n') + 1 } else { limit }
+    let next = offset + shown
+    if next <= total {
+        let left = total - next + 1
+        text.push("\n\n[$left more lines in file. Use offset=$next to continue.]")
+    }
+    text
+}
+
+priv struct ToolResults {
+    text: std.bytes.Bytes
+    limit: u64
+    count: u64 = 0
+    scanned: u64 = 0
+    truncated: bool = false
+    skipped: bool = false
+    clipped_lines: bool = false
+    grep_work: u64 = 0
+    grep_more: bool = false
+}
+
+priv fn tool_row(mut out: ToolResults, line: str) -> bool {
+    if out.count >= out.limit || out.text.len() + line.len() + 1 > TOOL_BYTES {
+        out.truncated = true
+        return false
+    }
+    if out.count != 0 { out.text.push_byte('\n') }
+    out.text.push_str(line)
+    out.count += 1
+    true
+}
+
+priv fn tool_join(root: str, child: str) -> str {
+    if root == "." { return child.clone() }
+    if root.ends_with("/") || root.ends_with("\\") { return "$root$child" }
+    "$root/$child"
+}
+
+priv fn tool_walk(project: ProjectRoot, kind: str, root: str, query: GrepQuery,
+                  plan: PathGlob, mut out: ToolResults) -> Option<str>
+    needs { ProjectFs } fails { ProjectLimit }
+{
+    let rules = IgnoreRules {}
+    let start = ""
+    let queue: Vec<str> = [""]
+    let index = 0u64
+    let visited = 0u64
+    while index < queue.len() {
+        let prefix = queue[index].clone()
+        index += 1
+        let dir = if prefix == "" { root.clone() } else { tool_join(root, prefix) }
+        let .Some(entries) = project_list(project, dir)? else {
+            if prefix != "" { out.skipped = true; continue }
+            if kind != "grep" { return .Some("error: directory missing or not accessible") }
+            let file = project_read(project, root)? ?? return .Some("error: path missing or not accessible")
+            let normalized = root.replace("\\", "/")
+            let relative = std.text.strip_prefix(normalized, "./") ?? normalized.clone()
+            let last = relative.rfind("/") ?? relative.len()
+            let base = if last == relative.len() { relative.clone() } else { relative[last + 1..].clone() }
+            if !path_glob_matches(plan, relative, base) { return .None }
+            if tool_binary(file.view_of()) { return .Some("error: grep expects a text file") }
+            let _ = grep_lines(mut out, base, file.view_of(), query)
+            return .None
+        }
+        let base_path = ""
+        if kind != "ls" {
+            if prefix == "" {
+                start = ignore_start(project, root, mut rules) ?? return .Some("error: excluded or inaccessible search path")
+            }
+            base_path = if start == "" { prefix.clone() } else if prefix == "" { start.clone() } else { tool_join(start, prefix) }
+            if !ignore_load(project, base_path, mut rules) { out.skipped = true; continue }
+        }
+        for i in 0..entries.len() {
+            if visited == TOOL_ENTRIES { out.truncated = true; return .None }
+            visited += 1
+            let entry = entries[i]
+            let folder = entry.ends_with("/")
+            let base = if folder { entry[..entry.len() - 1].clone() } else { entry.clone() }
+            if !entry_rule(base, .Valid) || base.contains("/") { out.skipped = true; continue }
+            if folder && entry_rule(base, .SkipDir) { continue }
+            if kind == "ls" {
+                if !tool_row(mut out, entry) { return .None }
+                continue
+            }
+            let rel = if prefix == "" { base.clone() } else { tool_join(prefix, base) }
+            if rel.len() > 4096 { out.skipped = true; continue }
+            if rules.entries.len() != 0 {
+                let full = if base_path == "" { base.clone() } else { tool_join(base_path, base) }
+                if full.len() > 4096 { out.skipped = true; continue }
+                if ignore_skips(rules, full, folder) { continue }
+            }
+            if folder { queue.push(rel.clone()) }
+            if !path_glob_matches(plan, rel, base) { continue }
+            if kind == "find" {
+                if !tool_row(mut out, if folder { "$rel/" } else { rel }) { return .None }
+            } else if !folder && !entry_rule(base, .SkipFile) {
+                let content = project_read(project, tool_join(root, rel)) catch { ProjectLimit {} => .None }
+                let .Some(data) = content else { out.skipped = true; continue }
+                if !grep_lines(mut out, rel, data.view_of(), query) { return .None }
+            }
+        }
+    }
+    .None
+}
+
+priv struct ToolInput {
+    path: str = "."
+    offset: u64 = 1
+    limit: u64 = 0
+    pattern: str = ""
+    mask: str = ""
+    exact: bool = false
+    fold: bool = false
+    context: u64 = 0
+}
+
+// Pure preflight. Check every member before opening the first project handle.
+priv fn tool_arguments(name: str, args: std.json.DocNode, mut input: ToolInput) -> str {
+    if name != "read" && name != "ls" && name != "find" && name != "grep" { return "error: unknown tool" }
+    // Keep the runtime contract aligned with additionalProperties=false.
+    let fields = args.fields()
+    let seen = 0u64
+    while fields.next(args) is .Some(field) {
+        let key = std.bytes.to_str(field.key()) ?? return "error: invalid argument name"
+        let bit = match key {
+            "path" => 1u64,
+            "limit" => 2u64,
+            "offset" => if name == "read" { 4u64 } else { 0u64 },
+            "pattern" => if name == "find" || name == "grep" { 8u64 } else { 0u64 },
+            "glob" => if name == "grep" { 16u64 } else { 0u64 },
+            "literal" => if name == "grep" { 32u64 } else { 0u64 },
+            "ignoreCase" => if name == "grep" { 64u64 } else { 0u64 },
+            "context" => if name == "grep" { 128u64 } else { 0u64 },
+            _ => 0u64,
+        }
+        if bit == 0 { return "error: unsupported tool argument" }
+        if (seen & bit) != 0 { return "error: duplicate tool argument" }
+        seen = seen | bit
+    }
+    let path = "."
+    if args.get("path") is .Some(v) {
+        path = v.as_str() ?? return "error: path must be a string"
+        if path == "" || path.len() > 4096 || path.contains("\x00") { return "error: invalid path length" }
+    } else if name == "read" { return "error: read requires path" }
+    let limit = match name { "read" => 2000u64, "ls" => 500u64, "find" => 1000u64, _ => 100u64 }
+    if args.get("limit") is .Some(v) {
+        limit = v.as_u64() ?? 0
+        if limit == 0 || limit > 2000 { return "error: limit must be an integer from 1 to 2000" }
+    }
+    if name == "read" {
+        let offset = 1u64
+        if args.get("offset") is .Some(v) {
+            offset = v.as_u64() ?? 0
+            if offset == 0 || offset > 8388609 { return "error: invalid one-based read offset" }
+        }
+        input = ToolInput { path, offset, limit }
+        return ""
+    }
+    let pattern = ""
+    let mask = ""
+    let exact = false
+    let fold = false
+    let context = 0u64
+    if name != "ls" {
+        let v = args.get("pattern") ?? return "error: pattern is required"
+        pattern = v.as_str() ?? return "error: pattern must be a string"
+        if pattern == "" || pattern.len() > 4096 || pattern.contains("\n") || pattern.contains("\r") || pattern.contains("\x00") {
+            return "error: expected a nonempty single-line pattern up to 4096 bytes"
+        }
+        if name == "find" { mask = pattern.clone() }
+        else {
+            if args.get("literal") is .Some(flag) {
+                exact = flag.as_bool() ?? return "error: literal must be a boolean"
+            }
+            if args.get("ignoreCase") is .Some(flag) {
+                fold = flag.as_bool() ?? return "error: ignoreCase must be a boolean"
+            }
+            if args.get("context") is .Some(n) {
+                context = n.as_u64() ?? 101
+                if context > 100 { return "error: context must be an integer from 0 to 100" }
+            }
+            if args.get("glob") is .Some(g) {
+                mask = g.as_str() ?? return "error: glob must be a string"
+                if mask == "" || mask.len() > 4096 || mask.contains("\x00") ||
+                   mask.contains("\n") || mask.contains("\r") {
+                    return "error: invalid glob"
+                }
+            }
+        }
+    }
+    input = ToolInput { path, limit, pattern, mask, exact, fold, context }
+    ""
+}
+
+priv fn search_prepare(name: str, input: ToolInput, mut plan: PathGlob, mut query: GrepQuery) -> str {
+    if input.mask != "" {
+        let error = path_glob_prepare(input.mask, name == "find", mut plan)
+        if error != "" { return error }
+    }
+    if name == "grep" {
+        let error = grep_prepare(input.pattern, input.exact, input.fold, input.context, mut query)
+        if error != "" { return error }
+    }
+    ""
+}
+
+// Load parents once when starting below the project root. Never interpret
+// a negation inside a pruned directory. Explicit file reads skip discovery.
+priv fn ignore_start(project: ProjectRoot, root: str, mut rules: IgnoreRules) -> Option<str> needs { ProjectFs } {
+    let parts = project_parts(root, true) ?? return .None
+    let base = ""
+    for part in parts {
+        if !ignore_load(project, base, mut rules) { return .None }
+        if base != "" { base.push("/") }
+        base.push(part)
+        if ignore_skips(rules, base, true) { return .None }
+    }
+    .Some(base)
+}
+
+// Both wrappers use the same read and coverage computation. Windows keeps
+// these bytes for version tracking; POSIX never grants write coverage.
+priv fn tool_inspect_read(project: ProjectRoot, input: ToolInput, mut file: std.bytes.Bytes,
+                          mut coverage: Coverage) -> str needs { ProjectFs } fails { ProjectLimit } {
+    file = project_read(project, input.path)? ?? return "error: file missing or not accessible"
+    read_coverage(file.view_of(), input.offset, input.limit, mut coverage)
+}
+
+priv fn tool_inspect(project: ProjectRoot, name: str, input: ToolInput, mut ok: bool)
+    -> str needs { ProjectFs } fails { ProjectLimit }
+{
+    if name == "read" {
+        let file = std.bytes.Bytes.new()
+        let coverage = Coverage {}
+        let result = tool_inspect_read(project, input, mut file, mut coverage)?
+        ok = coverage.valid
+        return result
+    }
+    // Compile once for the entire walk, before reading the requested path.
+    let plan = PathGlob {}
+    let query = GrepQuery {}
+    let error = search_prepare(name, input, mut plan, mut query)
+    if error != "" { return error }
+    let out = ToolResults { text: std.bytes.Bytes.new(), limit: input.limit }
+    if tool_walk(project, name, input.path, query, plan, mut out)? is .Some(error) { return error.clone() }
+    if out.count == 0 {
+        if out.skipped || out.truncated { return "error: search incomplete, narrow the path or glob" }
+        ok = true
+        return match name { "ls" => "(empty directory)", "find" => "No files found matching pattern", _ => "No matches found" }
+    }
+    if out.grep_more {
+        let n = out.limit
+        let next = std.num.min(2000u64, n * 2)
+        if next > n { out.text.push_str("\n\n[$n matches limit reached. Use limit=$next for more, or refine pattern]") }
+        else { out.text.push_str("\n\n[$n matches limit reached. Refine pattern]") }
+    }
+    if out.clipped_lines { out.text.push_str("\n\n[Some lines truncated to 500 chars. Use read tool to see full lines]") }
+    if out.truncated { out.text.push_str("\n\n[Result or search limit reached. Narrow the path or pattern.]") }
+    if out.skipped { out.text.push_str("\n\n[Some entries were oversized, inaccessible or not UTF-8.]") }
+    let text = out.text.to_str() ?? return "error: invalid UTF-8 in results"
+    ok = true
+    text
+}
+
+
+test "read pages preserve UTF-8 and report the next one-based offset" {
+    assert tool_read("a\r\nдва\r\nthree", 2, 1) == "два\n\n[1 more lines in file. Use offset=3 to continue.]"
+    assert tool_read("a\r\nдва\r\nthree", 3, 1) == "three"
+    assert tool_read("a", 2, 1).starts_with("error: ")
+    assert tool_read(b"a\x00b", 1, 1).starts_with("error: ")
+    assert tool_read(b"\xff", 1, 1).starts_with("error: ")
+}
+
+test "literal grep counts rows across files and marks a real extra hit" {
+    let out = ToolResults { text: std.bytes.Bytes.new(), limit: 1 }
+    let query = GrepQuery {}
+    assert grep_prepare("x.y", true, false, 0, mut query) == ""
+    assert grep_lines(mut out, "sub/a", "abc\nx.y x.y\r\n", query)
+    assert out.text.view_of() == b"sub/a:2: x.y x.y"
+    assert grep_lines(mut out, "b", "xay", query)
+    assert !out.truncated
+    assert !grep_lines(mut out, "c", "x.y", query)
+    assert out.count == 1 && out.grep_more
+}

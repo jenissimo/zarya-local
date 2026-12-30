@@ -140,6 +140,7 @@ core/native/guides.blood
 core/native/ignore_file.blood
 core/native/ignore_rules.blood
 core/native/incident.blood
+core/native/inspect.blood
 core/native/intent.blood
 core/native/interview.blood
 core/native/inventory.blood
@@ -152,8 +153,10 @@ core/native/judge_http.blood
 core/native/live_terminal.blood
 core/native/log_text.blood
 core/native/main.blood
+core/native/message.blood
 core/native/outputs.blood
 core/native/package.blood
+core/native/path_parts.blood
 core/native/paths.blood
 core/native/points.blood
 core/native/private_live.blood
@@ -202,6 +205,11 @@ core/native/worker_plan.blood
 core/native/worker_process.blood
 core/native/workers.blood
 core/native/workflow.blood
+core/posix/README.md
+core/posix/files.blood
+core/posix/files.c
+core/posix/main.blood
+core/posix/package.blood
 core/prompts/check.md
 core/prompts/implement-and-review.md
 core/prompts/implement.md
@@ -283,6 +291,7 @@ core/standalone/README.md
 core/standalone/chat_controls.blood
 core/standalone/console.blood
 core/standalone/conversation.blood
+core/standalone/external.blood
 core/standalone/lua.blood
 core/standalone/main.blood
 core/standalone/package.blood
@@ -377,6 +386,8 @@ core/test/native_workflow.py
 core/test/network.py
 core/test/orbit.lua
 core/test/orbit.py
+core/test/posix_files.py
+core/test/posix_project.py
 core/test/private_switch.py
 core/test/process_meter.py
 core/test/profile_validation.py

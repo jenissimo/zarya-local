@@ -5,6 +5,7 @@
 @derive(Copy)
 priv struct ProjectLimit {}
 
+priv const IGNORE_FOLD: bool = true
 priv const PROJECT_BYTES: u64 = 8 * 1024 * 1024
 priv const PROJECT_NAMES: u64 = 4096
 
