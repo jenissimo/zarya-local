@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const POSIX_HELP: str = "zarya-posix --read-only -p TEXT [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Read-only project tools use the current directory. Use -p - for stdin. No session files. Use --private for tool-free chat."
+priv const POSIX_HELP: str = "zarya-posix --read-only [-p TEXT | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Read-only project tools use the current directory. Use -p - for stdin. No session files. Use --private for tool-free chat."
 
 priv struct ProjectCall {
     id: str
@@ -28,23 +28,24 @@ priv fn inspection_batch(answer: Answer) -> Option<Vec<ProjectCall>> needs { Sse
     .Some(move calls)
 }
 
-priv fn inspect_session(settings: Options, task: str, project: ProjectRoot) -> u8
+// A failed or incomplete tool batch terminates the session. Never issue a
+// later request from partially updated history.
+priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot,
+                     mut memory: ChatMemory, user: str) -> u8
     needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua }
 {
-    let config = prompt_config(INSPECT_PROMPT, PROMPT_SOURCE, settings.model, settings.effort, 98304)
-        ?? return fail_chat("Invalid Lua prompt or model settings.")
     let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
-    let history: Vec<str> = [chat_row("system", config.system), chat_row("user", task)]
-    let bytes = history[0].len() + history[1].len() + INSPECT_SCHEMA.len()
+    memory.bytes += user.len()
+    memory.history.push(user.clone())
     let count = 0u64
     let trail: Vec<u64> = []
     loop {
         let turn = Budget {}
         let edits: Vec<ContextReplacement> = []
-        if !context_budget(history.view_linear(), INSPECT_SCHEMA, bytes, 0, 0, link.limit, mut turn, mut edits) {
+        if !context_budget(memory.history.view_linear(), INSPECT_SCHEMA, memory.bytes + INSPECT_SCHEMA.len(), 0, 0, link.limit, mut turn, mut edits) {
             return fail_chat("Project context full.")
         }
-        let body = request_view(history.view_linear(), RequestOptions {
+        let body = request_view(memory.history.view_linear(), RequestOptions {
             model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
             effort: config.effort.clone(), tools: INSPECT_SCHEMA,
         }, edits.view_linear())
@@ -56,14 +57,18 @@ priv fn inspect_session(settings: Options, task: str, project: ProjectRoot) -> u
         }
         if stream.answer.calls.len() == 0 {
             let reply = chat_reply(mut stream) ?? return fail_chat("No complete answer.")
-            return if say(reply, false) { 0 } else { 1 }
+            if !say(reply, false) { return 1 }
+            let final_row = chat_row("assistant", reply)
+            memory.bytes += final_row.len()
+            memory.history.push(move final_row)
+            return 0
         }
         count += stream.answer.calls.len()
         if count > 128 { return fail_chat("Project tool call limit reached.") }
         let batch = inspection_batch(stream.answer) ?? return fail_chat("Invalid read-only tool batch.")
         let row = assistant_row(stream.answer, batch.view_linear())
-        bytes += row.len()
-        history.push(move row)
+        memory.bytes += row.len()
+        memory.history.push(move row)
         for i in 0..batch.len() {
             let c = batch[i]
             let ok = false
@@ -77,9 +82,73 @@ priv fn inspect_session(settings: Options, task: str, project: ProjectRoot) -> u
             trail.push(1)
             if stalled(trail.view_linear(), 0) { return fail_chat("Repeated inspection with no progress.") }
             let response = result_row(c.id, result)
-            bytes += response.len()
-            history.push(move response)
+            memory.bytes += response.len()
+            memory.history.push(move response)
         }
+    }
+}
+
+priv const INSPECT_BANNER: str = "ZARYA   read-only project   /new   /private   /effort   /exit\nHistory stays in memory. The local server controls its cache and logs."
+
+priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
+    needs { ModelAccess, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua }
+{
+    let config = prompt_config(INSPECT_PROMPT, PROMPT_SOURCE, settings.model, settings.effort, 98304)
+        ?? return fail_chat("Invalid Lua prompt or model settings.")
+    let memory = chat_memory(config.system)
+    if settings.task is .Some(task) {
+        if blank(task) { return fail_chat(POSIX_HELP) }
+        return inspect_turn(settings, config, project, mut memory, chat_row("user", task))
+    }
+    let reader = chat_reader()
+    let controls = ChatControlState { effort: config.effort.clone() }
+    let efforts = GLIMMER_EFFORTS
+    if !say(INSPECT_BANNER, true) { return 1 }
+    loop {
+        let line = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
+        let task = line ?? return 0
+        let trimmed = dialog_trim(task)
+        if trimmed == "" { continue }
+        if trimmed.starts_with("/") {
+            let cmd = std.text.ascii_lower_str(trimmed)
+            if cmd == "/exit" || cmd == "/quit" { return 0 }
+            if cmd == "/new" || cmd == "/clear" {
+                memory = chat_memory(config.system)
+                if !say("New project conversation.", true) { return 1 }
+                continue
+            }
+            if cmd == "/private" || cmd == "/incognito" {
+                // A single buffered reader spans both modes. Never hand the
+                // private chat project memory, tool results or a project prompt.
+                let chat = chat_config(PROMPT_SOURCE, settings.model, config.effort, 98304)
+                    ?? return fail_chat("Invalid private prompt or model settings.")
+                let back = false
+                let result = converse(settings.address, settings.model, chat, settings.limit, .None, mut reader, true, mut back)
+                if result != 0 || !back { return result }
+                if !say(INSPECT_BANNER, true) { return 1 }
+                continue
+            }
+            if cmd == "/help" {
+                if !say(INSPECT_BANNER, true) { return 1 }
+                continue
+            }
+            let features = ChatControlFeatures { read_only: true }
+            if chat_controls_dispatch(trimmed, mut controls, efforts, features) is .Some(control) && control.kind != .Help {
+                if !chat_control_console(control, mut controls, efforts, mut reader) { return 1 }
+                config.effort = controls.effort.clone()
+            } else if !say("Unknown command. Use /help.", true) { return 1 }
+            continue
+        }
+        let user = chat_row("user", task)
+        let budget = Budget {}
+        let edits: Vec<ContextReplacement> = []
+        if !context_budget(memory.history.view_linear(), INSPECT_SCHEMA, memory.bytes + INSPECT_SCHEMA.len(),
+                           user.len(), 1, settings.limit, mut budget, mut edits) {
+            if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
+            continue
+        }
+        let result = inspect_turn(settings, config, project, mut memory, user)
+        if result != 0 { return result }
     }
 }
 
@@ -95,12 +164,10 @@ pub fn main() -> u8 {
                 return private_session(settings)
             }
             if !settings.read_only { return fail_chat(POSIX_HELP) }
-            let task = settings.task ?? return fail_chat(POSIX_HELP)
-            if blank(task) { return fail_chat(POSIX_HELP) }
             provide { ProjectFs } {
                 let project = project_root() ?? return fail_chat("Cannot open this project.")
                 defer { let _ = project_close(project) }
-                inspect_session(settings, task, project)
+                inspect_session(settings, project)
             }
         }
     }

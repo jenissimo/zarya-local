@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import stat
 import sys
 import unittest
 
@@ -85,6 +86,130 @@ class PosixProject(unittest.TestCase):
             self.assertTrue(any(value.lower().startswith("error") for value in texts.values()), texts)
         if forbidden_path is not None:
             self.assertFalse(forbidden_path.exists())
+
+    def snapshot(self):
+        """Capture disposable fixtures without following links or opening FIFOs."""
+        result = {}
+        for directory, folders, files in os.walk(self.root, followlinks=False):
+            for name in folders + files:
+                path = Path(directory) / name
+                mode = path.lstat().st_mode
+                relative = path.relative_to(self.root)
+                if stat.S_ISLNK(mode):
+                    result[relative] = ("link", os.readlink(path))
+                elif stat.S_ISREG(mode):
+                    result[relative] = ("file", path.read_bytes())
+                elif stat.S_ISDIR(mode):
+                    result[relative] = ("dir",)
+                else:
+                    result[relative] = ("special", stat.S_IFMT(mode))
+        return result
+
+    def run_interactive(self, lines, replies):
+        self.assertFalse(self.responses)
+        before = self.snapshot()
+        self.env.pop("ZARYA_NO_SESSION", None)
+        self.responses.extend(wire.http(reply) for reply in replies)
+        start = len(self.requests)
+        proc = subprocess.run([str(self.exe), "--read-only", "--interactive"], cwd=self.work,
+                              env=self.env, input=("\n".join(lines) + "\n").encode(),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        out = proc.stdout.decode("utf-8", errors="strict")
+        err = proc.stderr.decode("utf-8", errors="strict")
+        requests = [item[2] for item in self.requests[start:]]
+        self.assertEqual(proc.returncode, 0, (out, err, requests))
+        self.assertFalse(self.responses, "not all scripted replies were consumed")
+        self.assertEqual(self.snapshot(), before, "interactive client changed files or wrote a journal")
+        self.assertFalse(list((self.home / "sessions").glob("**/*.jsonl")))
+        self.assertNotIn(SECRET, out + err + str(requests))
+        self.assertNotIn(OUTSIDE, out + err + str(requests))
+        return out, err, requests
+
+    def test_interactive_keeps_tool_and_answer_history_then_new_clears_it(self):
+        out, _, requests = self.run_interactive(
+            ["", "/undo", "/back", "FIRST-QUESTION-28", "", "SECOND-QUESTION-28",
+             "/new", "THIRD-QUESTION-28", "/exit", "NEVER-SENT-28"],
+            [self.call("read-first", "read", {"path": self.doc}),
+             wire.answer("FIRST-ANSWER-28"), wire.answer("SECOND-ANSWER-28"),
+             wire.answer("THIRD-ANSWER-28")])
+        self.assertEqual(len(requests), 4)
+        self.assertIn("FIRST-ANSWER-28", out)
+        self.assertIn("SECOND-ANSWER-28", out)
+        self.assertIn("THIRD-ANSWER-28", out)
+        for request in requests:
+            self.assertEqual(tools(request), {"read", "ls", "find", "grep"})
+            self.assertNotIn("/undo", str(request["messages"]))
+            self.assertNotIn("/back", str(request["messages"]))
+            self.assertNotIn("NEVER-SENT-28", str(request["messages"]))
+        self.assertEqual(requests[0]["messages"][-1], {"role": "user", "content": "FIRST-QUESTION-28"})
+        self.assertIn("needle Жук 🐈", results(requests[1])["read-first"])
+        history = requests[2]["messages"]
+        self.assertEqual(history[-1], {"role": "user", "content": "SECOND-QUESTION-28"})
+        self.assertTrue(any(row.get("role") == "user" and row.get("content") == "FIRST-QUESTION-28" for row in history))
+        self.assertTrue(any(row.get("role") == "assistant" and row.get("content") == "FIRST-ANSWER-28" for row in history))
+        self.assertIn("needle Жук 🐈", results(requests[2])["read-first"])
+        reset = requests[3]["messages"]
+        self.assertEqual([row["role"] for row in reset], ["system", "user"])
+        self.assertEqual(reset[-1]["content"], "THIRD-QUESTION-28")
+        self.assertNotIn("FIRST-ANSWER-28", str(reset))
+        self.assertNotIn("needle Жук", str(reset))
+
+    def test_interactive_private_is_separate_resettable_and_never_restored(self):
+        out, _, requests = self.run_interactive(
+            ["PUBLIC-ONE-28", "\ufeff/private", "PRIVATE-ONE-28", "/undo", "PRIVATE-TWO-28", "/new",
+             "PRIVATE-RESET-28", "/back", "PUBLIC-TWO-28", "/incognito", "PRIVATE-AGAIN-28",
+             "/back", "PUBLIC-THREE-28", "/exit"],
+            [wire.answer("PUBLIC-ANSWER-ONE-28"), wire.answer("PRIVATE-ANSWER-ONE-28"),
+             wire.answer("PRIVATE-ANSWER-TWO-28"), wire.answer("PRIVATE-ANSWER-RESET-28"),
+             wire.answer("PUBLIC-ANSWER-TWO-28"), wire.answer("PRIVATE-ANSWER-AGAIN-28"),
+             wire.answer("PUBLIC-ANSWER-THREE-28")])
+        self.assertEqual(len(requests), 7)
+        self.assertIn("PRIVATE-ANSWER-RESET-28", out)
+        public1, private1, private2, private_reset, public2, private_again, public3 = requests
+        for request in (public1, public2, public3):
+            self.assertEqual(tools(request), {"read", "ls", "find", "grep"})
+            self.assertNotIn("PRIVATE-", str(request["messages"]))
+        for request in (private1, private2, private_reset, private_again):
+            self.assertNotIn("tools", request)
+            self.assertNotIn("PUBLIC-", str(request["messages"]))
+        self.assertEqual([row["role"] for row in private1["messages"]], ["system", "user"])
+        self.assertIn("PRIVATE-ONE-28", str(private2["messages"]))
+        self.assertIn("PRIVATE-ANSWER-ONE-28", str(private2["messages"]))
+        self.assertEqual(private2["messages"][-1]["content"], "PRIVATE-TWO-28")
+        self.assertEqual([row["role"] for row in private_reset["messages"]], ["system", "user"])
+        self.assertEqual(private_reset["messages"][-1]["content"], "PRIVATE-RESET-28")
+        self.assertEqual([row["role"] for row in private_again["messages"]], ["system", "user"])
+        self.assertEqual(private_again["messages"][-1]["content"], "PRIVATE-AGAIN-28")
+        self.assertIn("PUBLIC-ONE-28", str(public2["messages"]))
+        self.assertIn("PUBLIC-ANSWER-ONE-28", str(public2["messages"]))
+        self.assertIn("PUBLIC-TWO-28", str(public3["messages"]))
+        self.assertIn("PUBLIC-ANSWER-TWO-28", str(public3["messages"]))
+        self.assertEqual(public3["messages"][-1]["content"], "PUBLIC-THREE-28")
+
+    def test_interactive_effort_is_local_and_oversized_prompt_does_not_replace_history(self):
+        self.env["ZARYA_CONTEXT"] = "32768"
+        out, _, requests = self.run_interactive(
+            ["/help", "/effort low", "first", "x" * 110000, "/private", "/effort medium",
+             "private", "/back", "next", "/exit"],
+            [wire.answer("answer-1"), wire.answer("private-answer"), wire.answer("answer-2")])
+        self.assertIn("answer-2", out)
+        self.assertEqual([r["reasoning_effort"] for r in requests], ["low", "medium", "low"])
+        self.assertEqual([m["content"] for m in requests[-1]["messages"][1:]], ["first", "answer-1", "next"])
+
+    def test_interactive_input_needs_explicit_read_only_profile_and_no_privileged_flags(self):
+        before = self.snapshot()
+        self.env.pop("ZARYA_NO_SESSION", None)
+        rejected = [("--read-only",), ("--interactive",)]
+        for extra in [("--sandbox",), ("--protect",), ("--resume", "a"), ("--trust-project",),
+                      ("--allow", ".."), ("--private",), ("--json",), ("-p", "x")]:
+            rejected.append(("--read-only", "--interactive", *extra))
+        for flags in rejected:
+            with self.subTest(flags=flags):
+                proc = subprocess.run([str(self.exe), *flags], cwd=self.work, env=self.env, input=b"test\n",
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+                self.assertNotEqual(proc.returncode, 0, flags)
+                self.assertFalse(self.requests)
+        self.assertEqual(self.snapshot(), before)
 
     def test_read_find_grep_and_ls_preserve_context_and_respect_ignore(self):
         calls = [("r", "read", {"path": self.doc}), ("l", "ls", {"path": "папка"}),

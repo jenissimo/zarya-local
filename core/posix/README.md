@@ -39,10 +39,15 @@ Launch from a project you want the local model to inspect. Use a trusted externa
 ~~~sh
 export ZARYA_URL=http://127.0.0.1:18089/v1
 out/inspect/zarya-posix --read-only -p 'Where are command line options parsed?'
+out/inspect/zarya-posix --read-only --interactive
 out/inspect/zarya-posix --private
 ~~~
 
-Project mode accepts a single task. The model can request multiple batches during that task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. Private mode has no tools. Neither mode provides shell commands, file writes, downloads, managed inference or project plug-ins.
+Use `-p` for one task. For an ongoing read-only conversation, start at a terminal without `-p` or pass `--interactive` for line-based input. Each line starts a task. The project history includes past answers and tool results. It lasts until `/new`, `/clear` or exit. Use `/effort low`, `medium`, `high` or `xhigh` to adjust reasoning effort.
+
+Use `/private` or `/incognito` for a separate conversation without tools or project messages. Inside it, `/new` and `/clear` clear only private history. Use `/back` to discard that conversation and return to the previous project and effort setting. Use `/exit` to leave the client. Lines starting with a slash are treated as local commands in both parts of this interactive project session.
+
+The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid or interrupted model response ends the session. Neither mode provides shell commands, file writes, downloads, managed inference or project plug-ins.
 
 ## File access
 

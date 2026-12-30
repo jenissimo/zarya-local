@@ -218,9 +218,11 @@ class Console(unittest.TestCase):
     def test_no_project_log_for_private_only_or_empty_console(self):
         before = agent.files(self.root)
         self.console(["", "  ", "/new", "/clear", "/exit"], [])
-        turns, _ = self.console(["/private", "secret", "/clear", "second", "/back", "/exit"], ["A", "B"])
+        turns, _ = self.console(["/private", "secret", "/clear", "second", "/new", "/undo", "third",
+                                 "/back", "/exit"], ["A", "B", "C"])
         self.history(turns[0], "secret")
         self.history(turns[1], "second")
+        self.history(turns[2], "third")
         self.assertTrue(all("tools" not in turn for turn in turns))
         self.assertEqual(agent.files(self.root), before)
 

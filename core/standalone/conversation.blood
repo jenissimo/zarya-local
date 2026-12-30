@@ -91,7 +91,7 @@ priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task:
             let cmd = std.text.ascii_lower_str(dialog_trim(question))
             if cmd == "/exit" || cmd == "/quit" { return 0 }
             if nested && cmd == "/back" { back = true; return 0 }
-            if cmd == "/clear" {
+            if cmd == "/clear" || (nested && cmd == "/new") {
                 memory = chat_memory(active.system)
                 continue
             }
@@ -99,6 +99,10 @@ priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task:
             if chat_controls_dispatch(question, mut controls, efforts, features) is .Some(control) {
                 if !chat_control_console(control, mut controls, efforts, mut reader) { return 1 }
                 active.effort = controls.effort.clone()
+                continue
+            }
+            if nested && cmd.starts_with("/") {
+                if !say("Unknown private command. Use /help.", true) { return 1 }
                 continue
             }
             if blank(question) { continue }
