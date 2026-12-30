@@ -22,6 +22,7 @@ $env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
 python -B core/test/native_sandbox.py out/native/zarya.exe
 python -B core/test/native_output.py out/native/zarya.exe
 python -B core/test/native_approval.py out/native/zarya.exe
+python -B core/test/native_input.py out/native/zarya.exe
 python -B core/test/native_intent.py out/native/zarya.exe
 python -B core/test/native_spec.py out/native/zarya.exe
 python -B core/test/native_workflow.py out/native/zarya.exe
@@ -85,6 +86,12 @@ out/native/zarya.exe --stop
 
 In a terminal, start without `-p` and enter one question per line. Answers go to stdout. Menus and status lines go to stderr. Each project question starts a new task with fresh read coverage and verification. The model receives earlier conversation turns. Use `-p` for a single task and for automation with `--json`. With redirected stdin, project mode requires `-p -` for one UTF-8 prompt or `--interactive` to explicitly interpret lines as commands and turns.
 
+At the main Windows project prompt, edit with Left, Right, Home, End, Backspace and Delete. Use Up and Down to move through a long draft and recall recent questions. Going down past the most recent question restores the draft. Esc discards the current input. Ctrl+C at this prompt exits without sending it. These keys describe idle input only.
+
+Press Enter to submit. Extra lines already queued at submission are discarded with a notice to prevent an accidental second task. Use Shift+Enter to insert a newline if your terminal forwards the modifier. Interactive drafts accept up to 1 MiB of UTF-8. Clear an oversized draft with Esc. For larger prompts or multiline scripts, use redirected input.
+
+Input recall keeps up to 64 ordinary project questions and 128 KiB in memory. Longer questions, slash commands, private chat, review responses and permission answers are excluded. Recall resets when switching sessions, starting a new conversation or entering private chat. On return from private chat the console discards pending private keystrokes before displaying the project banner. This input history is separate from the model conversation and saved project sessions.
+
 | Command | Action |
 | --- | --- |
 | `/start TASK` | Choose Build, Spec, Interview or Intent from the console. |
@@ -95,6 +102,7 @@ In a terminal, start without `-p` and enter one question per line. Answers go to
 | `/resume` or start with `-r` | Choose one of the nine most recent other sessions. Enter 0 to cancel. |
 | `/resume NAME` | Continue a named session. A rejected selection preserves the current conversation. |
 | `/new` or `/clear` | Start fresh. Previously saved conversations stay on disk. |
+| `/reader FILE` | Read a local document without sending it to the model. |
 | `/private` or `/incognito` | Start a separate conversation in memory with no project tools or local log. |
 | `/back` | Leave the nested private chat and return to the same project conversation. |
 | `/quit` or `/exit` | Exit the client. |

@@ -70,7 +70,7 @@ class ConPTY(unittest.TestCase):
         app.key(private[0] + "\r")
         self.expect(app, private[1])
         app.key("/back\r")
-        self.expect(app, lambda screen: screen.count("local history") >= 2)
+        self.expect(app, lambda screen: screen.count("ZARYA   project edits") >= 2)
         app.key(public[2] + "\r")
         self.expect(app, public[3])
         self.finish(app)

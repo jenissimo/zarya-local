@@ -2,6 +2,7 @@
 // Win32 console substrate for the full-screen reader. The caller owns the
 // rendered frame and must call reader_close after every successful open.
 priv extern service ReaderOS {
+    fn peek(h: u64, @ptr mut data: [u32], n: u32, mut got: u32) -> i32 = "PeekConsoleInputW"
     fn set_mode(h: u64, bits: u32) -> i32 = "SetConsoleMode"
     fn cursor(h: u64, @ptr mut info: [u32]) -> i32 = "GetConsoleCursorInfo"
     fn set_cursor(h: u64, @ptr info: [u32]) -> i32 = "SetConsoleCursorInfo"

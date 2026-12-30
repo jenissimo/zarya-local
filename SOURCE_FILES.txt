@@ -95,6 +95,9 @@ core/lua/tools.lua
 core/native/README.md
 core/native/approval.blood
 core/native/changes.blood
+core/native/chat_editor.blood
+core/native/chat_prompt.blood
+core/native/chat_terminal.blood
 core/native/check.blood
 core/native/child.blood
 core/native/collect.blood
@@ -272,6 +275,7 @@ core/test/native_console.py
 core/test/native_engine.py
 core/test/native_events.py
 core/test/native_evidence.py
+core/test/native_input.py
 core/test/native_intent.py
 core/test/native_iterations.py
 core/test/native_judge.py

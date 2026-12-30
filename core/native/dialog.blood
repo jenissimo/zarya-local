@@ -171,8 +171,15 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
     }
     if !dialog_banner(settings) || !dialog_preview(history.view_linear()) { return 1 }
     let enter_private = false
+    let past = ChatPast {}
+    let keyboard = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
     loop {
-        let line: Option<str> = if enter_private { .Some("/private") } else {
+        let line: Option<str> = if enter_private { .Some("/private") } else if keyboard {
+            // Console events and buffered UTF-8 lines never own stdin at the
+            // same time. Review prompts still flush queued answers themselves.
+            reader = chat_reader()
+            chat_prompt(past) catch { ChatInputError { .. } => return fail_chat("Cannot edit the terminal input.") }
+        } else {
             read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
         }
         enter_private = false
@@ -195,6 +202,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             continue
         }
         if cmd == "/private" || cmd == "/incognito" {
+            past = ChatPast {}
             // A nested prompt must consume the same buffered reader. Starting
             // another stdin reader can lose /back or send private lines later.
             let chat = chat_config(PROMPT_SOURCE, settings.model, settings.effort, 98304)
@@ -203,6 +211,9 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             let result = converse(settings.address, settings.model, chat, settings.limit, .None,
                                   mut reader, true, mut back)
             if result != 0 || !back { return result }
+            // Input pasted into the private chat must never turn into a
+            // project task. Only a real console crosses this input boundary.
+            if keyboard && !review_input_ready(mut reader) { return 1 }
             if !dialog_banner(settings) { return 1 }
             continue
         }
@@ -223,6 +234,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
                 if !say(failure, true) { return 1 }
             } else {
                 // A new conversation must not adopt a previous build tree.
+                past = ChatPast {}
                 project_release(space.pins)
                 space = OutputSpace {}
                 network = FetchGrants {}
@@ -289,6 +301,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
             continue
         }
+        if keyboard && cmd == "" { chat_editor_remember(mut past, question) }
         let status = project_task(settings, config, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network,
                                   mut review, mut reader)
         if status != 0 || review.leave { return status }

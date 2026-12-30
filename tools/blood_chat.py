@@ -14,7 +14,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / 'core'
 MODULES = 'agent args http request sse stream'.split()
-PROJECT = 'checks edit entries find head output protection read risk search secrets spec'.split()
+PROJECT = 'checks edit editor entries find head output protection read risk search secrets spec'.split()
 WINDOWS = 'command jobs sandbox spawn trusted'.split()
 
 
