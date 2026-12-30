@@ -134,10 +134,14 @@ priv fn fetch_saved() -> Option<Vec<str>> needs { ProjectFs, ProjectWrite, std.s
     .Some(move disk.names)
 }
 
-priv fn fetch_save(host: str) -> bool
+// Preflight and commit under the same store policy. Do not retain a
+// filesystem lock during a download. Check again inside the final lock and
+// merge all grants from one redirect chain in a single atomic write.
+priv fn fetch_update(hosts: [str], commit: bool) -> bool
     needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost }
 {
-    if !fetch_host(host) { return false }
+    if hosts.len == 0 { return true }
+    for host in hosts { if !fetch_host(host) { return false } }
     let pins: Vec<u64> = []
     defer project_release(pins)
     let disk = FetchDisk {}
@@ -146,11 +150,12 @@ priv fn fetch_save(host: str) -> bool
     let lock = store_lock(secret_join(disk.dir, "$label.lock")) ?? return false
     defer { let _ = ProjectFs.close(lock) }
     if !fetch_store_load(mut disk, false) { return false }
-    if fetch_has(disk.names, host) { return true }
-    fetch_add(mut disk.names, host)
+    let previous = disk.names.len()
+    for host in hosts { fetch_add(mut disk.names, host) }
+    if previous == disk.names.len() { return true }
     disk.names.sort()
     let text = fetch_store_json(disk.root, disk.names) ?? return false
-    fetch_store_write(disk, text)
+    !commit || fetch_store_write(disk, text)
 }
 
 priv fn fetch_store_words(input: str) -> Vec<str> {

@@ -36,6 +36,8 @@ python -B core/test/native_blocks.py out/native/zarya.exe
 python -B core/test/native_safety.py out/native/zarya.exe
 python -B core/test/native_judge.py out/native/zarya.exe
 python -B core/test/native_network.py out/native/zarya.exe
+# Build a separate offline fixture with simulated DNS and transfer processes
+python -B core/test/native_fetch_stop.py --compiler "$compiler" --luajit C:\path\to\static\lua51.lib
 python -B core/test/native_evidence.py out/native/zarya.exe
 # Optional cross-checks with a separate build of the full hybrid client
 python -B core/test/native_recovery.py out/native/zarya.exe out/full/zarya.exe
@@ -90,7 +92,7 @@ In a terminal, start without `-p` and enter one question per line. Answers go to
 
 At the main Windows project prompt, edit with Left, Right, Home, End, Backspace and Delete. Use Up and Down to move through a long draft and recall recent questions. Going down past the most recent question restores the draft. Esc discards the current input. Ctrl+C at this prompt exits without sending it. During an interactive project request the status line shows elapsed time and the current phase. With a compatible engine, it reports tokens per second from cumulative output token IDs across text and buffered tool arguments. It hides stale rates after two seconds. Stream fragments, reasoning and unvalidated tool arguments stay off the status line.
 
-Press Esc or Ctrl+C during model streaming or a foreground sandbox command to return to the project prompt. This closes the local request or stops the command's Windows job and skips pending calls in the batch. A remote process behind the loopback endpoint may keep computing. Cancellation keeps completed actions and any partial changes on disk. Saved sessions record the interruption and close outstanding tool calls so that resuming the session cannot run them. Startup, permission prompts and other tools have their own input handling. Redirected and single-task runs do not use the live console.
+Press Esc or Ctrl+C during model streaming, a foreground sandbox command or an HTTPS transfer to return to the project prompt. This closes the local request or stops the Windows job and skips pending calls in the batch. A cancelled transfer discards the partial download and any new grants chosen for that request. Earlier grants remain unchanged. Once the final check for cancellation has passed, saving permissions and publishing the file run to completion. A remote process behind the loopback endpoint may keep computing. Cancellation keeps completed actions and any partial changes on disk. Saved sessions record the interruption and close outstanding tool calls so that resuming the session cannot run them. Startup, permission prompts and other tools have their own input handling. Redirected and single-task runs do not use the live console.
 
 Press Enter to submit. Extra lines already queued at submission are discarded with a notice to prevent an accidental second task. Use Shift+Enter to insert a newline if your terminal forwards the modifier. Interactive drafts accept up to 1 MiB of UTF-8. Clear an oversized draft with Esc. For larger prompts or multiline scripts, use redirected input.
 

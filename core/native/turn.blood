@@ -240,7 +240,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         // Release it before a human review or a turn with no tool calls.
         if !received || !state.advice.enabled || stream.answer.calls.len() == 0 { ModelAccess.close(mut link) }
         if stream.pulse.cancelled {
-            return cancel_task(mut review, mut log, mut history, [], false)
+            return cancel_task(mut review, mut log, mut history, [], "Generation")
         }
         let complete = received && finish_stream(mut stream)
         if live && complete {
@@ -365,7 +365,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let result = if !accepted { "error: recovery policy refused this action. Use a focused project edit or a read-only inspection." }
                 else if issue != "" { issue.clone() }
                 else if c.name == "fetch" {
-                    fetch_tool(c.fetch, mut network, state, mut versions, mut status.bad)
+                    fetch_tool(c.fetch, mut network, state, mut versions, mut status.bad, live, mut cancelled, mut stop)
                 }
                 else if workflow_requested(c.name) {
                     workflow_decision(mut review, c.name, settings, mut reader, mut status.bad) ?? return "Cannot read the workflow selection."
@@ -411,11 +411,15 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 }
                 if head.events && !event_line(mut head, .Result, status, result, "", seconds) { return "Cannot write the task output." }
             }
-            if stop { return "Cannot confirm that all sandbox processes stopped or the console was restored." }
+            if stop {
+                return if c.name == "fetch" { "Cannot confirm that the download stopped and the console was restored." }
+                    else { "Cannot confirm that the sandbox stopped and the console was restored." }
+            }
             bytes += reply.len()
             history.push(move reply)
             if cancelled {
-                return cancel_task(mut review, mut log, mut history, batch.view_linear()[i + 1..], true)
+                return cancel_task(mut review, mut log, mut history, batch.view_linear()[i + 1..],
+                                   if c.name == "fetch" { "Download" } else { "Command" })
             }
             if review.cancelled { return "" }
             // IDs change on every retry. A committed change breaks a cycle.

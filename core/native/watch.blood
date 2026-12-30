@@ -72,7 +72,7 @@ priv fn watch_post(link: ModelLink, body: [u8], mut stream: ChatStream) -> bool
 // partial assistant row on an interrupted generation. Close pending tool
 // IDs in order before writing an explicit cancellation into the transcript.
 priv fn cancel_task(mut review: TaskReview, mut log: SessionLog, mut history: Vec<str>,
-                    pending: [ProjectCall], command: bool) -> str
+                    pending: [ProjectCall], kind: str) -> str
     needs { ProjectFs, ProjectWrite, std.sys.Stdio }
 {
     for call in pending {
@@ -80,7 +80,6 @@ priv fn cancel_task(mut review: TaskReview, mut log: SessionLog, mut history: Ve
         if !session_message(mut log, result) { return SESSION_ERROR }
         history.push(move result)
     }
-    let kind = if command { "Command" } else { "Generation" }
     let row = chat_row("user", "[$kind cancelled by the operator. Do not resume that task without a new request.]")
     if !session_message(mut log, row) { return SESSION_ERROR }
     history.push(move row)

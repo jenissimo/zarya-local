@@ -47,9 +47,19 @@ priv fn fetch_args_curl(url: FetchUrl, ip: str, limit: u64, headers: bool) -> Op
 @derive(Copy, Eq)
 priv enum FetchJob { Version, Resolve, Download }
 
+priv fn fetch_poll(mut live: LiveTerminal, showing: bool, boundary: bool, mut cancelled: bool) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    if !showing { return true }
+    let choice = live_cancel(mut live) ?? return false
+    if choice || (boundary && live.escape) { cancelled = true; return false }
+    true
+}
+
 priv fn fetch_collect(child: WinChild, output: u64, errors: u64, limit: u64, job: FetchJob, started: u64,
-                      mut data: std.bytes.Bytes, mut metadata: std.bytes.Bytes) -> str
-    needs { std.sys.Clock, std.sys.Stdio, ChildPipe, ProjectFs, WinJobs, WinLaunch }
+                      mut data: std.bytes.Bytes, mut metadata: std.bytes.Bytes,
+                      mut live: LiveTerminal, showing: bool, mut cancelled: bool, mut stop: bool) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.Unsafe, ChildPipe, ProjectFs, WinJobs, WinLaunch, ReaderOS, ApprovalOS }
 {
     let next_update = started.saturating_add(200_000_000)
     let last = 0u64
@@ -59,8 +69,15 @@ priv fn fetch_collect(child: WinChild, output: u64, errors: u64, limit: u64, job
     let ended = false
     let code = 0u32
     let linger = 0u64
+    let next_poll = started
     loop {
         let now = std.sys.Clock.now()
+        if showing && now >= next_poll {
+            if !fetch_poll(mut live, true, false, mut cancelled) {
+                return if cancelled { "Download cancelled" } else { "Cannot read download cancellation" }
+            }
+            next_poll = now.saturating_add(50_000_000)
+        }
         let seconds = match job { .Resolve => 12u64, .Version => 5u64, .Download => 20 + fetch_seconds(limit, data.len()) }
         if now >= started.saturating_add(seconds * 1_000_000_000) { return "HTTPS transfer timed out. No file was saved." }
         if !ended {
@@ -74,7 +91,10 @@ priv fn fetch_collect(child: WinChild, output: u64, errors: u64, limit: u64, job
         if job == .Download && now >= next_update {
             let total = fetch_amount(metadata.view_of(), limit, data.len())
             if (data.len() != last || total != last_total) && total != .Some(data.len()) {
-                if !fetch_report(data.len(), total) { return "Download cancelled" }
+                let line = fetch_meter(data.len(), total)
+                if showing {
+                    if !live_paint(mut live, "$line  Esc stop") { return "Cannot display download progress" }
+                } else if !fetch_report(data.len(), total) { return "Cannot display download progress" }
                 last = data.len()
                 last_total = total
             }
@@ -82,6 +102,9 @@ priv fn fetch_collect(child: WinChild, output: u64, errors: u64, limit: u64, job
         }
         if ended {
             if data_eof && meta_eof && !job_active(child.job) {
+                if !fetch_poll(mut live, showing, true, mut cancelled) {
+                    return if cancelled { "Download cancelled" } else { "Cannot read download cancellation" }
+                }
                 if code == 0 { return "" }
                 if code == 28 { return "HTTPS connection or transfer timed out. No file was saved." }
                 if code == 63 { return "Download exceeds the size limit" }
@@ -94,10 +117,14 @@ priv fn fetch_collect(child: WinChild, output: u64, errors: u64, limit: u64, job
 }
 
 priv fn fetch_run(program: str, system: str, args: [str], limit: u64, job: FetchJob,
-                   mut data: std.bytes.Bytes, mut metadata: std.bytes.Bytes) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs }
+                   mut data: std.bytes.Bytes, mut metadata: std.bytes.Bytes,
+                   mut live: LiveTerminal, showing: bool, mut cancelled: bool, mut stop: bool) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS }
 {
     let started = std.sys.Clock.now()
+    if !fetch_poll(mut live, showing, true, mut cancelled) {
+        return if cancelled { "Download cancelled" } else { "Cannot read download cancellation" }
+    }
     let exe = win_wide(program) ?? return "Cannot start system curl"
     let folder = win_wide(system) ?? return "Cannot start system curl"
     let command = win_command(program, args) ?? return "Cannot start system curl"
@@ -136,24 +163,26 @@ priv fn fetch_run(program: str, system: str, args: [str], limit: u64, job: Fetch
     }
     if !win_owned(child.job) || !win_owned(child.process) {
         if win_owned(child.process) { let _ = WinLaunch.stop(child.process, 1) }
+        stop = true
         return "Cannot confirm HTTPS process"
     }
     let failure = if closed_out == 0 || closed_err == 0 { "Cannot start system curl" } else {
-        fetch_collect(child, output, errors, limit, job, started, mut data, mut metadata)
+        fetch_collect(child, output, errors, limit, job, started, mut data, mut metadata, mut live, showing, mut cancelled, mut stop)
     }
     if failure != "" {
         let _ = job_kill(child.job)
         let deadline = std.sys.Clock.now().saturating_add(2_000_000_000)
         while job_active(child.job) {
-            if std.sys.Clock.now() >= deadline { return "Cannot confirm HTTPS process stopped" }
+            if std.sys.Clock.now() >= deadline { stop = true; return "Cannot confirm HTTPS process stopped" }
             ChildPipe.pause(2)
         }
     }
     failure
 }
 
-priv fn fetch_curl(project: ProjectRoot, url: FetchUrl, ip: str, limit: u64, mut data: std.bytes.Bytes) -> FetchResult
-    needs { std.sys.Clock, std.sys.Stdio, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs, ProgramFs }
+priv fn fetch_curl(project: ProjectRoot, url: FetchUrl, ip: str, limit: u64, mut data: std.bytes.Bytes,
+                   mut live: LiveTerminal, showing: bool, mut cancelled: bool, mut stop: bool) -> FetchResult
+    needs { std.sys.Clock, std.sys.Stdio, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs, ProgramFs, ReaderOS, ApprovalOS }
 {
     data.clear()
     // Validate first, before launching even the version probe.
@@ -162,21 +191,27 @@ priv fn fetch_curl(project: ProjectRoot, url: FetchUrl, ip: str, limit: u64, mut
     let system = program_system() ?? return FetchResult { error: "System curl is unavailable" }
     let program = program_in(project, system, "curl.exe", true) ?? return FetchResult { error: "System curl is unavailable" }
     defer project_release(program.handles)
-    if !fetch_report(0, .None) { return FetchResult { error: "Download cancelled" } }
+    if showing {
+        if !live_paint(mut live, "HTTPS GET  0 bytes  Esc stop") { return FetchResult { error: "Cannot display download progress" } }
+    } else if !fetch_report(0, .None) { return FetchResult { error: "Cannot display download progress" } }
     let version = std.bytes.Bytes.new()
     let version_meta = std.bytes.Bytes.new()
-    let probed = fetch_run(program.path, system, ["--disable", "--version"], FETCH_VERSION_LIMIT, .Version, mut version, mut version_meta)
-    if probed == "Cannot confirm HTTPS process stopped" { return FetchResult { error: probed } }
+    let probed = fetch_run(program.path, system, ["--disable", "--version"], FETCH_VERSION_LIMIT, .Version, mut version, mut version_meta, mut live, showing, mut cancelled, mut stop)
+    if cancelled || stop || (showing && (!live.input_changed || !live.output_changed)) { return FetchResult { error: probed } }
     let headers = if probed == "" { fetch_support(version.to_str() ?? "") } else { false }
     let args = fetch_args_curl(url, ip, limit, headers) ?? return FetchResult { error: "Invalid HTTPS request" }
     let metadata = std.bytes.Bytes.new()
-    let failure = fetch_run(program.path, system, args.view_linear(), limit, .Download, mut data, mut metadata)
+    let failure = fetch_run(program.path, system, args.view_linear(), limit, .Download, mut data, mut metadata, mut live, showing, mut cancelled, mut stop)
     if failure != "" { data.clear(); return FetchResult { error: failure } }
     let result = fetch_finish(metadata.view_of(), limit, data.len())
     if result.error != "" || result.redirect != "" { data.clear(); return result }
-    if !fetch_report(data.len(), fetch_amount(metadata.view_of(), limit, data.len())) {
+    let amount = fetch_amount(metadata.view_of(), limit, data.len())
+    let line = fetch_meter(data.len(), amount)
+    if showing {
+        if !live_paint(mut live, "$line  Esc stop") { data.clear(); return FetchResult { error: "Cannot display download progress" } }
+    } else if !fetch_report(data.len(), amount) {
         data.clear()
-        return FetchResult { error: "Download cancelled" }
+        return FetchResult { error: "Cannot display download progress" }
     }
     result
 }
