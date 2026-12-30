@@ -75,6 +75,8 @@ priv fn tool_walk(project: ProjectRoot, kind: str, root: str, query: GrepQuery,
                   plan: PathGlob, mut out: ToolResults) -> Option<str>
     needs { ProjectFs } fails { ProjectLimit }
 {
+    let rules = IgnoreRules {}
+    let start = ""
     let queue: Vec<str> = [""]
     let index = 0u64
     let visited = 0u64
@@ -95,6 +97,14 @@ priv fn tool_walk(project: ProjectRoot, kind: str, root: str, query: GrepQuery,
             let _ = grep_lines(mut out, base, file.view_of(), query)
             return .None
         }
+        let base_path = ""
+        if kind != "ls" {
+            if prefix == "" {
+                start = ignore_start(project, root, mut rules) ?? return .Some("error: excluded or inaccessible search path")
+            }
+            base_path = if start == "" { prefix.clone() } else if prefix == "" { start.clone() } else { tool_join(start, prefix) }
+            if !ignore_load(project, base_path, mut rules) { out.skipped = true; continue }
+        }
         for i in 0..entries.len() {
             if visited == TOOL_ENTRIES { out.truncated = true; return .None }
             visited += 1
@@ -109,6 +119,11 @@ priv fn tool_walk(project: ProjectRoot, kind: str, root: str, query: GrepQuery,
             }
             let rel = if prefix == "" { base.clone() } else { tool_join(prefix, base) }
             if rel.len() > 4096 { out.skipped = true; continue }
+            if rules.entries.len() != 0 {
+                let full = if base_path == "" { base.clone() } else { tool_join(base_path, base) }
+                if full.len() > 4096 { out.skipped = true; continue }
+                if ignore_skips(rules, full, folder) { continue }
+            }
             if folder { queue.push(rel.clone()) }
             if !path_glob_matches(plan, rel, base) { continue }
             if kind == "find" {

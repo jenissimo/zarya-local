@@ -25,13 +25,24 @@ priv fn project_attrs(attrs: u32, folder: bool) -> bool {
 }
 
 priv fn project_open(path: str, closed: [Vec<u16>], folder: bool, mut size: u64) -> Option<u64> needs { ProjectFs } {
+    let missing = false
+    project_open_status(path, closed, folder, mut size, mut missing)
+}
+
+// An optional metadata file is absent only on ERROR_FILE_NOT_FOUND. Keep
+// the same path, attribute, sharing and identity checks for all file reads.
+priv fn project_open_status(path: str, closed: [Vec<u16>], folder: bool, mut size: u64, mut missing: bool) -> Option<u64> needs { ProjectFs } {
+    missing = false
     let plain = std.sys.utf8_to_utf16_nul(path)
     if plain.len() > 32763 || !project_allowed(plain, closed) { return .None }
     let name = std.sys.utf8_to_utf16_nul("\\\\?\\$path")
     // FILE_READ_DATA / FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
     // FILE_SHARE_READ, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
     let h = ProjectFs.open(name, 0x81, 1, 0, 3, 0x02200000, 0)
-    if h == std.u64.MAX || h == 0 { return .None }
+    if h == std.u64.MAX || h == 0 {
+        missing = ProjectFs.error() == 2
+        return .None
+    }
     let keep = false
     defer { if !keep { let _ = ProjectFs.close(h) } }
     // BY_HANDLE_FILE_INFORMATION consists of thirteen DWORDs.
@@ -83,10 +94,13 @@ priv fn project_read(project: ProjectRoot, path: str) -> Option<std.bytes.Bytes>
     let view = ProjectView { path: project.path.clone() }
     defer project_release(view.handles)
     if !project_enter(project, mut view, parts, false) { return .None }
-    if view.size > PROJECT_BYTES { fail ProjectLimit {} }
-    let h = view.handles[view.handles.len() - 1]
+    project_contents(view.handles[view.handles.len() - 1], view.size, PROJECT_BYTES)?
+}
+
+priv fn project_contents(h: u64, size: u64, limit: u64) -> Option<std.bytes.Bytes> needs { ProjectFs } fails { ProjectLimit } {
+    if size > limit { fail ProjectLimit {} }
     let bytes = std.bytes.Bytes.new()
-    let capacity = view.size + 1
+    let capacity = size + 1
     bytes.resize(capacity, 0)
     let at = 0u64
     while at < capacity {
@@ -97,8 +111,8 @@ priv fn project_read(project: ProjectRoot, path: str) -> Option<std.bytes.Bytes>
         if got == 0 { break }
         at += got.to_u64()
     }
-    if at > PROJECT_BYTES { fail ProjectLimit {} }
-    if at != view.size { return .None }
+    if at > limit { fail ProjectLimit {} }
+    if at != size { return .None }
     bytes.resize(at, 0)
     .Some(bytes)
 }

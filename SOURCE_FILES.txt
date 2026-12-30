@@ -128,6 +128,8 @@ core/native/files.blood
 core/native/glob.blood
 core/native/grep.blood
 core/native/guard.blood
+core/native/ignore_file.blood
+core/native/ignore_rules.blood
 core/native/incident.blood
 core/native/intent.blood
 core/native/interview.blood
@@ -286,6 +288,7 @@ core/test/native_engine_stop.py
 core/test/native_events.py
 core/test/native_evidence.py
 core/test/native_fetch_stop.py
+core/test/native_ignore.py
 core/test/native_input.py
 core/test/native_intent.py
 core/test/native_interrupt.py

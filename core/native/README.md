@@ -12,6 +12,7 @@ Use the [same compiler and static LuaJIT library](../standalone/README.md#build-
 python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit C:\path\to\static\lua51.lib --prefix out/native --test
 python -B core/test/native_agent.py out/native/zarya.exe
 python -B core/test/native_search.py out/native/zarya.exe
+python -B core/test/native_ignore.py out/native/zarya.exe
 python -B core/test/native_engine.py out/native/zarya.exe
 python -B core/test/native_engine_stop.py out/native/zarya.exe
 python -B core/test/native_worker.py out/native/zarya.exe
@@ -239,7 +240,9 @@ With `--json`, each stdout line contains one UTF-8 JSON object. A turn emits `in
 
 Grep defaults to a case-sensitive regular expression. Set "literal" to true to match punctuation verbatim. Context lines do not count against the match limit. Long result lines show the first 500 characters. Patterns are limited to 4,096 bytes. Lookarounds, unsupported syntax and excessive repetition are refused. A separate work limit weights bytes by expression complexity and reports incomplete searches. File globs without a slash match the basename. A slash selects the path relative to the requested directory. In find, an uppercase letter makes the glob case-sensitive.
 
-Tool output is limited to 50 KiB plus diagnostics. Search visits up to 4,096 entries and scans up to 64 MiB of file contents. The traversal skips hidden entries, dot names, protected credential paths, reparse points and multiply linked files. It uses built-in exclusions and **does not interpret .gitignore**. Treat ordinary project files as readable, including ignored files. Keep sensitive content outside the project.
+Tool output is limited to 50 KiB plus diagnostics. Search visits up to 4,096 entries and scans up to 64 MiB of file contents. The traversal skips hidden entries, dot names, protected credential paths, reparse points and multiply linked files. Directory searches with find and grep also apply project-local .gitignore files from the root down, including when starting in a subdirectory. Rules support basename and anchored patterns, **, directory suffixes, escapes and ordered negation. Matching on Windows is case-insensitive. A pruned directory is never visited. Global Git excludes and .git/info/exclude are not consulted.
+
+Only the traversal code can read this dot file. The search accepts up to 64 KiB of UTF-8 ignore files and 256 rules in total, each pattern up to 256 bytes. Missing files are normal. If metadata is inaccessible, linked, malformed or over budget, the search skips the affected subtree and reports incomplete results. Ignore rules filter discovery only. Explicit read, grep on one file, ls and sandbox access keep their existing policies. Keep sensitive content outside the project.
 
 Before opening a project file the client requires a complete HTTP response and a terminated tool stream. It checks the batch, validates arguments, then opens files for reading through the handle checks in [files.blood](files.blood). A single malformed argument can be returned to the model for correction. A malformed multi-call request is rejected as a unit. The client bounds each event to 256 KiB, each response to 16 MiB, each batch to 32 calls, and each task to 128 calls. Repeated inspections with identical results stop early. There is no automatic context folding.
 
