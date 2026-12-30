@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build standalone Windows clients from Blood and static LuaJIT without Cargo."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -81,6 +82,24 @@ def draft_constants():
             f'priv const INTENT_AFTER: str = {literal(closing)}\n')
 
 
+def stage_regex(root):
+    # Source-only, local path dependency. Use only the reviewed package,
+    # including the Unicode data used by the matcher, without fetching.
+    src = CORE / "vendor" / "regex"
+    digest = hashlib.sha256()
+    files = sorted((path.relative_to(src).as_posix(), path) for path in src.rglob("*.blood"))
+    for name, file in files:
+        data = file.read_bytes().replace(b"\r\n", b"\n")
+        digest.update(name.encode("ascii") + b"\0" + hashlib.sha256(data).digest())
+        dest = root / "regex" / name
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        dest.write_bytes(data)
+    if digest.hexdigest() != "bb4435be85c389bf3fbbce220e769165796ec60b2598fc8f86d87f4b9acde083":
+        raise ValueError("Unexpected sources for the vendored Blood regex package")
+    (root / "workspace.blood").write_text(
+        'Workspace { toolchain: "0.0.26", members: ["project", "regex"] }\n', encoding="ascii")
+
+
 def stage_sources(stage, library, agent=False):
     (stage / 'lib').mkdir()
     shutil.copy2(library, stage / 'lib' / 'luajit.lib')
@@ -142,6 +161,10 @@ def build(args):
         raise ValueError('Use a new prefix and a Windows x64 compiler')
     with tempfile.TemporaryDirectory(prefix='zarya-chat-') as tmp:
         stage = Path(tmp)
+        if args.agent:
+            stage_regex(stage)
+            stage = stage / "project"
+            stage.mkdir()
         stage_sources(stage, library, args.agent)
         env = {**os.environ, 'BLOOD_TOOLCHAIN': 'local'}
         exe = stage / ('zarya.exe' if args.agent else 'zarya-chat.exe')

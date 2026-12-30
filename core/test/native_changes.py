@@ -254,6 +254,19 @@ class Changes(unittest.TestCase):
             self.assertNotIn("tools", self.requests[-1][2])
             self.assertFalse((self.work / "new").exists())
 
+    def test_invalid_search_cannot_publish_earlier_write(self):
+        before = agent.files(self.root)
+        first = agent.function(0, "first", "write", '{"path":"new","content":"bad"}')
+        for tool, invalid in [("grep", {"pattern": "("}), ("find", {"pattern": "[z-a]"}),
+                              ("grep", {"pattern": "ok", "glob": "[z-a]"})]:
+            with self.subTest(tool=tool, invalid=invalid):
+                second = agent.function(1, "second", tool, json.dumps(invalid))
+                parts = wire.event({"tool_calls": [first, second]}) + agent.TOOL_END + wire.DONE
+                self.responses.append(wire.http(parts))
+                wire.Chat.client(self, "-p", "-", stdin=agent.QUESTION, code=1)
+                self.assertFalse(self.responses)
+                self.assertEqual(agent.files(self.root), before)
+
     def test_bad_batch_or_truncation_cannot_publish(self):
         before = agent.files(self.root)
         first = agent.function(0, "first", "write", '{"path":"new","content":"bad"}')

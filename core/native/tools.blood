@@ -49,6 +49,9 @@ priv struct ToolResults {
     scanned: u64 = 0
     truncated: bool = false
     skipped: bool = false
+    clipped_lines: bool = false
+    grep_work: u64 = 0
+    grep_more: bool = false
 }
 
 priv fn tool_row(mut out: ToolResults, line: str) -> bool {
@@ -62,44 +65,16 @@ priv fn tool_row(mut out: ToolResults, line: str) -> bool {
     true
 }
 
-priv fn tool_lines(mut out: ToolResults, name: str, data: [u8], needle: str) -> bool {
-    if data.len > TOOL_SCAN - out.scanned {
-        out.truncated = true
-        return false
-    }
-    out.scanned += data.len
-    if tool_binary(data) { return true }
-    // Include a look-ahead match so an exact limit needs no truncation note.
-    let rows: [u64; 6003] = [0; 6003]
-    let hits = literal(data, needle, mut rows[..3 * (out.limit - out.count + 1)])
-    for n in 0..hits {
-        let number = rows[3 * n]
-        let start = rows[3 * n + 1]
-        let end = rows[3 * n + 2]
-        if end > start && data[end - 1] == '\r' { end -= 1 }
-        let cut = end - start > 1600
-        if cut {
-            end = start + 1600
-            while end > start && (data[end] & 192u8) == 128u8 { end -= 1 }
-        }
-        let line = std.bytes.to_str(data[start..end]) ?? { out.skipped = true; continue }
-        if cut { line.push(" [line truncated]") }
-        if !tool_row(mut out, "$name:$number: $line") { return false }
-    }
-    true
-}
-
 priv fn tool_join(root: str, child: str) -> str {
     if root == "." { return child.clone() }
     if root.ends_with("/") || root.ends_with("\\") { return "$root$child" }
     "$root/$child"
 }
 
-priv fn tool_walk(project: ProjectRoot, kind: str, root: str, pattern: str, mask: str,
-                  plan: GlobPlan, mut out: ToolResults) -> Option<str>
+priv fn tool_walk(project: ProjectRoot, kind: str, root: str, query: GrepQuery,
+                  plan: PathGlob, mut out: ToolResults) -> Option<str>
     needs { ProjectFs } fails { ProjectLimit }
 {
-    let by_path = mask.contains("/")
     let queue: Vec<str> = [""]
     let index = 0u64
     let visited = 0u64
@@ -115,9 +90,9 @@ priv fn tool_walk(project: ProjectRoot, kind: str, root: str, pattern: str, mask
             let relative = std.text.strip_prefix(normalized, "./") ?? normalized.clone()
             let last = relative.rfind("/") ?? relative.len()
             let base = if last == relative.len() { relative.clone() } else { relative[last + 1..].clone() }
-            if mask != "" && !match_glob(plan, mask, if by_path { relative } else { base }, false) { return .None }
+            if !path_glob_matches(plan, relative, base) { return .None }
             if tool_binary(file.view_of()) { return .Some("error: grep expects a text file") }
-            let _ = tool_lines(mut out, root, file.view_of(), pattern)
+            let _ = grep_lines(mut out, base, file.view_of(), query)
             return .None
         }
         for i in 0..entries.len() {
@@ -135,13 +110,13 @@ priv fn tool_walk(project: ProjectRoot, kind: str, root: str, pattern: str, mask
             let rel = if prefix == "" { base.clone() } else { tool_join(prefix, base) }
             if rel.len() > 4096 { out.skipped = true; continue }
             if folder { queue.push(rel.clone()) }
-            if mask != "" && !match_glob(plan, mask, if by_path { rel } else { base }, false) { continue }
+            if !path_glob_matches(plan, rel, base) { continue }
             if kind == "find" {
                 if !tool_row(mut out, if folder { "$rel/" } else { rel }) { return .None }
             } else if !folder && !entry_rule(base, .SkipFile) {
                 let content = project_read(project, tool_join(root, rel)) catch { ProjectLimit {} => .None }
                 let .Some(data) = content else { out.skipped = true; continue }
-                if !tool_lines(mut out, rel, data.view_of(), pattern) { return .None }
+                if !grep_lines(mut out, rel, data.view_of(), query) { return .None }
             }
         }
     }
@@ -154,7 +129,9 @@ priv struct ToolInput {
     limit: u64 = 0
     pattern: str = ""
     mask: str = ""
-    plan: GlobPlan = GlobPlan {}
+    exact: bool = false
+    fold: bool = false
+    context: u64 = 0
 }
 
 // Pure preflight. Check every member before opening the first project handle.
@@ -172,6 +149,8 @@ priv fn tool_arguments(name: str, args: std.json.DocNode, mut input: ToolInput) 
             "pattern" => if name == "find" || name == "grep" { 8u64 } else { 0u64 },
             "glob" => if name == "grep" { 16u64 } else { 0u64 },
             "literal" => if name == "grep" { 32u64 } else { 0u64 },
+            "ignoreCase" => if name == "grep" { 64u64 } else { 0u64 },
+            "context" => if name == "grep" { 128u64 } else { 0u64 },
             _ => 0u64,
         }
         if bit == 0 { return "error: unsupported tool argument" }
@@ -199,6 +178,9 @@ priv fn tool_arguments(name: str, args: std.json.DocNode, mut input: ToolInput) 
     }
     let pattern = ""
     let mask = ""
+    let exact = false
+    let fold = false
+    let context = 0u64
     if name != "ls" {
         let v = args.get("pattern") ?? return "error: pattern is required"
         pattern = v.as_str() ?? return "error: pattern must be a string"
@@ -207,8 +189,15 @@ priv fn tool_arguments(name: str, args: std.json.DocNode, mut input: ToolInput) 
         }
         if name == "find" { mask = pattern.clone() }
         else {
-            if args.get("literal") is .Some(flag) && !(flag.as_bool() ?? false) {
-                return "error: grep supports literal text only"
+            if args.get("literal") is .Some(flag) {
+                exact = flag.as_bool() ?? return "error: literal must be a boolean"
+            }
+            if args.get("ignoreCase") is .Some(flag) {
+                fold = flag.as_bool() ?? return "error: ignoreCase must be a boolean"
+            }
+            if args.get("context") is .Some(n) {
+                context = n.as_u64() ?? 101
+                if context > 100 { return "error: context must be an integer from 0 to 100" }
             }
             if args.get("glob") is .Some(g) {
                 mask = g.as_str() ?? return "error: glob must be a string"
@@ -219,15 +208,19 @@ priv fn tool_arguments(name: str, args: std.json.DocNode, mut input: ToolInput) 
             }
         }
     }
-    let plan = GlobPlan {}
-    if mask != "" {
-        let scratch: [u8; 1] = [0; 1]
-        let _ = compile_glob(mask, true, mut plan, mut scratch)
-        if !plan.simple || mask.contains("[") || mask.contains("{") || mask.contains("\\") {
-            return "error: unsupported glob, use a single * and optional **/ prefix"
-        }
+    input = ToolInput { path, limit, pattern, mask, exact, fold, context }
+    ""
+}
+
+priv fn search_prepare(name: str, input: ToolInput, mut plan: PathGlob, mut query: GrepQuery) -> str {
+    if input.mask != "" {
+        let error = path_glob_prepare(input.mask, name == "find", mut plan)
+        if error != "" { return error }
     }
-    input = ToolInput { path, limit, pattern, mask, plan }
+    if name == "grep" {
+        let error = grep_prepare(input.pattern, input.exact, input.fold, input.context, mut query)
+        if error != "" { return error }
+    }
     ""
 }
 
@@ -244,13 +237,25 @@ priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput, mut vers
         ok = coverage.valid
         return result
     }
+    // Compile once for the entire walk, before reading the requested path.
+    let plan = PathGlob {}
+    let query = GrepQuery {}
+    let error = search_prepare(name, input, mut plan, mut query)
+    if error != "" { return error }
     let out = ToolResults { text: std.bytes.Bytes.new(), limit: input.limit }
-    if tool_walk(project, name, input.path, input.pattern, input.mask, input.plan, mut out)? is .Some(error) { return error.clone() }
+    if tool_walk(project, name, input.path, query, plan, mut out)? is .Some(error) { return error.clone() }
     if out.count == 0 {
         if out.skipped || out.truncated { return "error: search incomplete, narrow the path or glob" }
         ok = true
         return match name { "ls" => "(empty directory)", "find" => "No files found matching pattern", _ => "No matches found" }
     }
+    if out.grep_more {
+        let n = out.limit
+        let next = std.num.min(2000u64, n * 2)
+        if next > n { out.text.push_str("\n\n[$n matches limit reached. Use limit=$next for more, or refine pattern]") }
+        else { out.text.push_str("\n\n[$n matches limit reached. Refine pattern]") }
+    }
+    if out.clipped_lines { out.text.push_str("\n\n[Some lines truncated to 500 chars. Use read tool to see full lines]") }
     if out.truncated { out.text.push_str("\n\n[Result or search limit reached. Narrow the path or pattern.]") }
     if out.skipped { out.text.push_str("\n\n[Some entries were oversized, inaccessible or not UTF-8.]") }
     let text = out.text.to_str() ?? return "error: invalid UTF-8 in results"
@@ -282,10 +287,12 @@ test "read pages preserve UTF-8 and report the next one-based offset" {
 
 test "literal grep counts rows across files and marks a real extra hit" {
     let out = ToolResults { text: std.bytes.Bytes.new(), limit: 1 }
-    assert tool_lines(mut out, "sub/a", "abc\nx.y x.y\r\n", "x.y")
+    let query = GrepQuery {}
+    assert grep_prepare("x.y", true, false, 0, mut query) == ""
+    assert grep_lines(mut out, "sub/a", "abc\nx.y x.y\r\n", query)
     assert out.text.view_of() == b"sub/a:2: x.y x.y"
-    assert tool_lines(mut out, "b", "xay", "x.y")
+    assert grep_lines(mut out, "b", "xay", query)
     assert !out.truncated
-    assert !tool_lines(mut out, "c", "x.y", "x.y")
-    assert out.count == 1 && out.truncated
+    assert !grep_lines(mut out, "c", "x.y", query)
+    assert out.count == 1 && out.grep_more
 }

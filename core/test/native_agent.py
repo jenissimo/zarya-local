@@ -149,7 +149,7 @@ class NativeAgent(unittest.TestCase):
     def test_listing_find_and_literal_grep(self):
         listing, matches, lines = self.tools(("ls", {"path": "."}),
                                             ("find", {"pattern": "*.txt"}),
-                                            ("grep", {"pattern": "needle.[x]", "glob": "*.txt"}))
+                                            ("grep", {"pattern": "needle.[x]", "glob": "*.txt", "literal": True}))
         self.assertIn("папка", listing)
         self.assertIn(self.file, matches)
         self.assertIn(self.file, lines)

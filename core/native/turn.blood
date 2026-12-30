@@ -58,6 +58,13 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
                 return .None
             }
         }
+        // Check search syntax before a batch can publish earlier writes.
+        // Drop each matcher here to bound peak memory across up to 32 calls.
+        if a.calls.len() > 1 && error == "" && (name == "grep" || name == "find") {
+            let plan = PathGlob {}
+            let query = GrepQuery {}
+            error = search_prepare(name, input, mut plan, mut query)
+        }
         // A UI decision must not change the interpretation of other calls
         // decoded in the same answer, even when it is the last call.
         if a.calls.len() > 1 && (error != "" || name == "ask_user" || workflow_requested(name)) { return .None }

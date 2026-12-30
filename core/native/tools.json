@@ -44,7 +44,7 @@
     }
   },
   "find": {
-    "about": "Find relative paths with a simple glob. Use *.lua or src/**/*.c. Supports one * in a name and an optional **/ after a literal directory prefix.",
+    "about": "Find relative paths by glob, e.g. *.lua or src/**/*.{c,h}. Matches names at any depth unless the pattern contains a slash. Uppercase letters make the search case-sensitive.",
     "required": ["pattern"],
     "properties": {
       "pattern": {"type": "string"},
@@ -53,13 +53,15 @@
     }
   },
   "grep": {
-    "about": "Find a case-sensitive literal string in project text. Returns paths and line numbers. No regular expressions.",
+    "about": "Search project text with a single-line regular expression or a literal string. Returns paths, line numbers and optional adjacent lines.",
     "required": ["pattern"],
     "properties": {
       "pattern": {"type": "string"},
       "path": {"type": "string", "description": "Project-relative file or directory, default ."},
-      "glob": {"type": "string", "description": "Optional filter with the same syntax as find"},
-      "literal": {"type": "boolean", "enum": [true]},
+      "glob": {"type": "string", "description": "Optional case-sensitive file glob, e.g. src/**/*.ts"},
+      "literal": {"type": "boolean", "description": "Match the pattern literally instead of using a regular expression"},
+      "ignoreCase": {"type": "boolean", "description": "Ignore letter case, default false"},
+      "context": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Lines before and after a match, default 0"},
       "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
     }
   },

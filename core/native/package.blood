@@ -1,7 +1,7 @@
 // Standalone agent with project tools via Win32 and an embedded Lua prompt.
 Package {
     name: "zarya"
-    toolchain: "0.0.26"
+    deps: [Dep { name: "regex", source: .Path { path: "../regex" }, caps: [] }]
     entry: "main"
     caps: [.Env, .Stdio, .Net, .Clock]
     ffi: Ffi {

@@ -64,7 +64,7 @@ def local_process_script(marker):
 def make_test_source(destination, markers):
     # Copy only what the official build script stages; never copy .git, user
     # files, build caches or a pre-existing production executable.
-    for name in ("blood", "windows", "standalone", "native", "lua", "prompts"):
+    for name in ("blood", "windows", "standalone", "native", "lua", "prompts", "vendor"):
         shutil.copytree(ROOT / "core" / name, destination / "core" / name)
     (destination / "reader").mkdir(parents=True, exist_ok=True)
     shutil.copytree(ROOT / "reader" / "blood", destination / "reader" / "blood")

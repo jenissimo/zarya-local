@@ -6,11 +6,12 @@ This development build runs a project conversation or a single task using Blood 
 
 ## Build and verify
 
-Use the [same compiler and static LuaJIT library](../standalone/README.md#build-and-verify) as for chat. Choose an unused output directory. There is no Cargo or Rust library in this build. Python prepares the source tree, embeds the version from Cargo.toml and the trusted prompt and tool descriptions, and invokes the Blood compiler offline. The build removes C export annotations from the pure shared modules in the staging directory. Native process and policy code calls Blood helpers directly.
+Use the [same compiler and static LuaJIT library](../standalone/README.md#build-and-verify) as for chat. Choose an unused output directory. There is no Cargo or Rust library in this build. Python prepares the source tree, embeds the version from Cargo.toml and the trusted prompt and tool descriptions, and invokes the Blood compiler offline. The build removes C export annotations from the pure shared modules in the staging directory. Native process and policy code calls Blood helpers directly. The project build checks and stages the vendored [Blood regex package](../../THIRD_PARTY.md) as a local dependency. No package download is needed.
 
 ~~~powershell
 python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit C:\path\to\static\lua51.lib --prefix out/native --test
 python -B core/test/native_agent.py out/native/zarya.exe
+python -B core/test/native_search.py out/native/zarya.exe
 python -B core/test/native_engine.py out/native/zarya.exe
 python -B core/test/native_engine_stop.py out/native/zarya.exe
 python -B core/test/native_worker.py out/native/zarya.exe
@@ -230,11 +231,13 @@ With `--json`, each stdout line contains one UTF-8 JSON object. A turn emits `in
 | --- | --- |
 | read | UTF-8 text, one-based offset and line limit, files up to 8 MiB |
 | ls | Sorted immediate entries with a trailing slash on directories |
-| find | Simple globs such as `*.lua` and `src/**/*.c` |
-| grep | Case-sensitive literal search with line numbers and an optional simple glob |
+| find | File globs with **, character classes, braces and ? using smart case |
+| grep | Line-oriented regular expressions, optional case-sensitive file glob, literal and ignoreCase flags, and 0–100 lines of context |
 | edit | Up to 128 unique disjoint changes to a UTF-8 file, preserving the BOM and local line endings |
 | write | Create a UTF-8 file with parents or replace an unchanged, fully observed file |
 | bash | Optional foreground command or literal argv, requires `--sandbox` |
+
+Grep defaults to a case-sensitive regular expression. Set "literal" to true to match punctuation verbatim. Context lines do not count against the match limit. Long result lines show the first 500 characters. Patterns are limited to 4,096 bytes. Lookarounds, unsupported syntax and excessive repetition are refused. A separate work limit weights bytes by expression complexity and reports incomplete searches. File globs without a slash match the basename. A slash selects the path relative to the requested directory. In find, an uppercase letter makes the glob case-sensitive.
 
 Tool output is limited to 50 KiB plus diagnostics. Search visits up to 4,096 entries and scans up to 64 MiB of file contents. The traversal skips hidden entries, dot names, protected credential paths, reparse points and multiply linked files. It uses built-in exclusions and **does not interpret .gitignore**. Treat ordinary project files as readable, including ignored files. Keep sensitive content outside the project.
 

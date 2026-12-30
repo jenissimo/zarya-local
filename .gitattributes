@@ -3,3 +3,5 @@
 *.webp binary
 *.lzma binary
 reader/vendor/pele/ascii.js -text
+# Preserve the pinned source digest of the upstream regex package.
+core/vendor/regex/prefilter/extract.blood whitespace=-blank-at-eof
