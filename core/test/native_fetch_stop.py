@@ -7,11 +7,13 @@ Builds a separate test-only executable from a temporary source copy using
  tools/blood_chat.py --agent. Only that copy replaces the two HTTPS transport
  entry points with local, long-lived Python child processes. Production code,
  its executable, and its permission model are never modified. The copy accepts
- only two .invalid test hosts, and neither helper can make a network request.
+ only three .invalid test hosts, and no helper can make a network request.
+ The success host returns in-memory bytes without DNS, curl or network I/O.
  The Blood compiler is invoked with --offline by tools/blood_chat.py.
 """
 import argparse
 import ctypes as C
+from hashlib import sha256
 from ctypes import wintypes as W
 import json
 import os
@@ -33,6 +35,8 @@ import native_terminal as tty
 
 DNS_HOST = "dns.fixture.invalid"
 CURL_HOST = "curl.fixture.invalid"
+SUCCESS_HOST = "success.fixture.invalid"
+BINARY_FIXTURE = bytes(range(256)) + b"\x00offline\xffpublication\n"
 
 
 def blood_literal(value):
@@ -71,12 +75,15 @@ def make_test_source(destination, markers):
     if text.count(old) != 1:
         raise RuntimeError("Unexpected fixture-host gate; refusing test build")
     text = text.replace(old, f'if url.host != "{DNS_HOST}" && url.host != "{CURL_HOST}" '
+                             f'&& url.host != "{SUCCESS_HOST}" '
                              '{ return "error: fixture host only" }')
     path.write_text(text, encoding="utf8")
     python = blood_literal(Path(sys.executable).resolve(strict=True))
     dns_script = blood_literal(local_process_script(markers["dns"]))
     curl_script = blood_literal(local_process_script(markers["curl"]))
-    resolve = f'''    if host == "{CURL_HOST}" {{ return .Some("1.1.1.1") }}
+    fixture_bytes = 'b"' + ''.join(f'\\x{byte:02x}' for byte in BINARY_FIXTURE) + '"'
+    resolve = f'''    if host == "{SUCCESS_HOST}" {{ return .Some("192.0.2.1") }}
+    if host == "{CURL_HOST}" {{ return .Some("1.1.1.1") }}
     if host != "{DNS_HOST}" {{ return .None }}
     let system = program_system() ?? return .None
     let data = std.bytes.Bytes.new()
@@ -85,7 +92,13 @@ def make_test_source(destination, markers):
     let result = fetch_run({python}, system, args, 16, .Resolve, mut data, mut metadata, mut live, showing, mut cancelled, mut stop)
     if result != "" {{ return .None }}
     .None'''
-    curl = f'''    if url.host != "{CURL_HOST}" || ip != "1.1.1.1" {{ return FetchResult {{ error: "fixture host only" }} }}
+    curl = f'''    if url.host == "{SUCCESS_HOST}" && ip == "192.0.2.1" {{
+        data.clear()
+        if limit < {len(BINARY_FIXTURE)} {{ return FetchResult {{ error: "fixture limit" }} }}
+        data.push_bytes({fixture_bytes})
+        return FetchResult {{}}
+    }}
+    if url.host != "{CURL_HOST}" || ip != "1.1.1.1" {{ return FetchResult {{ error: "fixture host only" }} }}
     let system = program_system() ?? return FetchResult {{ error: "fixture system unavailable" }}
     let metadata = std.bytes.Bytes.new()
     let args: Vec<str> = ["-I", "-S", "-c", {curl_script}]
@@ -259,6 +272,57 @@ class FetchStop(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertFalse(later.exists())
         self.finish(app)
+
+    def test_protected_download_records_publication_and_refuses_overwrite(self):
+        target = self.work / "fixture-download.bin"
+        args = {"url": f"https://{SUCCESS_HOST}/fixture", "why": "Offline binary fixture", "path": target.name}
+        self.responses.extend([
+            wire.http(agent.call("download", "fetch", args)),
+            wire.http(agent.call("repeat", "fetch", args)),
+            wire.http(wire.answer("BINARY-PUBLICATION-DONE")),
+        ])
+        app = self.terminal("--protect", "--no-session")
+        self.expect(app, "ZARYA")
+        app.key("/build Save the offline binary fixture\r")
+        challenge = re.compile(r"Network code:\s*([0-9]{6})")
+        self.expect(app, lambda screen: bool(challenge.search(screen)))
+        app.key("1" + challenge.search(app.screen()).group(1) + "\r")
+        self.expect(app, "BINARY-PUBLICATION-DONE")
+        self.assertFalse(self.responses)
+        self.assertEqual(len(self.requests), 3)
+        first = self.requests[1][2]["messages"][-1]
+        second = self.requests[2][2]["messages"][-1]
+        self.assertEqual((first["role"], first["tool_call_id"]), ("tool", "download"))
+        self.assertIn("Saved", first["content"])
+        self.assertEqual((second["role"], second["tool_call_id"]), ("tool", "repeat"))
+        self.assertTrue(second["content"].lower().startswith("error"), second)
+        self.assertIn("requires a new regular project file", second["content"])
+        self.assertEqual(target.read_bytes(), BINARY_FIXTURE)
+        self.assertFalse(self.markers["dns"].exists())
+        self.assertFalse(self.markers["curl"].exists())
+        self.finish(app)
+
+        project_id = sha256(str(self.work.resolve()).lower().encode()).hexdigest()
+        store = self.home / "iterations" / project_id
+        rows = [json.loads(line) for line in (store / "events.jsonl").read_bytes().splitlines()]
+        sessions = [row for row in rows if row["event"] == "session"]
+        self.assertEqual(len(sessions), 1)
+        before = [row for row in rows if row["event"] == "before" and row["tool"] == "fetch"]
+        after = [row for row in rows if row["event"] == "after" and row["tool"] == "fetch"]
+        self.assertEqual(len(before), 2)
+        self.assertEqual(len(after), 2)
+        self.assertIs(after[0]["ok"], True)
+        self.assertIs(after[1]["ok"], False)
+        publication = after[0]["publication"]
+        self.assertEqual(publication["task"], sessions[0]["undo_task"])
+        self.assertEqual(publication["serial"], before[0]["serial"])
+        self.assertGreater(publication["serial"], 0)
+        self.assertEqual(after[0]["before"], before[0]["id"])
+        self.assertEqual(publication["path"], target.name)
+        self.assertIsNone(publication["previous"])
+        self.assertEqual(publication["current"]["hash"], sha256(BINARY_FIXTURE).hexdigest())
+        self.assertNotIn("publication", after[1])
+        self.assertEqual(target.read_bytes(), BINARY_FIXTURE)
 
     def test_escape_stops_resolver_and_descendant(self):
         self.exercise("dns", "\x1b")

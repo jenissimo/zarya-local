@@ -7,6 +7,8 @@ Set ZARYA_BASH to a PSEC-capable Git for Windows bin/bash.exe, then run:
 All files are disposable; the only model is the scripted loopback fixture.
 No network access or persistent changes are required from sandboxed commands.
 """
+from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import sys
@@ -103,6 +105,13 @@ class CrewWall(unittest.TestCase):
         before = [p for p in points if p.get("kind") == "before"]
         after = [p for p in points if p.get("kind") == "after"]
         self.assertTrue(before and after, points)
+        journal, = (self.home / "iterations").glob("*/events.jsonl")
+        records = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        receipt, = [e["publication"] for e in records if "publication" in e]
+        self.assertEqual(receipt["path"], "fixture.txt")
+        self.assertEqual(receipt["task"], records[0]["undo_task"])
+        self.assertEqual(receipt["previous"]["hash"], sha256(original).hexdigest())
+        self.assertEqual(receipt["current"]["hash"], sha256(b"child-edited\n").hexdigest())
         result = self.reader("--extract", before[0]["id"], "recovered-child", "--only", "fixture.txt")
         self.assertEqual(result["extracted"], 1)
         self.assertEqual((self.work / "recovered-child" / "fixture.txt").read_bytes(), original)

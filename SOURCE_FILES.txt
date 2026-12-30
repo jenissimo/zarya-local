@@ -167,6 +167,7 @@ core/native/plugin_vm.c
 core/native/points.blood
 core/native/private_live.blood
 core/native/program.blood
+core/native/publication.blood
 core/native/publish.blood
 core/native/reader_cli.blood
 core/native/reader_terminal.blood
@@ -373,6 +374,8 @@ core/test/native_plugin_dialog.py
 core/test/native_plugin_files.py
 core/test/native_plugins.py
 core/test/native_private_live.py
+core/test/native_publication.py
+core/test/native_publish_race.py
 core/test/native_radio.py
 core/test/native_reader.py
 core/test/native_reader_jump.py

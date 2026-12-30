@@ -253,6 +253,7 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, PeerCheck, EngineOS, Activity }
 {
     let tracked = settings.protect && issue == "" && (c.name == "edit" || c.name == "write" || c.name == "bash" || (c.name == "fetch" && c.fetch.path != ""))
+    let proof = PublishProof { enabled: tracked && c.name != "bash" }
     let accepted = true
     let risk = RiskClass.Ordinary
     let trial = Trial {}
@@ -262,7 +263,7 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
             if c.check.output != "" { trial.direct = false }
         }
         risk = recovery_risk(c)
-        let refusal = recovery_begin(mut state, c.name, risk, overlap) ?? return "Cannot save the recovery point. Tool not run."
+        let refusal = recovery_begin(mut state, c.name, risk, overlap, c.change.path) ?? return "Cannot save the recovery point. Tool not run."
         accepted = refusal == .Allow
         if accepted && overlap {
             for j in 0..book.leases.len_linear() { book.leases[j].overlap = true }
@@ -271,7 +272,7 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
     result = if !accepted { "error: recovery policy refused this action. Use a focused project edit or a read-only inspection." }
         else if issue != "" { issue.clone() }
         else if c.name == "fetch" {
-            fetch_tool(c.fetch, mut network, state, mut versions, mut status.bad, live, mut cancelled, mut stop)
+            fetch_tool(c.fetch, mut network, state, mut versions, mut status.bad, live, mut cancelled, mut stop, mut proof)
         }
         else if workflow_requested(c.name) {
             workflow_decision(mut review, c.name, settings, mut reader, mut status.bad) ?? return "Cannot read the workflow selection."
@@ -298,7 +299,7 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
         else {
             let ok = false
             versions.result_index = result_index
-            let text = project_tool(c, settings, state, mut versions, mut ok, draft, child)
+            let text = project_tool(c, settings, state, mut versions, mut ok, draft, child, mut proof)
             status.bad = !ok
             text
         }
@@ -311,7 +312,7 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
         book.leases[j].overlap = overlap
     }
     if tracked && accepted && !status.has_running {
-        let note = recovery_after(mut state, c.name, risk, !status.bad, trial, link, settings.model, c.check.output, overlap) ?? {
+        let note = recovery_after(mut state, c.name, risk, !status.bad, trial, link, settings.model, c.check.output, overlap, c.change.path, proof) ?? {
             state.warned = true
             return "Recovery tracking is incomplete after the last tool. Check the project before proceeding."
         }

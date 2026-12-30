@@ -34,6 +34,7 @@ python -B core/test/native_scenes.py out/native/zarya.exe
 python -B core/test/native_laptop.py out/native/zarya.exe
 python -B core/test/native_diff.py out/native/zarya.exe
 python -B core/test/native_undo_history.py out/native/zarya.exe
+python -B core/test/native_publication.py out/native/zarya.exe
 python -B core/test/native_terminal.py out/native/zarya.exe
 python -B core/test/native_changes.py out/native/zarya.exe
 python -B core/test/native_events.py out/native/zarya.exe
@@ -75,6 +76,7 @@ python -B core/test/native_network.py out/native/zarya.exe
 python -B core/test/native_fetch_stop.py --compiler "$compiler" --luajit out/lua/lua51.lib
 # Inject a failed journal append into a disposable copy and verify recovery
 python -B core/test/native_append.py --compiler "$compiler" --luajit out/lua/lua51.lib
+python -B core/test/native_publish_race.py --compiler "$compiler" --luajit out/lua/lua51.lib
 python -B core/test/native_evidence.py out/native/zarya.exe
 # Omit the second executable to run only the standalone checks.
 python -B core/test/native_recovery.py out/native/zarya.exe out/full/zarya.exe
@@ -191,6 +193,10 @@ The [radio](../../plugins/radio/README.md) is off by default. In a project conso
 In a project, /diff lists changes since the latest saved initial checkpoint. Use /diff FILE for a bounded text comparison. The baseline comes from --protect and can predate your last task. Binary and large files show status only. This command uses local files and never asks the model or starts Git.
 
 Use `/diff --task` or `/diff --task FILE` to compare the initial and final snapshots of the latest protected task. Later edits stay out of the comparison. Edits made by another program during the task can appear in it. Use `./--task` to refer to a file named `--task`.
+
+The task view marks a path `[Zarya write]` when the host recorded a continuous series of writes matching both endpoints. Each record includes the relative path, task, action number, Windows file identities, read-only bits and hashes of the old and installed bytes. The host checks these when publishing a file. A broken chain, an external edit to another path or an older journal without records appears as `[unattributed]`. These labels describe saved observations. They do not establish the current file identity or authorize rollback.
+
+The client also checks file identities at the initial and final captures. Replacing a file with an identical copy breaks attribution. If another editor replaces the original during installation, the host checks the actual backup and tries to restore that editor's file. It reports a conflict even if restoration succeeds. If a later edit prevents restoration, inspect the destination and any `.zarya-*.tmp` files in the same directory before retrying.
 
 The command needs a complete pair from a client that recorded both task boundaries. It refuses to substitute an earlier task if the latest one failed, was cancelled, had overlapping actions or an incident, or has incomplete or ambiguous records. Use `--iterations` and `--compare` to inspect two specific snapshots. Comparing snapshots never restores files.
 

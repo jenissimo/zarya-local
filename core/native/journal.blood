@@ -178,6 +178,9 @@ priv struct FileMark {
     digest: str
     size: u64
     mode: u32
+    // Live capture only. The portable, content-addressed manifest must not
+    // change when a file is copied to another volume.
+    identity: Option<PublishId> = .None
 }
 
 priv struct Snapshot {
@@ -217,7 +220,8 @@ priv fn journal_capture(mut journal: Journal, kind: str) -> Option<Snapshot>
     for i in 0..tree.files.len() {
         let file = tree.files[i]
         saved.names.push(file.name.clone())
-        saved.files.insert(file.name.clone(), FileMark { digest: file.digest.clone(), size: file.data.len(), mode: file.mode })
+        saved.files.insert(file.name.clone(), FileMark { digest: file.digest.clone(), size: file.data.len(), mode: file.mode,
+                                                        identity: file.identity.clone() })
     }
     journal.prior = saved.names.clone()
     .Some(move saved)

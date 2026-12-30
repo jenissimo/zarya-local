@@ -98,6 +98,71 @@ class UndoHistory(unittest.TestCase):
         self.assertEqual(len(pairs), 1)
         self.assertFalse(list((self.home / "sessions").rglob("*.jsonl")))
 
+    def test_rust_legacy_events_before_new_task_and_mixed_format_rejection(self):
+        # Generate real point objects first, then encode their audit events in
+        # the exact legacy Rust shape without relying on a Rust executable.
+        (self.work / ".env").unlink()
+        (self.work / "settings-42.txt").unlink()
+        self.env.pop("ZARYA_TRACE", None)
+        self.responses.extend([
+            wire.http(agent.call("old-edit", *changes.edit(self.file, ("before", "legacy")))),
+            wire.http(wire.answer("LEGACY-DONE")),
+        ])
+        wire.Chat.client(self, "--protect", "--no-session", "-p", "-", stdin="old task")
+        self.assertFalse(self.responses)
+        journal = self.store / "events.jsonl"
+        old = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        self.assertEqual([r["event"] for r in old], ["session", "before", "after", "final"])
+        for row in old:
+            if row["event"] in ("session", "final"):
+                for key in ("undo_task", "undo_initial", "undo_coverage", "undo_base", "undo_outcome", "confirmed_writes"):
+                    row.pop(key, None)
+            elif row["event"] == "before":
+                row.pop("target_hash", None)
+                row["capture_us"] = 31
+            elif row["event"] == "after":
+                row.pop("publication", None)
+                row.pop("captured", None)
+                row.update(reason=None, job=None, code=None, stopped=None, timed_out=None, elapsed_ms=7)
+
+        def encode(rows):
+            return b"".join(json.dumps(row, ensure_ascii=False).encode() + b"\n" for row in rows)
+
+        legacy = encode(old)
+        journal.write_bytes(legacy)
+        self.responses.extend([
+            wire.http(agent.call("new-edit", *changes.edit(self.file, ("legacy", "blood")))),
+            wire.http(wire.answer("BLOOD-DONE")),
+        ])
+        wire.Chat.client(self, "--protect", "--no-session", "-p", "-", stdin="new task")
+        self.assertFalse(self.responses)
+        self.assertTrue(journal.read_bytes().startswith(legacy))
+        complete = journal.read_bytes()
+        all_rows = [json.loads(line) for line in complete.splitlines()]
+        recent = all_rows[len(old):]
+        self.assertEqual([r["event"] for r in recent], ["session", "before", "after", "final"])
+
+        def diff_text():
+            count = len(self.requests)
+            _, err = wire.Chat.client(self, "--interactive", "--no-session", stdin="/diff --task\n/exit\n")
+            self.assertEqual(len(self.requests), count)
+            return err
+
+        report = diff_text()
+        self.assertIn("M " + self.file, report)
+        self.assertNotIn("No verified pair", report)
+        self.assertEqual(journal.read_bytes(), complete)
+        # A legacy segment without its final boundary cannot nominate a new
+        # task, even though its earlier before/after records are well-formed.
+        journal.write_bytes(encode(old[:-1] + recent))
+        self.assertIn("No verified pair", diff_text())
+        # Rust-only fields remain invalid in the correlated Blood segment.
+        altered = [dict(row) for row in recent]
+        altered[1] = dict(altered[1], capture_us=31)
+        journal.write_bytes(encode(old + altered))
+        self.assertIn("No verified pair", diff_text())
+        journal.write_bytes(complete)
+
     def test_private_chat_does_not_create_or_contaminate_correlated_records(self):
         question = "PRIVATE-QUESTION-671c"
         answer = "PRIVATE-ANSWER-671c"

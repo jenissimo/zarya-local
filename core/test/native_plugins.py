@@ -6,6 +6,7 @@
 Each profile is a sibling of the temporary project and home. No system or
 project plugin directory is loaded, and no external network is contacted.
 """
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -303,6 +304,11 @@ class Plugins(unittest.TestCase):
         events = [json.loads(line) for line in audit.read_bytes().splitlines()]
         self.assertTrue(any(e.get("event") == "after" and e.get("tool") == "write" and e.get("ok")
                             for e in events))
+        receipts = [e["publication"] for e in events if "publication" in e]
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]["path"], "made.txt")
+        self.assertIsNone(receipts[0]["previous"])
+        self.assertEqual(receipts[0]["current"]["hash"], sha256(b"confirmed").hexdigest())
 
 
 if __name__ == "__main__":

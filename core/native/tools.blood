@@ -14,7 +14,7 @@ priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput, identity
     result
 }
 
-priv fn project_tool(call: ProjectCall, settings: Options, state: Recovery, mut versions: Versions, mut ok: bool, draft: bool, child: bool)
+priv fn project_tool(call: ProjectCall, settings: Options, state: Recovery, mut versions: Versions, mut ok: bool, draft: bool, child: bool, mut proof: PublishProof)
     -> str needs { ProjectFs, ProjectWrite, std.sys.Env }
 {
     let change = call.name == "write" || call.name == "edit"
@@ -30,7 +30,7 @@ priv fn project_tool(call: ProjectCall, settings: Options, state: Recovery, mut 
             ?? return "error: folder is not granted"
         project.path = root
         if change {
-            return change_file(project, call.change, relative, state, mut versions, mut ok, false) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
+            return change_file(project, call.change, relative, state, mut versions, mut ok, false, mut proof) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
         }
         let routed = ToolInput { path: relative, offset: input.offset, limit: input.limit, pattern: input.pattern.clone(),
                                  mask: input.mask.clone(), exact: input.exact, fold: input.fold, context: input.context }
@@ -39,7 +39,7 @@ priv fn project_tool(call: ProjectCall, settings: Options, state: Recovery, mut 
     if change {
         if !may_change(settings.writable.view_linear(), call.change.path) { return "error: file outside assigned write scope" }
         project.exact = draft || settings.writable.len() > 0
-        return change_file(project, call.change, path, state, mut versions, mut ok, draft) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
+        return change_file(project, call.change, path, state, mut versions, mut ok, draft, mut proof) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
     }
     tool_execute(project, call.name, input, path, mut versions, mut ok) catch { ProjectLimit {} => "error: project file or directory exceeds the inspection limit" }
 }

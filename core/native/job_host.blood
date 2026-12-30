@@ -122,7 +122,7 @@ priv fn job_collect(bus: std.sync.Mutex<JobQueue>, mut book: JobBook, mut state:
             // Compare each job with its own launch snapshot even if another
             // check finished in a different order.
             state.last = move before
-            let note = recovery_after(mut state, "bash", risk, !fields.bad, trial, link, model, output, overlap) ?? return false
+            let note = recovery_after(mut state, "bash", risk, !fields.bad, trial, link, model, output, overlap, "", PublishProof {}) ?? return false
             text.push(note)
         }
         book.done.push(JobResult { id, fields, text, stopped: report.cancelled })

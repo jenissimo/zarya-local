@@ -8,6 +8,7 @@ priv const INVENTORY_MANIFEST: u64 = 4 * 1024 * 1024
 
 priv struct SourceFile {
     name: str
+    identity: Option<PublishId> = .None
     digest: str
     mode: u32
     data: std.bytes.Bytes
@@ -35,6 +36,13 @@ priv fn inventory_stable(before: [u32], after: [u32], size: u64) -> bool {
 priv fn inventory_read(project: ProjectRoot, name: str, limit: u64, mut mode: u32)
     -> Option<std.bytes.Bytes> needs { ProjectFs }
 {
+    let ignored: Option<PublishId> = .None
+    inventory_read_object(project, name, limit, mut mode, mut ignored)
+}
+
+priv fn inventory_read_object(project: ProjectRoot, name: str, limit: u64, mut mode: u32, mut identity: Option<PublishId>)
+    -> Option<std.bytes.Bytes> needs { ProjectFs }
+{
     let parts = project_parts(name, false) ?? return .None
     let view = ProjectView { path: project.path.clone() }
     defer project_release(view.handles)
@@ -59,6 +67,7 @@ priv fn inventory_read(project: ProjectRoot, name: str, limit: u64, mut mode: u3
         return .None
     }
     mode = before[0] & 1
+    identity = .Some(PublishId { volume: before[7], high: before[11], low: before[12] })
     data.resize(at, 0)
     .Some(move data)
 }
@@ -88,14 +97,15 @@ priv fn inventory_include(project: ProjectRoot, name: str, mut tree: Inventory) 
     let remaining = INVENTORY_BYTES - tree.bytes
     let limit = if remaining < PROJECT_BYTES { remaining } else { PROJECT_BYTES }
     let mode = 0u32
-    let data = inventory_read(project, name, limit, mut mode) ?? return false
+    let identity: Option<PublishId> = .None
+    let data = inventory_read_object(project, name, limit, mut mode, mut identity) ?? return false
     if data.len() >= 4 && std.bytes.eq(data.view_of()[..4], b"\x7fELF") {
         tree.generated.push(name.clone())
         return true
     }
     let digest = journal_hash(data.view_of())
     tree.bytes += data.len()
-    tree.files.push(SourceFile { name: name.clone(), digest, mode, data })
+    tree.files.push(SourceFile { name: name.clone(), digest, mode, data, identity })
     true
 }
 

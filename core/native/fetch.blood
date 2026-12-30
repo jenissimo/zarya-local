@@ -136,7 +136,7 @@ priv fn fetch_transfer(project: ProjectRoot, args: FetchArgs, mut grants: FetchG
 }
 
 priv fn fetch_tool(args: FetchArgs, mut grants: FetchGrants, state: Recovery, mut versions: Versions, mut bad: bool,
-                   interactive: bool, mut cancelled: bool, mut stop: bool) -> str
+                   interactive: bool, mut cancelled: bool, mut stop: bool, mut proof: PublishProof) -> str
     needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.Unsafe, SseHost, ProgramFs, EngineOS,
             ProjectFs, ProjectWrite, ApprovalOS, ReaderOS, ChildPipe, WinJobs, WinLaunch }
 {
@@ -190,7 +190,7 @@ priv fn fetch_tool(args: FetchArgs, mut grants: FetchGrants, state: Recovery, mu
     if !fetch_destination(project, path, state) || (protected_file && !fetch_current(project, state, path)) {
         return "error: project changed during download. Nothing saved. Inspect the current files first."
     }
-    if !publish_content(project, path, .None, data.view_of(), false) {
+    if !publish_content(project, path, .None, data.view_of(), false, mut proof) {
         return "error: could not save the download. Check the destination and do not overwrite concurrent edits."
     }
     if !remember_file(mut versions, path, data.view_of(), false) {

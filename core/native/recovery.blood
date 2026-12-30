@@ -6,7 +6,8 @@ priv struct Recovery {
     initial_id: str = ""
     final_row: str = ""
     last: Snapshot = Snapshot {}
-    initial: Map<str, bool> = Map.new()
+    initial: Map<str, PublishId> = Map.new()
+    published: Map<str, PublicationSpan> = Map.new()
     foreign: Map<str, bool> = Map.new()
     lost: Vec<str> = []
     serial: u64 = 0
@@ -48,7 +49,10 @@ priv fn recovery_start(mut state: Recovery, dir: str, sandbox: bool) -> bool
     state.journal.session_row = "{\"event\":\"session\",\"psec\":$psec,\"private\":false,\"scope\":\"project\",\"host_ack\":false,\"judge_requested\":$requested}"
     state.last = journal_capture(mut state.journal, "initial") ?? return false
     state.initial_id = state.last.id.clone()
-    for name in state.last.names { state.initial.insert(name.clone(), true) }
+    for name in state.last.names {
+        let file = state.last.files.get_cloned(name) ?? return false
+        state.initial.insert(name.clone(), file.identity ?? return false)
+    }
     true
 }
 
@@ -143,7 +147,7 @@ priv fn recovery_track(mut state: Recovery, before: Snapshot) {
     state.foreign = move foreign
 }
 
-priv fn recovery_begin(mut state: Recovery, tool: str, risk: RiskClass, pending: bool) -> Option<Refusal>
+priv fn recovery_begin(mut state: Recovery, tool: str, risk: RiskClass, pending: bool, path: str) -> Option<Refusal>
     needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
 {
     let before = journal_capture(mut state.journal, "before") ?? return .None
@@ -158,7 +162,11 @@ priv fn recovery_begin(mut state: Recovery, tool: str, risk: RiskClass, pending:
     let refused = audit_bool(refusal != .Allow)
     let serial = state.serial
     let skipped = before.skipped.len()
-    if !journal_event(state.journal, "{\"event\":\"before\",\"serial\":$serial,\"tool\":\"$tool\",\"risk\":\"$label\",\"id\":\"$id\",\"skipped\":$skipped,\"version\":0,\"refused\":$refused}") {
+    let target = if tool == "bash" || refusal != .Allow { "" } else {
+        let hash = journal_hash(recovery_name(before, path))
+        ",\"target_hash\":\"$hash\""
+    }
+    if !journal_event(state.journal, "{\"event\":\"before\",\"serial\":$serial,\"tool\":\"$tool\",\"risk\":\"$label\",\"id\":\"$id\",\"skipped\":$skipped,\"version\":0,\"refused\":$refused$target}") {
         return .None
     }
     state.last = move before
@@ -174,7 +182,7 @@ priv fn recovery_equal(first: Snapshot, last: Snapshot) -> bool {
 }
 
 priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool, trial: Trial,
-                       link: ModelLink, model: str, output: str, overlap: bool) -> Option<str>
+                       link: ModelLink, model: str, output: str, overlap: bool, path: str, proof: PublishProof) -> Option<str>
     needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock,
             std.sys.Net, std.sys.Poll, PeerCheck }
 {
@@ -260,8 +268,14 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
     let removed = change.removed
     let label = if suite == "" { "null" } else { "\"$suite\"" }
     let found = if tool == "bash" { audit_bool(trial.evidence) } else { "null" }
+    let receipt = ""
+    if proof.conflict { state.warned = true }
+    if proof.enabled && (proof.installed || ok) {
+        if publication_receipt(mut state, after, path, proof) is .Some(value) { receipt = move value }
+        else { state.warned = true }
+    }
     let extra = if id == captured { "" } else { ",\"captured\":\"$captured\"" }
-    if !journal_event(state.journal, "{\"event\":\"after\",\"tool\":\"$tool\",\"before\":\"$old\",\"after\":\"$id\"$extra,\"ok\":$success,\"status\":\"$status\",\"changed\":$changed,\"removed\":$removed,\"overlap\":$concurrent,\"suite\":$label,\"evidence\":$found}") {
+    if !journal_event(state.journal, "{\"event\":\"after\",\"tool\":\"$tool\",\"before\":\"$old\",\"after\":\"$id\"$extra,\"ok\":$success,\"status\":\"$status\",\"changed\":$changed,\"removed\":$removed,\"overlap\":$concurrent,\"suite\":$label,\"evidence\":$found$receipt}") {
         return .None
     }
     recovery_track(mut state, after)
@@ -316,7 +330,8 @@ priv fn recovery_finish(mut state: Recovery, may_recheck: bool) -> bool
     let retry = may_recheck && !state.reminded && state.suites.len() != 0 &&
         (gap == .Changed || gap == .Failed || gap == .Unconfirmed)
     let event = if retry { "review" } else { "final" }
-    let row = "{\"event\":\"$event\",\"id\":\"$id\",\"checked\":$checkpoint,\"verified\":$verified,\"incomplete\":$incomplete,\"warned\":$warned,\"changed\":$changed,\"missing\":$names,\"pending\":0,\"failures\":$failures,\"unconfirmed\":$unconfirmed,\"unresolved\":$unresolved,\"uncertain\":$uncertain}"
+    let serials = publication_confirmed(state, saved)
+    let row = "{\"event\":\"$event\",\"id\":\"$id\",\"checked\":$checkpoint,\"verified\":$verified,\"incomplete\":$incomplete,\"warned\":$warned,\"changed\":$changed,\"missing\":$names,\"pending\":0,\"failures\":$failures,\"unconfirmed\":$unconfirmed,\"unresolved\":$unresolved,\"uncertain\":$uncertain,\"confirmed_writes\":$serials}"
     if !retry { state.final_row = move row; return true }
     if !journal_event(state.journal, row) { return false }
     state.reminded = true

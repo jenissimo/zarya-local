@@ -60,7 +60,7 @@ priv fn remember_file(mut versions: Versions, path: str, data: [u8], whole: bool
 
 priv const FILE_CONFLICT: str = "error: file changed or became inaccessible since the last read. Read it again before retrying."
 
-priv fn change_file(project: ProjectRoot, change: FileChange, path: str, state: Recovery, mut versions: Versions, mut ok: bool, draft: bool)
+priv fn change_file(project: ProjectRoot, change: FileChange, path: str, state: Recovery, mut versions: Versions, mut ok: bool, draft: bool, mut proof: PublishProof)
     -> str needs { ProjectFs, ProjectWrite } fails { ProjectLimit }
 {
     // The filesystem sees only components below the chosen root. Version
@@ -93,7 +93,11 @@ priv fn change_file(project: ProjectRoot, change: FileChange, path: str, state: 
     if !recovery_matches(state, path, old, content, seen) {
         return "error: recovery could not confirm this destination. Read the current file before retrying."
     }
-    if !project_publish(project, path, old, content) {
+    if !project_publish(project, path, old, content, mut proof) {
+        if proof.conflict {
+            if proof.restored { return "error: concurrent replacement restored. Read the current file before editing." }
+            return "error: concurrent replacement. Stop editing and ask the user to inspect the destination and its .zarya-*.tmp backups."
+        }
         return "error: unable to publish the file. Check access and read the destination again before retrying."
     }
     let version = SeenFile {
