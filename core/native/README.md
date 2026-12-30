@@ -6,7 +6,7 @@ This development build runs a project conversation or a single task using Blood 
 
 ## Build and verify
 
-Use the [same compiler and static LuaJIT library](../standalone/README.md#build-and-verify) as for chat. Choose an unused output directory. There is no Cargo or Rust library in this build. Python prepares the source tree, embeds the trusted prompt and tool descriptions, and invokes the Blood compiler offline. The build removes C export annotations from the pure shared modules in the staging directory. Native process and policy code calls Blood helpers directly. The project build checks and stages the vendored [Blood regex package](../../THIRD_PARTY.md) as a local dependency. No package download is needed.
+Use the [same compiler and static LuaJIT library](../standalone/README.md#build-and-verify) as for chat. Choose an unused output directory. There is no Cargo or Rust library in this build. Python prepares the source tree, embeds the trusted prompt and tool descriptions, and invokes the Blood compiler offline. The build removes C export annotations from the pure shared modules in the staging directory. Native process and policy code calls Blood helpers directly. The project build checks and stages the vendored [Blood regex package](../../THIRD_PARTY.md) as a local dependency. No package download is needed. Put clang-cl, llvm-lib and llvm-readobj from LLVM on PATH. The first two build the static Windows radio library from the bundled C sources.
 
 ~~~powershell
 python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit out/lua/lua51.lib --prefix out/native --test
@@ -14,6 +14,9 @@ python -B core/test/native_agent.py out/native/zarya.exe
 python -B core/test/native_guides.py out/native/zarya.exe
 python -B core/test/native_search.py out/native/zarya.exe
 python -B core/test/native_fold.py out/native/zarya.exe
+python -B core/test/native_compact.py out/native/zarya.exe
+python -B core/test/native_gloss.py out/native/zarya.exe
+python -B core/test/native_radio.py out/native/zarya.exe
 python -B core/test/native_ignore.py out/native/zarya.exe
 python -B core/test/native_engine.py out/native/zarya.exe
 python -B core/test/native_engine_stop.py out/native/zarya.exe
@@ -63,6 +66,8 @@ python -B core/test/native_judge.py out/native/zarya.exe
 python -B core/test/native_network.py out/native/zarya.exe
 # Build a separate offline fixture with simulated DNS and transfer processes
 python -B core/test/native_fetch_stop.py --compiler "$compiler" --luajit out/lua/lua51.lib
+# Inject a failed journal append into a disposable copy and verify recovery
+python -B core/test/native_append.py --compiler "$compiler" --luajit out/lua/lua51.lib
 python -B core/test/native_evidence.py out/native/zarya.exe
 # Omit the second executable to run only the standalone checks.
 python -B core/test/native_recovery.py out/native/zarya.exe out/full/zarya.exe
@@ -126,11 +131,13 @@ Use /access to review the current project permissions. /access -N revokes the nu
 
 Use /stats to inspect project tasks, cancellations, tool results, errors and accumulated tool time. Calls include failed attempts. Time measures how long the client waited for each tool, including job waits. A verified task is one that finished with a confirmed --protect snapshot. A completed task can still have failed checks. The Activity row counts observed transitions into thinking, code generation, answering, tool execution and review. The pulse peak is an animation intensity in thousandths. The counters reset on /new and /resume. Private chat cannot use these commands or change the counters.
 
-A project dialog owns one LuaJIT state for trusted UI modules embedded at build time, including rhythm.lua. The client calls rhythm.sample during interactive generation and at tool and review boundaries. Tokens are tracked per reply. Without live token IDs, content-bearing events drive the animation without inventing a token rate. The meter appears at the end of a wide status line. Set ZARYA_MOTION=0 to hide the animation. This meter uses the same Lua rhythm as the original scenes. Neither the private chat nor the job worker can call it. It has no access to prompts or tool arguments through this interface. The adapter is not a sandbox for arbitrary Lua scripts. External extensions and the radio plugin still require separate host support.
+A project dialog owns one LuaJIT state for trusted UI modules embedded at build time, including rhythm.lua. The client calls rhythm.sample during interactive generation and at tool and review boundaries. Tokens are tracked per reply. Without live token IDs, content-bearing events drive the animation without inventing a token rate. The meter appears at the end of a wide status line. Set ZARYA_MOTION=0 to hide the animation. This meter uses the same Lua rhythm as the original scenes. Neither the private chat nor the job worker can call it. It has no access to prompts or tool arguments through this interface. The adapter is not a sandbox for arbitrary Lua scripts. This build only runs the embedded UI modules.
 
 Press F8 in the project editor, during a streamed reply, or while waiting for Bash or a background job. Use Tab and Shift+Tab to cycle through the seven built-in scenes, Enter to choose from the gallery, Space for the panels and the arrow keys for navigation or aspect ratio. The /orbit command opens the globe directly. Esc backs out one level at a time. With no scene open, Esc cancels the foreground operation. Ctrl+C cancels directly from a scene. The editor keeps its draft. The overlay releases the terminal before questions, approvals and reviews. Scenes are disabled in private chat, on redirected streams and with ZARYA_MOTION=0.
 
 Scene rendering uses the original embedded Lua modules. Only fixed event names, phase flags, timestamps and numeric counters cross into them. Blood checks each binary cell before emitting terminal output. F8 does not load a plugin from the project directory.
+
+The [radio](../../plugins/radio/README.md) is off by default. In a project console, use /radio to start, /radio list for styles, /radio 12 for volume, and /radio off to stop. The embedded player uses LuaJIT FFI to call its statically linked Windows synthesizer. Orbit shows eight frequency bands during playback. Entering private chat closes the player. The test suite renders short blocks in memory with ZARYA_VIBE_OFFLINE=1. It does not exercise audio hardware.
 
 In a project, /diff lists changes since the latest saved initial checkpoint. Use /diff FILE for a bounded text comparison. The baseline comes from --protect and can predate your last task. Binary and large files show status only. This command uses local files and never asks the model or starts Git.
 
@@ -166,9 +173,17 @@ Input recall keeps up to 64 ordinary project questions and 128 KiB in memory. Lo
 | `/new` or `/clear` | Start fresh. Previously saved conversations stay on disk. |
 | `/theme` or `/theme NAME` | Preview colors with the arrow keys, press Enter to select or Esc to cancel. A name applies directly. |
 | `/reader FILE` | Read a local document without sending it to the model. |
+| `/gloss [PATH]` | Read a project file, open a folder's README or index, or pick from up to nine recent Markdown documents. |
+| `/gloss auto` | Toggle automatic document viewing for this project window. |
+| `/compact [FOCUS]` | Ask the local server to summarize older turns without tools. Keep the recent conversation. |
+| `/radio` or `/vibe` | Control the built-in radio from an interactive project terminal. |
 | `/private` or `/incognito` | Start a separate conversation in memory with no project tools or local log. |
 | `/back` | Leave the nested private chat and return to the same project conversation. |
 | `/quit` or `/exit` | Exit the client. |
+
+The document viewer is read-only. Closing it cannot approve a spec. Automatic viewing starts enabled. After a successful interactive task it can open Markdown files written with the write tool, or offer a choice if there are several. An edit alone does not trigger the viewer. A non-Markdown write or edit, a spec draft and cancellation suppress the automatic view.
+
+Compaction keeps user requests, tool call IDs and a recent tail of complete calls. It can shorten older tool arguments and long file or search results. Notes remain historical data in a user message. The client checks the summary and resulting context size before appending a fold entry to a saved session. Earlier journal entries remain intact. Compaction does not erase sensitive information from disk. An incomplete reply leaves the previous context active.
 
 The Windows prompt uses the shared Lua catalog of 17 project themes. The project starts in `dawn` unless `ZARYA_THEME` selects another one. Private chat starts with a separate `polar` palette. Use `/theme default` to reset the current mode. Changing the prompt palette leaves the project, the saved conversation and existing scrollback untouched. The choice lasts only for that chat or project window.
 

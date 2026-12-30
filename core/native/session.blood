@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Rust-compatible conversation logs. A continuation holds one append-only
+// Rust-compatible conversation logs. A continuation holds one exclusive
 // writer from validation through the final record. No lock across projects.
 priv const SESSION_LIMIT: u64 = 32 * 1024 * 1024
 priv const SESSION_ERROR: str = "Cannot record this session. Check the project and the session file before continuing."
@@ -12,6 +12,7 @@ priv struct SessionLog {
     path: Vec<u16> = []
     size: u64 = 0
     lines: u64 = 0
+    replay_work: u64 = 0
 }
 
 priv fn session_home(mut log: SessionLog, create: bool, mut pins: Vec<u64>) -> StoreState
@@ -85,7 +86,9 @@ priv fn session_acquire(mut log: SessionLog, name: str, create: bool, mut pins: 
     if !session_name(name) { return false }
     let path = store_name(secret_join(log.dir, name)) ?? return false
     let how = if create { 1u32 } else { 3u32 }
-    let h = ProjectFs.open(path, 0x85, 1, 0, how, 0x00200080, 0)
+    // FILE_WRITE_DATA is confined to this exclusive session handle: the
+    // rollback path needs it for SetEndOfFile. No write/delete sharing.
+    let h = ProjectFs.open(path, 0x87, 1, 0, how, 0x00200080, 0)
     if h == 0 || h == std.u64.MAX { return false }
     pins.push(h)
     let meta = store_metadata(h, path, false) ?? return false
@@ -136,7 +139,7 @@ priv fn session_prepare_view(latest: bool, selected: str, mut log: SessionLog, m
         at += got.to_u64()
     }
     let lines = session_lines(bytes) ?? return "Session exceeds the transcript limits."
-    if !replay_session_view(bytes, log.folder, mut past, mut aborted, collect, mut visible) {
+    if !replay_session_view_work(bytes, log.folder, mut past, mut aborted, collect, mut visible, mut log.replay_work) {
         return "Invalid, incomplete or incompatible project session. Original left unchanged."
     }
     log.lines = lines
@@ -162,7 +165,21 @@ priv fn session_append(mut log: SessionLog, data: [u8]) -> bool needs { ProjectF
     let count = session_lines(data) ?? return false
     if log.lines + count > 65536 { return false }
     let info = store_metadata(log.handle, log.path.view_linear(), false) ?? return false
-    if info.size != log.size || info.readonly || !store_write_record(log.handle, data) { return false }
+    if info.size != log.size || info.readonly { return false }
+    // Explicitly seek: this handle also has FILE_WRITE_DATA for rollback,
+    // so unlike an append-only handle WriteFile follows the file pointer.
+    if ProjectFs.seek(log.handle, log.size.to_i64(), 0, 0) == 0 { return false }
+    if !store_write_record(log.handle, data) {
+        let after = store_metadata(log.handle, log.path.view_linear(), false)
+        if after is .Some(meta) {
+            if session_rollback_size(log.size, meta.size, data.len) && !meta.readonly {
+                if ProjectFs.seek(log.handle, log.size.to_i64(), 0, 0) != 0 && ProjectWrite.set_end(log.handle) != 0 {
+                    let _ = ProjectWrite.flush(log.handle)
+                }
+            }
+        }
+        return false
+    }
     log.size += data.len
     log.lines += count
     true

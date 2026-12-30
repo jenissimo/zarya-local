@@ -10,7 +10,6 @@ import argparse
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,27 +17,16 @@ import unittest
 from unittest.mock import patch
 
 import blood_chat as wire
+from native_build import copy_sources
 import native_console as fixture
 import native_terminal as tty
 
 
-ROOT = Path(__file__).resolve().parents[2]
 MARKER = "COPY_TARGET_83B274"
 
 
 def make_test_source(destination):
-    # Keep only inputs staged by the official builder, without a .git tree,
-    # caches or a previously built executable.
-    for name in ("blood", "windows", "standalone", "native", "lua", "prompts", "vendor"):
-        shutil.copytree(ROOT / "core" / name, destination / "core" / name)
-    (destination / "reader").mkdir(parents=True, exist_ok=True)
-    shutil.copytree(ROOT / "reader" / "blood", destination / "reader" / "blood")
-    (destination / "tools").mkdir()
-    for script in (ROOT / "tools").glob("*.py"):
-        shutil.copy2(script, destination / "tools" / script.name)
-    for name in ("LICENSE", "THIRD_PARTY.md", "SECURITY.md"):
-        shutil.copy2(ROOT / name, destination / name)
-    shutil.copytree(ROOT / "LICENSES", destination / "LICENSES")
+    copy_sources(destination)
 
     path = destination / "core" / "native" / "tui_clipboard.blood"
     text = path.read_text(encoding="utf-8-sig")

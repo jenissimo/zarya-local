@@ -18,7 +18,7 @@ python -B core/test/blood_chat.py out/chat/zarya-chat.exe
 
 The last command uses a disposable loopback server. It exercises real sockets, broken responses, stdin, UTF-8, Lua startup, privacy, unsupported actions and multiple turns. The builder rejects a DLL dependency on LuaJIT or the session host. Windows runtime libraries including VCRUNTIME140 must be installed.
 
-## Linux x64 preview and Apple Silicon compilation
+## Linux x64 and Apple Silicon previews
 
 This experiment uses the same private client sources and the same pinned LuaJIT archive as Windows. It covers stdin, in-memory conversation, HTTP streaming and the embedded Lua prompt. It has no project file or process tools. It does not install a model, change the default launcher or implement a POSIX project sandbox.
 
@@ -41,7 +41,15 @@ python3 -B -m unittest discover -s tools -p 'test_posix*.py'
 
 The Linux checks run against a temporary loopback server. For a real conversation set ZARYA_URL to an existing local server in the same network namespace.
 
-Apple Silicon support currently stops at Mach-O arm64 objects targeting macOS 15.0. The static LuaJIT build, linking, signing and execution on a Mac still need validation. The object directory alone is not an application.
+For Apple Silicon, transfer the trusted macos-arm64 object directory, this checkout and the pinned source archive to a Mac with macOS 15 or newer, Python 3.11 or newer and the Xcode Command Line Tools. Run the following from the repository root.
+
+~~~sh
+python3 -B tools/macos_chat.py --source luajit-src.crate --objects out/posix/macos-arm64 --output out/posix/zarya-chat-mac
+python3 -B core/test/blood_chat.py out/posix/zarya-chat-mac
+python3 -B -m unittest discover -s tools -p 'test_macos_chat.py'
+~~~
+
+The helper validates Mach-O objects, builds static LuaJIT, links the private client, checks its dependencies, signs it ad hoc and runs a version check before creating the new output. Object generation and host-independent validation have been tested. The native build, signature and conversation still need verification on a Mac.
 
 ## Run
 

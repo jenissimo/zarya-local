@@ -26,7 +26,7 @@ Setup builds a new directory at out/zarya and runs a scripted loopback demo. Use
 
 For a hardware report without compilation, run `python tools/hardware.py`. The [16 GiB profiles](docs/HARDWARE.md) are experimental. No model is downloaded by default. The [optional model cache](docs/CACHE.md) can check existing files or fetch missing files where available. The native engine requires a local build.
 
-The Windows demo checks a private reply from a scripted server. Run `python zarya.py check --offline` for the wider client tests. Add `--wall` for protected shell tests. The extensions, advanced recovery UI and visual scenes below still refer to the Rust host. For the legacy client use `python tools/project.py` directly.
+The Windows demo checks a private reply from a scripted server. Run `python zarya.py check --offline` for the wider client tests. Add `--wall` for protected shell tests. The Blood client includes the scene gallery and Windows radio. External extensions and parts of the recovery UI still use the Rust host. For the legacy client use `python tools/project.py` directly.
 
 ## Run Glimmer locally
 
@@ -64,7 +64,7 @@ City uses file activity from the read, edit, write and fetch tools. Directories 
 
 If the globe looks tall, press **→** in Orbit to widen it. **←** narrows it. The setting persists. You can also specify a terminal cell's pixel dimensions with `/orbit 10x23` or its height divided by its width with `/orbit 2.3`. Use `/orbit auto` to return to the console's reported proportions. When the terminal hides its font metrics, Orbit assumes a cell twice as tall as it is wide.
 
-The optional Windows [radio](plugins/radio/README.md) composes music in 16 live styles. With `/radio` on, the instruments display eight frequency bands from the audio stream. In `/fx full` each scene also reacts to the music. Build and install the radio plugin separately.
+The optional Windows [radio](plugins/radio/README.md) composes music in 16 live styles. With `/radio` on, the instruments display eight frequency bands from the audio stream. In `/fx full` each scene also reacts to the music. The Windows Blood project build embeds the synthesizer. The Rust client needs the separate plugin.
 
 ### Charts
 

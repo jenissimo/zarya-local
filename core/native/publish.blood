@@ -6,6 +6,7 @@ priv extern service ProjectWrite {
     fn mkdir(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW"
     fn write(h: u64, @ptr data: [u8], n: u32, mut done: u32, overlapped: u64) -> i32 = "WriteFile"
     fn flush(h: u64) -> i32 = "FlushFileBuffers"
+    fn set_end(h: u64) -> i32 = "SetEndOfFile"
     fn dispose(h: u64, kind: u32, mut flags: u32, size: u32) -> i32 = "SetFileInformationByHandle"
     fn rename(@ptr source: [u16], @ptr target: [u16], flags: u32) -> i32 = "MoveFileExW"
     fn replace(@ptr target: [u16], @ptr source: [u16], @ptr backup: [u16], flags: u32,

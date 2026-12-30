@@ -111,6 +111,7 @@ def lua_source(path):
 def ui_adapter():
     adapter = (CORE / 'native/ui_dispatch.lua').read_text(encoding='utf-8')
     host = (CORE / 'native/scene_host.lua').read_text(encoding='utf-8')
+    radio = (ROOT / 'plugins/radio/vibe.lua').read_text(encoding='utf-8')
     files = {'core': CORE / 'src/core.lua'}
     for key in ('look', 'scenes', 'orbit', 'scene_city', 'scene_road', 'scene_nature'):
         files[key] = CORE / 'lua' / (key + '.lua')
@@ -119,7 +120,27 @@ def ui_adapter():
     # ffi.lua or DLL must never be searched, even with a custom LUA_PATH.
     return ("package.path, package.cpath = '', ''\n"
             "for i = #package.loaders, 2, -1 do package.loaders[i] = nil end\n"
-            f"return (function(...)\n{adapter}\nend)(..., function(...)\n{host}\nend, {{\n{sources}\n}})")
+            f"return (function(...)\n{adapter}\nend)(..., function(...)\n{host}\nend, {{\n{sources}\n}}, "
+            f"function(...)\n{radio}\nend)")
+
+
+def stage_radio(stage):
+    # Build the existing opt-in synthesizer into the project executable.
+    # The standalone private chat has no UI module or audio symbols.
+    cc, librarian = shutil.which('clang-cl.exe'), shutil.which('llvm-lib.exe')
+    if not cc or not librarian:
+        raise ValueError('Put clang-cl and llvm-lib from LLVM on PATH.')
+    src = ROOT / 'plugins/radio'
+    objects = []
+    for name in ('engine', 'score', 'vibe'):
+        obj = stage / 'lib' / (name + '.obj')
+        fp = ['/fp:fast'] if name == 'engine' else []
+        subprocess.run([cc, '/nologo', '/utf-8', '/std:c11', '/O2', '/MD', '/DZARYA_LINKED_RADIO',
+                        *fp, '/c', src / (name + '.c'), '/Fo' + str(obj)], cwd=stage,
+                       check=True, stdin=subprocess.DEVNULL)
+        objects.append(obj)
+    subprocess.run([librarian, '/out:' + str(stage / 'lib/zarya_radio.lib'), *objects],
+                   check=True, cwd=stage, stdin=subprocess.DEVNULL)
 
 
 def stage_sources(stage, library, agent=False):
@@ -147,6 +168,7 @@ def stage_sources(stage, library, agent=False):
     if agent:
         from blood_themes import stage_themes
         stage_themes(stage)
+        stage_radio(stage)
         # No project path, external plugin search or user settings in this VM.
         adapter = ui_adapter()
         rhythm = (CORE / 'lua/rhythm.lua').read_text(encoding='utf-8')
@@ -178,7 +200,7 @@ def check_imports(exe):
     output = subprocess.check_output([inspect, '--coff-imports', exe])
     names = [line.strip().split(b': ', 1)[1].lower() for line in output.splitlines()
              if line.strip().startswith(b'Name: ')]
-    if b'kernel32.dll' not in names or any(n.startswith((b'lua', b'zarya', b'blood', b'std-')) for n in names):
+    if b'kernel32.dll' not in names or any(n.startswith((b'lua', b'zarya', b'blood', b'std-', b'vibe')) for n in names):
         raise ValueError(f'Expected a standalone executable, got {names!r}')
 
 

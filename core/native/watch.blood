@@ -89,7 +89,7 @@ priv fn wait_control(mut state: WatchState, ui: TuiScreen, label: str, began: u6
     state.draw_after = now.saturating_add(100000000)
     let seconds = elapsed / 1000000000
     let line = if label == "Running bash" { "$label  $seconds s  Esc stop" } else { "$label   Esc stop" }
-    if state.overlay { let _ = Activity.sample(.Tool, now, 0, 0) }
+    let _ = Activity.sample(.Tool, now, 0, 0)
     if !watch_draw(mut state, ui, now, line) { return .None }
     .Some(false)
 }

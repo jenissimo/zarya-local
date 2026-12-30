@@ -32,11 +32,15 @@ local function build()
   app.now, app.elapsed, app.written, app.turn, app.context, app.limit = 0, 0, 0, 1, 0, 1
   app.__rhythm = zarya.share.rhythm
   local bridge = 'zarya.share.rhythm = zarya.app.__rhythm'
+  if zarya.share.radio_meter then
+    app.__meter = zarya.share.radio_meter
+    bridge = bridge .. '\nzarya.on("orbit_radio", zarya.app.__meter)'
+  end
   if engine.load('00-bridge', bridge, 0, '') then return false end
   for i, name in ipairs { 'look', 'scenes', 'scene_city', 'scene_road', 'scene_nature', 'orbit' } do
     if engine.load(('builtin-%02d-%s'):format(i, name), sources[name], 0, '') then return false end
   end
-  app.__rhythm = nil
+  app.__rhythm, app.__meter = nil, nil
   core, opened, menu = engine, false, false
   return true
 end

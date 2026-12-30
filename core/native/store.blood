@@ -170,6 +170,19 @@ priv fn store_record(line: [u8]) -> bool {
         && std.bytes.is_valid_utf8(line)
 }
 
+priv fn session_rollback_size(before: u64, after: u64, attempted: u64) -> bool {
+    after >= before && after - before <= attempted
+}
+
+test "journal rollback never truncates unexplained lengths" {
+    assert session_rollback_size(42, 42, 10)
+    assert session_rollback_size(42, 47, 10)
+    assert session_rollback_size(42, 52, 10)
+    assert !session_rollback_size(42, 41, 10)
+    assert !session_rollback_size(42, 53, 10)
+    assert !session_rollback_size(42, std.u64.MAX, 10)
+}
+
 priv fn store_append(path: str, line: [u8]) -> bool needs { ProjectFs, ProjectWrite } {
     if !store_record(line) { return false }
     let name = store_name(path) ?? return false

@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Built-in project UI only. The host provides trusted chunks and sources.
-local rhythm_chunk, scene_factory, scene_sources = ...
+local rhythm_chunk, scene_factory, scene_sources, radio_chunk = ...
 local scenes
 local commands, handlers, states = {}, {}, {}
 local app = { active = false, phase = "wait", now = 0 }
@@ -111,11 +111,44 @@ local function emit(name, value)
   return true
 end
 
+-- The embedded player sees phase and count events only. It never receives
+-- command lines, file names, prompts, generated text or project Lua paths.
+local function enable_radio()
+  if app.attended then return true end
+  if type(radio_chunk) ~= "function" then return false end
+  app.system, app.private, app.attended = "windows", false, true
+  local radio = {
+    app = app, share = zarya.share, state = zarya.state, command = zarya.command,
+    linked_radio = true, animate = function() end,
+  }
+  function radio.on(name, handler)
+    if name == "settled" then
+      zarya.on(name, function(bad) handler(bad and "cancelled" or "done") end)
+    else zarya.on(name, handler) end
+  end
+  local ok = pcall(setfenv(radio_chunk, setmetatable({zarya = radio}, {__index = _G})))
+  if not ok then app.attended = false; return false end
+  zarya.share.radio_meter = function(meter) emit("orbit_radio", meter) end
+  return true
+end
+
+local tool_names = { ["0"]="tool", ["1"]="bash", ["2"]="job", ["3"]="edit", ["4"]="write" }
+
 local function dispatch(action, name, data)
   if type(action) ~= "string" or type(name) ~= "string" or type(data) ~= "string" then return "error" end
   -- Host input is a tiny fixed protocol, never model or user-provided text.
   if #action > 16 or #name > 32 or #data > 40 then return "error" end
-  if action == "pulse" then return pulse(name, data) end
+  if action == "terminal" and name == "open" and data == "" then
+    return enable_radio() and "ok" or "error"
+  end
+  if action == "pulse" then
+    local result = pulse(name, data)
+    if result ~= "error" and app.attended then
+      app.written = app.pieces
+      emit("vibe_pulse")
+    end
+    return result
+  end
   if action == "scene" or action == "frame" then
     if not scenes then
       if action == "frame" then return "error" end
@@ -135,10 +168,12 @@ local function dispatch(action, name, data)
     return table.concat(lines, "\n")
   end
   if action == "command" then
-    if data ~= "" then return "error" end
+    if name == "radio" or name == "vibe" then
+      if not app.attended or not data:match("^[a-zA-Z0-9]*$") then return "error" end
+    elseif data ~= "" then return "error" end
     local command = commands[name]
     if not command then return "unknown" end
-    local ok, result = pcall(command.run, "")
+    local ok, result = pcall(command.run, data)
     if not ok or type(result) ~= "string" or #result == 0 or #result > 16384 then return "error" end
     return result
   end
@@ -149,16 +184,21 @@ local function dispatch(action, name, data)
     if not bad or #millis > 16 then return "error" end
     local n = tonumber(millis)
     if not n or n > limit then return "error" end
-    value = { bad = bad == "1", ms = n }
+    value = { bad = bad == "1", ms = n, name = app.last_tool or "tool" }
+    app.last_tool = nil
   elseif name == "rate" then
     if #data > 9 or not data:match("^%d+$") then return "error" end
     local tenths = tonumber(data)
     if tenths <= 0 or tenths > 100000000 then return "error" end
     app.tps = tenths / 10
     return "ok"
-  elseif name == "call" or name == "reply" then
+  elseif name == "call" then
+    if not tool_names[data] then return "error" end
+    app.last_tool = tool_names[data]
+    value = {name = app.last_tool}
+  elseif name == "reply" then
     if data ~= "0" then return "error" end
-    if name == "reply" then app.turn = add(app.turn or 0, 1) end
+    app.turn = add(app.turn or 0, 1)
   elseif name == "settled" then
     if data ~= "0" and data ~= "1" then return "error" end
     value = data == "1"
@@ -168,6 +208,7 @@ local function dispatch(action, name, data)
     return "unknown"
   end
   if name == "task" or name == "new" then
+    app.last_tool, app.written = nil, 0
     app.started, app.elapsed, app.tps, app.turn = nil, 0, nil, 0
     app.live_tokens, app.pieces = 0, 0
   end

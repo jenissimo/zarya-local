@@ -81,13 +81,14 @@ static void render(Voice *v,short *out,unsigned frames,LONG value) {
     if (value!=v->previous || scene!=v->seen) {
         const int style=(value>>19)&31,activity=(value>>1)&127,step=phase(value);
         /* The player that is not selected fades out, so styles overlap. */
-        if (value!=v->previous) score_set(v->score,style,activity,style<CLASSIC ? step : 0);
+        if (v->score && value!=v->previous) score_set(v->score,style,activity,style<CLASSIC ? step : 0);
         engine_set(v->engine,style<CLASSIC ? 0 : style-CLASSIC,activity,style<CLASSIC ? 0 : step,
                    scene&7,(scene>>4)&255,(scene>>3)&1);
         v->previous=value;
         v->seen=scene;
     }
-    score_render(v->score,out,frames);
+    if (v->score) score_render(v->score,out,frames);
+    else memset(out,0,2*frames*sizeof(*out));
     while (frames) {
         const unsigned n=frames<MIXED ? frames : MIXED;
         const int live=engine_playing(v->engine);
@@ -233,7 +234,8 @@ static DWORD WINAPI worker(void *p) {
     }
     HMODULE pin=v->pin;
     release(v);
-    FreeLibraryAndExitThread(pin,0);
+    if (pin) FreeLibraryAndExitThread(pin,0);
+    return 0;
 }
 static int load_bank(Voice *v,unsigned seed) {
     wchar_t path[32768];
@@ -242,8 +244,15 @@ static int load_bank(Voice *v,unsigned seed) {
     wchar_t *name=wcsrchr(path,L'\\');
     if (!name || name-path>32754) return 0;
     wcscpy_s(name+1,32768-(size_t)(name+1-path),L"bank.bin");
-    HANDLE fd=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    HANDLE fd=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,NULL);
     if (fd==INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(fd)!=FILE_TYPE_DISK || !GetFileInformationByHandle(fd,&info) ||
+        (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        info.nNumberOfLinks!=1) {
+        CloseHandle(fd);
+        return 0;
+    }
     LARGE_INTEGER size;
     HANDLE map=NULL;
     if (GetFileSizeEx(fd,&size) && size.QuadPart>0 && size.QuadPart<=64*1024*1024)
@@ -254,6 +263,7 @@ static int load_bank(Voice *v,unsigned seed) {
     CloseHandle(map);
     return v->bank && score_init(v->score,v->bank,(size_t)size.QuadPart,seed);
 }
+API int zv_classic(Voice *v) { return v && v->score; }
 API unsigned zv_abi(void) { return 2; }
 API unsigned zv_styles(void) { return CLASSIC+ENGINE_STYLES; }
 /* What the live engine plays, see engine_now. */
@@ -263,15 +273,31 @@ API unsigned zv_underruns(Voice *v) {
     return v ? (unsigned)InterlockedCompareExchange(&v->underruns,0,0) : 0;
 }
 API Voice *zv_open(int offline,unsigned seed) {
+#ifdef ZARYA_LINKED_RADIO
+    /* Keep silent diagnostics off WinMM even if a caller missed the flag. */
+    wchar_t flag[2];
+    if (GetEnvironmentVariableW(L"ZARYA_VIBE_OFFLINE",flag,2)==1 && flag[0]==L'1') offline=1;
+#endif
     Voice *v=calloc(1,sizeof(*v));
     if (!v) return NULL;
     v->offline=offline;
     v->previous=v->seen=-1;
-    /* Hold a loader reference until the worker exits, including Lua GC. */
+    /* Only the separate DLL needs a loader reference while the worker runs. */
+#ifndef ZARYA_LINKED_RADIO
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,(LPCWSTR)&zv_open,&v->pin)) goto fail;
+#endif
     v->score=calloc(1,score_size());
     v->engine=calloc(1,engine_size());
-    if (!v->score || !v->engine || !load_bank(v,seed)) goto fail;
+    if (!v->engine) goto fail;
+    if (!v->score || !load_bank(v,seed)) {
+#ifdef ZARYA_LINKED_RADIO
+        /* All procedural styles work without the optional Classic bank. */
+        free(v->score);
+        v->score=NULL;
+#else
+        goto fail;
+#endif
+    }
     engine_init(v->engine,seed);
     if (offline) return v;
     v->quit=CreateEventW(NULL,TRUE,FALSE,NULL);
@@ -313,7 +339,7 @@ API int zv_pull(Voice *v,short *out,unsigned frames) {
 API void zv_close(Voice *v) {
     if (!v) return;
     if (v->offline) {
-        FreeLibrary(v->pin);
+        if (v->pin) FreeLibrary(v->pin);
         release(v);
     } else SetEvent(v->quit);
 }

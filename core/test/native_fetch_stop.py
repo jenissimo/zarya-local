@@ -17,7 +17,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,11 +26,11 @@ import unittest
 from unittest.mock import patch
 
 import blood_chat as wire
+from native_build import copy_sources
 import native_agent as agent
 import native_terminal as tty
 
 
-ROOT = Path(__file__).resolve().parents[2]
 DNS_HOST = "dns.fixture.invalid"
 CURL_HOST = "curl.fixture.invalid"
 
@@ -62,21 +61,7 @@ def local_process_script(marker):
 
 
 def make_test_source(destination, markers):
-    # Copy only what the official build script stages; never copy .git, user
-    # files, build caches or a pre-existing production executable.
-    for name in ("blood", "windows", "standalone", "native", "lua", "prompts", "vendor"):
-        shutil.copytree(ROOT / "core" / name, destination / "core" / name)
-    (destination / "reader").mkdir(parents=True, exist_ok=True)
-    shutil.copytree(ROOT / "reader" / "blood", destination / "reader" / "blood")
-    (destination / "tools").mkdir()
-    # Preserve sibling build modules, e.g. blood_themes.py, while excluding
-    # caches and tools' generated artifacts. Script-mode Python keeps this
-    # temporary tools directory on sys.path for sibling imports.
-    for script in (ROOT / "tools").glob("*.py"):
-        shutil.copy2(script, destination / "tools" / script.name)
-    for name in ("LICENSE", "THIRD_PARTY.md", "SECURITY.md"):
-        shutil.copy2(ROOT / name, destination / name)
-    shutil.copytree(ROOT / "LICENSES", destination / "LICENSES")
+    copy_sources(destination)
 
     # All test-only substitutions are validated before building. The normal
     # client remains untouched; any upstream structural change fails closed.

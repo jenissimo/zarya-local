@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: Apache-2.0
+// Local document discovery. Names and bytes never cross the model boundary.
+priv const GLOSS_LIMIT: u64 = 4096
+priv const GLOSS_MESSAGE: str = "Cannot open document. Choose an accessible, non-ignored project-relative UTF-8 file up to 1 MiB."
+
+priv struct GlossItem { path: str, modified: u64 }
+
+// Accept the same @"name with spaces" spelling as the existing reader while
+// rejecting malformed quotes before the path boundary sees the value.
+priv fn gloss_path(input: str) -> Option<str> {
+    let text = dialog_trim(input)
+    if text.starts_with("@") { text = text[1..].clone() }
+    if text.starts_with("\"") {
+        if text.len() < 2 || !text.ends_with("\"") { return .None }
+        text = text[1..text.len() - 1].clone()
+    }
+    if text == "" || text.contains("\"") { return .None }
+    let parts = project_parts(text, true) ?? return .None
+    if parts.len() == 0 { return .Some(".") }
+    let out = ""
+    for part in parts {
+        if out != "" { out.push("/") }
+        out.push(part)
+    }
+    if out.len() > 4096 { return .None }
+    .Some(out)
+}
+
+priv fn gloss_markdown(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+// Owned by one foreground task. Follow documents.lua: successful writes to
+// Markdown are candidates; Markdown edits do not add a candidate. The caller
+// decides whether the task settled successfully and auto is on.
+priv struct GlossTask { paths: Vec<str> = [], other: bool = false, bytes: u64 = 0 }
+
+priv fn gloss_record(mut task: GlossTask, tool: str, path: str) {
+    if tool != "write" && tool != "edit" { return }
+    if !gloss_markdown(path) { task.other = true; return }
+    let parts = project_parts(path, false) ?? { task.other = true; return }
+    let clean = ""
+    for part in parts {
+        if clean != "" { clean.push("/") }
+        clean.push(part)
+    }
+    if clean.len() > 4096 || !entry_rule(clean, .Valid) { task.other = true; return }
+    let slash = clean.rfind("/") ?? clean.len()
+    let base = if slash == clean.len() { clean.clone() } else { clean[slash + 1..].clone() }
+    if std.text.ascii_lower_str(base) == "spec.md" { task.other = true; return }
+    if tool == "edit" { return }
+    let key = index_lower(clean)
+    for existing in task.paths.view_linear() {
+        if index_lower(existing) == key { return }
+    }
+    if task.paths.len() >= 64 || task.bytes + clean.len() > 32768 { task.other = true; return }
+    task.bytes += clean.len()
+    task.paths.push(move clean)
+}
+
+priv fn gloss_ready(task: GlossTask) -> bool { !task.other && task.paths.len() > 0 }
+
+// Read metadata from the same checked handle as the pinned traversal. No
+// timestamp or file contents are trusted from directory enumeration.
+priv fn gloss_modified(project: ProjectRoot, path: str) -> Option<u64> needs { ProjectFs } {
+    let parts = project_parts(path, false) ?? return .None
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, parts, false) || view.size > READER_MD_BYTES { return .None }
+    let info: [u32; 13] = [0; 13]
+    if ProjectFs.info(view.handles[view.handles.len() - 1], mut info) == 0 { return .None }
+    .Some((info[6].to_u64() << 32) | info[5].to_u64())
+}
+
+// Per-directory rules retain their base, so sibling .gitignores do not affect
+// one another. An inaccessible ignore file or budget overflow aborts discovery.
+priv fn gloss_collect(project: ProjectRoot, root: str) -> Option<Vec<GlossItem>> needs { ProjectFs } {
+    let rules = IgnoreRules {}
+    let start = ignore_start(project, root, mut rules) ?? return .None
+    let queue: Vec<str> = [""]
+    let items: Vec<GlossItem> = []
+    let cursor = 0u64
+    let visited = 0u64
+    while cursor < queue.len() {
+        let prefix = queue[cursor].clone()
+        cursor += 1
+        let dir = if prefix == "" { root.clone() } else { tool_join(root, prefix) }
+        let base = if start == "" { prefix.clone() } else if prefix == "" { start.clone() } else { tool_join(start, prefix) }
+        if !ignore_load(project, base, mut rules) { return .None }
+        let found = project_list(project, dir) catch { ProjectLimit {} => return .None }
+        let entries = found ?? return .None
+        for entry in entries {
+            visited += 1
+            if visited > GLOSS_LIMIT { return .None }
+            let folder = entry.ends_with("/")
+            let leaf = if folder { entry[..entry.len() - 1].clone() } else { entry.clone() }
+            if !entry_rule(leaf, .Valid) || (folder && entry_rule(leaf, .SkipDir)) || (!folder && entry_rule(leaf, .SkipFile)) { continue }
+            let relative = if prefix == "" { leaf.clone() } else { tool_join(prefix, leaf) }
+            let full_rule = if base == "" { leaf.clone() } else { tool_join(base, leaf) }
+            if relative.len() > 4096 || full_rule.len() > 4096 || ignore_skips(rules, full_rule, folder) { continue }
+            if folder { queue.push(relative); continue }
+            if !gloss_markdown(leaf) { continue }
+            let path = tool_join(root, relative)
+            if gloss_modified(project, path) is .Some(modified) { items.push(GlossItem { path, modified }) }
+        }
+    }
+    items.sort_by(|a: GlossItem, b: GlossItem| -> std.Ordering {
+        b.modified.cmp(a.modified).then(std.bytes.cmp(a.path, b.path))
+    })
+    .Some(move items)
+}
+
+priv fn gloss_allowed_file(project: ProjectRoot, path: str) -> bool needs { ProjectFs } {
+    let parts = project_parts(path, false) ?? return false
+    let parent = ""
+    for i in 0..parts.len() - 1 {
+        if parent != "" { parent.push("/") }
+        parent.push(parts[i])
+    }
+    let rules = IgnoreRules {}
+    let base = ignore_start(project, if parent == "" { "." } else { parent }, mut rules) ?? return false
+    if !ignore_load(project, base, mut rules) { return false }
+    !ignore_skips(rules, path, false)
+}
+
+priv fn gloss_view(project: ProjectRoot, path: str, mut fatal: bool) -> str
+    needs { ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    if !gloss_allowed_file(project, path) { return GLOSS_MESSAGE }
+    let maybe = project_read(project, path) catch { ProjectLimit {} => return GLOSS_MESSAGE }
+    let bytes = maybe ?? return GLOSS_MESSAGE
+    if bytes.len() > READER_MD_BYTES || !gloss_allowed_file(project, path) { return GLOSS_MESSAGE }
+    let text = bytes.into_str() ?? return GLOSS_MESSAGE
+    let notes = ReaderReview {}
+    if !reader_show_checked(path, text.replace("\r\n", "\n"), false, mut notes, mut fatal) { return GLOSS_MESSAGE }
+    ""
+}
+
+// Recheck every model-supplied path before showing a menu, and recheck the
+// chosen file at read time. Never turn a document view into SPEC approval.
+priv fn gloss_open_task(task: GlossTask, mut reader: std.io.StdinLineReader, mut fatal: bool) -> str
+    needs { ProjectFs, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    if !gloss_ready(task) { return "" }
+    let project = project_root() ?? return GLOSS_MESSAGE
+    for path in task.paths.view_linear() {
+        if !entry_rule(path, .Valid) || !gloss_allowed_file(project, path) ||
+           gloss_modified(project, path) is .None || !gloss_allowed_file(project, path) { return GLOSS_MESSAGE }
+    }
+    if task.paths.len() == 1 { return gloss_view(project, task.paths[0], mut fatal) }
+    if !say("Which document? Enter a number, or 0 to cancel:", true) { return "Cannot display the document list." }
+    for i in 0..task.paths.len() {
+        let n = i + 1
+        let path = task.paths[i]
+        if !say("  $n. $path", true) { return "Cannot display the document list." }
+    }
+    let answer = read_prompt(mut reader) catch { ChatInputError { .. } => return "Cannot read document selection." }
+    let selected = std.num.parse_u64(dialog_trim(answer ?? "")) ?? 0
+    if selected == 0 { return "" }
+    if selected > task.paths.len() { return "Invalid document selection." }
+    gloss_view(project, task.paths[selected - 1], mut fatal)
+}
+
+// Caller owns terminal handoff: release fullscreen TUI, clear pending input
+// with review_input_ready, call here, then repaint the prompt. The read-only
+// viewer deliberately cannot approve or mutate the SPEC snapshot.
+priv fn gloss_run(input: str, mut reader: std.io.StdinLineReader, mut fatal: bool) -> str
+    needs { ProjectFs, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    let arg = dialog_trim(input)
+    let project = project_root() ?? return GLOSS_MESSAGE
+    if arg == "" {
+        let items = gloss_collect(project, ".") ?? return "Cannot list documents within the project search limits."
+        if items.len() == 0 { return "There are no Markdown documents here." }
+        let count = std.num.min(items.len(), 9u64)
+        // Recheck the complete displayed set after metadata collection.
+        for i in 0..count { if !gloss_allowed_file(project, items[i].path) { return GLOSS_MESSAGE } }
+        if !say("Which document? Enter a number, or 0 to cancel:", true) { return "Cannot display the document list." }
+        for i in 0..count {
+            let n = i + 1
+            let path = items[i].path
+            if !say("  $n. $path", true) { return "Cannot display the document list." }
+        }
+        let answer = read_prompt(mut reader) catch { ChatInputError { .. } => return "Cannot read document selection." }
+        let selected = std.num.parse_u64(dialog_trim(answer ?? "")) ?? 0
+        if selected == 0 { return "" }
+        if selected > count { return "Invalid document selection." }
+        return gloss_view(project, items[selected - 1].path, mut fatal)
+    }
+    let path = gloss_path(arg) ?? return GLOSS_MESSAGE
+    let list = project_list(project, path) catch { ProjectLimit {} => return GLOSS_MESSAGE }
+    if list is .Some(_) {
+        let items = gloss_collect(project, path) ?? return "Cannot list documents within the project search limits."
+        if items.len() == 0 { return "There are no Markdown documents here." }
+        for preferred in ["README.md", "index.md"] {
+            let target = tool_join(path, preferred)
+            for item in items.view_linear() {
+                if std.text.ascii_lower_str(item.path) == std.text.ascii_lower_str(target) { return gloss_view(project, item.path, mut fatal) }
+            }
+        }
+        return gloss_view(project, items[0].path, mut fatal)
+    }
+    gloss_view(project, path, mut fatal)
+}
+
+test "gloss parses project relative and quoted mentions without path traversal" {
+    assert gloss_path("@\"docs/My notes.md\"") == .Some("docs/My notes.md")
+    assert gloss_path("./docs\\x.md") == .Some("docs/x.md")
+    assert gloss_path(".") == .Some(".")
+    for bad in ["", "@", "@\"unterminated", "../x", "C:\\secret", "a//b", ".git/config"] {
+        assert gloss_path(bad) is .None
+    }
+    assert gloss_markdown("guide.MD") && gloss_markdown("book.MarkDown") && !gloss_markdown("guide.md.txt")
+}
+
+test "task candidates follow Markdown write and edit policy" {
+    let task = GlossTask {}
+    assert !gloss_ready(task)
+    gloss_record(mut task, "edit", "old.md")
+    assert !gloss_ready(task)
+    gloss_record(mut task, "write", "./docs\\first.md")
+    gloss_record(mut task, "write", "DOCS/first.md")
+    gloss_record(mut task, "write", "second.markdown")
+    assert gloss_ready(task) && task.paths.len() == 2 && task.paths[0] == "docs/first.md"
+    gloss_record(mut task, "edit", "other.txt")
+    assert !gloss_ready(task)
+    let invalid = GlossTask {}
+    gloss_record(mut invalid, "write", "../bad.md")
+    assert !gloss_ready(invalid) && invalid.other
+    let spec = GlossTask {}
+    gloss_record(mut spec, "write", "nested/SPEC.md")
+    assert !gloss_ready(spec) && spec.other
+    let control = GlossTask {}
+    gloss_record(mut control, "write", "bad\u{0085}.md")
+    assert !gloss_ready(control) && control.other
+}

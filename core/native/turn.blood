@@ -441,7 +441,10 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let ask = c.name == "ask_user" || workflow_requested(c.name)
             let approval = settings.ask_output && c.name == "bash" && c.check.output != ""
             if interactive && !blocked { activity_mark(if ask || approval { .Hold } else { .Tool }) }
-            if live && !blocked { let _ = Activity.metric("call", 0) }
+            if live && !blocked {
+                let tool = match c.name { "bash" => 1u64, "job" => 2u64, "edit" => 3u64, "write" => 4u64, _ => 0u64 }
+                let _ = Activity.metric("call", tool)
+            }
             let issue = if refusal != "" {
                 "error: No calls in this batch ran. $refusal"
             } else if intent {
@@ -516,6 +519,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                     return "The recovery point does not contain the expected change. Check the project before proceeding."
                 }
                 result.push(note)
+            }
+            if live && !status.bad && !draft && (c.name == "write" || c.name == "edit") {
+                gloss_record(mut review.documents, c.name, c.change.path)
             }
             if !status.bad && (draft || (review.spec.mode == .Auto && inspecting(c.name))) {
                 draft_complete(mut review, c, versions, result)

@@ -13,6 +13,11 @@ priv struct ReplayLog {
     work: u64 = 0
 }
 
+priv const REPLAY_WORK_LIMIT: u64 = 4 * 1024 * 1024
+priv fn replay_work_fits(work: u64, count: u64) -> bool {
+    work <= REPLAY_WORK_LIMIT && count <= REPLAY_WORK_LIMIT - work
+}
+
 // Reject unknown fields and repeated keys, including escaped spellings.
 // The field list is small and supplied by this module, never by the file.
 priv fn replay_keys(node: std.json.DocNode, keys: [str]) -> bool {
@@ -156,8 +161,8 @@ priv fn replay_message(row: std.json.DocNode, mut log: ReplayLog) -> bool needs 
 priv fn replay_reduce(row: std.json.DocNode, mut log: ReplayLog) -> bool {
     let n = log.rows.len()
     if n == 0 || log.pending.len() != 0 { return false }
+    if !replay_work_fits(log.work, n) { return false }
     log.work += n
-    if log.work > 4 * 1024 * 1024 { return false }
     let next: Vec<ReplayRow> = []
     let keep = Vec.filled<bool>(n, false)
     if row.get("fold") is .Some(fold) {
@@ -208,6 +213,13 @@ priv fn replay_session_ui(data: [u8], folder: str, mut history: Vec<str>, mut ab
 priv fn replay_session_view(data: [u8], folder: str, mut history: Vec<str>, mut aborted: Vec<str>, collect: bool, mut visible: Vec<TuiVisible>) -> bool
     needs { SseHost, ProjectFs }
 {
+    let work = 0u64
+    replay_session_view_work(data, folder, mut history, mut aborted, collect, mut visible, mut work)
+}
+
+priv fn replay_session_view_work(data: [u8], folder: str, mut history: Vec<str>, mut aborted: Vec<str>, collect: bool, mut visible: Vec<TuiVisible>, mut work: u64) -> bool
+    needs { SseHost, ProjectFs }
+{
     if history.len() != 0 || aborted.len() != 0 || folder == "" || folder.contains("\x00") { return false }
     if data.len == 0 || data.len > 32 * 1024 * 1024 || data[data.len - 1] != 10 { return false }
     let doc = std.json.Doc.new()
@@ -241,7 +253,29 @@ priv fn replay_session_view(data: [u8], folder: str, mut history: Vec<str>, mut 
     }
     aborted = std.mem.replace(mut log.pending, [])
     if collect { visible = move shown }
+    work = log.work
     true
+}
+
+test "replay work budget rejects overflow before accumulating" {
+    assert replay_work_fits(0, REPLAY_WORK_LIMIT)
+    assert replay_work_fits(REPLAY_WORK_LIMIT - 1, 1)
+    assert !replay_work_fits(REPLAY_WORK_LIMIT, 1)
+    assert !replay_work_fits(std.u64.MAX, 1)
+}
+
+test "session replay reports cumulative fold work for later appends" {
+    let data = "{\"folder\":\"D:\\\\Work\"}\n{\"m\":{\"role\":\"user\",\"content\":\"one\"}}\n{\"m\":{\"role\":\"user\",\"content\":\"two\"}}\n{\"fold\":\"first\",\"keep\":1}\n{\"fold\":\"second\",\"keep\":1}\n"
+    let history: Vec<str> = []
+    let pending: Vec<str> = []
+    let visible: Vec<TuiVisible> = []
+    let work = 0u64
+    provide { std.Unsafe } {
+        provide { SseHost, ProjectFs } {
+            assert replay_session_view_work(data, "D:\\Work", mut history, mut pending, false, mut visible, mut work)
+        }
+    }
+    assert work == 4 && history.len() == 2 && pending.len() == 0
 }
 
 test "Rust folds and thinning keep exact messages, genuine user questions and pending IDs" {

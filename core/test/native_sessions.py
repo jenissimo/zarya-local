@@ -3,7 +3,7 @@
 
     python -B -X utf8 core/test/native_sessions.py path/to/standalone.exe [path/to/full-hybrid.exe]
 
-With a second executable the two interoperability tests also run.
+With a second executable the interoperability tests also run.
 """
 import _winapi
 import filecmp
@@ -122,6 +122,26 @@ class Sessions(unittest.TestCase):
         if self.hybrid is None:
             self.skipTest("A separate hybrid executable is required for this interoperability test")
         self.roundtrip(hybrid_first=True)
+
+    def test_compact_then_resume_in_hybrid_and_back_in_native(self):
+        if self.hybrid is None:
+            self.skipTest("A separate hybrid executable is required for this interoperability test")
+        self.env["ZARYA_CONTEXT"] = "8192"
+        self.responses.extend([wire.http(wire.answer("old " + "z" * 7000)),
+                               wire.http(wire.answer("The tests passed."))])
+        wire.Chat.client(self, "--interactive", stdin="original request\n/compact\n/exit\n")
+        self.assertFalse(self.responses)
+        path = self.one_file()
+        before = path.read_bytes()
+        summary, = [row["fold"] for row in rows(path) if "fold" in row]
+        self.assertIn("original request", summary)
+        history = self.ask("after fold", "-c", hybrid=True)
+        self.assertIn({"role": "user", "content": summary}, history)
+        self.assertTrue(path.read_bytes().startswith(before))
+        history = self.ask("back in Blood", "-c")
+        self.assertIn({"role": "user", "content": summary}, history)
+        self.assertIn({"role": "user", "content": "after fold"}, history)
+        self.assertEqual(path, self.one_file())
 
     def test_last_and_explicit_session_append_to_the_selected_file(self):
         self.assertEqual(self.listing(), [])

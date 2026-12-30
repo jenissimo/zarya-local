@@ -6,7 +6,7 @@ Package {
     caps: [.Env, .Stdio, .Net, .Clock, .Scheduler]
     ffi: Ffi {
         symbols: [
-            "@indirect",
+            "@indirect", "zv_abi",
             "luaL_newstate", "luaL_openlibs", "lua_close", "luaL_loadbufferx",
             "lua_pushlstring", "lua_pushnumber", "lua_pcall", "lua_tolstring",
             "lua_tonumber", "lua_type", "lua_pushvalue", "lua_settop", "memcpy",
@@ -23,7 +23,7 @@ Package {
             "GetLastError", "CloseHandle", "ReadFile", "CompareStringOrdinal", "SetFilePointerEx",
             "DeviceIoControl", "QueryDosDeviceW",
             "CreateDirectoryW", "WriteFile", "FlushFileBuffers", "MoveFileExW",
-            "ReplaceFileW", "SetFileInformationByHandle", "BCryptGenRandom",
+            "ReplaceFileW", "SetFileInformationByHandle", "SetEndOfFile", "BCryptGenRandom",
             "MultiByteToWideChar", "GetStringTypeW",
             "GetSystemDirectoryW", "GetCurrentProcess", "DuplicateHandle", "CreateJobObjectW",
             "SetInformationJobObject", "IsProcessInJob", "AssignProcessToJobObject",
@@ -39,7 +39,7 @@ Package {
         ]
         windows: Link {
             lib_dirs: ["lib"]
-            libs: ["luajit", "ws2_32", "bcrypt", "iphlpapi", "user32"]
+            libs: ["luajit", "zarya_radio", "winmm", "avrt", "ws2_32", "bcrypt", "iphlpapi", "user32"]
         }
     }
 }

@@ -73,7 +73,7 @@ priv layer QuietActivity: Activity {
 priv layer ProjectActivity(host: UiVm, motion: bool): Activity needs { ChatLua, UiLua } {
     fn scenes() -> bool { motion }
     fn metric(kind: str, value: u64) -> bool {
-        if !motion || (kind != "call" && kind != "reply" && kind != "rate") { return false }
+        if kind != "call" && kind != "reply" && kind != "rate" { return false }
         ui_vm_invoke(host, "event", kind, "$value") == .Some("ok")
     }
     fn scene(key: str) -> bool { motion && ui_vm_invoke(host, "scene", key, "") == .Some("open") }

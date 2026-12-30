@@ -10,6 +10,7 @@ priv const UI_VM_DATA_LIMIT: u64 = 16 * 1024
 priv const UI_VM_REPLY_LIMIT: u64 = 16 * 1024
 
 priv extern service UiLua {
+    fn radio_abi() -> u32 = "zv_abi"
     fn duplicate(vm: ChatVm, index: i32) = "lua_pushvalue"
     fn top(vm: ChatVm, index: i32) = "lua_settop"
 }
@@ -20,6 +21,8 @@ priv extern service UiLua {
 priv linear struct UiVm { vm: ChatVm }
 
 priv fn ui_vm_open(adapter: str, module: str) -> Option<UiVm> needs { ChatLua, UiLua } {
+    // Anchor the statically linked host without opening a device.
+    if UiLua.radio_abi() != 2 { return .None }
     if adapter.len() == 0 || module.len() == 0 ||
        adapter.len() > UI_VM_CHUNK_LIMIT || module.len() > UI_VM_CHUNK_LIMIT { return .None }
     let vm = ChatLua.create() ?? return .None

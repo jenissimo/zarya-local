@@ -187,7 +187,16 @@ test "reader links navigation return and review do not submit comments" {
     assert page.mode == 0 && page.links.len() == 0
 }
 
+// Preserve the old boolean interface for existing callers; dialog callers
+// additionally need to stop if console ownership cannot be restored.
 priv fn reader_show(file: str, text: str, review: bool, mut notes: ReaderReview) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    let fatal = false
+    reader_show_checked(file, text, review, mut notes, mut fatal)
+}
+
+priv fn reader_show_checked(file: str, text: str, review: bool, mut notes: ReaderReview, mut fatal: bool) -> bool
     needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) {
@@ -195,10 +204,16 @@ priv fn reader_show(file: str, text: str, review: bool, mut notes: ReaderReview)
         return say(reader_plain(sheet), false)
     }
     let terminal = ReaderTerminal {}
-    if !reader_open(mut terminal) { return false }
+    if !reader_open(mut terminal) {
+        // reader_open attempts its own rollback. Retry if it left any state
+        // marked as owned, and never resume a dialog after failed cleanup.
+        if terminal.input != 0 && !reader_close(mut terminal) { fatal = true }
+        return false
+    }
     let shown = reader_loop(mut terminal, file, text, review, mut notes)
     if !reader_close(mut terminal) {
         let _ = reader_close(mut terminal)
+        fatal = true
         return false
     }
     shown
@@ -207,13 +222,20 @@ priv fn reader_show(file: str, text: str, review: bool, mut notes: ReaderReview)
 priv fn reader_project(file: str) -> bool
     needs { ProjectFs, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
+    let fatal = false
+    reader_project_checked(file, mut fatal)
+}
+
+priv fn reader_project_checked(file: str, mut fatal: bool) -> bool
+    needs { ProjectFs, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
     let project = project_root() ?? return false
     let maybe = project_read(project, file) catch { ProjectLimit {} => return false }
     let bytes = maybe ?? return false
     if bytes.len() > READER_MD_BYTES { return false }
     let text = bytes.into_str() ?? return false
     let notes = ReaderReview {}
-    reader_show(file, text.replace("\r\n", "\n"), false, mut notes)
+    reader_show_checked(file, text.replace("\r\n", "\n"), false, mut notes, mut fatal)
 }
 
 priv const READER_ISSUE: str = "Cannot display document. Choose a readable project-relative UTF-8 text file up to 1 MiB within the layout limits."

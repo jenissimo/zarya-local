@@ -105,6 +105,7 @@ core/native/chat_terminal.blood
 core/native/check.blood
 core/native/child.blood
 core/native/collect.blood
+core/native/compact_cmd.blood
 core/native/context_fold.blood
 core/native/diagnostics.blood
 core/native/dialog.blood
@@ -130,6 +131,7 @@ core/native/fetch_store.blood
 core/native/fetch_ui.blood
 core/native/files.blood
 core/native/glob.blood
+core/native/gloss.blood
 core/native/grep.blood
 core/native/guard.blood
 core/native/guides.blood
@@ -304,12 +306,15 @@ core/test/managed_probe.py
 core/test/model_meter.py
 core/test/native_access.py
 core/test/native_agent.py
+core/test/native_append.py
 core/test/native_approval.py
 core/test/native_blocks.py
 core/test/native_blocks_oracle.json
+core/test/native_build.py
 core/test/native_changes.py
 core/test/native_child_life.py
 core/test/native_collect.py
+core/test/native_compact.py
 core/test/native_console.py
 core/test/native_controls.py
 core/test/native_diff.py
@@ -319,6 +324,7 @@ core/test/native_events.py
 core/test/native_evidence.py
 core/test/native_fetch_stop.py
 core/test/native_fold.py
+core/test/native_gloss.py
 core/test/native_guides.py
 core/test/native_ignore.py
 core/test/native_input.py
@@ -335,6 +341,7 @@ core/test/native_markdown.py
 core/test/native_network.py
 core/test/native_output.py
 core/test/native_private_live.py
+core/test/native_radio.py
 core/test/native_reader.py
 core/test/native_reader_jump.py
 core/test/native_reader_oracle.json
@@ -731,6 +738,7 @@ tools/laptop.py
 tools/launcher/main.blood
 tools/launcher/package.blood
 tools/llama_runtime.py
+tools/macos_chat.py
 tools/model_cache.py
 tools/models.json
 tools/native_check.py
@@ -745,6 +753,7 @@ tools/test_build_luajit.py
 tools/test_hardware.py
 tools/test_laptop.py
 tools/test_llama_runtime.py
+tools/test_macos_chat.py
 tools/test_model_cache.py
 tools/test_native_setup.py
 tools/test_onboard.py

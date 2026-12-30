@@ -22,6 +22,7 @@ local function connect()
   if not s.lib then
     ffi.cdef[[
       unsigned zv_abi(void);
+      int zv_classic(void *);
       unsigned zv_max_phase(void);
       void *zv_open(int offline, unsigned seed);
       int zv_set(void *, int style, int activity, int phase, int volume);
@@ -34,9 +35,14 @@ local function connect()
       unsigned zv_device_query(void);
       unsigned zv_underruns(void *);
     ]]
-    local dir = zarya.dir
-    assert(dir and dir:match("^%a:[/\\]"), "expected an absolute local extension path")
-    local lib = ffi.load(dir .. "\\vibe.dll")
+    local lib
+    if zarya.linked_radio then
+      lib = ffi.C
+    else
+      local dir = zarya.dir
+      assert(dir and dir:match("^%a:[/\\]"), "expected an absolute local extension path")
+      lib = ffi.load(dir .. "\\vibe.dll")
+    end
     assert(lib.zv_abi() == 2 and lib.zv_styles() == #STYLES, "incompatible Vibe library")
     s.lib = lib
     -- Older ABI 2 builds play normally but do not expose a meter.
@@ -127,9 +133,14 @@ local function control(args, radio)
   if not allowed() then off(); return unavailable .. " outside interactive, non-private Windows sessions" end
   if mode == "" or mode == "status" then send(); return status(radio) end
   if NUMBER[mode] and (radio or NUMBER[mode] < 2) then
+    local fresh = not s.h
     if not s.h then
       local ok, why = pcall(connect)
       if not ok then return unavailable .. "  " .. tostring(why) end
+    end
+    if zarya.linked_radio and NUMBER[mode] < 2 and s.lib.zv_classic(s.h) == 0 then
+      if fresh then off() end
+      return "Classic bank.bin unavailable. Choose a procedural style such as /radio synthwave."
     end
     s.style, s.last_style = mode, mode
     if app.active and (s.phase == 0 or s.phase == 4) then begin() else send() end
@@ -188,6 +199,12 @@ zarya.on("vibe_pulse", function()
   s.last, s.count = now, count
   if now >= s.until_ms then s.phase = 1 end
   send()
+  -- The standalone project host's silent diagnostics exercise the actual
+  -- renderer and meter. There is no audio worker in offline mode.
+  if s.offline and zarya.linked_radio then
+    s.pcm = s.pcm or ffi.new("short[?]", 1920)
+    s.lib.zv_pull(s.h, s.pcm, 960)
+  end
 end)
 -- Even a short process may finish between two screen updates.
 zarya.on("call", function(call)

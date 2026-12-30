@@ -222,6 +222,8 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     let enter_private = false
     let past = ChatPast {}
     let keyboard = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+    let radio = keyboard && ui_vm_invoke(extensions, "terminal", "open", "") == .Some("ok")
+    let automatic_documents = true
     let motion = std.sys.Env.var("ZARYA_MOTION") != .Some("0")
     loop {
         let line: Option<str> = if enter_private { .Some("/private") } else if keyboard {
@@ -245,6 +247,8 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         if chat_controls_dispatch(input, mut controls, efforts, features) is .Some(control) {
             if control.kind == .Help {
                 control.message.push("/access        review file rights and revoke sandbox outputs\n")
+                control.message.push("/gloss [PATH]  read a file or folder, auto toggles opening new documents\n")
+                control.message.push("/compact [FOCUS]  ask for shorter context and keep recent turns\n")
                 if keyboard && motion { control.message.push("/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n") }
                 if healthy {
                     let extra = ui_vm_invoke(extensions, "commands", "", "") ?? ""
@@ -253,6 +257,25 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             }
             if !chat_control_interactive(control, mut controls, efforts, keyboard, theme, mut reader, mut ui) { return 1 }
             active.effort = controls.effort.clone()
+            continue
+        }
+        if task_command(input, "/compact") {
+            let result = if history.len() <= 1 { CompactResult.Nothing } else {
+                provide { ProjectActivity(extensions, motion) } {
+                    activity_mark(.Fold)
+                    let outcome = compact_command(settings, active, mut history, mut log, pending.view_linear(),
+                                                  dialog_trim(input[8..].clone()), ui)
+                    activity_mark(.Idle)
+                    outcome
+                }
+            }
+            let message = match result {
+                .Applied => "Context compacted. Recent turns retained.",
+                .Nothing => "There is no older context to compact.",
+                .Refused => "Could not compact safely. Context unchanged.",
+                .Fatal => return fail_chat("Cannot save the compacted context. Stopping this session."),
+            }
+            if !tui_message(mut ui, if result == .Refused { .Fail } else { .Note }, message) { return 1 }
             continue
         }
         if task_command(input, "/access") {
@@ -274,6 +297,16 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 }
             }
             if !tui_message(mut ui, .Note, message) { return 1 }
+            continue
+        }
+        if task_command(input, "/radio") || task_command(input, "/vibe") {
+            let classic = task_command(input, "/vibe")
+            let name = if classic { "vibe" } else { "radio" }
+            let args = dialog_trim(input[if classic { 5u64 } else { 6u64 }..].clone())
+            let message = if !keyboard { "Radio requires an interactive project terminal." }
+                else if !radio { "Radio unavailable." }
+                else { ui_vm_invoke(extensions, "command", name, args) ?? "error" }
+            if !tui_message(mut ui, .Note, if message == "error" { "Use /radio list or /radio status." } else { message }) { return 1 }
             continue
         }
         if task_command(input, "/orbit") {
@@ -303,11 +336,31 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             } else if !say("Themes require an interactive terminal.", true) { return 1 }
             continue
         }
+        if task_command(input, "/gloss") {
+            let arg = dialog_trim(input[6..].clone())
+            if std.text.ascii_lower_str(arg) == "auto" {
+                automatic_documents = !automatic_documents
+                let message = if automatic_documents { "Automatic document opening on." } else { "Automatic document opening off." }
+                if !tui_message(mut ui, .Note, message) { return 1 }
+                continue
+            }
+            if !review_input_ready(mut reader) || !tui_close(mut ui) { return 1 }
+            if healthy { let _ = activity_sample(extensions, .Hold, std.sys.Clock.now(), 0, 0) }
+            let fatal = false
+            let message = gloss_run(arg, mut reader, mut fatal)
+            if fatal { return fail_chat("Cannot restore document terminal.") }
+            if healthy { let _ = activity_sample(extensions, .Idle, std.sys.Clock.now(), 0, 0) }
+            if !review_input_ready(mut reader) || (!ui.enabled && !dialog_banner(settings, theme)) { return 1 }
+            if message != "" && !tui_message(mut ui, .Note, message) { return 1 }
+            continue
+        }
         if task_command(input, "/reader") {
             if !review_input_ready(mut reader) { return 1 }
             if !tui_close(mut ui) { return 1 }
             if healthy { let _ = activity_sample(extensions, .Hold, std.sys.Clock.now(), 0, 0) }
-            let opened = reader_project(dialog_trim(input[7..].clone()))
+            let fatal = false
+            let opened = reader_project_checked(dialog_trim(input[7..].clone()), mut fatal)
+            if fatal { return fail_chat("Cannot restore document terminal.") }
             if healthy { let _ = activity_sample(extensions, .Idle, std.sys.Clock.now(), 0, 0) }
             if !opened && !tui_message(mut ui, .Fail, READER_ISSUE) { return 1 }
             if !review_input_ready(mut reader) || (!ui.enabled && !dialog_banner(settings, theme)) { return 1 }
@@ -321,6 +374,9 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             continue
         }
         if cmd == "/private" || cmd == "/incognito" {
+            if radio && ui_vm_invoke(extensions, "command", "radio", "off") != .Some("Radio off") {
+                return fail_chat("Unable to close the project radio.")
+            }
             past = ChatPast {}
             // A nested prompt must consume the same buffered reader. Starting
             // another stdin reader can lose /back or send private lines later.
@@ -449,6 +505,17 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         if status != 0 || review.leave { return status }
         healthy = healthy && ui_settled(mut extensions, review)
         enter_private = review.private_chat
+        if keyboard && automatic_documents && !review.cancelled && !enter_private &&
+           !drafting(review) && gloss_ready(review.documents) {
+            if !review_input_ready(mut reader) || !tui_close(mut ui) { return 1 }
+            if healthy { let _ = activity_sample(extensions, .Hold, std.sys.Clock.now(), 0, 0) }
+            let fatal = false
+            let message = gloss_open_task(review.documents, mut reader, mut fatal)
+            if fatal { return fail_chat("Cannot restore document terminal.") }
+            if healthy { let _ = activity_sample(extensions, .Idle, std.sys.Clock.now(), 0, 0) }
+            if !review_input_ready(mut reader) || (!ui.enabled && !dialog_banner(settings, theme)) { return 1 }
+            if message != "" && !tui_message(mut ui, .Note, message) { return 1 }
+        }
         // A cancelled cold start did not yet journal the aborted IDs of
         // a resumed session. Carry those IDs to the first actual request.
         if review.started { pending.clear() }
