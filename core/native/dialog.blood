@@ -262,8 +262,13 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         let cmd = if input.starts_with("/") { std.text.ascii_lower_str(input) } else { "" }
         if cmd == "/exit" || cmd == "/quit" { return 0 }
         let features = ChatControlFeatures { read_only: settings.read_only, sessions: settings.save,
-            network: settings.network, terminal: keyboard, full_screen: ui.enabled }
+            network: settings.network, terminal: keyboard, full_screen: ui.enabled, thoughts: ui.enabled }
         if chat_controls_dispatch(input, mut controls, efforts, features) is .Some(control) {
+            if control.kind == .ThoughtsChanged && !tui_thoughts_set(mut ui, controls.thoughts_open) {
+                controls.thoughts_open = ui.history.thoughts_open
+                if !tui_message(mut ui, .Fail, "Cannot reflow thoughts within the screen history limits.") { return 1 }
+                continue
+            }
             if control.kind == .Help {
                 control.message.push("/model [NAME|off]  select the managed model or free the GPU\n")
                 control.message.push("/access        review rights, grant DIR to file tools or revoke -N\n")
@@ -469,6 +474,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 if !tui_message(mut ui, .Fail, failure) { return 1 }
             } else {
                 active.system = move next_system
+                if ui.enabled { ui.history.thoughts_open = controls.thoughts_open }
                 if name == "" { refresh = false }
                 guide = move next_guide
                 healthy = ui_event(mut extensions, "new", "")

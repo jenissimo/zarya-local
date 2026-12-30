@@ -99,11 +99,11 @@ class Controls(unittest.TestCase):
         self.assertNotIn("/effort", str(private["messages"]))
         self.finish(app)
 
-    def test_thoughts_is_local_and_reports_unsupported(self):
+    def test_fullscreen_thoughts_is_local_and_keeps_the_editor_active(self):
         self.env["ZARYA_TUI"] = "1"
         app = self.start()
         app.key("/thoughts open\r")
-        self.expect(app, "Thought display is not available in this client.")
+        self.expect(app, "Thoughts stay open")
         self.assertEqual(len(self.requests), 0)
         app.key("draft-ctrl-423")
         self.expect(app, "draft-ctrl-423")

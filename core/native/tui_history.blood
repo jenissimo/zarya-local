@@ -12,7 +12,7 @@ priv const TUI_HISTORY_ROWS: u64 = 65536
 priv const TUI_WIDTH_TABLE_BYTES: u64 = 0x110000 / 4
 
 @derive(Copy, Eq)
-priv enum TuiKind { User, Answer, Note, Fail, Call }
+priv enum TuiKind { User, Answer, Note, Fail, Call, Think }
 @derive(Copy, Eq)
 priv enum TuiScroll { PageUp, PageDown, PreviousQuestion, NextQuestion, Home, End }
 
@@ -31,6 +31,7 @@ priv struct TuiHistory {
     width: u64 = 0
     height: u64 = 0
     top: u64 = 0
+    thoughts_open: bool = false
 }
 
 // Keep tabs and newlines for layout; use one visible replacement for every
@@ -70,13 +71,13 @@ priv fn tui_history_bounded(text: str, limit: u64) -> str {
 }
 
 priv fn tui_history_kind(kind: TuiKind) -> ChatKind {
-    match kind { .User => .User, .Answer => .Answer, .Note => .Note, .Fail => .Fail, .Call => .Call }
+    match kind { .User => .User, .Answer => .Answer, .Note => .Note, .Fail => .Fail, .Call => .Call, .Think => .Note }
 }
 
 // The host supplies the same packed width table to layout and frame drawing:
 // four Unicode scalars per byte, two bits per scalar. Its contents must be
 // generated from the same Unicode width policy used by the terminal.
-priv fn tui_history_layout(kind: TuiKind, text: str, width: u64, widths: [u8]) -> Option<TuiBlock> {
+priv fn tui_history_layout(kind: TuiKind, text: str, width: u64, widths: [u8], thoughts_open: bool) -> Option<TuiBlock> {
     if width == 0 || width > 256 || widths.len != TUI_WIDTH_TABLE_BYTES { return .None }
     // Leave plain line breaks and any visible truncation marker intact.
     // If the bounded reader rejects the document, preserve the raw answer.
@@ -90,16 +91,21 @@ priv fn tui_history_layout(kind: TuiKind, text: str, width: u64, widths: [u8]) -
         text: 0xffffff, dim: 0xb0b0b0, head: 0xffffff, code: 0xffffff,
         user: 0x202020, think: 0xa0a0a0, fail: 0xff5555, rule: 0x808080 }
     let title = if kind == .Call { "Tool" } else { "" }
+    // The text remains only in the bounded presentation cache; the folded
+    // layout contains no glyphs derived from the hidden thought.
+    let rendered = if kind == .Think {
+        if thoughts_open { "Thoughts (open)\n$text" } else { "Thoughts (folded)" }
+    } else { text.clone() }
     let blank = TerminalCell { ch: 32, fg: 0xff000000, bg: 0xff000000, attr: 0 }
     let glyphs = Vec.filled<TerminalCell>(0, blank)
     let ends = Vec.filled<u64>(0, 0)
-    chat_layout(mut l, text, title, "", "", widths, mut glyphs.slice_mut(0, 0), mut ends.slice_mut(0, 0))
+    chat_layout(mut l, rendered, title, "", "", widths, mut glyphs.slice_mut(0, 0), mut ends.slice_mut(0, 0))
     if l.used > TUI_HISTORY_CELLS || l.count >= TUI_HISTORY_ROWS { return .None }
     let cells = l.used
     let rows = l.count
     glyphs = Vec.filled<TerminalCell>(cells, blank)
     ends = Vec.filled<u64>(rows, 0)
-    chat_layout(mut l, text, title, "", "", widths, mut glyphs.slice_mut(0, cells), mut ends.slice_mut(0, rows))
+    chat_layout(mut l, rendered, title, "", "", widths, mut glyphs.slice_mut(0, cells), mut ends.slice_mut(0, rows))
     if l.used != cells || l.count != rows { return .None }
     // Identical spacer contract to core/src/blood_chat.rs::Block::layout.
     ends.push(cells)
@@ -110,11 +116,11 @@ priv fn tui_history_bottom(h: TuiHistory) -> u64 { h.rows.saturating_sub(h.heigh
 
 // Bound layout work even for newline-heavy inputs. Geometric retries inspect
 // less than twice the byte quota and always advertise any shortening.
-priv fn tui_history_prepare(kind: TuiKind, text: str, width: u64, widths: [u8]) -> Option<TuiBlock> {
+priv fn tui_history_prepare(kind: TuiKind, text: str, width: u64, widths: [u8], thoughts_open: bool) -> Option<TuiBlock> {
     let budget = TUI_BLOCK_BYTES
     while budget >= 256 {
         let clean = tui_history_bounded(text, budget)
-        if tui_history_layout(kind, clean, width, widths) is .Some(block) { return .Some(block) }
+        if tui_history_layout(kind, clean, width, widths, thoughts_open) is .Some(block) { return .Some(block) }
         budget /= 2
     }
     .None
@@ -123,7 +129,7 @@ priv fn tui_history_prepare(kind: TuiKind, text: str, width: u64, widths: [u8]) 
 // Prepare before eviction so any error leaves the old history intact.
 // FIFO eviction adjusts the viewport to keep the same remaining top row.
 priv fn tui_history_add(mut h: TuiHistory, kind: TuiKind, text: str, widths: [u8]) -> bool {
-    let block = tui_history_prepare(kind, text, h.width, widths) ?? return false
+    let block = tui_history_prepare(kind, text, h.width, widths, h.thoughts_open) ?? return false
     let follows = h.top == tui_history_bottom(h)
     while h.blocks.len() >= TUI_HISTORY_BLOCKS || block.text.len() > TUI_HISTORY_BYTES - h.bytes ||
           block.glyphs.len() > TUI_HISTORY_CELLS - h.cells || block.ends.len() > TUI_HISTORY_ROWS - h.rows {
@@ -151,7 +157,7 @@ priv fn tui_history_resize(mut h: TuiHistory, width: u64, height: u64, widths: [
     let cells = 0u64
     let rows = 0u64
     for old in h.blocks {
-        let block = tui_history_layout(old.kind, old.text.clone(), width, widths) ?? return false
+        let block = tui_history_layout(old.kind, old.text.clone(), width, widths, h.thoughts_open) ?? return false
         if block.glyphs.len() > TUI_HISTORY_CELLS - cells || block.ends.len() > TUI_HISTORY_ROWS - rows { return false }
         cells += block.glyphs.len()
         rows += block.ends.len()

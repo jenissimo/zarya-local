@@ -444,6 +444,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if !complete {
             return "Local model request failed or returned an incomplete response."
         }
+        if ui.enabled && !tui_thoughts_add(mut ui, stream.answer.think.to_str() ?? "") {
+            return "Cannot display the completed thoughts."
+        }
         if book.leases.len_linear() != 0 && !job_collect(bus, mut book, mut state, link, settings.model) {
             return "Cannot confirm background job termination and recovery."
         }

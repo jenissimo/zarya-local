@@ -53,7 +53,7 @@ priv fn tui_frame_text(mut grid: [TerminalCell], width: u64, row: u64, mut x: u6
 
 priv fn tui_frame_ink(kind: TuiKind, colors: ThemeColors) -> u32 {
     match kind { .User => colors.text, .Answer => colors.text, .Note => colors.dim,
-                 .Fail => colors.fail, .Call => colors.code }
+                 .Fail => colors.fail, .Call => colors.code, .Think => colors.think }
 }
 
 priv fn tui_grid(h: TuiHistory, widths: [u8], colors: ThemeColors, title: str, status: str) -> Option<Vec<TerminalCell>> {
