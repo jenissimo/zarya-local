@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: Apache-2.0
+// Emergency model-view compaction. The transcript/journal is never changed.
+// `rows[0]` is the system message; remaining rows are in wire order. `tools`
+// is the actual schema JSON. `target` is the desired estimated total prompt
+// tokens, including system, tool schemas and every row (three bytes/token).
+// Rust's caller reserves min(limit/16, 1024) tokens of context headroom and
+// tries >=128-token tool rows, retaining at least 96 tokens for each. This is
+// a best-effort target: an irreducible prompt may remain above it; the caller
+// MUST recheck the resulting size before sending any request.
+
+// Only the immediately preceding assistant call batch can authorize a result.
+// Invalid or ambiguous calls fail closed; IDs are scoped to this batch.
+priv struct ContextFoldCall { id: str, allowed: bool, used: bool = false }
+
+priv fn context_fold_read(args: str) -> bool {
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into_with(args, std.json.ParseOptions { max_depth: 127, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => return false
+    }
+    let root = doc.root()
+    if !replay_keys(root, ["path", "offset", "limit"]) { return false }
+    let path = (root.get("path") ?? return false).as_str() ?? return false
+    let lower = std.text.ascii_lower_str(path)
+    path != "" && !draft_target(path) && lower != "spec.md" &&
+        lower != "./spec.md" && lower != ".\\spec.md"
+}
+
+priv fn context_fold_group(root: std.json.DocNode, mut group: Vec<ContextFoldCall>) -> bool {
+    if !replay_keys(root, ["role", "content", "reasoning_content", "tool_calls"]) { return false }
+    let calls = root.get("tool_calls") ?? return true
+    if !calls.is_array() || calls.len() > 32 { return false }
+    let iter = calls.elems()
+    while iter.next(calls) is .Some(call) {
+        if !replay_keys(call, ["id", "type", "function"]) { return false }
+        let id = (call.get("id") ?? return false).as_str() ?? return false
+        if id == "" || id.len() > 512 { return false }
+        for previous in group { if previous.id == id { return false } }
+        if (call.get("type") ?? return false).as_str() != .Some("function") { return false }
+        let function = call.get("function") ?? return false
+        if !replay_keys(function, ["name", "arguments"]) { return false }
+        let name = (function.get("name") ?? return false).as_str() ?? return false
+        let args = (function.get("arguments") ?? return false).as_str() ?? return false
+        let allowed = name == "grep" || name == "ls" || name == "find" || name == "bash" ||
+            (name == "read" && context_fold_read(args))
+        group.push(ContextFoldCall { id: id.clone(), allowed })
+    }
+    true
+}
+
+// Parse once per row, only when the prompt needs reduction. Non-tool rows
+// close the previous group. A duplicate result cannot authorize another row.
+priv fn context_fold_tool(row: str, mut group: Vec<ContextFoldCall>) -> Option<bool> {
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into_with(row, std.json.ParseOptions { max_depth: 127, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let role_seen = false
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        if std.bytes.eq(field.key(), "role") {
+            if role_seen { return .None }
+            role_seen = true
+        }
+    }
+    let role = (root.get("role") ?? return .None).as_str() ?? return .None
+    if role != "tool" {
+        group.clear()
+        if role == "assistant" && !context_fold_group(root, mut group) { return .None }
+        return .Some(false)
+    }
+    if !replay_keys(root, ["role", "tool_call_id", "content"]) || root.len() != 3 { return .None }
+    let id = (root.get("tool_call_id") ?? return .None).as_str() ?? return .None
+    if id == "" || (root.get("content") ?? return .None).as_str() is .None { return .None }
+    for i in 0..group.len() {
+        if group[i].id == id {
+            if group[i].used { return .None }
+            group[i].used = true
+            return .Some(group[i].allowed)
+        }
+    }
+    .Some(false)
+}
+
+// Sparse replacements refer to original row indexes, so an unchanged prompt
+// returns None without copying any message. `excerpt` from core/blood/talk.blood
+// reuses `bound` from compact.blood and preserves the original JSON envelope.
+// Neither assistant/tool groups nor user and service rows are removed or moved.
+priv fn context_fold(rows: [str], tools: str, target: u64) -> Option<Vec<ContextReplacement>> {
+    if rows.len == 0 || rows.len > 65536 || tools.len() > CHAT_INPUT_LIMIT { return .None }
+    let total_bytes = tools.len()
+    for row in rows {
+        if row.len() > CHAT_INPUT_LIMIT || total_bytes > CHAT_INPUT_LIMIT - row.len() { return .None }
+        total_bytes += row.len()
+    }
+    let total = ceil_tokens(total_bytes)
+    if total <= target { return .None }
+    let edits: Vec<ContextReplacement> = []
+    let group: Vec<ContextFoldCall> = []
+    for i in 1..rows.len {
+        if total <= target { break }
+        let row = rows[i]
+        let cost = row.len() / 3
+        let allowed = context_fold_tool(row, mut group) ?? return .None
+        if cost < 128 || !allowed { continue }
+        let room = std.num.max(cost.saturating_sub(total - target), 96u64)
+        let buffer = Vec.filled<u8>(row.len(), 0)
+        let capacity = buffer.len()
+        let length = excerpt(row, room, true, mut buffer.slice_mut(0, capacity))
+        if length == 0 || length > buffer.len() { continue }
+        let wire = std.bytes.to_str(buffer.view_linear()[..length]) ?? return .None
+        let next_cost = wire.len() / 3
+        if next_cost >= cost { continue }
+        total_bytes -= row.len() - wire.len()
+        total = ceil_tokens(total_bytes)
+        edits.push(ContextReplacement { index: i, wire })
+    }
+    if edits.len() == 0 { return .None }
+    .Some(move edits)
+}
+
+// The two preflights may also include pending user or review messages.
+// Count these without adding them to the conversation before acceptance.
+priv fn context_budget(rows: [str], tools: str, bytes: u64, extra: u64, pending: u64, limit: u64,
+                       mut turn: Budget, mut edits: Vec<ContextReplacement>) -> bool {
+    if bytes > CHAT_INPUT_LIMIT || extra > CHAT_INPUT_LIMIT - bytes { return false }
+    let total = bytes + extra
+    let overhead = 8 * (rows.len + pending)
+    answer_budget(limit, total / 3 + overhead, 48000, mut turn)
+    let reserve = std.num.min(limit / 8, 1024u64)
+    if turn.answer >= std.num.max(2u64, reserve) { return true }
+    let margin = std.num.min(limit / 16, 1024u64)
+    let target = limit.saturating_sub(margin + reserve + overhead + ceil_tokens(extra))
+    if context_fold(rows, tools, target) is .Some(changes) {
+        for edit in changes { total -= rows[edit.index].len() - edit.wire.len() }
+        answer_budget(limit, total / 3 + overhead, 48000, mut turn)
+        edits = move changes
+    }
+    turn.answer > 1
+}
+
+test "context folding keeps complete call groups and user rows" {
+    let body = "BEGIN "; for _ in 0..1000 { body.push("кот ") }; body.push(" END")
+    let rows: Vec<str> = ["{\"role\":\"system\",\"content\":\"system\"}",
+        "{\"role\":\"user\",\"content\":\"first\"}",
+        "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"{}\"}}]}",
+        result_row("c1", body),
+        "{\"role\":\"user\",\"content\":\"service and current user\"}"]
+    let .Some(changes) = context_fold(rows.view_linear(), "[]", 200) else { assert false; return }
+    assert changes.len() == 1 && changes[0].index == 3
+    assert changes[0].wire.contains("\"tool_call_id\":\"c1\"")
+    assert changes[0].wire.contains("BEGIN") && changes[0].wire.contains("END")
+    assert changes[0].wire.contains("Output shortened")
+    assert rows[2].contains("tool_calls") && rows[4].contains("current user")
+}
+
+test "context folding is sparse bounded and refuses malformed tool rows" {
+    let small: Vec<str> = ["{\"role\":\"system\",\"content\":\"s\"}", "{\"role\":\"user\",\"content\":\"hi\"}"]
+    assert context_fold(small.view_linear(), "[]", 1000) is .None
+    let text = ""; for _ in 0..600 { text.push("x") }
+    let first = result_row("α", text)
+    let bad = "{\"role\":\"tool\",\"role\":\"tool\",\"content\":\""; bad.push(text); bad.push("\",\"tool_call_id\":\"x\"}")
+    let assistant = "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"α\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"{}\"}}]}"
+    let rows: Vec<str> = [small[0].clone(), assistant, first, bad]
+    assert context_fold(rows.view_linear(), "[]", 1) is .None
+    let group: Vec<ContextFoldCall> = []
+    assert context_fold_tool("{\"role\":\"tool\",\"tool_call_id\":\"x\",\"content\":null}", mut group) is .None
+    assert context_fold_tool("{\"role\":\"user\",\"content\":\"important\"}", mut group) == .Some(false)
+}
+
+test "folding scopes repeated IDs and protects interactive and SPEC results" {
+    let text = ""; for _ in 0..900 { text.push("x") }
+    let ask = "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"same\",\"type\":\"function\",\"function\":{\"name\":\"ask_user\",\"arguments\":\"{}\"}}]}"
+    let grep = "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"same\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"{}\"}}]}"
+    let spec = "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"spec\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"./SPEC.md\\\"}\"}}]}"
+    let rows: Vec<str> = ["{\"role\":\"system\",\"content\":\"s\"}", ask, result_row("same", text),
+        grep, result_row("same", text), spec, result_row("spec", text)]
+    let .Some(edits) = context_fold(rows.view_linear(), "[]", 1) else { assert false; return }
+    assert edits.len() == 1 && edits[0].index == 4
+    assert !context_fold_read("{\"path\":\"SPEC.md\"}")
+    assert !context_fold_read("{\"path\":\"spec.md\"}")
+    assert !context_fold_read("{\"path\":\".\\\\SPEC.md\"}")
+    assert !context_fold_read("{\"path\":\"ok\",\"path\":\"SPEC.md\"}")
+    assert context_fold_read("{\"path\":\"docs/readme.md\"}")
+}

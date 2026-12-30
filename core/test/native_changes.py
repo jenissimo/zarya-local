@@ -77,6 +77,30 @@ class Changes(unittest.TestCase):
             self.assertTrue(result.startswith("error: "), result[:180])
         self.assertEqual(agent.files(self.root), before)
 
+    def test_folded_read_cannot_authorize_overwrite_or_forget_stale_version(self):
+        self.env["ZARYA_CONTEXT"] = "8192"
+        data = ("first\n" + "middle\n" * 900 + "last " + "x" * 32000).encode()
+        self.doc.write_bytes(data)
+        small = self.work / "small.txt"
+        small.write_bytes(b"visible")
+        big_read = ("read", {"path": self.file})
+        results = self.exchange(big_read, ("read", {"path": "small.txt"}),
+                                write(self.file, "lost"), write("small.txt", "updated"),
+                                edit(self.file, ("first", "changed")))
+        self.assertIn("Output shortened", results[0])
+        self.assertIn("Read the whole file", results[2])
+        self.assertFalse(results[3].startswith("error: "), results[3])
+        self.assertEqual(small.read_bytes(), b"updated")
+        self.assertFalse(results[4].startswith("error: "), results[4])
+        self.assertEqual(self.doc.read_bytes(), data.replace(b"first", b"changed"))
+        self.doc.write_bytes(data)
+        external = data + b" modified"
+        results = self.exchange(big_read, edit(self.file, ("first", "bad")),
+                                before={1: lambda: self.doc.write_bytes(external)})
+        self.assertIn("Output shortened", results[0])
+        self.assertIn("changed", results[1])
+        self.assertEqual(self.doc.read_bytes(), external)
+
     def test_new_then_overwrite_and_read(self):
         path = "код/ещё/текст.txt"
         calls = [write(path, "Заря"), write(path, "кошку зовут Заря 🐈"), ("read", {"path": path})]

@@ -6,11 +6,29 @@ priv struct SeenFile {
     digest: [u8; 32]
     whole: bool
     turn: u64
+    // Zero for files the model wrote itself. Otherwise the result row that
+    // must still be visible in full for whole-file replacement.
+    proof: u64 = 0
 }
 
 priv struct Versions {
     files: Vec<SeenFile> = []
     turn: u64 = 0
+    result_index: u64 = 0
+}
+
+// Digests survive folding for stale-edit checks. Only the matching full-read
+// permission is lost. Independent reads and model-authored files stay valid.
+priv fn versions_fold(mut versions: Versions, edits: [ContextReplacement]) {
+    if edits.len == 0 { return }
+    for i in 0..versions.files.len() {
+        let proof = versions.files[i].proof
+        if proof == 0 || !versions.files[i].whole { continue }
+        for change in edits {
+            if change.index == proof { versions.files[i].whole = false; break }
+            if change.index > proof { break }
+        }
+    }
 }
 
 priv fn seen_name(path: str) -> Vec<u16> {
@@ -34,7 +52,7 @@ priv fn seen_index(versions: Versions, name: [u16]) -> Option<u64> needs { Proje
 priv fn remember_file(mut versions: Versions, path: str, data: [u8], whole: bool) -> bool needs { ProjectFs } {
     let name = seen_name(path)
     let at = seen_index(versions, name) ?? return false
-    let version = SeenFile { name, digest: std.crypto.sha256(data), whole, turn: versions.turn }
+    let version = SeenFile { name, digest: std.crypto.sha256(data), whole, turn: versions.turn, proof: versions.result_index }
     if at < versions.files.len() { versions.files[at] = move version }
     else { versions.files.push(move version) }
     true
@@ -79,6 +97,7 @@ priv fn change_file(project: ProjectRoot, change: FileChange, state: Recovery, m
     }
     let version = SeenFile {
         name, digest: std.crypto.sha256(content), whole: change.write || whole, turn: versions.turn,
+        proof: if change.write || !seen { 0u64 } else { versions.files[at].proof },
     }
     if seen { versions.files[at] = move version }
     else { versions.files.push(move version) }

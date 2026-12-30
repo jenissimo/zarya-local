@@ -102,6 +102,7 @@ core/native/chat_terminal.blood
 core/native/check.blood
 core/native/child.blood
 core/native/collect.blood
+core/native/context_fold.blood
 core/native/diagnostics.blood
 core/native/dialog.blood
 core/native/draft.blood
@@ -288,6 +289,7 @@ core/test/native_engine_stop.py
 core/test/native_events.py
 core/test/native_evidence.py
 core/test/native_fetch_stop.py
+core/test/native_fold.py
 core/test/native_ignore.py
 core/test/native_input.py
 core/test/native_intent.py

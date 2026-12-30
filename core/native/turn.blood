@@ -190,11 +190,12 @@ priv fn project_schema(settings: Options, review: TaskReview) -> str {
 // Keep the current dialog alive if a pasted question cannot fit. Do this
 // before appending the user row or reserving a project recovery point.
 priv fn dialog_room(settings: Options, history: [str], question: str, review: TaskReview) -> bool {
-    let bytes = project_schema(settings, review).len() + chat_row("user", question).len()
+    let schema = project_schema(settings, review)
+    let bytes = schema.len()
     for row in history { bytes += row.len() }
     let turn = Budget {}
-    answer_budget(settings.limit, bytes / 3 + 8 * (history.len + 1), 48000, mut turn)
-    bytes <= CHAT_INPUT_LIMIT && turn.answer > 1
+    let edits: Vec<ContextReplacement> = []
+    context_budget(history, schema, bytes, chat_row("user", question).len(), 1, settings.limit, mut turn, mut edits)
 }
 
 priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head: Head, mut state: Recovery,
@@ -233,19 +234,22 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             history[0] = chat_row("system", workflow_system(config.system, review.spec.mode))
         }
         let total = bytes + schema.len() + history[0].len()
-        answer_budget(link.limit, total / 3 + 8 * history.len(), 48000, mut turn)
-        if total > CHAT_INPUT_LIMIT || turn.answer <= 1 { return "Project task exceeds the configured context." }
+        let edits: Vec<ContextReplacement> = []
+        if !context_budget(history.view_linear(), schema, total, 0, 0, link.limit, mut turn, mut edits) {
+            return "Project task exceeds the configured context."
+        }
+        versions_fold(mut versions, edits.view_linear())
         if first {
             let title = if review.title == "" { task.clone() } else { review.title.clone() }
             if !session_first(mut log, mut pins, title, aborted, history[history.len() - 1]) { return SESSION_ERROR }
             review.started = true
             first = false
         }
-        let body = request_json(history.view_linear(), RequestOptions {
+        let body = request_view(history.view_linear(), RequestOptions {
             model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
             effort: config.effort.clone(), tools: schema.clone(),
             defaults: link.defaults.clone(),
-        })
+        }, edits.view_linear())
         let stream = chat_stream(turn.thoughts)
         stream.allow_tools = true
         stream.events = head.events
@@ -309,7 +313,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                     let draft = chat_row("assistant", text)
                     let review = chat_row("user", follow_up)
                     let extra = draft.len() + review.len()
-                    if total + extra > CHAT_INPUT_LIMIT || (total + extra) / 3 + 8 * (history.len() + 2) + 2 >= settings.limit {
+                    let check = Budget {}
+                    let changes: Vec<ContextReplacement> = []
+                    if !context_budget(history.view_linear(), schema, total, extra, 2, link.limit, mut check, mut changes) {
                         return "Insufficient context for the final verification. Review the project."
                     }
                     if head.events && !event_line(mut head, .Note, Fields {}, why, "", "") { return "Cannot write the task output." }
@@ -398,6 +404,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 }
                 else {
                     let ok = false
+                    versions.result_index = history.len()
                     let text = project_tool(c, settings, state, mut versions, mut ok, draft)
                     status.bad = !ok
                     text

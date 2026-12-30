@@ -70,11 +70,26 @@ pub struct RequestOptions {
     pub question: Option<str> = .None
 }
 
+// A sorted sparse view: indexes always refer to the original wire rows.
+priv struct ContextReplacement { index: u64, wire: str }
+
 // Native client path. Rows include the system message. A present empty
 // question is distinct from no question, as on a quick follow-up.
 pub fn request_json(rows: [str], options: RequestOptions) -> std.bytes.Bytes {
+    request_view(rows, options, [])
+}
+
+// Apply replacements only while serializing. The session, its replayed rows
+// and subsequent requests with a larger context keep the original content.
+priv fn request_view(rows: [str], options: RequestOptions, edits: [ContextReplacement]) -> std.bytes.Bytes {
     let n = 0u64
     for row in rows { n += row.len() }
+    let next = 0u64
+    for edit in edits {
+        assert edit.index >= next && edit.index < rows.len
+        n = n - rows[edit.index].len() + edit.wire.len()
+        next = edit.index + 1
+    }
     let r = Request { most: options.most, rows: rows.len(), bytes: n, ask: options.question is .Some(_) }
     let question = options.question.clone() ?? ""
     let e = envelope(r, options.model, question, options.effort, options.tools, options.defaults, options.extra)
@@ -83,9 +98,13 @@ pub fn request_json(rows: [str], options: RequestOptions) -> std.bytes.Bytes {
     let out = buf.slice_mut(0, e.total)
     let at = 0u64
     put_json(mut out, mut at, e.before.view_of())
+    let change = 0u64
     for i in 0..rows.len() {
         if i != 0 { out[at] = ','; at += 1 }
-        put_json(mut out, mut at, rows[i])
+        if change < edits.len && edits[change].index == i {
+            put_json(mut out, mut at, edits[change].wire)
+            change += 1
+        } else { put_json(mut out, mut at, rows[i]) }
     }
     finish_request(e, options.tools, options.defaults, options.extra, mut out)
     buf

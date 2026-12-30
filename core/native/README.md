@@ -12,6 +12,7 @@ Use the [same compiler and static LuaJIT library](../standalone/README.md#build-
 python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit C:\path\to\static\lua51.lib --prefix out/native --test
 python -B core/test/native_agent.py out/native/zarya.exe
 python -B core/test/native_search.py out/native/zarya.exe
+python -B core/test/native_fold.py out/native/zarya.exe
 python -B core/test/native_ignore.py out/native/zarya.exe
 python -B core/test/native_engine.py out/native/zarya.exe
 python -B core/test/native_engine_stop.py out/native/zarya.exe
@@ -244,7 +245,9 @@ Tool output is limited to 50 KiB plus diagnostics. Search visits up to 4,096 ent
 
 Only the traversal code can read this dot file. The search accepts up to 64 KiB of UTF-8 ignore files and 256 rules in total, each pattern up to 256 bytes. Missing files are normal. If metadata is inaccessible, linked, malformed or over budget, the search skips the affected subtree and reports incomplete results. Ignore rules filter discovery only. Explicit read, grep on one file, ls and sandbox access keep their existing policies. Keep sensitive content outside the project.
 
-Before opening a project file the client requires a complete HTTP response and a terminated tool stream. It checks the batch, validates arguments, then opens files for reading through the handle checks in [files.blood](files.blood). A single malformed argument can be returned to the model for correction. A malformed multi-call request is rejected as a unit. The client bounds each event to 256 KiB, each response to 16 MiB, each batch to 32 calls, and each task to 128 calls. Repeated inspections with identical results stop early. There is no automatic context folding.
+Before opening a project file the client requires a complete HTTP response and a terminated tool stream. It checks the batch, validates arguments, then opens files for reading through the handle checks in [files.blood](files.blood). A single malformed argument can be returned to the model for correction. A malformed multi-call request is rejected as a unit. The client bounds each event to 256 KiB, each response to 16 MiB, each batch to 32 calls, and each task to 128 calls. Repeated inspections with identical results stop early. When little room remains for a reply, the client can shorten earlier read, grep, ls, find and bash results in the next model request. Each excerpt keeps the call ID and marks the omission. User messages, answers to questions, root SPEC.md reads and approval decisions stay intact. The client estimates space at three bytes per token plus message overhead. It stops if the remaining input cannot fit or exceeds the 16 MiB input bound. This step does not summarize the conversation.
+
+Project journals retain the original tool responses. A resumed conversation with a larger context can use those full responses again. An excerpt revokes any permission to replace an entire file that depended on the shortened read. A fresh full read can restore it. Targeted edits still check the original version.
 
 ## Windows command checks
 
