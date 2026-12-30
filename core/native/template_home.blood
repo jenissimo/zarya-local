@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: Apache-2.0
+// Read only trusted home overrides. No directory enumeration, creation or
+// writes; all ancestors and the checked file remain pinned during the read.
+priv const TEMPLATE_HOME_BYTES: u64 = 256 * 1024
+priv struct TemplateFile { source: str = "", folder: str = "", found: bool = false }
+
+// Read-only equivalent of open_store_folder(..., false). Each checked handle
+// withholds delete sharing; no ancestor can be renamed while a child is read.
+priv fn template_pin_home(path: str, mut pins: Vec<u64>) -> StoreState needs { ProjectFs } {
+    let clean = path.replace("/", "\\")
+    if !psec_path(clean, false) || !project_local(clean) { return .Failed }
+    let at = 3u64
+    while at < clean.len() {
+        let end = std.bytes.find_byte(clean, at, clean.len(), '\\')
+        let name = store_name(clean[..end].clone()) ?? return .Failed
+        // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, share read/write, no
+        // delete, OPEN_REPARSE_POINT and BACKUP_SEMANTICS.
+        let h = ProjectFs.open(name, 0x81, 3, 0, 3, 0x02200000, 0)
+        if h == 0 || h == std.u64.MAX {
+            let error = ProjectFs.error()
+            return if error == 2 || error == 3 { .Missing } else { .Failed }
+        }
+        pins.push(h)
+        if store_metadata(h, name, true) is .None { return .Failed }
+        at = end + 1
+    }
+    .Present
+}
+
+priv fn template_home_names(root: str, name: str, skill: bool) -> Option<(str, str)> {
+    // project_name also rejects Windows devices, ADS, short aliases, hidden
+    // names and separators regardless of the caller's name validation.
+    if !template_valid(name) || !project_name(name) || !entry_rule(name, .Valid) { return .None }
+    let units = std.sys.utf8_to_utf16_nul(name).len() - 1
+    if units > (if skill { 255u64 } else { 252u64 }) { return .None }
+    let folder = secret_join(root, if skill { "skills" } else { "prompts" })
+    if skill { folder = secret_join(folder, name) }
+    let path = secret_join(folder, if skill { "SKILL.md" } else { "$name.md" })
+    if store_name(folder) is .None || store_name(path) is .None { return .None }
+    .Some((folder, path))
+}
+
+priv fn template_home(name: str, skill: bool) -> Option<TemplateFile> needs { ProjectFs, std.sys.Env } {
+    if !template_valid(name) || !project_name(name) || !entry_rule(name, .Valid) { return .None }
+    let project = project_root() ?? return .None
+    // The project scope guard also requires USERPROFILE to exclude broad
+    // profile roots even when the application state lives elsewhere.
+    let profile = std.sys.Env.var("USERPROFILE") ?? return .None
+    let raw = std.sys.Env.var("ZARYA_HOME") ?? secret_join(profile, ".zarya")
+    let root = raw.replace("/", "\\")
+    while root.len() > 3 && root.ends_with("\\") { root = root[..root.len() - 1].clone() }
+    // Match session storage: ordinary local absolute path and no project
+    // overlap. Pin the project too, so neither side can be renamed into the
+    // other between the boundary check and the read.
+    if !psec_path(root, false) || !project_local(root) || scope_intersects(project.path, root) { return .None }
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    if template_pin_home(project.path, mut pins) != .Present { return .None }
+    let (folder, file) = template_home_names(root, name, skill) ?? return .None
+    match template_pin_home(folder, mut pins) {
+        .Missing => return .Some(TemplateFile {}),
+        .Failed => return .None,
+        .Present => {},
+    }
+    let bytes = std.bytes.Bytes.new()
+    match store_read(file, TEMPLATE_HOME_BYTES, mut bytes) {
+        .Missing => .Some(TemplateFile {}),
+        .Failed => .None,
+        .Present => {
+            let source = bytes.into_str() ?? return .None
+            .Some(TemplateFile { source, folder, found: true })
+        },
+    }
+}
+
+test "home template paths are exact and reject path tricks" {
+    let .Some((prompts, file)) = template_home_names("C:\\User\\state", "explain", false) else { assert false; return }
+    assert prompts == "C:\\User\\state\\prompts"
+    assert file == "C:\\User\\state\\prompts\\explain.md"
+    let .Some((skills, skill)) = template_home_names("C:\\User\\state", "review", true) else { assert false; return }
+    assert skills == "C:\\User\\state\\skills\\review"
+    assert skill == "C:\\User\\state\\skills\\review\\SKILL.md"
+    for bad in ["", "..", "a/b", "a\\b", "C:x", "NUL", "a~1", ".hidden", "a\x00b"] {
+        assert template_home_names("C:\\User\\state", bad, false) is .None
+    }
+}

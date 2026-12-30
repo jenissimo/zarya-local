@@ -172,6 +172,9 @@ core/native/session.blood
 core/native/session_index.blood
 core/native/setup.lua
 core/native/store.blood
+core/native/template_cmd.blood
+core/native/template_fill.blood
+core/native/template_home.blood
 core/native/theme.blood
 core/native/theme_ui.blood
 core/native/tools.blood
@@ -356,6 +359,7 @@ core/test/native_search.py
 core/test/native_sessions.py
 core/test/native_spec.py
 core/test/native_stats.py
+core/test/native_templates.py
 core/test/native_terminal.py
 core/test/native_themes.py
 core/test/native_tui.py

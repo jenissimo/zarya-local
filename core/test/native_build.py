@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def copy_sources(destination):
     # Keep only inputs staged by the official builder, without a .git tree,
     # caches or a previously built executable.
-    for name in ("blood", "windows", "standalone", "native", "lua", "prompts", "vendor"):
+    for name in ("blood", "windows", "standalone", "native", "lua", "prompts", "skills", "vendor"):
         shutil.copytree(ROOT / "core" / name, destination / "core" / name)
     (destination / "reader").mkdir(parents=True, exist_ok=True)
     shutil.copytree(ROOT / "reader" / "blood", destination / "reader" / "blood")

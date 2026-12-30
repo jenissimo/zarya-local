@@ -81,6 +81,27 @@ def draft_constants():
             f'priv const INTENT_AFTER: str = {literal(closing)}\n')
 
 
+def stage_templates(stage):
+    # Only reviewed files are embedded. Never discover templates from the
+    # build directory, the caller's profile or a checkout being worked on.
+    prompts = ('plan', 'spec-review', 'check', 'implement', 'implement-and-review', 'scout-and-plan')
+    skills = ('fix-bug', 'review-code')
+    lines = ['priv fn template_builtin(name: str, skill: bool) -> Option<str> {']
+    for group, names in (('true', skills), ('false', prompts)):
+        for name in names:
+            path = (CORE / 'skills' / name / 'SKILL.md' if group == 'true'
+                    else CORE / 'prompts' / (name + '.md'))
+            secure = path.resolve(strict=True)
+            if secure != path or not path.is_file() or path.stat().st_size > 256 * 1024:
+                raise ValueError(f'Invalid built-in command source {name}')
+            source = path.read_text(encoding='utf-8')
+            if not source.strip() or '\0' in source:
+                raise ValueError(f'Invalid template text {name}')
+            lines.append(f'    if skill == {group} && name == "{name}" {{ return .Some({literal(source)}) }}')
+    lines += ['    .None', '}', '']
+    (stage / 'template_sources.blood').write_text('\n'.join(lines), encoding='utf-8')
+
+
 def stage_regex(root):
     # Source-only, local path dependency. Use only the reviewed package,
     # including the Unicode data used by the matcher, without fetching.
@@ -169,6 +190,7 @@ def stage_sources(stage, library, agent=False):
         from blood_themes import stage_themes
         stage_themes(stage)
         stage_radio(stage)
+        stage_templates(stage)
         # No project path, external plugin search or user settings in this VM.
         adapter = ui_adapter()
         rhythm = (CORE / 'lua/rhythm.lua').read_text(encoding='utf-8')

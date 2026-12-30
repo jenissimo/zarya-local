@@ -25,6 +25,7 @@ python -B core/test/native_collect.py out/native/zarya.exe
 python -B core/test/native_console.py out/native/zarya.exe
 python -B core/test/native_controls.py out/native/zarya.exe
 python -B core/test/native_stats.py out/native/zarya.exe
+python -B core/test/native_templates.py out/native/zarya.exe
 python -B core/test/native_rhythm.py out/native/zarya.exe
 python -B core/test/native_scenes.py out/native/zarya.exe
 python -B core/test/native_laptop.py out/native/zarya.exe
@@ -163,6 +164,8 @@ Input recall keeps up to 64 ordinary project questions and 128 KiB in memory. Lo
 
 | Command | Action |
 | --- | --- |
+| `/plan TASK` or `/spec-review TASK` | Expand a bundled prompt as one project message. |
+| `/skill:fix-bug TASK` or `/skill:review-code TASK` | Attach a built-in skill to the task. |
 | `/start TASK` | Choose Build, Spec, Interview or Intent from the console. |
 | `/intent TASK` | Ask for a proposal before starting work, even when no tool is needed. |
 | `/spec TASK` | Draft the root `SPEC.md` autonomously and review it before implementation. |
@@ -180,6 +183,12 @@ Input recall keeps up to 64 ordinary project questions and 128 KiB in memory. Lo
 | `/private` or `/incognito` | Start a separate conversation in memory with no project tools or local log. |
 | `/back` | Leave the nested private chat and return to the same project conversation. |
 | `/quit` or `/exit` | Exit the client. |
+
+Use `//plan` to send the literal text `/plan`. At the project prompt, `/name` looks for `prompts/name.md` in ZARYA_HOME and `/skill:name` looks for `skills/name/SKILL.md`. The default home is `%USERPROFILE%\.zarya`. A user template can replace a bundled template. Host controls and workflow commands retain priority. A missing user file permits the built-in default. A file that fails safety checks stops the command. The client ignores templates in the current project and never loads these files from private chat.
+
+Use ASCII letters, digits, underscores or hyphens in a name, up to 64 characters. Keep each template within 256 KiB of UTF-8 and the resulting message within 1 MiB. For a prompt, `$@` and `$ARGUMENTS` stand for all arguments, `$1` through `$9` for single words and `${@:-fallback}` for the arguments or a default. For a skill the client keeps the body literal and appends the arguments. The model sees the skill's folder label or local path. The normal tool policy still applies. A saved project session records the command and its expanded text. Resuming reuses that text without reopening the template.
+
+The bundled prompts for `/check`, `/implement`, `/implement-and-review` and `/scout-and-plan` require the subagent tool. Until this tool is available in the project dialog, these four prompts report the missing capability locally.
 
 The document viewer is read-only. Closing it cannot approve a spec. Automatic viewing starts enabled. After a successful interactive task it can open Markdown files written with the write tool, or offer a choice if there are several. An edit alone does not trigger the viewer. A non-Markdown write or edit, a spec draft and cancellation suppress the automatic view.
 

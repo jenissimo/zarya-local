@@ -249,6 +249,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 control.message.push("/access        review file rights and revoke sandbox outputs\n")
                 control.message.push("/gloss [PATH]  read a file or folder, auto toggles opening new documents\n")
                 control.message.push("/compact [FOCUS]  ask for shorter context and keep recent turns\n")
+                control.message.push("/plan  /spec-review  /skill:fix-bug  /skill:review-code  use a template\n")
                 if keyboard && motion { control.message.push("/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n") }
                 if healthy {
                     let extra = ui_vm_invoke(extensions, "commands", "", "") ?? ""
@@ -478,8 +479,12 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             }
         } else {
             if cmd.starts_with("/") && !cmd.starts_with("//") {
-                if !tui_message(mut ui, .Fail, "Unknown command. Use // to send a literal slash.") { return 1 }
-                continue
+                let issue = template_command(input, mut question)
+                if issue != "" {
+                    if !tui_message(mut ui, .Fail, issue) { return 1 }
+                    continue
+                }
+                review.title = input.clone()
             }
             if cmd.starts_with("//") { question = input[1..].clone() }
             let _ = spec_step(mut review.spec, .Ordinary, "", false)
