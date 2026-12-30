@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: Apache-2.0
+// Internal heading links for the standalone reader. Pure: no file, terminal,
+// browser, network, or document mutation. The host owns the menu and history.
+// Uses ReaderSheet/ReaderPart/ReaderSpan and reader_sections/reader_section_anchor.
+priv const READER_JUMP_LIMIT: u64 = 32
+priv const READER_JUMP_LABEL: u64 = 24
+
+priv struct ReaderJump {
+    label: str
+    target: str
+}
+
+// Equivalent to Rust follow_here: inspect the whole focused block, keep the
+// first occurrence of each destination, and cap the menu. Spans are in the
+// rendered block's UTF-8, including after table layout. Invalid spans fail
+// closed; text passed to a menu has controls and bidi marks replaced.
+priv fn reader_jump_choices(sheet: ReaderSheet, focus: u64) -> Option<Vec<ReaderJump>> {
+    if sheet.source || focus >= sheet.rows.len() { return .None }
+    let block = sheet.rows[focus].block
+    if block >= sheet.parts.len() { return .None }
+    let body = sheet.parts[block].body
+    let result: Vec<ReaderJump> = []
+    for span in body.spans {
+        if span.link == "" { continue }
+        if span.from > span.to || span.to > body.text.len() ||
+           !body.text.is_char_boundary(span.from) || !body.text.is_char_boundary(span.to) { return .None }
+        let seen = false
+        for choice in result { if choice.target == span.link { seen = true; break } }
+        if seen { continue }
+        // A label never needs more than four bytes per displayed scalar.
+        let end = body.text.floor_char_boundary(std.num.min(span.to, span.from + 4 * READER_JUMP_LABEL))
+        let raw = if span.from == span.to { span.link.clone() } else { body.text[span.from..end].clone() }
+        let label = ""
+        let at = 0u64
+        let count = 0u64
+        while at < raw.len() && count < READER_JUMP_LABEL {
+            let d = std.text.decode_char(raw, at)
+            if reader_unsafe(d.c.to_u64().to_u32()) { label.push("?") } else { label.push_char(d.c) }
+            at += d.len
+            count += 1
+        }
+        result.push(ReaderJump { label, target: span.link.clone() })
+        if result.len() >= READER_JUMP_LIMIT { break }
+    }
+    .Some(move result)
+}
+
+priv fn reader_jump_hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+// Match reader/src/lib.rs decode: valid %HH bytes decode; invalid UTF-8 falls
+// back to the unmodified anchor. '+' is literal, never form-urlencoded.
+priv fn reader_jump_decode(anchor: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < anchor.len() {
+        if anchor.byte(at) == '%' && at + 2 < anchor.len() {
+            if reader_jump_hex(anchor.byte(at + 1)) is .Some(a) {
+                if reader_jump_hex(anchor.byte(at + 2)) is .Some(b) {
+                    out.push_byte(a * 16u8 + b)
+                    at += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(anchor.byte(at))
+        at += 1
+    }
+    out.into_str() ?? anchor.clone()
+}
+
+// Resolve only #heading in the current sheet. No link is opened implicitly;
+// `#fn-*`, external URLs and paths return None. Empty and invalid ranges are
+// not a navigation action. The returned row is the first row of the heading.
+priv fn reader_jump_heading(sheet: ReaderSheet, target: str) -> Option<u64> {
+    if sheet.source || !target.starts_with("#") || target.len() <= 1 || target.len() > READER_INLINE_LINK_LIMIT { return .None }
+    let wanted = reader_jump_decode(target[1..].clone())
+    if wanted == "" || wanted.starts_with("fn-") { return .None }
+    let blocks: Vec<ReaderSectionBlock> = []
+    for part in sheet.parts {
+        let heading = part.kind == 0 && part.level >= 1 && part.level <= 6
+        blocks.push(ReaderSectionBlock { text: if heading { part.body.text.clone() } else { "" },
+                                         level: if heading { part.level } else { 0u8 } })
+    }
+    let sections = reader_sections(blocks.view_linear())
+    let block = reader_section_anchor(sections.view_linear(), wanted) ?? return .None
+    for i in 0..sheet.rows.len() {
+        if sheet.rows[i].block == block { return .Some(i) }
+    }
+    .None
+}
+
+test "jump lists unique links in focused block without executing them" {
+    let text = "# Start\n\n[there](#кот) [other](https://example.org) [again](#кот)\n\n# Кот\n"
+    let sheet = reader_sheet(text, 60, false) ?? { assert false; return }
+    let row = reader_seek_line(sheet, 3)
+    let choices = reader_jump_choices(sheet, row) ?? { assert false; return }
+    assert choices.len() == 2 && choices[0].label == "there" && choices[1].label == "other"
+    assert choices[0].target == "#кот"
+    let found = reader_jump_heading(sheet, choices[0].target) ?? { assert false; return }
+    assert sheet.parts[sheet.rows[found].block].body.text == "Кот"
+    assert reader_jump_heading(sheet, choices[1].target) is .None
+}
+
+test "heading anchors decode UTF-8 and disambiguate repeated headings" {
+    let sheet = reader_sheet("# Кот\n\nfirst\n\n# Кот\n\nsecond\n", 60, false) ?? { assert false; return }
+    let first = reader_jump_heading(sheet, "#%D0%BA%D0%BE%D1%82") ?? { assert false; return }
+    let next = reader_jump_heading(sheet, "#кот-1") ?? { assert false; return }
+    assert sheet.parts[sheet.rows[first].block].line == 1
+    assert sheet.parts[sheet.rows[next].block].line == 5
+    assert reader_jump_heading(sheet, "#missing") is .None
+    assert reader_jump_heading(sheet, "#fn-кот") is .None
+    assert reader_jump_heading(sheet, "elsewhere.md#кот") is .None
+    assert reader_jump_decode("%FF") == "%FF" && reader_jump_decode("a%20b+%zz") == "a b+%zz"
+}
+
+test "jump rejects malformed span ranges and source mode" {
+    let sheet = reader_sheet("[x](#a)\n\n# a", 40, false) ?? { assert false; return }
+    sheet.parts[0].body.spans[0].to = 9999
+    assert reader_jump_choices(sheet, 0) is .None
+    let source = reader_sheet("# a", 40, true) ?? { assert false; return }
+    assert reader_jump_choices(source, 0) is .None && reader_jump_heading(source, "#a") is .None
+}

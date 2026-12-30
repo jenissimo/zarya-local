@@ -78,6 +78,14 @@ priv fn tui_history_kind(kind: TuiKind) -> ChatKind {
 // generated from the same Unicode width policy used by the terminal.
 priv fn tui_history_layout(kind: TuiKind, text: str, width: u64, widths: [u8]) -> Option<TuiBlock> {
     if width == 0 || width > 256 || widths.len != TUI_WIDTH_TABLE_BYTES { return .None }
+    // Leave plain line breaks and any visible truncation marker intact.
+    // If the bounded reader rejects the document, preserve the raw answer.
+    if kind == .Answer && !text.contains(TUI_OMITTED) &&
+       (text.contains("`") || text.contains("**") || text.contains("](") ||
+        text.contains("# ") || text.contains("|") || text.contains("~~") ||
+        text.starts_with("- ") || text.contains("\n- ")) {
+        if tui_markdown_layout(text, width, widths) is .Some(md) { return .Some(move md) }
+    }
     let l = ChatLayout { width, kind: tui_history_kind(kind), open: true,
         text: 0xffffff, dim: 0xb0b0b0, head: 0xffffff, code: 0xffffff,
         user: 0x202020, think: 0xa0a0a0, fail: 0xff5555, rule: 0x808080 }

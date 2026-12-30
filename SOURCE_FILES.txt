@@ -169,6 +169,7 @@ core/native/tui.blood
 core/native/tui_clipboard.blood
 core/native/tui_frame.blood
 core/native/tui_history.blood
+core/native/tui_markdown.blood
 core/native/tui_mouse.blood
 core/native/tui_replay.blood
 core/native/tui_selection.blood
@@ -309,6 +310,7 @@ core/test/native_network.py
 core/test/native_output.py
 core/test/native_private_live.py
 core/test/native_reader.py
+core/test/native_reader_jump.py
 core/test/native_recovery.py
 core/test/native_safety.py
 core/test/native_sandbox.py
@@ -605,6 +607,7 @@ reader/blood/reader_blocks.blood
 reader/blood/reader_difference.blood
 reader/blood/reader_field.blood
 reader/blood/reader_inline.blood
+reader/blood/reader_jump.blood
 reader/blood/reader_layout.blood
 reader/blood/reader_markdown.blood
 reader/blood/reader_page.blood

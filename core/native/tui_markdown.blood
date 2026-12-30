@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: Apache-2.0
+// Markdown answer layout for the full-screen chat. Parse with the same
+// bounded reader as document view; use the TUI width table and cached cells.
+// No link target, HTML, or model-provided terminal sequence is executed.
+// Reflow uses the cleaned source. Mouse selection copies the rendered cells.
+// Resolve these roles only at paint time so old messages follow the theme.
+priv const TUI_MD_HEAD: u32 = 0xff000001
+priv const TUI_MD_LINK: u32 = 0xff000002
+priv const TUI_MD_CODE: u32 = 0xff000003
+
+priv fn tui_markdown_ink(role: u32, colors: ThemeColors) -> u32 {
+    if role == TUI_MD_HEAD { colors.head }
+    else if role == TUI_MD_LINK { colors.accent }
+    else if role == TUI_MD_CODE { colors.code }
+    else { colors.text }
+}
+
+priv fn tui_markdown_cell(ch: u32, kind: u8, style: u8, link: bool) -> TerminalCell {
+    let fg = if kind == 0 { TUI_MD_HEAD } else if kind >= 2 && kind <= 4 { TUI_MD_CODE }
+             else if (style & 4) != 0 { TUI_MD_CODE } else if link { TUI_MD_LINK } else { CHAT_DEFAULT }
+    let attr = 0u32
+    if kind == 0 || (style & 1) != 0 { attr = attr | 1 }
+    if (style & 2) != 0 { attr = attr | 2 }
+    if link { attr = attr | 4 }
+    if (style & 8) != 0 { attr = attr | 8 }
+    TerminalCell { ch, fg, bg: CHAT_DEFAULT, attr }
+}
+
+// Append one reader part. Each hard line gets an independent wrap, and
+// continuation indentation follows the rendered prefix. Cursor calculations
+// and the final frame use the same supplied Unicode width table.
+priv fn tui_markdown_part(part: ReaderPart, room: u64, widths: [u8], mut out: Vec<TerminalCell>, mut ends: Vec<u64>) -> bool {
+    let prefix = reader_display_text(if part.kind >= 2 && part.kind <= 4 { "│ " } else { part.prefix })
+    let body = reader_display_text(part.body.text)
+    let span = 0u64
+    let at = 0u64
+    let hard = 0u64
+    loop {
+        let stop = std.bytes.find_byte(body, at, body.len(), '\n')
+        let glyphs: Vec<TerminalCell> = []
+        let prefix_width = 0u64
+        if hard == 0 || (part.kind >= 2 && part.kind <= 4) {
+            let p = 0u64
+            while p < prefix.len() {
+                let d = std.text.decode_char(prefix, p)
+                let ch = if d.c == 9 { 32u32 } else { d.c.to_u64().to_u32() }
+                let w = chat_width(ch, widths)
+                if prefix_width + w > room / 2 { break }
+                prefix_width += w
+                glyphs.push(tui_markdown_cell(ch, part.kind, 0, false))
+                p += d.len
+            }
+        }
+        let i = at
+        while i < stop {
+            while span < part.body.spans.len() && part.body.spans[span].to <= i { span += 1 }
+            let style = 0u8
+            let link = false
+            if span < part.body.spans.len() && part.body.spans[span].from <= i {
+                style = part.body.spans[span].style
+                link = part.body.spans[span].link != ""
+            }
+            let d = std.text.decode_char(body, i)
+            let ch = if d.c == 9 { 32u32 } else { d.c.to_u64().to_u32() }
+            let cell = tui_markdown_cell(ch, part.kind, style, link)
+            if d.c == 9 {
+                // Tabs are represented as four spaces, keeping code readable.
+                for _ in 0..4 { glyphs.push(cell) }
+            } else { glyphs.push(cell) }
+            i += d.len
+        }
+        let lines: Vec<ChatRow> = []
+        chat_wrap(mut lines, glyphs, 0, room, prefix_width, part.kind != 2 && part.kind != 3 && part.kind != 4, widths)
+        for line in lines {
+            let need = 1 + line.lead + line.stop - line.start
+            if ends.len() >= TUI_HISTORY_ROWS - 1 || need > TUI_HISTORY_CELLS - out.len() { return false }
+            out.push(tui_markdown_cell(32, 1, 0, false))
+            for _ in 0..line.lead { out.push(tui_markdown_cell(32, 1, 0, false)) }
+            for j in line.start..line.stop { out.push(glyphs[j]) }
+            ends.push(out.len())
+        }
+        if stop == body.len() { break }
+        at = stop + 1
+        hard += 1
+    }
+    true
+}
+
+priv fn tui_markdown_layout(text: str, width: u64, widths: [u8]) -> Option<TuiBlock> {
+    if width == 0 || width > 256 || widths.len != TUI_WIDTH_TABLE_BYTES || text.len() > TUI_BLOCK_BYTES { return .None }
+    // NUL and controls are sanitized before parsing and before any offsets are
+    // created; this also prevents an escaped/entity-produced control sequence.
+    let clean = tui_history_clean(text)
+    let parts = reader_markdown(clean) ?? return .None
+    if parts.len() == 0 { return .None }
+    let room = std.num.max(width.saturating_sub(2), 1u64)
+    let out: Vec<TerminalCell> = []
+    let ends: Vec<u64> = []
+    for i in 0..parts.len() {
+        if parts[i].kind == 5 {
+            if reader_table(parts[i], room) is .Some(body) { parts[i].body = move body }
+            else if reader_table_list(parts[i], room) is .Some(body) { parts[i].body = move body }
+            else { return .None }
+        } else if parts[i].kind == 6 {
+            for _ in 0..room { parts[i].body.text.push("─") }
+        }
+        if i > 0 {
+            if ends.len() >= TUI_HISTORY_ROWS - 1 { return .None }
+            ends.push(out.len())
+        }
+        if !tui_markdown_part(parts[i], room, widths, mut out, mut ends) { return .None }
+    }
+    if ends.len() == 0 { ends.push(0) }
+    ends.push(out.len())
+    .Some(TuiBlock { kind: .Answer, text: clean, glyphs: move out, ends: move ends })
+}
+
+test "markdown answers keep source and show styled heading inline and code" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let source = "# Заголовок\n\n**жирно** and `code`\n\n```rs\nlet x = 1;\n```"
+    let block = tui_markdown_layout(source, 40, widths) ?? { assert false; return }
+    assert block.text == source
+    let heading = false
+    let bold = false
+    let code = false
+    let fence = false
+    for cell in block.glyphs {
+        if cell.ch == 0x417 && (cell.attr & 1) != 0 { heading = true }
+        if cell.ch == 0x436 && (cell.attr & 1) != 0 { bold = true }
+        if cell.ch == 'c' && cell.fg == TUI_MD_CODE { code = true }
+        if cell.ch == '`' { fence = true }
+    }
+    assert heading && bold && code && !fence
+}
+
+test "markdown source controls are inert and links are styled not executed" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let block = tui_markdown_layout("- [кот](https://example.org)\n\ntext\x1b]0;bad\x07", 16, widths) ?? { assert false; return }
+    assert !block.text.contains("\x1b")
+    let underline = false
+    for cell in block.glyphs {
+        assert cell.ch != 27 && cell.ch != 7
+        if cell.ch == 0x43a && (cell.attr & 4) != 0 { underline = true }
+    }
+    assert underline && block.ends.len() > 1
+}
+
+test "markdown layout validates limits without changing source" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    assert tui_markdown_layout("text", 0, widths) is .None
+    assert tui_markdown_layout("text", 20, b"bad") is .None
+    let huge = std.bytes.Bytes.new(); huge.resize(TUI_BLOCK_BYTES + 1, 97)
+    assert tui_markdown_layout(huge.into_str() ?? "", 20, widths) is .None
+}

@@ -40,6 +40,7 @@ python -B core/test/native_spec.py out/native/zarya.exe
 python -B core/test/native_workflow.py out/native/zarya.exe
 python -B core/test/native_workers.py out/native/zarya.exe
 python -B core/test/native_markdown.py out/native/zarya.exe
+python -B core/test/native_reader_jump.py out/native/zarya.exe
 # Offline comparison tests also need rustc on PATH
 python -B core/test/native_reader.py out/native/zarya.exe
 python -B core/test/native_blocks.py out/native/zarya.exe
@@ -100,6 +101,8 @@ out/native/zarya.exe --stop
 ## Interactive console
 
 Set ZARYA_TUI=1 to enable the experimental full-screen conversation in a Windows terminal. The same setting works in the project's private chat. Redirected input, single tasks and JSON output keep their existing protocol. The normal prompt remains the default.
+
+Completed answers with Markdown headings, code, lists, links or tables can use the document reader's formatting and the active theme. If the bounded parser cannot format a message, the screen shows plain text instead. Selection copies visible text. The session journal keeps the original Markdown. Reflow and theme changes do not contact the model.
 
 While editing a prompt, scroll the conversation with the mouse wheel or drag across the visible history to select text. Hold Alt when starting a drag for rectangular selection if the terminal forwards that gesture. Ctrl+C copies the selection to the Windows clipboard (up to 64 KiB of UTF-8). Esc clears the selection and keeps your draft. Ctrl+C without a selection exits at the prompt. Copying is an explicit export, including in private chat. Windows clipboard history, sync and other applications may retain what you copy. The client never reads the clipboard.
 
@@ -369,7 +372,7 @@ Assignments limit project writes only. File tools can still read other accessibl
 
 ## Read a document
 
-Run `zarya --reader README.md` offline, or type `/reader README.md` at the project prompt. Use a path relative to the current project. The [Blood reader](../../reader/blood/README.md) renders Markdown, searches text and can switch to numbered source. In Spec review, `/reader` always reuses the displayed revision. Exit with `q` or Esc. Only the decision prompt can send your notes or approve the draft.
+Run `zarya --reader README.md` offline, or type `/reader README.md` at the project prompt. Use a path relative to the current project. The [Blood reader](../../reader/blood/README.md) renders Markdown, searches text and can switch to numbered source. In Spec review, `/reader` always reuses the displayed revision. Press l on a block to list links, use the arrows to select one, then Enter to jump or Esc to dismiss. Press b to return. Only headings within the current document are available. Links cannot open files, browsers or network connections. Exit the reader with q or Esc. Only the decision prompt can send your notes or approve the draft.
 
 ## Editing and limits
 

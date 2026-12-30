@@ -187,6 +187,27 @@ class NativeTui(unittest.TestCase):
         self.assertNotIn("draft-never-sent", json.dumps(self.live_requests, ensure_ascii=False))
         self.assertNotIn("private-partial-728", json.dumps(self.live_requests[-1], ensure_ascii=False))
 
+    def test_markdown_reflows_without_changing_the_saved_message(self):
+        source = ("# Heading-731\n\n**Strong-732** and [label-733](https://hidden.invalid/734)\n\n"
+                  "```c\nint sample = 42;\n```")
+        stream = self.stream()
+        app = self.start()
+        app.key("show a code sample\r")
+        self.completed_answer(stream, source)
+        for width in [None, 55, 91]:
+            if width:
+                app.resize(width, 22)
+            self.expect(app, lambda s: "int sample = 42;" in s and "label-733" in s and "›" in s)
+            screen = app.screen()
+            self.assertIn("Heading-731", screen)
+            self.assertIn("Strong-732", screen)
+            for raw in ["# Heading-731", "**Strong", "hidden.invalid", "```"]:
+                self.assertNotIn(raw, screen)
+        self.finish(app)
+        self.assertEqual(len(self.live_requests), 1)
+        path, = self.files()
+        self.assertEqual(fixture.messages(path)[-1]["content"], source)
+
     def test_untrusted_answer_cannot_inject_terminal_sequences(self):
         import console
         captured = []

@@ -84,7 +84,8 @@ priv fn tui_grid(h: TuiHistory, widths: [u8], colors: ThemeColors, title: str, s
             if col >= width { break }
             let cell = block.glyphs[i]
             // Width is expanded here; cache stores one cell per scalar.
-            tui_frame_put(mut grid.slice_mut(0, count), width, y + 1, mut col, cell.ch, fg, bg, cell.attr, widths)
+            tui_frame_put(mut grid.slice_mut(0, count), width, y + 1, mut col, cell.ch,
+                          if block.kind == .Answer { tui_markdown_ink(cell.fg, colors) } else { fg }, bg, cell.attr, widths)
         }
     }
 

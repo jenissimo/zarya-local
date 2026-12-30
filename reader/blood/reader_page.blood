@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+@derive(Copy)
+priv struct ReaderVisit { line: u64, within: u64, above: u64 }
+
 priv struct ReaderPage {
     focus: u64 = 0
     top: u64 = 0
@@ -6,6 +9,9 @@ priv struct ReaderPage {
     message: str = ""
     mode: u8 = 0
     edit: ReaderField = ReaderField {}
+    links: Vec<ReaderJump> = []
+    link_at: u64 = 0
+    back: Vec<ReaderVisit> = []
 }
 
 priv fn reader_seek_line(sheet: ReaderSheet, n: u64) -> u64 {
@@ -108,7 +114,14 @@ priv fn reader_frame(sheet: ReaderSheet, page: ReaderPage, file: str, height: u6
     out.push("\r\n\x1b[36m")
     reader_title(mut out, " L$range   $index/$total$notes   $info", width)
     out.push("\r\n\x1b[1m")
-    if page.mode != 0 {
+    if page.mode == 3 {
+        if page.link_at < page.links.len() {
+            let label = page.links[page.link_at].label
+            let index = page.link_at + 1
+            let total = page.links.len()
+            reader_title(mut out, " Link $index/$total: $label   ↑↓ choose  Enter go  Esc cancel", width)
+        } else { reader_title(mut out, " No links", width) }
+    } else if page.mode != 0 {
         let label = if page.mode == 1 { " Find   " } else { " Comment   " }
         let room = std.num.max(width.saturating_sub(label.len() + 1), 2u64)
         let field = reader_field_show(page.edit, room)
@@ -126,7 +139,7 @@ priv fn reader_frame(sheet: ReaderSheet, page: ReaderPage, file: str, height: u6
         let _ = reader_safe(mut out, text[at..], room.saturating_sub(x))
     } else {
         let annotate = if review { "c comment   " } else { "" }
-        reader_title(mut out, " q close   / find   n/N   $annotate v source   [ ] headings   PgUp PgDn", width)
+        reader_title(mut out, " q close   / find   n/N   $annotate l links   b back   v source   [ ] headings", width)
     }
     out
 }
