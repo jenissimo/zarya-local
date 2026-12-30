@@ -27,9 +27,15 @@ class LuaJITSource(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.root = Path(root.name)
 
-    def test_source_pin_matches_existing_dependency(self):
+    def test_source_pin_matches_distribution_notice(self):
         repo = Path(__file__).resolve().parents[1]
-        packages = tomllib.loads((repo / "core/Cargo.lock").read_text(encoding="utf8"))["package"]
+        notices = (repo / "THIRD_PARTY.md").read_text(encoding="utf8")
+        self.assertIn(f"`{builder.CRATE}.crate` with SHA-256 `{builder.SHA256}`", notices)
+        # When both clients are present, also verify the old client's pin.
+        lock = repo / "core/Cargo.lock"
+        if not lock.exists() and not (repo / "core/Cargo.toml").exists():
+            return
+        packages = tomllib.loads(lock.read_text(encoding="utf8"))["package"]
         source, = (p for p in packages if p["name"] == "luajit-src")
         self.assertEqual(builder.CRATE, "luajit-src-" + source["version"])
         self.assertEqual(builder.SHA256, source["checksum"])

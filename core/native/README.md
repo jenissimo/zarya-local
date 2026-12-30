@@ -82,6 +82,20 @@ python -B core/test/native_sessions.py out/native/zarya.exe out/full/zarya.exe
 
 The integration tests use a temporary Windows project, real junctions and hard links, and a scripted local model. They exercise fragmented SSE, multiple calls, history, output, loop detection, path restrictions, competing file changes, alternate streams and private chat without loading weights.
 
+### Verify the build without Rust sources
+
+Run the following from a clean checkout. Use a new destination each time. The first command verifies the complete Git index before exporting the build inputs. It omits Rust source files, Cargo manifests, lockfiles and configuration. Third-party notices stay in the export. The Windows ZIP builder uses this same filtered source set.
+
+~~~powershell
+python -B tools/check_sources.py --index --export-blood out/blood-src
+Set-Location out/blood-src
+python -B tools/check_sources.py
+python -B zarya.py setup --compiler "$compiler" --luajit-source "$crate" --prefix out/native --test --offline
+python -B zarya.py check --prefix out/native --offline --wall
+~~~
+
+Use absolute paths for the Blood compiler and the pinned LuaJIT archive. The wall tests require sandbox-compatible Git Bash. Comparisons with the legacy executable remain separate. This export is a build fixture. The old workflows and documentation in it may still refer to files omitted from the export.
+
 ## Use
 
 Run in the project directory. Set ZARYA_CONTEXT to the context size of your server. A literal task can appear in process listings or shell history. Use `-p -` to supply UTF-8 on stdin.

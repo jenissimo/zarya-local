@@ -29,8 +29,11 @@ REQUIRED = set(PINS) | {
     MANIFEST, "THIRD_PARTY.md", "SECURITY.md",
     "engine/THIRD_PARTY.md", "engine/LICENSE", "engine/native/ORIGINS.md",
     "engine/licenses/QEngine.txt", "engine/licenses/Strata-ggml.txt", "engine/licenses/ggml.txt",
-    "tools/models.json", "engine/ze/models.json", "zarya.py", "core/Cargo.lock", "reader/Cargo.lock",
+    "tools/models.json", "engine/ze/models.json", "zarya.py", "tools/build_luajit.py",
+    "tools/launcher/main.blood", "core/native/main.blood", "core/standalone/main.blood",
+    "core/posix/main.blood", "core/posix/files.c", "reader/blood/reader_blocks.blood",
 }
+RUST_LOCKS = {"core/Cargo.lock", "reader/Cargo.lock"}
 SUFFIXES = set(".md .txt .lua .py .rs .blood .toml .lock .h .c .cpp .cu .cuh .inc .css .html .js "
                ".mmd .cmd .ps1 .json .sha256 .yml .yaml .QEngine".split())
 DOTFILES = {".gitignore", ".gitattributes"}
@@ -114,11 +117,35 @@ def check_index(root, files):
             raise ValueError(f"Staged content differs from reviewed source {name}")
 
 
-def check(root=ROOT, *, index=False):
+def rust_input(name):
+    path = PurePosixPath(name.casefold())
+    return (path.suffix in {".rs", ".rlib", ".rmeta"} or ".cargo" in path.parts
+            or path.name in {"cargo.lock", "cargo.toml", "rust-toolchain", "rust-toolchain.toml"})
+
+
+def blood_sources(files):
+    """Filter only after the *whole* input inventory has passed review."""
+    selected = {name: data for name, data in files.items() if not rust_input(name)}
+    selected[MANIFEST] = ("\n".join(sorted(selected)) + "\n").encode("ascii")
+    return selected
+
+
+def write_sources(destination, files):
+    destination.mkdir(parents=True, exist_ok=False)
+    for name, content in files.items():
+        review_path(name)
+        path = destination / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(content)
+
+
+def reviewed_sources(root=ROOT, *, index=False):
     names = source(root, MANIFEST).decode("ascii").splitlines()
     if names != sorted(names) or len(set(n.casefold() for n in names)) != len(names):
         raise ValueError("Sort the inventory and remove duplicate or case-colliding paths")
-    if missing := REQUIRED.difference(names):
+    required = REQUIRED | RUST_LOCKS if any(map(rust_input, names)) else REQUIRED
+    if missing := required.difference(names):
         raise ValueError(f"Required sources missing {sorted(missing)}")
     files = {name: source(root, name) for name in names}
     if files["tools/models.json"] != files["engine/ze/models.json"]:
@@ -127,14 +154,25 @@ def check(root=ROOT, *, index=False):
         raise ValueError("Client and engine license files differ")
     if index:
         check_index(root, files)
-    return len(files)
+    return files
+
+
+def check(root=ROOT, *, index=False):
+    return len(reviewed_sources(root, index=index))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index", action="store_true", help="Check staged files and contents too")
+    parser.add_argument("--export-blood", type=Path, metavar="NEW_DIRECTORY",
+                        help="Export reviewed build inputs without the Rust and Cargo sources")
     args = parser.parse_args()
     try:
-        print(f"{check(index=args.index)} reviewed source files checked")
+        files = reviewed_sources(index=args.index)
+        print(f"{len(files)} reviewed source files checked")
+        if args.export_blood:
+            selected = blood_sources(files)
+            write_sources(args.export_blood, selected)
+            print(f"Exported {len(selected)} Blood build inputs to {args.export_blood}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

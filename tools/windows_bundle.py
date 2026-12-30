@@ -103,18 +103,13 @@ def main():
     runtime = args.runtime.read_bytes()
     if hashlib.sha256(runtime).hexdigest() != PYTHON_SHA256:
         parser.error("Wrong runtime SHA-256. Expected the CPython 3.14.11 Windows x64 embeddable ZIP.")
-    check_sources.check()
-    sources = {name: check_sources.source(ROOT, name)
-               for name in (ROOT/check_sources.MANIFEST).read_text("ascii").splitlines()}
-    check_sources.check_index(ROOT, sources)
+    reviewed = check_sources.reviewed_sources(ROOT, index=True)
+    sources = check_sources.blood_sources(reviewed)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix="zarya-build-") as folder:
         work = Path(folder)
         src = work/"source"
-        for name, content in sources.items():
-            path = src/name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
+        check_sources.write_sources(src, sources)
         build(src, work, compiler, lua_source)
         archive = package(work, sources, runtime)
         archive.rename(output)

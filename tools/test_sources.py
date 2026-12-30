@@ -8,6 +8,34 @@ import check_sources as inventory
 
 
 class SourceChecks(unittest.TestCase):
+    def test_blood_export_only_contains_reviewed_build_inputs(self):
+        files = {name: b"old" for name in (
+            "core/main.rs", "reader/file.RS", "reader/vendor/sample/Cargo.toml", "core/Cargo.lock",
+            "core/.cargo/config.toml", "rust-toolchain.toml", "reader/extra.rlib")}
+        files.update({inventory.MANIFEST: b"full inventory", "LICENSES/Cargo-MIT.txt": b"license",
+                      "core/native/main.blood": b"source", "tools/test_build_luajit.py": b"test"})
+        exported = inventory.blood_sources(files)
+        expected = ["LICENSES/Cargo-MIT.txt", inventory.MANIFEST, "core/native/main.blood", "tools/test_build_luajit.py"]
+        self.assertEqual(sorted(exported), expected)
+        self.assertEqual(exported[inventory.MANIFEST].decode("ascii").splitlines(), expected)
+        self.assertEqual(files[inventory.MANIFEST], b"full inventory")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "blood inputs"
+            inventory.write_sources(root, exported)
+            self.assertEqual(sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()), expected)
+            with self.assertRaises(FileExistsError):
+                inventory.write_sources(root, exported)
+            self.assertEqual((root / "core/native/main.blood").read_bytes(), b"source")
+
+    def test_a_partial_rust_tree_still_requires_both_lockfiles(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = Path(folder) / inventory.MANIFEST
+            for legacy in ["core/src/main.rs", "core/Cargo.toml", "reader/Cargo.lock"]:
+                names = sorted(inventory.REQUIRED | {legacy})
+                manifest.write_text("\n".join(names) + "\n", encoding="ascii")
+                with self.subTest(legacy=legacy), self.assertRaisesRegex(ValueError, "core/Cargo.lock"):
+                    inventory.check(manifest.parent)
+
     def test_manifest_paths(self):
         for name in ("engine/native/src/models/glimmer/format.h", "core/.cargo/config.toml",
                      ".github/workflows/check.yml", "engine/licenses/QEngine.txt", "core/blood/flow.blood"):
