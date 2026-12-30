@@ -94,6 +94,24 @@ File locks are advisory. Keep the state directory away from other writers. An in
 * Find and grep use case-sensitive ignore rules on these targets. Ignore rules guide discovery. They do not protect a file from an explicit read. Keep secrets outside the project even when ignored.
 * Descriptor checks and metadata comparisons can reject concurrent changes. They cannot prevent another local process from rewriting a file. Inspect a stable tree. This preview provides bounded file access only and does not provide a sandbox for running programs.
 
+## Linux command isolation experiment
+
+The child-side adapter in `sandbox_linux.c` is tested independently. The project client still exposes no command tool. A supervising process must supply an approved executable and libraries, select safe input versions using the project policy, enforce deadlines and memory limits, collect bounded output and confirm shutdown.
+
+The child requires Landlock ABI 3 or later, seccomp and `close_range`. It drops inherited descriptors, uses a fixed environment and accepts only pipes as standard streams. Its working directory grants no access. The caller grants specific regular files by open descriptor, up to 128 single-link inputs and 64 trusted program or library files. The filter denies network sockets, file writes and process creation. Programs needing subprocesses or threads cannot run in this profile. Metadata operations such as `stat` can still report file attributes outside the selected set. An open handle alone does not freeze the file contents.
+
+Run as an ordinary user on Linux x86-64 with glibc, Linux development headers and a C compiler. The test uses generated files. It checks the allowed file, unassigned neighbours, links, a hidden environment file, a recovery file, inherited descriptors and environment, network, process creation and writes. A separate test runs `cat` under the syscall filter.
+
+~~~sh
+python3 -B core/test/posix_sandbox.py --require-landlock
+~~~
+
+On an older kernel, omit `--require-landlock` to check the refusal path and seccomp in isolation. For a full check without changing the host kernel, use a trusted local Ubuntu kernel with a built-in serial console, initramfs and Landlock support. This route needs QEMU x86, cpio, static glibc development files and Ubuntu's x86-64 loader and library paths. It boots a temporary RAM filesystem with no guest network, disk image or host shares. The init process runs both tests as an unprivileged user. No project, credentials, model or user home is copied.
+
+~~~sh
+python3 -B core/test/posix_sandbox.py --kernel /path/to/vmlinuz
+~~~
+
 ## Checking file creation and replacement
 
 A separate test exercises the filesystem adapter in a temporary project. It covers a late arrival, simultaneous writers, failed flushes, credential paths, links, special files and cleanup.
