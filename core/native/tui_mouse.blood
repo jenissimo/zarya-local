@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+// The frozen selection excludes the title, status and draft. Mouse events
+// are accepted only by the idle editor. No input can authorize a tool here.
+priv fn tui_mouse(mut ui: TuiScreen, event: ChatKey) -> bool {
+    if ui.tiny || ui.history.width == 0 { return false }
+    if event.flags == 4 {
+        let delta = event.buttons >> 16
+        if delta == 0 { return false }
+        let _ = tui_selection_clear(mut ui.selection)
+        let down = (delta & 0x8000) != 0
+        let ticks = std.num.max(1u64, (if down { 65536 - delta } else { delta }).to_u64() / 120)
+        let amount = std.num.min(3 * ticks, ui.history.height)
+        let max_top = tui_history_bottom(ui.history)
+        ui.history.top = if down { std.num.min(max_top, ui.history.top + amount) }
+            else { ui.history.top.saturating_sub(amount) }
+        ui.status = ""
+        return true
+    }
+    let held = (event.buttons & 1) != 0
+    let y = event.y.saturating_sub(1)
+    if event.flags == 1 {
+        if !held || !tui_selection_move(mut ui.selection, event.x, y) { return false }
+        ui.status = "Ctrl+C copy   Esc clear"
+        return true
+    }
+    if event.flags != 0 && event.flags != 2 { return false }
+    if !held {
+        let released = tui_selection_release(mut ui.selection, event.x, y)
+        if released == .Ignored { return false }
+        ui.status = if released == .Selection { "Ctrl+C copy   Esc clear" } else { "" }
+        return true
+    }
+    let h = ui.history.height
+    let w = ui.history.width
+    if event.y == 0 || event.y > h || event.x >= w {
+        ui.status = ""
+        return tui_selection_clear(mut ui.selection)
+    }
+    let frame = tui_grid(ui.history, ui.widths.view_linear(), ui.colors, ui.title, ui.status) ?? return false
+    let mode = if event.alt { TuiSelectionMode.Rectangle } else { TuiSelectionMode.Linear }
+    tui_selection_press(mut ui.selection, frame.view_linear()[w..w * (h + 1)], w, h, event.x, y, mode)
+}
+
+priv fn tui_copy_selection(mut ui: TuiScreen) needs { ClipboardOS, std.Unsafe } {
+    ui.status = match tui_selection_text(ui.selection) {
+        .TooLarge => "Selection over 64 KiB",
+        .None => "Nothing selected",
+        .Text { text } => {
+            let copied = tui_copy(text)
+            if copied { "Copied" } else { "Cannot copy selection" }
+        },
+    }
+}
+
+test "mouse wheel has bounded signed steps and clears any active drag" {
+    let ui = TuiScreen {}
+    ui.history = TuiHistory { width: 32, height: 4, rows: 12, top: 8 }
+    ui.selection.active = true
+    assert tui_mouse(mut ui, ChatKey { key: CHAT_MOUSE, flags: 4, buttons: 120 << 16 })
+    assert ui.history.top == 5 && !ui.selection.active
+    assert tui_mouse(mut ui, ChatKey { key: CHAT_MOUSE, flags: 4, buttons: 0xff880000 })
+    assert ui.history.top == 8
+}

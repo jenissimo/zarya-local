@@ -13,7 +13,7 @@ priv fn private_live_command(question: str, nested: bool) -> u8 {
 priv fn private_live(settings: Options, config: ChatConfig, nested: bool, private_mode: bool,
                      mut back: bool, mut theme: ThemeState) -> u8
     needs { ModelAccess, PeerCheck, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env,
-            SseHost, ReaderOS, ApprovalOS, std.Unsafe }
+            SseHost, ReaderOS, ApprovalOS, ClipboardOS, std.Unsafe }
 {
     let ui = TuiScreen { enabled: tui_requested(), title: if private_mode { "ZARYA PRIVATE" } else { "ZARYA CHAT" },
         hint: if nested { "/clear   /theme   /back   /exit" } else { "/clear   /theme   /exit" } }
@@ -25,7 +25,7 @@ priv fn private_live(settings: Options, config: ChatConfig, nested: bool, privat
 priv fn private_dialog(settings: Options, config: ChatConfig, nested: bool, private_mode: bool,
                        mut back: bool, mut theme: ThemeState, mut ui: TuiScreen) -> u8
     needs { ModelAccess, PeerCheck, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio,
-            SseHost, ReaderOS, ApprovalOS, std.Unsafe }
+            SseHost, ReaderOS, ApprovalOS, ClipboardOS, std.Unsafe }
 {
     back = false
     let link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: true }

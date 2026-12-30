@@ -60,7 +60,7 @@ priv fn chat_action(input: ChatKey) -> Option<EditorInput> {
 }
 
 priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeColors, mut ui: TuiScreen) -> Option<str>
-    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } fails { ChatInputError }
+    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } fails { ChatInputError }
 {
     let draft = chat_editor_start(past)
     let overflow = false
@@ -77,11 +77,30 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
         }
         let event = chat_terminal_key(mut term) ?? fail ChatInputError {}
         if event.key == READER_RESIZE {
+            if ui.selection.active {
+                let _ = tui_selection_clear(mut ui.selection)
+                ui.status = ""
+            }
             if !chat_terminal_width(mut term) { fail ChatInputError {} }
             dirty = ui.enabled
             continue
         }
         if ui.enabled {
+            if event.key == CHAT_MOUSE {
+                dirty = tui_mouse(mut ui, event)
+                continue
+            }
+            if ui.selection.active {
+                if event.key == 3 && ui.selection.moved {
+                    tui_copy_selection(mut ui)
+                    dirty = true
+                    continue
+                }
+                let _ = tui_selection_clear(mut ui.selection)
+                ui.status = "Selection cleared"
+                dirty = true
+                if event.key == 27 { continue }
+            }
             if tui_navigation(event) is .Some(scroll) {
                 tui_history_scroll(mut ui.history, scroll)
                 dirty = true
@@ -107,12 +126,12 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
 }
 
 priv fn chat_prompt(past: ChatPast, theme: ThemeState, mut ui: TuiScreen) -> Option<str>
-    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } fails { ChatInputError }
+    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } fails { ChatInputError }
 {
     let palette = theme_current(theme) ?? fail ChatInputError {}
     ui.colors = palette.colors
     if !tui_open(mut ui) { fail ChatInputError {} }
-    let term = ChatTerminal {}
+    let term = ChatTerminal { mouse: ui.enabled }
     if !chat_terminal_open(mut term) { fail ChatInputError {} }
     let result = chat_prompt_loop(mut term, past, palette.colors, mut ui) catch { ChatInputError {} => {
         let _ = chat_terminal_close(mut term)

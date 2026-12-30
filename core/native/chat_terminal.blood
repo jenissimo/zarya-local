@@ -2,6 +2,7 @@
 // Short-lived raw console input for the project prompt. No alternate screen,
 // rendering, input flush or history ownership belongs to this adapter.
 priv const CHAT_DELETE: u32 = 0x110009
+priv const CHAT_MOUSE: u32 = 0x11000a
 
 @derive(Copy)
 priv struct ChatKey {
@@ -9,10 +10,17 @@ priv struct ChatKey {
     ctrl: bool = false
     alt: bool = false
     shift: bool = false
+    x: u64 = 0
+    y: u64 = 0
+    buttons: u32 = 0
+    flags: u32 = 0
 }
 
 priv struct ChatTerminal {
     width: u64 = 0
+    left: u64 = 0
+    top: u64 = 0
+    mouse: bool = false
     input: u64 = 0
     output: u64 = 0
     input_mode: u32 = 0
@@ -34,6 +42,8 @@ priv fn chat_terminal_width(mut term: ChatTerminal) -> bool needs { ApprovalOS, 
     if ApprovalOS.info(term.output, mut info) == 0 { let _ = chat_terminal_close(mut term); return false }
     let (width, _) = reader_dimensions(info) ?? { let _ = chat_terminal_close(mut term); return false }
     term.width = width
+    term.left = info[5].to_u64()
+    term.top = info[6].to_u64()
     true
 }
 
@@ -75,9 +85,10 @@ priv fn chat_terminal_open(mut term: ChatTerminal) -> bool needs { ReaderOS, App
     term.output_mode = out_mode
     term.remaining = 0
     if !chat_terminal_width(mut term) { return false }
-    // Keep native selection and scrolling. Disable mouse events, VT input,
-    // processed Ctrl+C, line mode and echo. Preserve all unrelated flags.
-    let raw = (in_mode | 0x08u32) & 0xfffffde8u32
+    // Capture mouse events only while the full-screen editor owns input.
+    // Commands, approval prompts and line mode retain their own modes.
+    let raw = if term.mouse { (in_mode | 0x98u32) & 0xfffffdb8u32 }
+        else { (in_mode | 0x08u32) & 0xfffffde8u32 }
     if ReaderOS.set_mode(term.input, raw) == 0 { return false }
     term.input_changed = true
     // The renderer uses VT, but owns wrap, cursor and display contents.
@@ -203,6 +214,11 @@ priv fn chat_terminal_key(mut term: ChatTerminal) -> Option<ChatKey> needs { App
         let event = term.events[p..p + 5]
         let kind = event[0] & 65535
         if kind == 4 { return .Some(ChatKey { key: READER_RESIZE }) }
+        if kind == 2 && term.mouse {
+            let x = (event[1] & 65535).to_u64().saturating_sub(term.left)
+            let y = (event[1] >> 16).to_u64().saturating_sub(term.top)
+            return .Some(ChatKey { key: CHAT_MOUSE, x, y, buttons: event[2], flags: event[4], alt: (event[3] & 3) != 0 })
+        }
         if kind != 1 { continue }
         let down = event[1]
         let vk = event[2] >> 16

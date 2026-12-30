@@ -29,6 +29,8 @@ python -B core/test/native_approval.py out/native/zarya.exe
 python -B core/test/native_input.py out/native/zarya.exe
 python -B core/test/native_tui.py out/native/zarya.exe
 python -B core/test/native_tui_restore.py out/native/zarya.exe
+# Test a disposable build with an in-memory predicate replacing clipboard writes
+python -B core/test/native_tui_copy.py --compiler "$compiler" --luajit out/lua/lua51.lib
 python -B core/test/native_live.py out/native/zarya.exe
 python -B core/test/native_private_live.py out/native/zarya.exe
 python -B core/test/native_themes.py out/native/zarya.exe
@@ -98,6 +100,8 @@ out/native/zarya.exe --stop
 ## Interactive console
 
 Set ZARYA_TUI=1 to enable the experimental full-screen conversation in a Windows terminal. The same setting works in the project's private chat. Redirected input, single tasks and JSON output keep their existing protocol. The normal prompt remains the default.
+
+While editing a prompt, scroll the conversation with the mouse wheel or drag across the visible history to select text. Hold Alt when starting a drag for rectangular selection if the terminal forwards that gesture. Ctrl+C copies the selection to the Windows clipboard (up to 64 KiB of UTF-8). Esc clears the selection and keeps your draft. Ctrl+C without a selection exits at the prompt. Copying is an explicit export, including in private chat. Windows clipboard history, sync and other applications may retain what you copy. The client never reads the clipboard.
 
 Use Page Up or Page Down with or without Ctrl to move through the visible history. Ctrl+Home goes to the first cached row and Ctrl+End follows new replies. Home and End without modifiers still edit the draft. The screen keeps a bounded cache of up to 256 blocks, 512 KiB of text and 65,536 display rows. It replaces the middle of oversized blocks with a visible notice. Resuming a project rebuilds this cache from the original questions and completed assistant replies. The reader and review dialogs use their own controls. The project and private screens never share display history. Only completed model responses are added. Terminal scrollback, recordings and screen captures are controlled by your terminal and operating system.
 

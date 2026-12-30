@@ -56,7 +56,7 @@ priv fn tui_frame_ink(kind: TuiKind, colors: ThemeColors) -> u32 {
                  .Fail => colors.fail, .Call => colors.code }
 }
 
-priv fn tui_frame(h: TuiHistory, widths: [u8], colors: ThemeColors, title: str, status: str) -> Option<str> {
+priv fn tui_grid(h: TuiHistory, widths: [u8], colors: ThemeColors, title: str, status: str) -> Option<Vec<TerminalCell>> {
     let width = h.width
     if width == 0 || width > 256 || h.height == 0 || h.height > 200 || widths.len != TUI_WIDTH_TABLE_BYTES { return .None }
     let height = h.height + 2
@@ -109,6 +109,17 @@ priv fn tui_frame(h: TuiHistory, widths: [u8], colors: ThemeColors, title: str, 
         grid[y * width + width - 1] = TerminalCell { ch: mark.to_u32(), fg: colors.accent, bg: colors.back, attr: 1 }
     }
 
+    .Some(move grid)
+}
+
+priv fn tui_frame(h: TuiHistory, widths: [u8], colors: ThemeColors, title: str, status: str, selection: TuiSelection) -> Option<str> {
+    let grid = tui_grid(h, widths, colors, title, status) ?? return .None
+    let width = h.width
+    let count = grid.len()
+    if selection.active && selection.moved && selection.width == width && selection.height == h.height {
+        if !tui_selection_highlight(selection, mut grid.slice_mut(width, count - width), colors.back, colors.accent) { return .None }
+    }
+
     // Force a full frame, without touching the reserved editor row. The
     // shared encoder supports bounded resumptions when its buffer grows.
     let unknown = TerminalCell { ch: 1, fg: 0, bg: 0, attr: 0 }
@@ -130,10 +141,10 @@ test "frame rejects invalid dimensions and never echoes terminal controls" {
     let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
     let colors = ThemeColors { text: 1, dim: 2, head: 3, code: 4, user: 5, think: 6, fail: 7, accent: 8, rule: 9, back: 10 }
     let h = TuiHistory {}
-    assert tui_frame(h, widths, colors, "ZARYA", "") is .None
+    assert tui_frame(h, widths, colors, "ZARYA", "", TuiSelection {}) is .None
     assert tui_history_resize(mut h, 40, 4, widths)
     assert tui_history_add(mut h, .Answer, "safe\x1b]0;hostile\x07", widths)
-    let .Some(frame) = tui_frame(h, widths, colors, "ZARYA PRIVATE\x1b[2J", "ok\x1b]bad") else { assert false; return }
+    let .Some(frame) = tui_frame(h, widths, colors, "ZARYA PRIVATE\x1b[2J", "ok\x1b]bad", TuiSelection {}) else { assert false; return }
     assert frame.contains("ZARYA PRIVATE?[2J") && frame.contains("safe?]0;hostile?")
     assert !frame.contains("\x1b]0;hostile") && !frame.contains("\x1b[2J")
     assert frame.contains("PgUp/PgDn")
@@ -148,8 +159,8 @@ test "frame supports one-column and wide Unicode glyphs" {
     let h = TuiHistory {}
     assert tui_history_resize(mut h, 1, 1, widths)
     assert tui_history_add(mut h, .Fail, "猫", widths)
-    assert tui_frame(h, widths, colors, "Z", "") is .Some(_)
+    assert tui_frame(h, widths, colors, "Z", "", TuiSelection {}) is .Some(_)
     assert tui_history_resize(mut h, 6, 2, widths)
-    let .Some(frame) = tui_frame(h, widths, colors, "Z", "") else { assert false; return }
+    let .Some(frame) = tui_frame(h, widths, colors, "Z", "", TuiSelection {}) else { assert false; return }
     assert frame.contains("猫")
 }

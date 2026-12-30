@@ -161,7 +161,7 @@ priv fn dialog_preview(rows: [str]) -> bool needs { std.sys.Stdio, SseHost } {
 
 priv fn run_project(settings: Options, config: ChatConfig) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS }
 {
     let access = if settings.read_only { "read only" } else if settings.writable.len() != 0 { "assigned files" }
         else if settings.sandbox { "sandbox" } else { "project edits" }
@@ -175,7 +175,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
 
 priv fn project_dialog(settings: Options, config: ChatConfig, mut ui: TuiScreen) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS }
 {
     let pins: Vec<u64> = []
     defer project_release(pins)

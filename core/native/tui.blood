@@ -14,6 +14,7 @@ priv struct TuiScreen {
     widths: Vec<u8> = []
     colors: ThemeColors = theme_base()
     tiny: bool = false
+    selection: TuiSelection = TuiSelection {}
 }
 
 priv fn tui_requested() -> bool needs { std.sys.Env, std.sys.Stdio } {
@@ -57,6 +58,7 @@ priv fn tui_fit(mut ui: TuiScreen) -> bool needs { ApprovalOS } {
     let height = std.num.clamp(rows.saturating_sub(3), 1u64, 200u64)
     ui.tiny = rows < 4
     if ui.history.width == width && ui.history.height == height { return true }
+    let _ = tui_selection_clear(mut ui.selection)
     if ui.history.width == width {
         let follow = ui.history.top == tui_history_bottom(ui.history)
         ui.history.height = height
@@ -91,7 +93,7 @@ priv fn tui_paint(mut ui: TuiScreen) -> bool needs { ApprovalOS, std.sys.Stdio }
     if !tui_fit(mut ui) { return false }
     if ui.tiny { return reader_write("\x1b[0m\x1b[2J\x1b[H\x1b[?25h") }
     let status = if ui.status == "" { ui.hint.clone() } else { ui.status.clone() }
-    let frame = tui_frame(ui.history, ui.widths.view_linear(), ui.colors, ui.title, status) ?? return false
+    let frame = tui_frame(ui.history, ui.widths.view_linear(), ui.colors, ui.title, status, ui.selection) ?? return false
     let bottom = ui.history.height + 3
     // Disable auto-wrap only during the frame. Native decisions, status
     // lines and the reader own the terminal between editor invocations.
@@ -99,6 +101,7 @@ priv fn tui_paint(mut ui: TuiScreen) -> bool needs { ApprovalOS, std.sys.Stdio }
 }
 
 priv fn tui_reset(mut ui: TuiScreen) {
+    let _ = tui_selection_clear(mut ui.selection)
     ui.history = TuiHistory { width: ui.history.width, height: ui.history.height }
     ui.status = ""
 }
