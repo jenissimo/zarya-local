@@ -139,7 +139,15 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
             if result.awaiting_shell && result.error == 0 && result.code == 0 {
                 return "error: shell did not acknowledge startup. Check for partial work before retrying."
             }
-            trial.evidence = result.stop == .None && result.error == 0 && trial_result(mut result.log)
+            if trial.build != "" {
+                // A successful compiler exit cannot turn a nested test log
+                // into a passing test or silently dismiss an incomplete run.
+                if result.stop == .None && result.error == 0 && result.code == 0 && !plain_build_log(mut result.log) {
+                    trial.build = ""
+                }
+            } else {
+                trial.evidence = result.stop == .None && result.error == 0 && trial_result(mut result.log)
+            }
             return check_text(result, command, mut fields)
         }
         if result.error == 0 && result.code == 0 && result.output.view_of() == b"psec-ok" {

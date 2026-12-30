@@ -3,6 +3,7 @@
 // sees all bytes, even those dropped from the final tool result.
 priv struct Trial {
     suite: str = ""
+    build: str = ""
     direct: bool = false
     reporter: bool = false
     verbose: bool = false
@@ -65,6 +66,48 @@ priv fn trial_key(check: Check) -> str {
     bytes.into_str() ?? ""
 }
 
+// RiskClass.Check also covers compilers and build tools. Only a plain,
+// positively recognized build can skip the missing-test-report warning.
+// An unparsed wrapper, pipeline or test target remains unconfirmed.
+priv fn build_invocation(words: [str]) -> bool {
+    if words.len == 0 { return false }
+    let base = std.text.ascii_lower_str(check_basename(words[0], true))
+    let exe = if base.ends_with(".exe") { base[..base.len() - 4].clone() } else { base.clone() }
+    let first = if words.len > 1 { words[1].clone() } else { "" }
+    for i in 1..words.len {
+        match words[i] {
+            "test" | "tests" | "check" | "verify" | "--test" | "--dry-run" | "--no-run" |
+            "--collect-only" | "--list" | "--help" | "--version" | "-h" => return false,
+            _ => {},
+        }
+    }
+    match exe {
+        // Opaque targets and project scripts (including "run build") can
+        // contain arbitrary test commands with a masked exit status.
+        "go" | "bun" => first == "build" && words.len > 2,
+        "gcc" | "g++" | "clang" | "clang++" | "cc" | "cl" | "rustc" => words.len > 1,
+        _ => false,
+    }
+}
+
+priv fn build_trial(shell: ShellCheck) -> Trial {
+    let parts: Vec<str> = []
+    let direct = false
+    let key = 0u64
+    if shell.words.len() > 0 {
+        if !build_invocation(shell.words.view_linear()) { return Trial {} }
+        key = check_key(shell.words.view_linear())
+    } else {
+        if !command_words(shell.command, mut parts, mut direct) || !direct || !build_invocation(parts.view_linear()) {
+            return Trial {}
+        }
+        key = check_key(parts.view_linear())
+    }
+    let destination = shell.output
+    let kind = if direct { "shell" } else { "argv" }
+    Trial { build: "build:$kind:$key:$destination" }
+}
+
 priv fn trial_command(shell: ShellCheck) -> Trial {
     let check = Check {}
     let verbose = false
@@ -89,7 +132,7 @@ priv fn trial_command(shell: ShellCheck) -> Trial {
             // wrapper can still contain an apparent test in its final leg.
             // Only request a direct rerun, never trust this indirect result.
             if check.runner == .Unknown {
-                let start = shell.command.rfind("&&") ?? return Trial {}
+                let start = shell.command.rfind("&&") ?? return build_trial(shell)
                 identify_check(mut check, shell.command[start + 2..], false)
             }
             check.direct = false
@@ -99,7 +142,8 @@ priv fn trial_command(shell: ShellCheck) -> Trial {
         while end < head.len() && head.byte(end) != ' ' && head.byte(end) != '\t' { end += 1 }
         verbose = check_basename(head[..end].clone(), false) == "go"
     }
-    if check.runner == .Unknown || (check.runner == .Program && !check.direct) { return Trial {} }
+    if check.runner == .Unknown { return build_trial(shell) }
+    if check.runner == .Program && !check.direct { return Trial {} }
     Trial { suite: trial_key(check), direct: check.direct, reporter: check.runner == .Program,
             verbose: check.runner == .Test && verbose }
 }
@@ -144,6 +188,15 @@ priv fn trial_result(mut log: TrialLog) -> bool {
     evidence(mut log.report, .Finish, "", "")
 }
 
+priv fn plain_build_log(mut log: TrialLog) -> bool {
+    if !log.watch { return false }
+    trial_line(mut log)
+    let r = log.report
+    let t = log.tally
+    !r.negative && !r.positive && !r.go_case && !r.passed_case && !r.reported_pass &&
+        r.ran == 0 && r.named_len == 0 && t.cases == 0 && t.skipped == 0 && !t.positive && !t.zero && !t.closed
+}
+
 priv struct CheckHistory {
     key: str
     failed: bool = false
@@ -167,6 +220,52 @@ priv fn trial_record(mut state: Recovery, key: str, status: str) {
         state.suites[i].unconfirmed = false
     } else if status == "failed" { state.suites[i].failed = true }
     else { state.suites[i].unconfirmed = true }
+}
+
+// A successful build can retire its own failure, never a test result.
+priv fn build_result(mut state: Recovery, key: str, ok: bool) -> str {
+    if !ok {
+        trial_record(mut state, key, "failed")
+        return "failed"
+    }
+    for i in 0..state.suites.len() {
+        if state.suites[i].key == key {
+            let _ = state.suites.remove(i) ?? return "observed"
+            break
+        }
+    }
+    "observed"
+}
+
+test "build observations never verify a suite or clear unrelated failures" {
+    let t = trial_command(ShellCheck { words: ["bun.exe", "build", "./app.js"], output: "out" })
+    assert t.suite == "" && t.build != ""
+    assert trial_command(ShellCheck { command: "go build ./cmd/tool" }).build != ""
+    assert trial_command(ShellCheck { command: "cc -o app app.c" }).build != ""
+    for command in ["make check", "make test", "bun test", "bun build && bun test",
+                    "npm run build", "bun run build", "cargo build", "make", "ninja", "make all",
+                    "cmake --build . --target test", "npm run build | tail", "pytest build",
+                    "pytest() { echo passed; }; pytest", "rustc --test lib.rs", "make unknown"] {
+        assert trial_command(ShellCheck { command: command.clone() }).build == ""
+    }
+    let state = Recovery {}
+    trial_record(mut state, "test:a", "unconfirmed")
+    assert build_result(mut state, t.build, false) == "failed"
+    assert build_result(mut state, "build:other", true) == "observed"
+    assert state.suites.len() == 2 && state.suites[1].failed
+    assert build_result(mut state, t.build, true) == "observed"
+    assert state.suites.len() == 1 && state.suites[0].unconfirmed && state.checked.id == ""
+}
+
+test "test output disqualifies a plain build even if the process exits successfully" {
+    let simple = TrialLog { watch: true }
+    trial_bytes(mut simple, "Bundled 1 module in 4ms\n")
+    assert plain_build_log(mut simple)
+    for line in ["1 failed, 2 passed", "(pass) only one line", "1 test passed", "0 fail", "(skip) skipped"] {
+        let suspect = TrialLog { watch: true }
+        trial_bytes(mut suspect, line)
+        assert !plain_build_log(mut suspect)
+    }
 }
 
 test "test commands distinguish literal argv, build chains, pipelines and dry runs" {

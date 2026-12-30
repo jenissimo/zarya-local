@@ -189,7 +189,7 @@ priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)],
     let env = win_env_block(move inherited, vars, true, .None) ?? return bad
     let result = ChildReport { output: std.bytes.Bytes.new() }
     result.awaiting_shell = handshake
-    result.log.watch = trial.direct && trial.suite != ""
+    result.log.watch = trial.build != "" || (trial.direct && trial.suite != "")
     result.log.report.explicit_only = trial.reporter
     result.log.report.go_verbose = trial.verbose
     let n = command.len()

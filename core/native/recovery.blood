@@ -180,7 +180,9 @@ priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool
     change.evidence = trial.evidence
     let action = assess(risk, mut change)
     let status = "observed"
-    if suite != "" || risk == .Check {
+    if risk == .Check && suite == "" && trial.build != "" {
+        status = build_result(mut state, trial.build, ok)
+    } else if suite != "" || risk == .Check {
         if action == .Recheck {
             let verified = journal_capture(mut state.journal, "checked") ?? return .None
             if verified.skipped.len() == 0 && recovery_equal(after, verified) {
@@ -253,7 +255,7 @@ priv fn recovery_finish(mut state: Recovery, may_recheck: bool) -> bool
     if gap == .Missing { state.notice = "Recovery warning: files are missing from the project. Review the saved iterations before further changes." }
     else if gap == .Incident { state.notice = "Recovery warning: review unexpected changes in the saved iterations." }
     else if gap == .Changed { state.notice = "The project changed after the last confirmed test. Rerun the affected checks." }
-    else if gap == .Failed { state.notice = "A test command failed. The current project has not been verified." }
+    else if gap == .Failed { state.notice = "A build or test command failed. The current project has not been verified." }
     else if gap == .Unconfirmed { state.notice = "The test output did not confirm a complete run on this project version." }
     let id = saved.id
     let incomplete = audit_bool(h.skipped)

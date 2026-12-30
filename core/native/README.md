@@ -164,7 +164,9 @@ The audit field `final.verified` refers to the current snapshot. The field `fina
 
 If the model tries to finish with a failed, stale or inconclusive check, the client can send one follow-up within the existing tool and context limits. The local audit records `review`, then `final` at completion. The client withholds the provisional answer. It grants no new permissions. The model may rerun the affected check or explain the limitation. The user sees a note in the JSON stream or a warning on stderr if the problem persists.
 
-To exercise the optional real runner test, set `ZARYA_TEST_BUN` to a trusted Bun executable before running `native_evidence.py`. The test uses one temporary toolchain outside the project, disables automatic environment loading and package installation, and checks passing, failing and skipped cases. The Windows launcher refuses multiply linked third-party executables. Keep a regular executable in a trusted host PATH directory when using such an installation.
+Recognized direct compiler and bundler commands with plain build output are recorded separately from test runs. A successful compilation leaves the project unverified until a test produces evidence. A failed build needs a successful retry of the same command with the same output grant. Running another build cannot dismiss that failure. Project-defined targets, scripts, pipelines and output that looks like a test report can still require an independent check.
+
+To exercise the optional real runner tests, set `ZARYA_TEST_BUN` to a trusted Bun executable before running `native_evidence.py` and `native_output.py`. Each test uses one temporary toolchain outside the project, disables automatic environment loading and package installation, and checks passing, failing and skipped cases. The Windows launcher refuses multiply linked third-party executables. Keep a regular executable in a trusted host PATH directory when using such an installation.
 
 ## Project events
 

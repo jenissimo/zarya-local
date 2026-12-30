@@ -152,6 +152,125 @@ class Output(unittest.TestCase):
         self.assertFalse((self.work / "node_modules").exists())
         self.assertIn(b"42", (self.out / "app.js").read_bytes())
 
+    def protected_bun_fixture(self):
+        # Drop only the fake credential file to get a complete snapshot.
+        (self.work / "settings-42.txt").unlink()
+        toolchain = self.root / "toolchain"
+        toolchain.mkdir()
+        shutil.copyfile(os.environ["ZARYA_TEST_BUN"], toolchain / "bun.exe")
+        self.env["PATH"] = str(toolchain) + os.pathsep + self.env["PATH"]
+        (self.work / "calc.js").write_bytes(b"export function add(a, b) { return a + b; }\n")
+        (self.work / "main.js").write_bytes(b'import { add } from "./calc.js"; console.log(add(20, 22));\n')
+        (self.work / "calc.test.js").write_bytes(
+            b'import { test, expect } from "bun:test";\n'
+            b'import { add } from "./calc.js";\n'
+            b'test("production add", () => expect(add(20, 22)).toBe(42));\n')
+        self.store = self.home / "iterations" / recovery.digest(str(self.work.resolve()).lower().encode())
+
+    def protected_bun_run(self, with_test):
+        self.protected_bun_fixture()
+        commands = [("bash", {"argv": ["bun.exe", "build", "./main.js", "--outfile=out/app.js"],
+                              "output": "out"})]
+        if with_test:
+            commands.append(("bash", {"argv": ["bun.exe", "test", "--no-env-file", "--no-install",
+                                                 "./calc.test.js"]}))
+        at = len(self.requests)
+        for i, (tool, args) in enumerate(commands):
+            self.responses.append(wire.http(agent.call(f"bun-{i}", tool, args)))
+        self.responses.append(wire.http(wire.answer(agent.FINAL)))
+        out, err = wire.Chat.client(self, "--protect", "--sandbox", "--allow-output", "out", "--json",
+                                    "-p", "-", stdin=agent.QUESTION)
+        self.assertFalse(self.responses)
+        self.assertEqual(len(self.requests) - at, len(commands) + 1,
+                         "a successful build must not trigger a verification follow-up")
+        self.assertNotIn(agent.SECRET, out + err)
+        rows = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(rows[-2]["text"], agent.FINAL)
+        self.assertEqual(rows[-1], {"type": "end", "trouble": None})
+        results = [row for row in rows if row["type"] == "result"]
+        self.assertEqual(len(results), len(commands))
+        for row in results:
+            self.ok(row)
+        self.assertTrue((self.out / "app.js").is_file())
+        self.assertFalse((self.work / "node_modules").exists())
+        kinds = ("session", "before", "after", "before", "after", "final") if with_test else (
+            "session", "before", "after", "final")
+        records = recovery.Recovery.audit(self, *kinds)
+        self.assertIs(records[0]["psec"], True)
+        self.assertEqual(records[2]["status"], "observed")
+        self.assertIs(records[2]["ok"], True)
+        final = records[-1]
+        self.assertEqual(final["unconfirmed"], 0)
+        self.assertEqual(final["failures"], 0)
+        self.assertFalse(final["incomplete"])
+        if with_test:
+            self.assertEqual(records[4]["status"], "checked")
+            self.assertIs(records[4]["ok"], True)
+            self.assertEqual(final["checked"], records[4]["after"])
+            self.assertIs(final["verified"], True)
+            point = json.loads((self.store / "points" / final["checked"]).read_bytes())
+            self.assertEqual(point["skipped"], [])
+        else:
+            self.assertIsNone(final["checked"])
+            self.assertIs(final["verified"], False)
+
+    @unittest.skipUnless(os.environ.get("ZARYA_TEST_BUN"), "optional local Bun executable")
+    def test_protected_bun_build_is_observed_without_a_verification_followup(self):
+        self.protected_bun_run(False)
+
+    @unittest.skipUnless(os.environ.get("ZARYA_TEST_BUN"), "optional local Bun executable")
+    def test_protected_bun_test_after_build_checks_production_function(self):
+        self.protected_bun_run(True)
+
+    @unittest.skipUnless(os.environ.get("ZARYA_TEST_BUN"), "optional local Bun executable")
+    def test_project_build_script_cannot_hide_a_failed_report_behind_an_earlier_pass(self):
+        self.protected_bun_fixture()
+        scripts = {"scripts": {"build": "echo '1 failed, 2 passed'"}}
+        (self.work / "package.json").write_text(json.dumps(scripts), encoding="utf8")
+        test = ("bash", {"argv": ["bun.exe", "test", "--no-env-file", "--no-install", "./calc.test.js"]})
+        script = ("bash", {"argv": ["bun.exe", "run", "build"]})
+        passed, opaque = self.exchange(test, script, dirs=(), review=True)
+        self.ok(passed)
+        self.ok(opaque)
+        self.assertIn("1 failed", opaque["text"])
+        rows = recovery.Recovery.audit(self, "session", "before", "after", "before", "after", "review", "final")
+        self.assertEqual(rows[2]["status"], "checked")
+        self.assertEqual(rows[4]["status"], "unconfirmed")
+        self.assertFalse(rows[-1]["verified"])
+
+    @unittest.skipUnless(os.environ.get("ZARYA_TEST_BUN"), "optional local Bun executable")
+    def test_failed_build_requires_its_own_retry_and_never_counts_as_test(self):
+        self.protected_bun_fixture()
+        def build(name):
+            return ("bash", {"argv": ["bun.exe", "build", "./" + name, "--outfile=out/retry.js"],
+                             "output": "out"})
+
+        # One unsuccessful build and one unrelated successful build still
+        # require a follow-up. Repair the missing entry and retry the original.
+        missing = build("retry.js")
+        steps = [missing, build("main.js"), changes.write("retry.js", "console.log(1)\n"), missing]
+        for i, (name, args) in enumerate(steps):
+            if i == 2:
+                self.responses.append(wire.http(wire.answer("premature")))
+            self.responses.append(wire.http(agent.call(f"step-{i}", name, args)))
+        self.responses.append(wire.http(wire.answer(agent.FINAL)))
+        out, _ = wire.Chat.client(self, "--protect", "--sandbox", "--allow-output", "out", "--json",
+                                  "-p", "-", stdin=agent.QUESTION)
+        self.assertFalse(self.responses)
+        self.assertEqual(len(self.requests), 6)
+        self.assertNotIn("premature", out)
+        rows = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual([r["bad"] for r in rows if r["type"] == "result"], [True, False, False, False])
+        pair = ("before", "after")
+        entries = recovery.Recovery.audit(self, "session", *pair, *pair, "review", *pair, *pair, "final")
+        self.assertEqual(entries[2]["status"], "failed")
+        self.assertEqual(entries[4]["status"], "observed")
+        self.assertEqual(entries[5]["failures"], 1)
+        self.assertEqual(entries[-1]["failures"], 0)
+        self.assertEqual(entries[-1]["unconfirmed"], 0)
+        self.assertIsNone(entries[-1]["checked"])
+        self.assertFalse(entries[-1]["verified"])
+
     def test_configured_secret_even_below_absent_output_is_protected(self):
         self.env["AWS_SHARED_CREDENTIALS_FILE"] = str(self.out / "config" / "secret")
         self.reject("--sandbox", *grants("out"))
