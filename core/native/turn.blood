@@ -160,6 +160,9 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
         return project_end(mut head, "Cannot save the final recovery point. Check the project before proceeding.")
     }
     review.verified = state.verified
+    if error != "" || review.cancelled || state.notice != "" || state.incident || state.warned || state.lost.len() > 0 {
+        review.goal_met = false
+    }
     if state.notice != "" && state.notice != state.announced {
         if head.events {
             if !event_line(mut head, .Note, Fields {}, state.notice, "", "") { return 1 }
@@ -383,6 +386,8 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             history[0] = chat_row("system", workflow_system(config.system, review.spec.mode))
         }
         if live && !first && Activity.pending() {
+            // A correction after a verdict requires another independent look.
+            if review.goal_vm != 0 && plugin_step(review.goal_vm, "result", "mutation", "", 1) != .Some("") { return GOAL_ERROR }
             let issue = steer_deliver(mut history, mut log, mut ui, mut bytes, schema, link.limit)
             if issue != "" { return issue }
             trail.clear()
@@ -504,6 +509,27 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 trail.clear()
                 continue
             }
+            // Do not seal the recovery journal until the goal loop is done.
+            // An approved intent, a spec review and a queued user correction
+            // always take precedence over a goal continuation.
+            if review.goal_vm != 0 {
+                let verdict = plugin_step(review.goal_vm, "finish", "", "", 4096) ?? return GOAL_ERROR
+                review.goal_met = verdict == "confirmed"
+                if verdict.starts_with("continue\n") {
+                    let reminder = chat_row("user", verdict[9..].clone())
+                    let check = Budget {}
+                    let changes: Vec<ContextReplacement> = []
+                    let extra = saved.len() + reminder.len()
+                    if context_budget(history.view_linear(), schema, total, extra, 2, link.limit, mut check, mut changes) {
+                        if !session_message(mut log, saved) || !session_message(mut log, reminder) { return SESSION_ERROR }
+                        history.push(move saved)
+                        history.push(move reminder)
+                        bytes += extra
+                        if !tui_message(mut ui, .Note, "Waiting for independent goal verification.") { return GOAL_ERROR }
+                        continue
+                    }
+                } else if !review.goal_met && verdict != "unconfirmed" { return GOAL_ERROR }
+            }
             if settings.protect && settings.sandbox && !state.reminded && state.suites.len() > 0 {
                 if !recovery_finish(mut state, true) {
                     return "Cannot save the recovery point for the current project. Check the project before proceeding."
@@ -602,6 +628,19 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             } else if c.error == "" && c.name == "bash" && c.check.output != "" {
                 output_permission(settings, c.check, mut space)
             } else { c.error.clone() }
+            let judging = review.goal_vm != 0 && c.name == "subagent" && c.crew.agent == "judge"
+            if judging && issue == "" && !overlap {
+                if state.incident || state.warned || state.lost.len() > 0 {
+                    issue = "error: Data preservation remains unresolved. Resolve it or report the blocker."
+                } else {
+                    let refused = plugin_step(review.goal_vm, "allow", "", "", 4096) ?? return GOAL_ERROR
+                    if refused != "" { issue = "error: $refused" }
+                    else {
+                        review.goal_case = plugin_step(review.goal_vm, "case", "", "", 131072) ?? return GOAL_ERROR
+                        if review.goal_case == "" { return GOAL_ERROR }
+                    }
+                }
+            }
             if interactive && !blocked && approval && issue == "" { activity_mark(.Tool) }
             let result = ""
             if c.name == "subagent" || c.extension { log.crew.published.clear() }
@@ -641,6 +680,21 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                     if versions.files[j].proof == history.len() { versions.files[j].whole = false }
                 }
             } else if failure != "" { return failure }
+            if review.goal_vm != 0 && !cancelled && !stop && issue == "" {
+                if judging && !overlap {
+                    let ok = if status.bad { "bad" } else { "ok" }
+                    let note = plugin_step(review.goal_vm, "report", ok, result, 4096) ?? return GOAL_ERROR
+                    review.goal_case = ""
+                    if note != "" { result.push("\n"); result.push(note) }
+                } else if !judging {
+                    let writer = c.name == "write" || c.name == "edit" ||
+                        (c.name == "subagent" && !crew_read_only(c.crew.agent)) ||
+                        (c.name == "fetch" && c.fetch.path != "")
+                    let action = if writer { "mutation" } else { c.name.clone() }
+                    let bad = if status.bad { "bad" } else { "" }
+                    if plugin_step(review.goal_vm, "result", action, bad, 1) != .Some("") { return GOAL_ERROR }
+                }
+            }
             if !c.extension && !status.bad && (draft || (review.spec.mode == .Auto && inspecting(c.name))) {
                 draft_complete(mut review, c, versions, result)
             }

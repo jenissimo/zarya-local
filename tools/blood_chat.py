@@ -228,8 +228,14 @@ def stage_plugins(stage):
     subprocess.run([librarian, '/out:' + str(stage / 'lib/zarya_plugins.lib'), obj],
                    cwd=stage, check=True, stdin=subprocess.DEVNULL)
     dispatcher = (native / 'plugin.lua').read_text(encoding='utf-8')
+    goal = (native / 'goal_host.lua').read_text(encoding='utf-8')
+    marker = '-- EMBED_GOAL_MODULE'
+    if goal.count(marker) != 1:
+        raise ValueError('Missing or ambiguous embedded goal module')
+    goal = goal.replace(marker, (CORE / 'lua/goal.lua').read_text(encoding='utf-8'))
     (stage / 'plugin_source.blood').write_text(
-        f'priv const PLUGIN_ADAPTER: str = {literal(dispatcher)}\n', encoding='utf-8')
+        f'priv const PLUGIN_ADAPTER: str = {literal(dispatcher)}\n'
+        f'priv const GOAL_ADAPTER: str = {literal(goal)}\n', encoding='utf-8')
 
 
 def stage_sources(stage, library, agent=False, inspect=False):

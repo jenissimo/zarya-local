@@ -154,7 +154,7 @@ priv fn crew_task(request: CrewRequest, memory: CrewMemory) -> Option<str> {
     let focus = crew_expand(request.task, memory.previous, memory.previous_set) ?? return .None
     if request.agent != "checker" && request.agent != "judge" { return .Some(move focus) }
     let out = std.bytes.Bytes.new()
-    // With no shared goal service the judge receives the legacy requests fallback.
+    // A judge outside /goal receives the legacy requests fallback.
     if !crew_requests(mut out, memory, focus) { return .None }
     if request.agent == "checker" && !crew_add(mut out, "\n\nCheck the finished work: try to break it, repair what breaks, and report.") { return .None }
     .Some(out.into_str() ?? return .None)

@@ -135,6 +135,8 @@ core/native/fetch_ui.blood
 core/native/files.blood
 core/native/glob.blood
 core/native/gloss.blood
+core/native/goal.blood
+core/native/goal_host.lua
 core/native/grep.blood
 core/native/guard.blood
 core/native/guides.blood
@@ -368,6 +370,7 @@ core/test/native_evidence.py
 core/test/native_fetch_stop.py
 core/test/native_fold.py
 core/test/native_gloss.py
+core/test/native_goal.py
 core/test/native_guides.py
 core/test/native_ignore.py
 core/test/native_input.py

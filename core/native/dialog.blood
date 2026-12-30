@@ -242,6 +242,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     let keyboard = !ui.plain && watch_console()
     let radio = keyboard && ui_vm_invoke(extensions, "terminal", "open", "") == .Some("ok")
     let automatic_documents = true
+    let goal = GoalState {}
     let refresh = false
     let motion = std.sys.Env.var("ZARYA_MOTION") != .Some("0")
     loop {
@@ -271,6 +272,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             }
             if control.kind == .Help {
                 control.message.push("/model [NAME|off]  select the managed model or free the GPU\n")
+                control.message.push("/goal [TEXT|off]  show, start with an independent judge, or clear a goal\n")
                 control.message.push("/access        review rights, grant DIR to file tools or revoke -N\n")
                 control.message.push("/diff [--task] [path]  compare live files or a saved task\n")
                 control.message.push("/undo  /redo   review confirmed writes from the latest protected task\n")
@@ -474,6 +476,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 if !tui_message(mut ui, .Fail, failure) { return 1 }
             } else {
                 active.system = move next_system
+                goal_reset(mut goal)
                 if ui.enabled { ui.history.thoughts_open = controls.thoughts_open }
                 if name == "" { refresh = false }
                 guide = move next_guide
@@ -488,6 +491,33 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             continue
         }
         let review = TaskReview {}
+        let next_goal = GoalState {}
+        let starting_goal = task_command(input, "/goal")
+        if starting_goal {
+            next_goal.text = goal.text.clone()
+            let command = goal_command(mut next_goal, input[5..].clone())
+            if command.action != .Set {
+                if command.action == .Cleared { goal_reset(mut goal) }
+                if !tui_message(mut ui, if command.action == .Error { .Fail } else { .Note }, command.message) { return 1 }
+                continue
+            }
+        }
+        if starting_goal || goal.text != "" {
+            if std.sys.Env.var("ZARYA_LUA") is .Some(_) {
+                if !tui_message(mut ui, .Fail, "Independent judging requires the built-in project tools.") { return 1 }
+                continue
+            }
+            review.goal_vm = PluginApi.open(GOAL_ADAPTER, GOAL_ADAPTER.len())
+            if review.goal_vm == 0 { return fail_chat(GOAL_ERROR) }
+        }
+        let goal_vm = review.goal_vm
+        defer plugin_close(goal_vm)
+        if goal_vm != 0 && !starting_goal {
+            // Each operator turn gets fresh limits. Never reconstruct a goal
+            // or a finding from a message supplied by the lead or a session.
+            let _ = plugin_step(goal_vm, "begin", "", goal.text, 131072) ?? return fail_chat(GOAL_ERROR)
+            if plugin_step(goal_vm, "restore", "", goal.found, 1) != .Some("") { return fail_chat(GOAL_ERROR) }
+        }
         if task_command(input, "/start") {
             let idea = dialog_trim(input[6..].clone())
             if idea == "" {
@@ -502,7 +532,11 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if selected == "/private" { enter_private = true; continue }
             input = "$selected $idea"
         }
-        if task_command(input, "/spec") || task_command(input, "/interview") {
+        if starting_goal {
+            question = plugin_step(goal_vm, "begin", "", next_goal.text, 131072) ?? return fail_chat(GOAL_ERROR)
+            review.title = input.clone()
+            let _ = spec_step(mut review.spec, .Ordinary, "", false)
+        } else if task_command(input, "/spec") || task_command(input, "/interview") {
             let interview = task_command(input, "/interview")
             let at = if interview { 10u64 } else { 5u64 }
             let idea = dialog_trim(input[at..].clone())
@@ -563,6 +597,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !tui_message(mut ui, .Fail, "Context full. Use /new or send a shorter message.") { return 1 }
             continue
         }
+        if starting_goal { goal = move next_goal }
         if keyboard && cmd == "" { chat_editor_remember(mut past, typed) }
         if ui.enabled {
             let visible = if review.title == "" { question.clone() } else { review.title.clone() }
@@ -580,6 +615,13 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !tui_close(mut ui) || !steer_recover(leftover) { return 1 }
         }
         if status != 0 || review.leave { return status }
+        if goal_vm != 0 && !review.cancelled && !review.private_chat {
+            if review.goal_met { goal_reset(mut goal) }
+            else { goal.found = plugin_step(goal_vm, "finding", "", "", 6000) ?? return fail_chat(GOAL_ERROR) }
+            let outcome = if review.goal_met { "Goal confirmed by the judge." }
+                else { "Goal unconfirmed. Review the result before continuing. The next project task keeps this goal. Use /goal off to clear it." }
+            if !tui_message(mut ui, if review.goal_met { .Note } else { .Fail }, outcome) { return 1 }
+        }
         if !review.cancelled && !review.private_chat && !leftover.overflow {
             ui.unsent = std.mem.replace(mut leftover.draft, ChatDraft {})
         }

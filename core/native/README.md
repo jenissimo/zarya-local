@@ -177,7 +177,13 @@ The automatic instructions go to the local model. The client does not log the sy
 
 ## Interactive console
 
-Enter `/help` to see the commands for the current mode. Use /effort to choose a Glimmer setting, or pass one of low, medium, high or xhigh as the argument. The next request uses the selection. Private chat starts with the project setting. Changes made inside private chat end when you return to the project. Reasoning text is currently unavailable.
+Enter `/help` to see the commands for the current mode. Use /effort to choose a Glimmer setting, or pass one of low, medium, high or xhigh as the argument. The next request uses the selection. Private chat starts with the project setting. Changes made inside private chat end when you return to the project.
+
+In the full-screen project terminal, /thoughts open and /thoughts fold show or collapse completed reasoning blocks from the lead. A bare /thoughts toggles the setting. The display starts folded. Folding only changes the display. Saved project messages can still contain reasoning. Private chat and line mode do not offer this display.
+
+Use /goal TEXT with the built-in project tools to start a task with an independent read-only judge. Intent and Spec approvals still apply. The judge sees the operator's goal and the previous finding, and must inspect the project before its report can count. A successful inspection alone cannot establish the quality of its evidence. The judge cannot run commands. Check any requested performance or runtime claims separately.
+
+The built-in Lua keeper limits retries and stops for repeated findings. An unconfirmed goal stays active for the next project task. Use /goal for status or /goal off to clear it. A new or resumed conversation starts without a goal. Private messages never enter the goal service. The project session can contain the original request and tool reports. Reopening a session does not resume unattended work.
 
 Use /access between tasks to list permissions. In an interactive terminal, /access DIR adds an existing local folder for file tools. Use double quotes for spaces. Scripts can pass --allow DIR at startup. The operator may use a relative path such as ../reference. The host gives the lead model the absolute folder path. File tools use absolute paths there and relative paths for the main project.
 

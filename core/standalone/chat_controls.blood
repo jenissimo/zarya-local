@@ -142,7 +142,7 @@ priv fn chat_controls_dispatch(input: str, mut state: ChatControlState, efforts:
     let argument = if at == text.len() { "" } else { chat_control_trim(text[at..].clone()) }
     match command {
         "/help" => .Some(ChatControlResult { kind: .Help, message: chat_control_help(features) }),
-        "/model" | "/stats" | "/access" | "/diff" | "/undo" | "/redo" => if features.private_chat {
+        "/goal" | "/model" | "/stats" | "/access" | "/diff" | "/undo" | "/redo" => if features.private_chat {
             .Some(ChatControlResult { kind: .Error, message: "That command is available only at the project prompt." })
         } else { .None },
         "/effort" => .Some(chat_control_effort(mut state, argument, efforts)),
