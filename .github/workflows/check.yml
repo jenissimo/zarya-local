@@ -11,7 +11,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Exercise the Linux child process policy without Cargo or a model
-        run: python3 -B core/test/posix_sandbox.py --require-landlock
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fsyntax-only core/posix/filter.c core/test/posix_filter_vm.c
+          python3 -B core/test/posix_sandbox.py --require-landlock
+      - name: Check offline POSIX setup and cross-build tooling
+        working-directory: tools
+        run: python3 -B -m unittest test_posix_chat test_posix_luajit test_macos_chat test_posix_setup
   offline-tests:
     strategy:
       fail-fast: false

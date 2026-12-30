@@ -18,24 +18,40 @@ CORE = Path(__file__).resolve().parents[1]
 
 
 def build(output, *sources, static=False, defines=()):
-    subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+    subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                     *(["-static"] if static else []),
                     *("-D" + define for define in defines),
                     *(CORE / src for src in sources), "-o", output], check=True, timeout=60)
 
 
-def guest(work, root, kernel):
+def guest(work, root, kernel, client=None):
     build(root / "init", "test/posix_sandbox_vm.c", static=True)
     for name in ("tmp", "dev", "etc"):
         (root / name).mkdir()
     (root / "etc/ld.so.cache").touch()
-    for orig, dest in (("/usr/bin/cat", "usr/bin/cat"),
-                       ("/lib/x86_64-linux-gnu/libc.so.6", "usr/lib/x86_64-linux-gnu/libc.so.6"),
-                       ("/lib64/ld-linux-x86-64.so.2", "usr/lib64/ld-linux-x86-64.so.2")):
+    files = [("/usr/bin/cat", "usr/bin/cat"),
+             ("/lib/x86_64-linux-gnu/libc.so.6", "usr/lib/x86_64-linux-gnu/libc.so.6"),
+             ("/lib64/ld-linux-x86-64.so.2", "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")]
+    if client:
+        build(root / "filter-test", "test/posix_filter_vm.c", static=True)
+        (root / "proc").mkdir()
+        (root / "fixture-home").mkdir()
+        (root / "etc/passwd").write_text("tester:x:1000:1000::/fixture-home:/bin/false\n", encoding="ascii")
+        files += [(client, "zarya-posix"), ("/usr/bin/wc", "usr/bin/wc")]
+        for lib in ("libm.so.6", "libgcc_s.so.1"):
+            files.append(("/lib/x86_64-linux-gnu/" + lib, "usr/lib/x86_64-linux-gnu/" + lib))
+    for orig, dest in files:
         path = root / dest
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(orig, path)
         path.chmod(0o755)
+    (root / "usr/lib64").mkdir()
+    (root / "usr/lib64/ld-linux-x86-64.so.2").symlink_to("../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
+    # cpio preserves the builder's umask. Make every synthetic trust
+    # directory look like a system directory, even on a group-writable host.
+    for folder in (root / "usr", root / "usr/bin", root / "usr/lib64", root / "usr/lib",
+                   root / "usr/lib/x86_64-linux-gnu"):
+        folder.chmod(0o755)
     for name in ("lib", "lib64"):
         (root / name).symlink_to("usr/" + name)
     archive = work / "fixture.cpio"
@@ -67,6 +83,8 @@ def guest(work, root, kernel):
                     vm.wait(timeout=5)
     result = log.read_text(errors="replace")
     print(result[-4096:], flush=True)
+    if client and "ZARYA_FILTER_VM_OK" not in result.splitlines():
+        raise SystemExit("Missing isolated project-client filter round trip")
     if "ZARYA_GUEST_OK" not in result.splitlines():
         raise SystemExit("The guest did not verify Landlock and seccomp enforcement")
 
@@ -74,9 +92,12 @@ def guest(work, root, kernel):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path, help="boot this trusted local kernel in QEMU")
+    parser.add_argument("--client", type=Path, help="also exercise this trusted Linux project client inside QEMU")
     parser.add_argument("--require-landlock", action="store_true",
                         help="fail if the host can exercise only the refusal path")
     args = parser.parse_args()
+    if args.client and not args.kernel:
+        parser.error("--client requires --kernel")
     if platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() == 0:
         parser.error("run as an ordinary Linux x86-64 user")
     with tempfile.TemporaryDirectory(prefix="zarya-linux-check-") as temp:
@@ -87,7 +108,7 @@ def main():
         build(root / "seccomp", "test/posix_sandbox_seccomp.c")
         build(root / "supervise", "test/posix_supervise.c", "posix/supervise_linux.c", "posix/sandbox_linux.c")
         if args.kernel:
-            guest(work, root, args.kernel.resolve(strict=True))
+            guest(work, root, args.kernel.resolve(strict=True), args.client.resolve(strict=True) if args.client else None)
         else:
             build(root / "supervise-stub", "test/posix_supervise.c", "posix/supervise_linux.c",
                   defines=("ZARYA_SUPERVISE_TEST_STUB",))

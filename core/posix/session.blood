@@ -71,7 +71,7 @@ priv fn posix_log_replay(data: [u8], mut file: PosixLog, mut memory: ChatMemory)
                     while items.next(calls) is .Some(call) {
                         let fun = call.get("function") ?? return false
                         let name = (fun.get("name") ?? return false).as_str() ?? return false
-                        if name != "read" && name != "ls" && name != "find" && name != "grep" { return false }
+                        if name != "read" && name != "ls" && name != "find" && name != "grep" && name != "filter" { return false }
                     }
                 } else { complete = true }
             } else if role != "tool" { return false }

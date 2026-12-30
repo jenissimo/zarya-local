@@ -117,11 +117,18 @@ def objects_for(directory, target, project=False):
     return parts
 
 
-def project_sources():
+def project_sources(*, linux=False):
     included = blood_chat.CORE / 'posix' / 'project_publish.c'
     if not included.is_file() or included.is_symlink():
         raise ValueError('Missing checked project publication source.')
-    for name in ('files.c', 'session_store.c'):
+    sources = ['files.c', 'session_store.c', 'filter.c']
+    if linux:
+        for header in ('supervise_linux.h', 'sandbox_linux.h'):
+            path = included.parent / header
+            if not path.is_file() or path.is_symlink():
+                raise ValueError('Missing checked Linux sandbox header.')
+        sources.extend(['supervise_linux.c', 'sandbox_linux.c'])
+    for name in sources:
         source = blood_chat.CORE / 'posix' / name
         if not source.is_file() or source.is_symlink():
             raise ValueError('Missing trusted POSIX project source.')
@@ -138,7 +145,7 @@ def link_linux(objects, luajit, output, project=False):
         env = {'PATH': '/usr/bin:/bin', 'HOME': temp, 'LC_ALL': 'C'}
         archive = luajit.resolve(strict=True)
         posix_luajit.verify(archive, root, env, 'x86_64')
-        for boundary in project_sources() if project else ():
+        for boundary in project_sources(linux=True) if project else ():
             obj = root / (boundary.stem + '.o')
             subprocess.run(['/usr/bin/gcc', '-std=c11', '-O2', '-fPIC', '-c', boundary, '-o', obj],
                            cwd=root, check=True, env=env, stdin=subprocess.DEVNULL)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const POSIX_HELP: str = "zarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [-p TEXT | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
+priv const POSIX_HELP: str = "zarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [-p TEXT | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. Linux only: --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
 
 priv struct ProjectCall {
     id: str
@@ -9,11 +9,12 @@ priv struct ProjectCall {
     input: ToolInput
     creation: Option<PosixCreate> = .None
     change: Option<FileChange> = .None
+    filter_index: Option<u64> = .None
 }
 
 // Reject the entire batch before any file access if the request includes
 // duplicate IDs, malformed arguments or capabilities outside this profile.
-priv fn inspection_batch(answer: Answer, writable: [str], editable: [str]) -> Option<Vec<ProjectCall>> needs { SseHost } {
+priv fn inspection_batch(answer: Answer, writable: [str], editable: [str], filters: [str]) -> Option<Vec<ProjectCall>> needs { SseHost } {
     let calls: Vec<ProjectCall> = []
     let doc = std.json.Doc.new()
     for i in 0..answer.calls.len() {
@@ -27,7 +28,13 @@ priv fn inspection_batch(answer: Answer, writable: [str], editable: [str]) -> Op
         let input = ToolInput {}
         let creation: Option<PosixCreate> = .None
         let change: Option<FileChange> = .None
-        if name == "write" || name == "edit" {
+        let filter_index: Option<u64> = .None
+        if name == "filter" {
+            // The whole request either runs a single approved filter or none.
+            if answer.calls.len() != 1 { return .None }
+            filter_index = posix_filter_parse(doc.root(), filters, mut input)
+            if filter_index is .None { return .None }
+        } else if name == "write" || name == "edit" {
             let raw = (doc.root().get("path") ?? return .None).as_str() ?? return .None
             let path = posix_create_name(raw) ?? return .None
             for prior in calls {
@@ -44,7 +51,7 @@ priv fn inspection_batch(answer: Answer, writable: [str], editable: [str]) -> Op
                 if creation is .None { return .None }
             } else { return .None }
         } else if tool_arguments(name, doc.root(), mut input) != "" { return .None }
-        calls.push(ProjectCall { id: call.id.clone(), name, args, input, creation, change })
+        calls.push(ProjectCall { id: call.id.clone(), name, args, input, creation, change, filter_index })
     }
     .Some(move calls)
 }
@@ -58,7 +65,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
     if file.name != "" && file.fd < 0 && !posix_log_open(project, mut file, true, mut memory) {
         return fail_chat("Cannot create this session. Choose a new name and a private state directory.")
     }
-    let schema = if settings.read_only { INSPECT_SCHEMA } else if settings.editable.len() != 0 { REPLACE_SCHEMA } else { CREATE_SCHEMA }
+    let schema = posix_schema(settings)
     let start = memory.history.len()
     let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
     memory.bytes += user.len()
@@ -97,7 +104,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         count += stream.answer.calls.len()
         if count > 128 { return fail_chat("Project tool call limit reached.") }
         let batch_start = memory.history.len()
-        let batch = inspection_batch(stream.answer, settings.writable.view_linear(), settings.editable.view_linear())
+        let batch = inspection_batch(stream.answer, settings.writable.view_linear(), settings.editable.view_linear(), settings.filters.view_linear())
             ?? return fail_chat(if settings.read_only { "Invalid read-only tool batch." } else { "Invalid project tool batch or unassigned write." })
         let row = assistant_row(stream.answer, batch.view_linear())
         memory.bytes += row.len()
@@ -105,7 +112,9 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         for i in 0..batch.len() {
             let c = batch[i]
             let ok = false
-            let result = if c.creation is .Some(file) {
+            let result = if c.filter_index is .Some(index) {
+                posix_filter_run(project, settings.filters[index], c.input)
+            } else if c.creation is .Some(file) {
                 let uncertain = false
                 let reply = posix_create(project, file, mut uncertain)
                 if uncertain { return fail_chat(reply) }
@@ -164,10 +173,15 @@ priv fn inspect_banner(file: PosixLog, read_only: bool, can_edit: bool, language
 priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
     needs { ModelAccess, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua, PosixStore }
 {
-    let schema = if settings.read_only { INSPECT_SCHEMA } else if settings.editable.len() != 0 { REPLACE_SCHEMA } else { CREATE_SCHEMA }
+    let schema = posix_schema(settings)
     let prompt = if settings.read_only { INSPECT_PROMPT } else if settings.editable.len() != 0 { REPLACE_PROMPT } else { CREATE_PROMPT }
     let config = prompt_config(prompt, PROMPT_SOURCE, settings.model, settings.effort, 98304)
         ?? return fail_chat("Invalid Lua prompt or model settings.")
+    if settings.filters.len() != 0 {
+        let rule = posix_filter_prompt(project, settings.filters.view_linear())
+            ?? return fail_chat("Cannot enable filters. Check trusted programs, unique names and Linux sandbox support.")
+        config.system.push(rule)
+    }
     if !settings.read_only {
         let rule = posix_assignment(settings.writable.view_linear(), settings.editable.view_linear()) ?? return fail_chat("Invalid file assignment.")
         config.system.push("\n")

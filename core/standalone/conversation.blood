@@ -142,6 +142,7 @@ priv struct Options {
     protect: bool = false
     writable: Vec<str> = []
     editable: Vec<str> = []
+    filters: Vec<str> = []
     allowed: Vec<str> = []
     outputs: Vec<str> = []
     ask_output: bool = false
@@ -164,6 +165,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     let protect = false
     let writable: Vec<str> = []
     let editable: Vec<str> = []
+    let filters: Vec<str> = []
     let allowed: Vec<str> = []
     let outputs: Vec<str> = []
     let ask_output = false
@@ -215,6 +217,25 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
             i += 1
             continue
         }
+        if !chat_only && program == "zarya-posix" && arg == "--allow-filter" {
+            let spec = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
+            if !spec.starts_with("/usr/bin/") || spec.len() > 128 || filters.len() >= 16 {
+                fail Exit { code: fail_chat(help) }
+            }
+            i += 1
+            // Only the operator supplies argv. NUL cannot occur in an OS argument.
+            let count = 0u64
+            while i < args.len() && args[i] == "--filter-arg" {
+                let value = args.get_cloned(i + 1) ?? fail Exit { code: fail_chat(help) }
+                if count >= 31 || spec.len() + value.len() + 1 > 4096 { fail Exit { code: fail_chat(help) } }
+                spec.push("\x00")
+                spec.push(value)
+                count += 1
+                i += 2
+            }
+            filters.push(move spec)
+            continue
+        }
         if !chat_only && program == "zarya-posix" && arg == "--allow-edit" {
             let path = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
             if path == "" || path.starts_with("-") || writable.len() + editable.len() >= 128 {
@@ -253,6 +274,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
             _ => fail Exit { code: fail_chat(help) },
         }
     }
+    if filters.len() > 0 && (flags.private_chat || flags.chat) { fail Exit { code: fail_chat(help) } }
     if (sandbox || protect || writable.len() > 0 || editable.len() > 0) && (flags.private_chat || flags.chat || read_only) {
         fail Exit { code: fail_chat(help) }
     }
@@ -300,7 +322,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         if task is .None { fail Exit { code: fail_chat("Unable to read UTF-8 input.") } }
     }
     let language = ui_language(std.sys.Env.var("ZARYA_LANG") ?? "en") ?? .English
-    Options { language, address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, editable, allowed, outputs, ask_output, save, resume, record_as }
+    Options { language, address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, editable, filters, allowed, outputs, ask_output, save, resume, record_as }
 }
 
 priv fn private_session(settings: Options) -> u8

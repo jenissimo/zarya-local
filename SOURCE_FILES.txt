@@ -229,6 +229,8 @@ core/posix/README.md
 core/posix/create.blood
 core/posix/files.blood
 core/posix/files.c
+core/posix/filter.blood
+core/posix/filter.c
 core/posix/main.blood
 core/posix/package.blood
 core/posix/project_publish.c
@@ -433,6 +435,8 @@ core/test/orbit.lua
 core/test/orbit.py
 core/test/posix_create.py
 core/test/posix_files.py
+core/test/posix_filter.py
+core/test/posix_filter_vm.c
 core/test/posix_project.py
 core/test/posix_publish.c
 core/test/posix_replace.py

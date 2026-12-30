@@ -48,6 +48,15 @@ Both macOS routes check object metadata and architecture, compile the project C 
 
 ## Verify and run
 
+To install the project preview in a new directory, use the source tree corresponding to your project objects. For example, from Linux x86-64 with a local static archive and an existing `out` directory, run
+
+~~~sh
+python3 -B zarya.py setup --preview --objects out/inspect/linux-x64 --luajit /trusted/path/libluajit.a --prefix out/preview
+out/preview/zarya-posix --version
+~~~
+
+This route also accepts `--luajit-source` with the pinned local archive. On Apple Silicon use the `macos-arm64` project objects on macOS 15 or later. The installer checks architecture and profile, links, runs a two-request read-only test against a local scripted server, then publishes a new directory. No weights or Cargo are needed. Use trusted inputs because object metadata alone cannot prove their source revision. The existing launcher stays in place.
+
 From the repository root, run the local tests. The private and project integration suites use disposable loopback model fixtures; they do not test a real model or GPU. On macOS these are verification steps to perform on the target Mac, not previously demonstrated results.
 
 ~~~sh
@@ -121,13 +130,25 @@ File locks are advisory. Keep the state directory away from other writers. An in
 * Start in an ordinary, visible project directory. The filesystem root, home directories and their parents, hidden directories and configured credential locations are unsuitable. Relative or unresolvable credential overrides can deny access.
 * Use portable relative paths. Both platforms share conservative Windows filename restrictions, including reserved device names and backslash separators. Symbolic links, multiply linked files, special files and mount crossings are refused. File size is limited to 8 MiB.
 * Find and grep use case-sensitive ignore rules on these targets. Ignore rules guide discovery. They do not protect a file from an explicit read. Keep secrets outside the project even when ignored.
-* Descriptor checks and metadata comparisons can reject concurrent changes. They cannot prevent another local process from rewriting a file. Inspect a stable tree. This preview provides bounded file access only and does not provide a sandbox for running programs.
+* Descriptor checks and metadata comparisons can reject concurrent changes. They cannot prevent another local process from rewriting a file. Inspect a stable tree. File grants alone provide no program execution. Only the Linux filter below can launch a child.
 
-## Linux command isolation experiment
+## Running a fixed Linux filter
+
+On Linux x86-64 an operator can grant specific stdin filters for this process. For example, allow the model to count lines in a project file using the installed `wc` binary.
+
+~~~sh
+out/preview/zarya-posix --read-only --allow-filter /usr/bin/wc --filter-arg -l -p 'Count the lines in README.md with wc.'
+~~~
+
+Repeat `--allow-filter` for distinct program names, up to 16. Only use trusted filters with safe arguments. Each argument follows its own `--filter-arg` directly after the program. The client advertises only the basenames to the model. The `filter` tool accepts a program name and a project-relative path. It must be the only call in its batch. Private chat has no such tool. A resumed session cannot grant permission.
+
+The client captures up to 1 MiB through the same checked file adapter as `read`. It sends the bytes through a pipe and grants the child no project file descriptors or file access. A closed pipe can detect an incomplete send but cannot prove the program processed every byte. Limits are five seconds, 256 MiB of virtual address space and 16 KiB each for stdout and stderr. Results include the exit code. The host rejects binary and unsafe terminal output. Results can still contain sensitive text and are visible to the model and any enabled project history.
+
+Use an unprivileged account on a system with Landlock ABI 3 or later. Only root-owned ELF files in `/usr/bin` and a fixed glibc and loader under `/usr/lib/x86_64-linux-gnu` qualify. Symlinks and group- or world-writable components are rejected. Programs requiring other libraries, threads or subprocesses may fail. There is no unisolated fallback. The macOS build refuses filter grants.
 
 The stand-alone supervisor in supervise_linux.c runs one program with the sandbox_linux.c adapter. It limits elapsed time, virtual address space and each output stream. The caller can signal cancellation through a file descriptor. The supervisor waits for the child on all normal and forced stops. It requires exclusive ownership of child reaping, stable descriptors and a single-threaded launch context.
 
-The project client still exposes no command tool. Integration requires trusted executable and library selection, approved input versions and output sanitization. The child cannot create processes or threads. These restrictions are too narrow for a general shell or build toolchain. The address space limit does not measure resident memory.
+The project client uses the supervisor for a single fixed filter. General shell and build toolchains need a separate execution policy. The address space limit does not measure resident memory.
 
 The child requires Landlock ABI 3 or later, seccomp and `close_range`. It drops inherited descriptors, uses a fixed environment and accepts only pipes as standard streams. Its working directory grants no access. The caller grants specific regular files by open descriptor, up to 128 single-link inputs and 64 trusted program or library files. The filter denies network sockets, file writes and process creation. Programs needing subprocesses or threads cannot run in this profile. Metadata operations such as `stat` can still report file attributes outside the selected set. An open handle alone does not freeze the file contents.
 
@@ -135,13 +156,17 @@ Run as an ordinary user on Linux x86-64 with glibc, Linux development headers an
 
 ~~~sh
 python3 -B core/test/posix_sandbox.py --require-landlock
+python3 -B core/test/posix_filter.py "$PWD/out/preview/zarya-posix"
 ~~~
 
 On an older kernel, omit `--require-landlock` to check the refusal path and seccomp in isolation. The local runner also tests supervisor cleanup with a test-only stub. The stub runs only the compiled test fixture and provides no isolation. For a full check without changing the host kernel, use a trusted local Ubuntu kernel with a built-in serial console, initramfs and Landlock support. This route needs QEMU x86, cpio, static glibc development files and Ubuntu's x86-64 loader and library paths. It boots a temporary RAM filesystem with no guest network, disk image or host shares. The init process runs all three tests as an unprivileged user using the real sandbox adapter. No project, credentials, model or user home is copied.
 
 ~~~sh
 python3 -B core/test/posix_sandbox.py --kernel /path/to/vmlinuz
+python3 -B core/test/posix_sandbox.py --kernel /path/to/vmlinuz --client out/preview/zarya-posix
 ~~~
+
+The optional client run additionally copies the trusted project executable, runtime libraries and `wc` into RAM. It enables only guest loopback to exercise a scripted model, an isolated line count and rejection of escape codes in filter output. No host service or model is needed.
 
 ## Checking file creation and replacement
 
