@@ -151,6 +151,8 @@ class Sessions(unittest.TestCase):
         first = self.one_file()
         os.utime(first, (946684800, 946684800))  # Order by mtime without sleeps.
         self.ask("Второй", "--read-only")
+        reminder = "Read current files before relying on saved tool results"
+        self.assertNotIn(reminder, self.requests[-1][2]["messages"][0]["content"])
         second, = set(self.sessions.glob("*/*.jsonl")) - {first}
         self.assertEqual(self.listing(), [{"name": second.name, "asked": "Второй"},
                                           {"name": first.name, "asked": "Первый"}])
@@ -159,6 +161,8 @@ class Sessions(unittest.TestCase):
             before = untouched.read_bytes()
             prefix = chosen.read_bytes()
             history = self.ask("Продолжение", *flag)
+            self.assertIn(reminder, self.requests[-1][2]["messages"][0]["content"])
+            self.assertNotIn(reminder.encode(), chosen.read_bytes())
             self.assertEqual(history[0]["content"], original)
             self.assertEqual(len(history), 2)
             self.assertTrue(chosen.read_bytes().startswith(prefix))

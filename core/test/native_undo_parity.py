@@ -38,12 +38,12 @@ class UndoParity(unittest.TestCase):
         self.store = self.home / "iterations" / sha256(str(self.work.resolve()).lower().encode()).hexdigest()
         self.target = self.work / "undo-created.txt"
 
-    def start_created_file(self):
+    def start_created_file(self, *, save=False):
         self.responses.extend([wire.http(agent.call("create", "write", {
             "path": self.target.name, "content": "AGENT-CONTENT\n"})),
             wire.http(wire.answer("TASK-COMPLETE-781D"))])
-        app = self.terminal("--protect", "--no-session")
-        self.expect(app, "in memory")
+        app = self.terminal("--protect") if save else self.terminal("--protect", "--no-session")
+        self.expect(app, "local history" if save else "in memory")
         app.key("/build create the test file\r")
         self.expect(app, "TASK-COMPLETE-781D")
         self.assertEqual(self.target.read_bytes(), b"AGENT-CONTENT\n")
@@ -113,6 +113,37 @@ class UndoParity(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), b"AGENT-CONTENT\n")
         self.assertEqual(len(self.requests), 2)
         self.finish(app)
+
+    def test_resume_after_undo_warns_without_rewriting_history(self):
+        self.env.pop("ZARYA_NO_SESSION", None)
+        self.sessions = self.home / "sessions"
+        marker = "Read current files before relying on saved tool results"
+        app = self.start_created_file(save=True)
+        self.apply(app, "undo", self.target.name, lambda: not self.target.exists())
+        self.finish(app)
+        saved, = self.files()
+        previous = saved.read_bytes()
+        self.assertNotIn(marker, self.requests[0][2]["messages"][0]["content"])
+        self.responses.extend(wire.http(wire.answer(key)) for key in
+                              ("CONTINUED-781D", "FRESH-781D", "REOPENED-781D"))
+        app = self.terminal("-c")
+        self.expect(app, "TASK-COMPLETE-781D")
+        for command, result, resumed in (("", "CONTINUED-781D", True),
+                                         ("/new", "FRESH-781D", False),
+                                         ("/resume " + saved.name, "REOPENED-781D", True)):
+            if command:
+                app.key(command + "\r")
+                self.expect(app, lambda s: s.rfind("›") > s.rfind(command) >= 0)
+            app.key("/build check project\r")
+            self.expect(app, result)
+            messages = self.requests[-1][2]["messages"]
+            self.assertEqual(marker in messages[0]["content"], resumed)
+            self.assertNotIn(marker, messages[-1]["content"])
+        self.finish(app)
+        self.assertEqual(len(self.requests), 5)
+        self.assertFalse(self.target.exists())
+        self.assertTrue(saved.read_bytes().startswith(previous))
+        self.assertNotIn(marker.encode(), saved.read_bytes())
 
     def test_next_project_request_rechecks_files_after_undo(self):
         app = self.start_created_file()

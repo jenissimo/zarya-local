@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Keep the transcript and its file handle for the lifetime of a conversation.
 // Tool permissions, read coverage, test evidence and recovery are per task.
+// Undo/redo, an editor, or another session may change files between runs.
+// Keep this reminder in the active system prompt only. It must survive
+// prompt rebuilds without rewriting stored questions or the transcript.
+priv const RESUME_REMINDER: str = "\nThis session was resumed. Read current files before relying on saved tool results. The workspace may have changed since those calls.\n"
+
 priv fn dialog_open(system: str, latest: bool, choice: str, mut history: Vec<str>, mut log: SessionLog,
                     mut pins: Vec<u64>, mut aborted: Vec<str>, mut ui: TuiScreen) -> str
     needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
@@ -202,11 +207,12 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     active.system = base.clone()
     let guide = ""
     if settings.flags.trust_project && !guide_load(mut guide) { return fail_chat(GUIDE_ERROR) }
-    active.system.push(guide)
     let initial = settings.resume.clone()
     if settings.flags.pick && initial == "" {
         initial = dialog_pick("", mut reader) ?? return fail_chat("Cannot load the project session list.")
     }
+    if settings.flags.last || initial != "" { guide.push(RESUME_REMINDER) }
+    active.system.push(guide)
     if !tui_open(mut ui) { return 1 }
     let issue = dialog_open(active.system, settings.flags.last, initial, mut history, mut log, mut pins, mut pending, mut ui)
     if issue != "" {
@@ -445,6 +451,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 if !tui_message(mut ui, .Fail, GUIDE_ERROR) { return 1 }
                 continue
             }
+            if name != "" { next_guide.push(RESUME_REMINDER) }
             next_system.push(next_guide)
             let failure = dialog_open(next_system, false, name, mut history, mut log, mut pins, mut pending, mut ui)
             if failure != "" {
