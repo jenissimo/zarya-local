@@ -176,7 +176,8 @@ priv fn compact_text(log: ReplayLog, cut: u64, notes: str) -> Option<str> needs 
 priv fn compact_command(settings: Options, config: ChatConfig, mut history: Vec<str>, mut log: SessionLog,
                         pending: [str], hint: str, ui: TuiScreen) -> CompactResult
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ReaderOS, ApprovalOS, ModelAccess, PeerCheck, Activity }
+            std.Unsafe, ReaderOS, ApprovalOS, ModelAccess, PeerCheck, Activity, EngineOS,
+            WinLaunch, WinJobs, ChildPipe, JournalClock, ChatLua }
 {
     if settings.flags.private_chat || settings.flags.chat || pending.len != 0 || hint.len() > 16384 || hint.contains("\x00") {
         return .Refused
@@ -199,7 +200,7 @@ priv fn compact_command(settings: Options, config: ChatConfig, mut history: Vec<
     let link = ModelLink { address: settings.address.clone(), limit: settings.limit,
                            interactive: !settings.flags.events && watch_console() }
     defer ModelAccess.close(mut link)
-    if ModelAccess.prepare(mut link, settings.model, config.effort, false) != "" || link.cancelled { return .Refused }
+    if engine_project_prepare(mut link, settings.model, config.effort, ui) != "" || link.cancelled { return .Refused }
     let budget = Budget {}
     let edits: Vec<ContextReplacement> = []
     let extra = chat_row("user", ask).len()

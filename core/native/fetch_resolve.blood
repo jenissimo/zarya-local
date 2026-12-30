@@ -37,9 +37,9 @@ priv fn fetch_resolve_output(data: [u8]) -> Option<str> {
     .Some(value.clone())
 }
 
-priv fn fetch_resolve(project: ProjectRoot, host: str, mut live: LiveTerminal, showing: bool,
+priv fn fetch_resolve(project: ProjectRoot, host: str, mut live: WatchState, showing: bool, ui: TuiScreen,
                       mut cancelled: bool, mut stop: bool) -> Option<str>
-    needs { EngineOS, ProgramFs, ChildPipe, ProjectFs, WinJobs, WinLaunch, std.Unsafe, std.sys.Clock, std.sys.Stdio, ReaderOS, ApprovalOS }
+    needs { EngineOS, ProgramFs, ChildPipe, ProjectFs, WinJobs, WinLaunch, std.Unsafe, std.sys.Clock, std.sys.Stdio, ReaderOS, ApprovalOS, Activity }
 {
     if !fetch_host(host) || host.ends_with(".invalid") { return .None }
     let pins: Vec<u64> = []
@@ -48,7 +48,7 @@ priv fn fetch_resolve(project: ProjectRoot, host: str, mut live: LiveTerminal, s
     let system = program_system() ?? return .None
     let result = std.bytes.Bytes.new()
     let errors = std.bytes.Bytes.new()
-    let status = fetch_run(program, system, ["--resolve-fetch-host", host.clone()], 16, .Resolve, mut result, mut errors, mut live, showing, mut cancelled, mut stop)
+    let status = fetch_run(program, system, ["--resolve-fetch-host", host.clone()], 16, .Resolve, mut result, mut errors, mut live, showing, ui, mut cancelled, mut stop)
     if status != "" || errors.len() != 0 { return .None }
     fetch_resolve_output(result.view_of())
 }

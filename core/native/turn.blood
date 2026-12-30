@@ -101,7 +101,7 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
 priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
                      mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants, mut last_job: u32,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen) -> u8
-    needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+    needs { ChatLua, PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity, std.tasks.Tasks }
 {
     space.declined.clear()
@@ -277,7 +277,7 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
     result = if !accepted { "error: recovery policy refused this action. Use a focused project edit or a read-only inspection." }
         else if issue != "" { issue.clone() }
         else if c.name == "fetch" {
-            fetch_tool(c.fetch, mut network, state, mut versions, mut status.bad, live, mut cancelled, mut stop, mut proof)
+            fetch_tool(c.fetch, mut network, state, mut versions, mut status.bad, live, mut cancelled, mut stop, mut proof, ui)
         }
         else if workflow_requested(c.name) {
             workflow_decision(mut review, c.name, settings, mut reader, mut status.bad) ?? return "Cannot read the workflow selection."
@@ -341,7 +341,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                      aborted: [str], mut space: OutputSpace, mut network: FetchGrants,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen,
                      bus: std.sync.Mutex<JobQueue>, mut book: JobBook) -> str
-    needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+    needs { ChatLua, PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity }
 {
     let bytes = 0u64
@@ -364,7 +364,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: live }
         }
         if interactive { activity_mark(.Wait) }
-        let problem = if continuing { "" } else { ModelAccess.prepare(mut link, settings.model, config.effort, false) }
+        let problem = if continuing { "" } else { engine_project_prepare(mut link, settings.model, config.effort, ui) }
         continuing = false
         if link.cancelled {
             if first {

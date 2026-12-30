@@ -31,6 +31,7 @@ import blood_chat as wire
 from native_build import copy_sources
 import native_agent as agent
 import native_terminal as tty
+import native_scenes as scenes
 
 
 DNS_HOST = "dns.fixture.invalid"
@@ -56,12 +57,18 @@ def local_process_script(marker):
     # The child deliberately holds the same WinJob as its parent. It does not
     # import socket or use any network API. A PID marker is closed before the
     # stalled process sends partial bytes; the test checks both PIDs exit.
-    grandchild = "import time; time.sleep(60)"
+    release = str(marker) + ".release"
+    child = ("import os,time; "
+             f"p={release!r}; end=time.monotonic()+60; "
+             "exec('while not os.path.exists(p) and time.monotonic() < end:\\n time.sleep(0.01)')")
     return ("import json,os,subprocess,sys,time; "
-            f"p=subprocess.Popen([sys.executable,'-I','-S','-c',{grandchild!r}]); "
+            f"p=subprocess.Popen([sys.executable,'-I','-S','-c',{child!r}]); "
             f"f=open({str(marker)!r},'w',encoding='utf8'); "
             "json.dump({'parent':os.getpid(),'child':p.pid},f); f.close(); "
-            "print('partial',flush=True); time.sleep(60)")
+            "print('partial',flush=True); "
+            f"flag={release!r}; end=time.monotonic()+60; "
+            "exec('while not os.path.exists(flag) and time.monotonic() < end:\\n time.sleep(0.01)'); "
+            "p.wait(timeout=3); sys.stdout.buffer.write(b'offline download'); sys.stdout.flush()")
 
 
 def make_test_source(destination, markers):
@@ -89,7 +96,7 @@ def make_test_source(destination, markers):
     let data = std.bytes.Bytes.new()
     let metadata = std.bytes.Bytes.new()
     let args: Vec<str> = ["-I", "-S", "-c", {dns_script}]
-    let result = fetch_run({python}, system, args, 16, .Resolve, mut data, mut metadata, mut live, showing, mut cancelled, mut stop)
+    let result = fetch_run({python}, system, args, 16, .Resolve, mut data, mut metadata, mut live, showing, ui, mut cancelled, mut stop)
     if result != "" {{ return .None }}
     .None'''
     curl = f'''    if url.host == "{SUCCESS_HOST}" && ip == "192.0.2.1" {{
@@ -102,9 +109,9 @@ def make_test_source(destination, markers):
     let system = program_system() ?? return FetchResult {{ error: "fixture system unavailable" }}
     let metadata = std.bytes.Bytes.new()
     let args: Vec<str> = ["-I", "-S", "-c", {curl_script}]
-    let result = fetch_run({python}, system, args, limit, .Download, mut data, mut metadata, mut live, showing, mut cancelled, mut stop)
-    data.clear()
-    FetchResult {{ error: if result == "" {{ "fixture unexpectedly finished" }} else {{ result }} }}'''
+    let result = fetch_run({python}, system, args, limit, .Download, mut data, mut metadata, mut live, showing, ui, mut cancelled, mut stop)
+    if result != "" {{ data.clear(); return FetchResult {{ error: result }} }}
+    FetchResult {{}}'''
     substitute_body(destination / "core" / "native" / "fetch_resolve.blood", "fetch_resolve", resolve)
     substitute_body(destination / "core" / "native" / "fetch_curl.blood", "fetch_curl", curl)
     return destination
@@ -170,10 +177,73 @@ class FetchStop(unittest.TestCase):
         agent.NativeAgent.setUp(self)
         for marker in self.markers.values():
             marker.unlink(missing_ok=True)
+            Path(str(marker) + ".release").unlink(missing_ok=True)
         import console
         patcher = patch.object(console, "EXE", self.exe)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def begin(self, stage):
+        self.env["ZARYA_TUI"] = "1"
+        host = DNS_HOST if stage == "dns" else CURL_HOST
+        target = self.work / (stage + "-scene-download.txt")
+        args = {"url": f"https://{host}/file", "why": "Offline fixture", "path": target.name}
+        self.responses.append(wire.http(agent.call("scene-fetch", "fetch", args)))
+        app = self.terminal()
+        self.expect(app, "›")
+        app.key("/build Download fixture\r")
+        challenge = re.compile(r"Network code:\s*([0-9]{6})")
+        self.expect(app, lambda screen: bool(challenge.search(screen)))
+        app.key("3" + challenge.search(app.screen()).group(1) + "\r")
+        info = self.started(self.markers[stage], app)
+        self.expect(app, "Esc stop")
+        return app, target, info
+
+    def test_scene_escape_then_cancel_resolver_without_grant(self):
+        app, target, info = self.begin("dns")
+        app.key(scenes.F8)
+        self.expect(app, scenes.ORBIT)
+        app.key("\t")
+        self.expect(app, scenes.HIGHWAY)
+        app.key(scenes.ESC)
+        self.expect(app, lambda screen: "zarya ·" not in screen and "Esc stop" in screen)
+        self.assertFalse(process_exited(info["parent"]))
+        app.key(scenes.ESC)
+        self.expect(app, "Task cancelled")
+        self.stopped(info)
+        self.assertFalse(target.exists())
+        self.assertFalse(list((self.home / "network").glob("*.json")))
+        self.assertEqual(len(self.requests), 1)
+        self.finish(app)
+
+    def test_ctrl_c_in_scene_cancels_transfer_and_discards_grant(self):
+        app, target, info = self.begin("curl")
+        app.key(scenes.F8)
+        self.expect(app, scenes.ORBIT)
+        app.key("\x03")
+        self.expect(app, "Task cancelled")
+        self.stopped(info)
+        self.assertFalse(target.exists())
+        self.assertFalse(list((self.home / "network").glob("*.json")))
+        self.assertEqual(len(self.requests), 1)
+        self.finish(app)
+
+    def test_correction_during_transfer_refuses_delayed_publication(self):
+        app, target, info = self.begin("curl")
+        self.responses.append(wire.http(wire.answer("AFTER-CORRECTION-864")))
+        app.key("Save nothing now\r")
+        self.expect(app, "Queued 1 for lead")
+        Path(str(self.markers["curl"]) + ".release").write_text("go", encoding="utf-8")
+        self.expect(app, "AFTER-CORRECTION-864")
+        self.stopped(info)
+        self.assertFalse(target.exists())
+        self.assertFalse(list((self.home / "network").glob("*.json")))
+        rows = self.requests[-1][2]["messages"]
+        self.assertEqual(rows[-2]["tool_call_id"], "scene-fetch")
+        self.assertIn("operator supplied a correction", rows[-2]["content"])
+        self.assertEqual(rows[-1], {"role": "user", "content": "Save nothing now"})
+        self.finish(app)
+
 
     def started(self, marker, app):
         deadline = time.monotonic() + 10

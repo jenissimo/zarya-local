@@ -93,38 +93,40 @@ priv fn fetch_stage(grants: FetchGrants) -> FetchGrants {
 // Execute only the network part. The caller owns the live guard across DNS,
 // version probing and curl; it closes the guard before any redirect prompt.
 priv fn fetch_transfer(project: ProjectRoot, args: FetchArgs, mut grants: FetchGrants, mut pending: Vec<str>,
-                      limit: u64, mut data: std.bytes.Bytes, mut live: LiveTerminal, showing: bool,
+                      limit: u64, mut data: std.bytes.Bytes, mut live: WatchState, showing: bool, ui: TuiScreen,
                       mut cancelled: bool, mut stop: bool, mut commit: bool) -> str
     needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.Unsafe, SseHost, ProgramFs, EngineOS,
-            ProjectFs, ProjectWrite, ApprovalOS, ReaderOS, ChildPipe, WinJobs, WinLaunch }
+            ProjectFs, ProjectWrite, ApprovalOS, ReaderOS, ChildPipe, WinJobs, WinLaunch, Activity }
 {
     let chain = FetchChain {}
     let url = args.url.clone()
     for hop in 0..6 {
-        if live.input_changed || live.output_changed {
+        if live.terminal.input_changed || live.terminal.output_changed {
             if !fetch_poll(mut live, showing, true, mut cancelled) {
                 commit = false
                 return if cancelled { "error: Download cancelled. No file was saved." } else { "error: Cannot read download cancellation." }
             }
-            if !live_close(mut live) { commit = false; return "error: Cannot restore the terminal after downloading." }
+            if !wait_finish(mut live, ui) { commit = false; return "error: Cannot restore the terminal after downloading." }
         }
+        // Do not ask for a new host approval on a superseded request.
+        if showing && Activity.pending() { return STEER_SKIPPED }
         if !fetch_access(mut grants, mut chain, mut pending, args, url, hop > 0) { return FETCH_DENIED }
         let host = url.host
         if !say("  HTTPS GET  $host", true) { commit = false; return "error: cannot display download status" }
         if showing {
-            if !live_open(mut live) { commit = false; return "error: Cannot open download cancellation." }
-            if !live_paint(mut live, "Resolving HTTPS  Esc stop") { commit = false; return "error: Cannot display download progress." }
+            if !wait_open(mut live) { commit = false; return "error: Cannot open download cancellation." }
+            if !watch_draw(mut live, ui, std.sys.Clock.now(), "Resolving HTTPS  Esc stop") { commit = false; return "error: Cannot display download progress." }
         }
         if url.host.ends_with(".invalid") { return "error: Reserved .invalid domain" }
-        let ip = fetch_resolve(project, host, mut live, showing, mut cancelled, mut stop)
+        let ip = fetch_resolve(project, host, mut live, showing, ui, mut cancelled, mut stop)
         if cancelled { commit = false; return "error: Download cancelled. No file was saved." }
         if stop { commit = false; return "error: Cannot confirm HTTPS process stopped." }
-        if showing && (!live.input_changed || !live.output_changed) { commit = false; return "error: Cannot read download cancellation." }
+        if showing && (!live.terminal.input_changed || !live.terminal.output_changed) { commit = false; return "error: Cannot read download cancellation." }
         let address = ip ?? return "error: No permitted IPv4 address or trusted resolver. Run Zarya from outside the project."
-        let result = fetch_curl(project, url, address, limit, mut data, mut live, showing, mut cancelled, mut stop)
+        let result = fetch_curl(project, url, address, limit, mut data, mut live, showing, ui, mut cancelled, mut stop)
         if cancelled { commit = false; return "error: Download cancelled. No file was saved." }
         if stop { commit = false; return "error: Cannot confirm HTTPS process stopped." }
-        if showing && (!live.input_changed || !live.output_changed) { commit = false; return "error: Cannot read download cancellation." }
+        if showing && (!live.terminal.input_changed || !live.terminal.output_changed) { commit = false; return "error: Cannot read download cancellation." }
         if result.error != "" { let error = result.error; return "error: $error" }
         if result.redirect != "" {
             url = fetch_url(result.redirect) ?? return "error: invalid HTTPS redirect"
@@ -136,9 +138,9 @@ priv fn fetch_transfer(project: ProjectRoot, args: FetchArgs, mut grants: FetchG
 }
 
 priv fn fetch_tool(args: FetchArgs, mut grants: FetchGrants, state: Recovery, mut versions: Versions, mut bad: bool,
-                   interactive: bool, mut cancelled: bool, mut stop: bool, mut proof: PublishProof) -> str
+                   interactive: bool, mut cancelled: bool, mut stop: bool, mut proof: PublishProof, ui: TuiScreen) -> str
     needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.Unsafe, SseHost, ProgramFs, EngineOS,
-            ProjectFs, ProjectWrite, ApprovalOS, ReaderOS, ChildPipe, WinJobs, WinLaunch }
+            ProjectFs, ProjectWrite, ApprovalOS, ReaderOS, ChildPipe, WinJobs, WinLaunch, Activity }
 {
     bad = true
     let project = project_root() ?? return "error: project unavailable"
@@ -155,25 +157,28 @@ priv fn fetch_tool(args: FetchArgs, mut grants: FetchGrants, state: Recovery, mu
     let staged = fetch_stage(grants)
     let pending: Vec<str> = []
     let data = std.bytes.Bytes.new()
-    let live = LiveTerminal {}
+    let live = WatchState {}
     let showing = interactive && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
     let commit = true
-    let failure = fetch_transfer(project, args, mut staged, mut pending, limit, mut data, mut live, showing,
+    let failure = fetch_transfer(project, args, mut staged, mut pending, limit, mut data, mut live, showing, ui,
                                  mut cancelled, mut stop, mut commit)
     // This is the cancellation/commit boundary: after the final poll and
     // terminal cleanup, no later keystroke can retroactively revoke a grant
     // or interrupt atomic publication. Never persist anything on cancellation.
-    if live.input_changed || live.output_changed || live.painted {
+    if live.terminal.input_changed || live.terminal.output_changed || live.terminal.painted {
         if !fetch_poll(mut live, showing, true, mut cancelled) { commit = false }
-        if !live_close(mut live) { commit = false }
+        if !wait_finish(mut live, ui) { commit = false }
     }
     if !commit && !cancelled { stop = true }
-    if live.input_changed || live.output_changed || live.painted {
+    if live.terminal.input_changed || live.terminal.output_changed || live.terminal.painted {
         stop = true
-        let _ = live_close(mut live)
+        let _ = wait_finish(mut live, ui)
     }
     if cancelled { data.clear(); return "error: Download cancelled. No file was saved." }
     if stop { data.clear(); return "error: Cannot safely finish the download." }
+    // The correction arrived after authorization but before publication.
+    // Neither the staged grants nor downloaded bytes may be committed.
+    if showing && Activity.pending() { data.clear(); return STEER_SKIPPED }
     if !fetch_update(pending.view_linear(), true) {
         data.clear()
         return FETCH_DENIED

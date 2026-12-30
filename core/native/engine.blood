@@ -24,8 +24,8 @@ priv struct ModelLink {
 
 // Only claim the console after a wait persists. Close it on every exit and
 // treat a failed restore as fatal, even if the operator requested cancel.
-priv fn engine_loading_tick(mut state: WatchState, final_poll: bool) -> bool
-    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, std.sys.Clock }
+priv fn engine_loading_tick(mut state: WatchState, final_poll: bool, ui: TuiScreen) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, std.sys.Clock, Activity }
 {
     if !state.monitor_startup { return true }
     if state.failed || state.cancelled { return false }
@@ -33,18 +33,35 @@ priv fn engine_loading_tick(mut state: WatchState, final_poll: bool) -> bool
         if final_poll || std.sys.Clock.now() < state.draw_after { return true }
         // live_open can fail after changing a mode; retry cleanup at exit.
         state.opened = true
+        // Do not borrow the task's steering mailbox: no task has been
+        // journalled yet. Only scene navigation and cancellation are live.
+        state.scenes = Activity.scenes()
         if !live_open(mut state.terminal) { state.failed = true; return false }
         if !live_paint(mut state.terminal, "Loading QEngine ... Esc stop") { state.failed = true; return false }
     }
-    let cancel = live_cancel(mut state.terminal) ?? { state.failed = true; return false }
-    if cancel || (final_poll && state.terminal.escape) { state.cancelled = true; return false }
+    let cancel = watch_keys(mut state, final_poll) ?? { state.failed = true; return false }
+    if cancel { state.cancelled = true; return false }
+    let now = std.sys.Clock.now()
+    if !final_poll && now >= state.draw_after {
+        state.draw_after = now.saturating_add(90_000_000)
+        let _ = Activity.sample(.Wait, now, 0, 0)
+        if !watch_draw(mut state, ui, now, "Loading QEngine ... Esc stop") {
+            state.failed = true
+            return false
+        }
+    }
     true
 }
 
-priv fn engine_loading_close(mut state: WatchState, mut link: ModelLink) -> str
-    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, std.sys.Clock }
+priv fn engine_loading_close(mut state: WatchState, mut link: ModelLink, ui: TuiScreen) -> str
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, std.sys.Clock, Activity }
 {
-    if state.opened && !state.failed && !state.cancelled { let _ = engine_loading_tick(mut state, true) }
+    if state.opened && !state.failed && !state.cancelled { let _ = engine_loading_tick(mut state, true, ui) }
+    if state.overlay { let _ = Activity.scene("close"); state.overlay = false }
+    if !scene_leave(mut state.surface, ui, true) {
+        let _ = scene_leave(mut state.surface, ui, true)
+        state.failed = true
+    }
     if state.opened && !live_close(mut state.terminal) {
         let _ = live_close(mut state.terminal)
         state.failed = true
@@ -77,9 +94,9 @@ priv fn engine_shared(path: str) -> Option<u64> needs { ProjectFs } {
 // A competing public client can spend minutes loading the model. Wait for
 // its shared lease instead of queuing an exclusive open behind its first
 // request. Only compete for a launch when the listener is absent.
-priv fn engine_join(path: str, address: str, mut info: EngineHealth, mut loading: WatchState) -> Option<(u64, bool)>
+priv fn engine_join(path: str, address: str, mut info: EngineHealth, mut loading: WatchState, ui: TuiScreen) -> Option<(u64, bool)>
     needs { ProjectFs, ChildPipe, std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck,
-            ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+            ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
 {
     let name = store_name(path) ?? return .None
     let deadline = std.sys.Clock.now().saturating_add(600_000_000_000)
@@ -88,7 +105,7 @@ priv fn engine_join(path: str, address: str, mut info: EngineHealth, mut loading
         let h = ProjectFs.open(name, 0x80000000, 1, 0, 3, 0x00200080, 0)
         if win_owned(h) {
             if store_metadata(h, name, false) is .None { let _ = ProjectFs.close(h); return .None }
-            let status = engine_probe(address, mut info, mut loading)
+            let status = engine_probe(address, mut info, mut loading, ui)
             if status == .Online { return .Some((h, true)) }
             let _ = ProjectFs.close(h)
             if status == .Invalid { return .None }
@@ -96,11 +113,11 @@ priv fn engine_join(path: str, address: str, mut info: EngineHealth, mut loading
             let error = ProjectFs.error()
             if error == 32 {
                 if std.sys.Clock.now() >= probe_at {
-                    let status = engine_probe(address, mut info, mut loading)
+                    let status = engine_probe(address, mut info, mut loading, ui)
                     if status == .Invalid || (status == .Online && info.owner != 0) { return .None }
                     probe_at = std.sys.Clock.now().saturating_add(2_000_000_000)
                 }
-                if !engine_loading_tick(mut loading, false) { return .None }
+                if !engine_loading_tick(mut loading, false, ui) { return .None }
                 ChildPipe.pause(75)
                 continue
             }
@@ -109,7 +126,7 @@ priv fn engine_join(path: str, address: str, mut info: EngineHealth, mut loading
         let busy = false
         if store_try_lock(name, mut busy) is .Some(h) { return .Some((h, false)) }
         if !busy { return .None }
-        if !engine_loading_tick(mut loading, false) { return .None }
+        if !engine_loading_tick(mut loading, false, ui) { return .None }
         ChildPipe.pause(75)
     }
     .None
@@ -127,16 +144,16 @@ priv fn engine_check(profile: EngineProfile, info: EngineHealth, stop: bool) -> 
 }
 
 priv fn engine_wait(profile: EngineProfile, owner: u32, child: WinChild, mut info: EngineHealth,
-                    mut loading: WatchState) -> str
+                    mut loading: WatchState, ui: TuiScreen) -> str
     needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, std.Unsafe, ChildPipe,
-            std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck, ReaderOS, ApprovalOS, std.sys.Stdio }
+            std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck, ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
     let deadline = std.sys.Clock.now().saturating_add(600_000_000_000)
     let launcher = WinJobs.id(child.process)
     while std.sys.Clock.now() < deadline {
-        if !engine_loading_tick(mut loading, false) { return ENGINE_TERMINAL }
+        if !engine_loading_tick(mut loading, false, ui) { return ENGINE_TERMINAL }
         if WinJobs.wait(child.process, if loading.monitor_startup { 75 } else { 150 }) != 258 { return ENGINE_FAILED }
-        let status = engine_probe(profile.address, mut info, mut loading)
+        let status = engine_probe(profile.address, mut info, mut loading, ui)
         if status == .Absent { continue }
         if status != .Online || info.launcher != launcher || info.owner != owner
             || !engine_check(profile, info, false) { return ENGINE_UNKNOWN }
@@ -145,10 +162,10 @@ priv fn engine_wait(profile: EngineProfile, owner: u32, child: WinChild, mut inf
     "QEngine took more than ten minutes to load."
 }
 
-priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop: bool, mut loading: WatchState) -> str
+priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop: bool, mut loading: WatchState, ui: TuiScreen) -> str
     needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, std.Unsafe, ChildPipe,
             std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck, std.sys.Env,
-            ReaderOS, ApprovalOS, std.sys.Stdio }
+            ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
     link.cancelled = false
     let state = secret_join(profile.root, "state")
@@ -158,7 +175,7 @@ priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop
         // A later turn of the same private session must still point at the
         // process this client started. Never reconnect by address alone.
         if owner == 0 || link.gate == 0 || WinJobs.wait(link.child.process, 0) != 258
-            || engine_probe(profile.address, mut info, mut loading) != .Online || !info.ready
+            || engine_probe(profile.address, mut info, mut loading, ui) != .Online || !info.ready
             || info.owner != owner || info.launcher != WinJobs.id(link.child.process)
             || !engine_check(profile, info, false) { return ENGINE_UNKNOWN }
         link.pid = info.engine
@@ -173,7 +190,7 @@ priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop
     link.defaults = profile.defaults.clone()
     if owner != 0 { link.extra = ",\"zarya_owner\":$owner" }
     if owner == 0 && !stop {
-        let (h, shared) = engine_join(lock, profile.address, mut info, mut loading) ?? return ENGINE_BUSY
+        let (h, shared) = engine_join(lock, profile.address, mut info, mut loading, ui) ?? return ENGINE_BUSY
         link.gate = h
         if shared {
             if info.owner != 0 || !info.ready { return ENGINE_BUSY }
@@ -191,12 +208,12 @@ priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop
             let busy = false
             if store_try_lock(name, mut busy) is .Some(h) { link.gate = h; break }
             if !busy || std.sys.Clock.now() >= deadline { return ENGINE_BUSY }
-            if !engine_loading_tick(mut loading, false) { return ENGINE_TERMINAL }
+            if !engine_loading_tick(mut loading, false, ui) { return ENGINE_TERMINAL }
             ChildPipe.pause(20)
         }
     }
     // Re-probe under the exclusive lock. The listener may have changed.
-    let status = engine_probe(profile.address, mut info, mut loading)
+    let status = engine_probe(profile.address, mut info, mut loading, ui)
     if status == .Invalid { return ENGINE_UNKNOWN }
     if status == .Online {
         if !info.ready || info.owner != 0 { return ENGINE_BUSY }
@@ -214,12 +231,12 @@ priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop
         defer project_release(files)
         if !engine_files(profile, mut files) { return ENGINE_CONFIG_ERROR }
         if status == .Online && !engine_check(profile, info, true) { return ENGINE_UNKNOWN }
-        if !engine_loading_tick(mut loading, false) { return ENGINE_TERMINAL }
+        if !engine_loading_tick(mut loading, false, ui) { return ENGINE_TERMINAL }
         if !engine_start(profile, owner, mut link.child) { return ENGINE_FAILED }
-        let issue = engine_wait(profile, owner, link.child, mut info, mut loading)
+        let issue = engine_wait(profile, owner, link.child, mut info, mut loading, ui)
         if issue != "" { return issue }
         // Complete cancellation while this client still owns the job.
-        if !engine_loading_tick(mut loading, true) { return ENGINE_TERMINAL }
+        if !engine_loading_tick(mut loading, true, ui) { return ENGINE_TERMINAL }
         if owner == 0 && !engine_detach(mut link.child) { return ENGINE_FAILED }
     }
     if owner == 0 {
@@ -229,7 +246,7 @@ priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop
         let _ = ProjectFs.close(link.gate)
         link.gate = 0
         link.gate = engine_shared(lock) ?? return ENGINE_BUSY
-        if engine_probe(profile.address, mut info, mut loading) != .Online || !info.ready || info.owner != 0
+        if engine_probe(profile.address, mut info, mut loading, ui) != .Online || !info.ready || info.owner != 0
             || info.launcher != expected || !engine_check(profile, info, false) { return ENGINE_UNKNOWN }
     }
     link.pid = info.engine
@@ -237,10 +254,10 @@ priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop
     ""
 }
 
-priv fn managed_link(mut link: ModelLink, profile: EngineProfile, private_chat: bool, stop: bool) -> str
+priv fn managed_link(mut link: ModelLink, profile: EngineProfile, private_chat: bool, stop: bool, ui: TuiScreen) -> str
     needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, ChildPipe, JournalClock,
             std.Unsafe, std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck, std.sys.Env,
-            ReaderOS, ApprovalOS, std.sys.Stdio }
+            ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
     let owner = if private_chat { JournalClock.pid() } else { 0u32 }
     if private_chat && owner == 0 { return ENGINE_CONFIG_ERROR }
@@ -248,13 +265,25 @@ priv fn managed_link(mut link: ModelLink, profile: EngineProfile, private_chat: 
     // No terminal work on the CLI, /stop or noninteractive workers.
     let loading = WatchState { monitor_startup: !stop && link.interactive && watch_console(),
                                draw_after: std.sys.Clock.now().saturating_add(200_000_000) }
-    let issue = engine_use(mut link, profile, owner, stop, mut loading)
-    let terminal = engine_loading_close(mut loading, mut link)
+    let issue = engine_use(mut link, profile, owner, stop, mut loading, ui)
+    let terminal = engine_loading_close(mut loading, mut link, ui)
     if terminal != "" {
         close_link(mut link)
         return terminal
     }
     issue
+}
+
+// Project tasks already hold ProjectActivity; pass the same UI used by the
+// foreground owner. Private chat and CLI use QuietActivity below.
+priv fn engine_project_prepare(mut link: ModelLink, model: str, effort: str, ui: TuiScreen) -> str
+    needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, ChildPipe, JournalClock,
+            std.Unsafe, std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck, std.sys.Env, ChatLua,
+            ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
+{
+    if link.address != "" && link.child.job == 0 { return "" }
+    let profile = engine_profile(model, effort) ?? return ENGINE_CONFIG_ERROR
+    managed_link(mut link, profile, false, false, ui)
 }
 
 priv layer ManagedPeer: PeerCheck needs { EngineOS } {
@@ -271,7 +300,7 @@ priv layer ManagedAccess: ModelAccess
     fn prepare(mut link: ModelLink, model: str, effort: str, private_chat: bool) -> str {
         if link.address != "" && link.child.job == 0 { return "" }
         let profile = engine_profile(model, effort) ?? return ENGINE_CONFIG_ERROR
-        managed_link(mut link, profile, private_chat, false)
+        provide { QuietActivity } { managed_link(mut link, profile, private_chat, false, TuiScreen {}) }
     }
     fn close(mut link: ModelLink) { close_link(mut link) }
 }
@@ -285,7 +314,7 @@ priv fn stop_managed(model: str, effort: str) -> str
     let profile = engine_profile(model, effort) ?? return ENGINE_CONFIG_ERROR
     let link = ModelLink { address: "", limit: 0 }
     defer close_link(mut link)
-    managed_link(mut link, profile, false, true)
+    provide { QuietActivity } { managed_link(mut link, profile, false, true, TuiScreen {}) }
 }
 
 priv fn stop_engine() -> u8
