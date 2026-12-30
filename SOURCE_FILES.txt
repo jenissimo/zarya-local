@@ -97,6 +97,7 @@ core/native/approval.blood
 core/native/changes.blood
 core/native/check.blood
 core/native/child.blood
+core/native/collect.blood
 core/native/diagnostics.blood
 core/native/dialog.blood
 core/native/engine.blood
@@ -241,6 +242,7 @@ core/test/model_meter.py
 core/test/native_agent.py
 core/test/native_approval.py
 core/test/native_changes.py
+core/test/native_collect.py
 core/test/native_console.py
 core/test/native_engine.py
 core/test/native_events.py

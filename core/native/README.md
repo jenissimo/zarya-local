@@ -13,6 +13,7 @@ python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit C:\path\to
 python -B core/test/native_agent.py out/native/zarya.exe
 python -B core/test/native_engine.py out/native/zarya.exe
 python -B core/test/native_worker.py out/native/zarya.exe
+python -B core/test/native_collect.py out/native/zarya.exe
 python -B core/test/native_console.py out/native/zarya.exe
 python -B core/test/native_terminal.py out/native/zarya.exe
 python -B core/test/native_changes.py out/native/zarya.exe
@@ -193,6 +194,30 @@ The host selects source inputs and lock files and keeps installed dependencies, 
 The command rejects duplicates, missing or mis-cased paths, directory arguments, links and protected files. The source limits are 8 MiB per file, 48 MiB total, 8,192 files and 8,192 directories including the root. The manifest and receipt are bounded at 4 MiB each. Output is a JSON object containing `path` and a `files` map of SHA-256, size and Windows read-only bit. The path points to a fresh random directory under the host's local temporary directory, separate from the project. The client checks the copies and the original inputs again before returning that path.
 
 Use a private, trusted temporary directory outside the original project and the client's state. The host owns cleanup, version control and merging. Use the receipt to check for changes in the original before applying worker edits. These checks do not lock the original throughout the task. An interrupted copy can leave a temporary directory. A worker view limits the inputs supplied to the model. Use PSEC for child process isolation.
+
+### Combining proposals for one build
+
+Keep each original receipt outside the worker directory. After all workers have stopped, run `zarya --worker-collect` from the same source project with the same host temporary directory. Send a UTF-8 JSON array on stdin. Each item has a `view` containing the original receipt and a `write` array containing the exact assignment that the host issued. The host must supply these records itself. Receipts contain checksums and are not signed.
+
+For example, with two host-held receipt objects in PowerShell 7, prepare the combined copy as follows.
+
+~~~powershell
+$batch = @(
+    @{view = $firstReceipt; write = @('src/parser.c')}
+    @{view = $secondReceipt; write = @('tests/parser.txt')}
+)
+$request = ConvertTo-Json -InputObject $batch -Depth 10 -Compress
+$answer = $request | & $client --worker-collect
+if ($LASTEXITCODE) { throw 'Inspect the inputs and assignments before retrying' }
+$combined = $answer | ConvertFrom-Json -AsHashtable
+$combined.path
+~~~
+
+The [collector](collect.blood) accepts 1–8 distinct workers and 1–128 existing input files per assignment. The whole request must fit in 4 MiB. Shared reads are allowed. Each file can have only one writer. The source limits apply to the union of inputs and the combined result. The host checks for stale original bytes, changed read-only bits, edits outside the assignment, extra files or directories, links and missing inputs. New files and deletions require separate review.
+
+On success stdout contains the same receipt format for a new directory with the combined proposal. Only the selected sources enter the copy. Run one trusted verification there. Keep installations and build products out of workers. The optional integration test in `native_collect.py` runs two simultaneous clients against scripted local servers, builds once with Bun under PSEC and checks the result in a separate read-only job.
+
+Collection leaves the checkout, Git index and worker inputs untouched. The receipt describes one snapshot. Check for concurrent changes again before applying a reviewed proposal. The host owns the temporary folders. A late failure reports the unpublished folder name on stderr when possible. Abrupt termination can leave a copy without a diagnostic.
 
 ## Assigning files to a worker
 
