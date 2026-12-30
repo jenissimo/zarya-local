@@ -20,7 +20,7 @@ The last command uses a disposable loopback server. It exercises real sockets, b
 
 ## Linux x64 and Apple Silicon previews
 
-For opt-in read-only project tools, see the [separate project build](../posix/README.md). The instructions below build the smaller tool-free client.
+For project inspection or creation of explicitly assigned files, see the [separate project build](../posix/README.md). The instructions below build the smaller tool-free client.
 
 This experiment uses the same private client sources and the same pinned LuaJIT archive as Windows. It covers stdin, in-memory conversation, HTTP streaming and the embedded Lua prompt. It has no project file or process tools. It does not install a model, change the default launcher or implement a POSIX project sandbox.
 

@@ -35,7 +35,9 @@ if sandbox and not read_only then
   api.rule("If a bash check returns a running job, use job to wait for it or stop it. Omit id to select the latest job in this task. A running job is not proof of success. Jobs end with their task. Never reuse IDs from earlier tasks or resumed conversations.")
 end
 local identity = "You are Zarya, a coding assistant."
-if read_only then
+if create_only then
+  api.rule("Only create the exact new files listed in the assignment. Existing files cannot be edited or replaced. Do not create parent directories. Read back the files to verify the result.")
+elseif read_only then
   identity = "You are Zarya, a read-only coding assistant."
   api.rule("You cannot change files. Explain the proposed changes instead.")
 else

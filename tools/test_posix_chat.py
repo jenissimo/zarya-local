@@ -43,6 +43,26 @@ class ObjectValidation(unittest.TestCase):
         self.obj.write_bytes(contents)
         return posix_chat.validate_object(self.obj, target)
 
+    def test_publication_include_required_before_compiling_project(self):
+        root = self.root / "posix"
+        root.mkdir()
+        for name in ("files.c", "session_store.c"):
+            (root / name).write_text("", encoding="ascii")
+        with patch.object(posix_chat.blood_chat, "CORE", self.root):
+            with self.assertRaises(ValueError):
+                list(posix_chat.project_sources())
+            (root / "project_publish.c").write_text("", encoding="ascii")
+            self.assertEqual([p.name for p in posix_chat.project_sources()], ["files.c", "session_store.c"])
+
+    def test_assigned_creation_is_disjoint_from_broader_profiles(self):
+        build = posix_chat.blood_chat.agent_constants
+        for kwargs in (dict(read_only=True), dict(read_only=False, sandbox=True),
+                       dict(read_only=False, outputs=True), dict(read_only=False, network=True)):
+            with self.subTest(options=kwargs), self.assertRaises(ValueError):
+                build(**kwargs, create_only=True)
+        self.assertIn("CREATE_SCHEMA", build(False, create_only=True))
+        self.assertNotIn("CREATE_SCHEMA", build(True))
+
     def test_supported_headers(self):
         self.assertIsNone(self.validate(elf_object(), "linux-x64"))
         self.assertIsNone(self.validate(macho_object(), "macos-arm64"))

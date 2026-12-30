@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const POSIX_HELP: str = "zarya-posix --read-only [-p TEXT | --interactive] [--save-session NAME | --resume NAME] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Read-only project tools use the current directory. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
+priv const POSIX_HELP: str = "zarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ...) [-p TEXT | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. Each --allow-write grants creation of one new file only. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
 
 priv struct ProjectCall {
     id: str
@@ -7,23 +7,32 @@ priv struct ProjectCall {
     args: str
     valid: bool = true
     input: ToolInput
+    creation: Option<PosixCreate> = .None
 }
 
 // Reject the entire batch before any file access if the request includes
 // duplicate IDs, malformed arguments or capabilities outside this profile.
-priv fn inspection_batch(answer: Answer) -> Option<Vec<ProjectCall>> needs { SseHost } {
+priv fn inspection_batch(answer: Answer, writable: [str]) -> Option<Vec<ProjectCall>> needs { SseHost } {
     let calls: Vec<ProjectCall> = []
     let doc = std.json.Doc.new()
     for i in 0..answer.calls.len() {
         let call = answer.calls[i]
         let name = call.name.to_str() ?? return .None
-        if !replay_label(call.id, 512) || call.args.len() > 65536 { return .None }
+        let maximum = if name == "write" { POSIX_CREATE_ARGS } else { 65536u64 }
+        if !replay_label(call.id, 512) || call.args.len() > maximum { return .None }
         for j in 0..calls.len() { if calls[j].id == call.id { return .None } }
         let args = call.args.to_str() ?? return .None
         if decode(mut doc, args, detached_sink()) != .Ok || !doc.root().is_object() { return .None }
         let input = ToolInput {}
-        if tool_arguments(name, doc.root(), mut input) != "" { return .None }
-        calls.push(ProjectCall { id: call.id.clone(), name, args, input })
+        let creation: Option<PosixCreate> = .None
+        if name == "write" {
+            let file = posix_parse_create(doc.root(), writable) ?? return .None
+            for prior in calls {
+                if prior.creation is .Some(other) && file.path == other.path { return .None }
+            }
+            creation = .Some(move file)
+        } else if tool_arguments(name, doc.root(), mut input) != "" { return .None }
+        calls.push(ProjectCall { id: call.id.clone(), name, args, input, creation })
     }
     .Some(move calls)
 }
@@ -37,6 +46,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
     if file.name != "" && file.fd < 0 && !posix_log_open(project, mut file, true, mut memory) {
         return fail_chat("Cannot create this session. Choose a new name and a private state directory.")
     }
+    let schema = if settings.read_only { INSPECT_SCHEMA } else { CREATE_SCHEMA }
     let start = memory.history.len()
     let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
     memory.bytes += user.len()
@@ -46,12 +56,12 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
     loop {
         let turn = Budget {}
         let edits: Vec<ContextReplacement> = []
-        if !context_budget(memory.history.view_linear(), INSPECT_SCHEMA, memory.bytes + INSPECT_SCHEMA.len(), 0, 0, link.limit, mut turn, mut edits) {
+        if !context_budget(memory.history.view_linear(), schema, memory.bytes + schema.len(), 0, 0, link.limit, mut turn, mut edits) {
             return fail_chat("Project context full.")
         }
         let body = request_view(memory.history.view_linear(), RequestOptions {
             model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
-            effort: config.effort.clone(), tools: INSPECT_SCHEMA,
+            effort: config.effort.clone(), tools: schema.clone(),
         }, edits.view_linear())
         if body.len() > CHAT_BODY_LIMIT { return fail_chat("Project request too large.") }
         let stream = chat_stream(turn.thoughts)
@@ -71,15 +81,23 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         }
         count += stream.answer.calls.len()
         if count > 128 { return fail_chat("Project tool call limit reached.") }
-        let batch = inspection_batch(stream.answer) ?? return fail_chat("Invalid read-only tool batch.")
+        let batch = inspection_batch(stream.answer, settings.writable.view_linear())
+            ?? return fail_chat(if settings.read_only { "Invalid read-only tool batch." } else { "Invalid project tool batch or unassigned write." })
         let row = assistant_row(stream.answer, batch.view_linear())
         memory.bytes += row.len()
         memory.history.push(move row)
         for i in 0..batch.len() {
             let c = batch[i]
             let ok = false
-            let result = tool_inspect(project, c.name, c.input, mut ok) catch {
-                ProjectLimit {} => "error: project file or directory exceeds the inspection limit"
+            let result = if c.creation is .Some(file) {
+                let uncertain = false
+                let reply = posix_create(project, file, mut uncertain)
+                if uncertain { return fail_chat(reply) }
+                reply
+            } else {
+                tool_inspect(project, c.name, c.input, mut ok) catch {
+                    ProjectLimit {} => "error: project file or directory exceeds the inspection limit"
+                }
             }
             let name = c.name
             let args = c.args
@@ -94,7 +112,10 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
     }
 }
 
-priv fn inspect_banner(file: PosixLog) -> bool needs { std.sys.Stdio } {
+priv fn inspect_banner(file: PosixLog, read_only: bool) -> bool needs { std.sys.Stdio } {
+    if !read_only {
+        return say("ZARYA   create assigned files only   /new   /private   /effort   /exit\nIn-memory history. The local server controls its cache and logs.", true)
+    }
     let name = file.name
     let mode = if name == "" { "In-memory history." } else { "Saving project turns to $name.jsonl." }
     say("ZARYA   read-only project   /new   /resume NAME   /private   /effort   /exit\n$mode The local server controls its cache and logs.", true)
@@ -103,8 +124,15 @@ priv fn inspect_banner(file: PosixLog) -> bool needs { std.sys.Stdio } {
 priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
     needs { ModelAccess, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua, PosixStore }
 {
-    let config = prompt_config(INSPECT_PROMPT, PROMPT_SOURCE, settings.model, settings.effort, 98304)
+    let schema = if settings.read_only { INSPECT_SCHEMA } else { CREATE_SCHEMA }
+    let prompt = if settings.read_only { INSPECT_PROMPT } else { CREATE_PROMPT }
+    let config = prompt_config(prompt, PROMPT_SOURCE, settings.model, settings.effort, 98304)
         ?? return fail_chat("Invalid Lua prompt or model settings.")
+    if !settings.read_only {
+        let rule = posix_assignment(settings.writable.view_linear()) ?? return fail_chat("Invalid file assignment.")
+        config.system.push("\n")
+        config.system.push(rule)
+    }
     let memory = chat_memory(config.system)
     let file = PosixLog { name: settings.record_as.clone() }
     defer posix_log_close(mut file)
@@ -122,7 +150,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
     let reader = chat_reader()
     let controls = ChatControlState { effort: config.effort.clone() }
     let efforts = GLIMMER_EFFORTS
-    if !inspect_banner(file) { return 1 }
+    if !inspect_banner(file, settings.read_only) { return 1 }
     loop {
         let line = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
         let task = line ?? return 0
@@ -134,7 +162,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
             if cmd == "/new" || cmd == "/clear" {
                 posix_log_close(mut file)
                 memory = chat_memory(config.system)
-                if !inspect_banner(file) { return 1 }
+                if !inspect_banner(file, settings.read_only) { return 1 }
                 continue
             }
             if cmd.starts_with("/resume ") && settings.save {
@@ -148,7 +176,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                 posix_log_close(mut file)
                 file = move next
                 memory = move restored
-                if !inspect_banner(file) { return 1 }
+                if !inspect_banner(file, settings.read_only) { return 1 }
                 continue
             }
             if cmd == "/private" || cmd == "/incognito" {
@@ -159,11 +187,11 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                 let back = false
                 let result = converse(settings.address, settings.model, chat, settings.limit, .None, mut reader, true, mut back)
                 if result != 0 || !back { return result }
-                if !inspect_banner(file) { return 1 }
+                if !inspect_banner(file, settings.read_only) { return 1 }
                 continue
             }
             if cmd == "/help" {
-                if !inspect_banner(file) { return 1 }
+                if !inspect_banner(file, settings.read_only) { return 1 }
                 continue
             }
             let features = ChatControlFeatures { read_only: true }
@@ -176,7 +204,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
         let user = chat_row("user", task)
         let budget = Budget {}
         let edits: Vec<ContextReplacement> = []
-        if !context_budget(memory.history.view_linear(), INSPECT_SCHEMA, memory.bytes + INSPECT_SCHEMA.len(),
+        if !context_budget(memory.history.view_linear(), schema, memory.bytes + schema.len(),
                            user.len(), 1, settings.limit, mut budget, mut edits) {
             if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
             continue
@@ -197,7 +225,8 @@ pub fn main() -> u8 {
                 if settings.read_only { return fail_chat(POSIX_HELP) }
                 return private_session(settings)
             }
-            if !settings.read_only { return fail_chat(POSIX_HELP) }
+            if settings.sandbox || settings.protect || settings.allowed.len() != 0 ||
+               (!settings.read_only && settings.writable.len() == 0) { return fail_chat(POSIX_HELP) }
             provide { ProjectFs, PosixStore } {
                 let project = project_root() ?? return fail_chat("Cannot open this project.")
                 defer { let _ = project_close(project) }

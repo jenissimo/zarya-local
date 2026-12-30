@@ -23,11 +23,16 @@ def literal(value):
     return json.dumps(value, ensure_ascii=False).replace('$', '$$')
 
 
-def agent_constants(read_only, sandbox=False, outputs=False, network=False):
+def agent_constants(read_only, sandbox=False, outputs=False, network=False, *, create_only=False):
     native = CORE / 'native'
     specs = json.loads((native / 'tools.json').read_text(encoding='utf-8'))
     allowed = ['read', 'ls', 'find', 'grep']
-    if not read_only:
+    if create_only:
+        if read_only or sandbox or outputs or network:
+            raise ValueError("Invalid create-only tool profile.")
+        allowed.append('write')
+        specs['write']['about'] = 'Create one assigned new file in an existing directory. No overwrites.'
+    elif not read_only:
         allowed += ['edit', 'write']
     if sandbox and not read_only:
         allowed.extend(['bash', 'job'])
@@ -36,7 +41,7 @@ def agent_constants(read_only, sandbox=False, outputs=False, network=False):
     groups = {'': allowed}
     if sandbox and not network and not outputs:
         groups['CREW_'] = [name for name in allowed if name != 'job']
-    if not read_only:
+    if not read_only and not create_only:
         groups['DIRECT_'] = [*allowed, 'ask_user']
         groups['AUTO_'] = [*groups['DIRECT_'], 'start_intent', 'choose_workflow']
     schema, descriptions = {}, []
@@ -53,10 +58,13 @@ def agent_constants(read_only, sandbox=False, outputs=False, network=False):
             continue
         descriptions.append('{ name = %s, about = %s }' % (json.dumps(name), json.dumps(tool['about'], ensure_ascii=False)))
     adapter = ('local read_only = ' + json.dumps(read_only) + '\nlocal sandbox = ' + json.dumps(sandbox)
+               + '\nlocal create_only = ' + json.dumps(create_only)
                + '\nlocal network = ' + json.dumps(network)
                + '\nlocal outputs = ' + json.dumps(outputs) + '\nlocal tools = {'
                + ','.join(descriptions) + '}\n' + (native / 'setup.lua').read_text(encoding='utf-8'))
     label = 'OUTPUT' if outputs else 'SANDBOX' if sandbox else 'INSPECT' if read_only else 'AGENT'
+    if create_only:
+        label = 'CREATE'
     if network:
         label = 'WEB_' + label
     result = f'priv const {label}_PROMPT: str = {literal(adapter)}\n'
@@ -279,7 +287,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
            + agent_constants(False, True, True)
            + agent_constants(False, network=True) + agent_constants(False, True, network=True)
            + agent_constants(False, True, True, network=True) + draft_constants()
-           if agent else agent_constants(True) if inspect else ''), encoding='utf-8')
+           if agent else agent_constants(True) + agent_constants(False, create_only=True) if inspect else ''), encoding='utf-8')
 
 
 def check_imports(exe):

@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Standalone test in a disposable directory. Linux requires openat2 and O_TMPFILE.
-#include "../posix/files.c"
+#define _GNU_SOURCE 1
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <assert.h>
 #include <sys/wait.h>
 
@@ -23,7 +30,7 @@ static int test_sync(int fd) {
 }
 
 #define fsync test_sync
-#include "../posix/project_publish.c"
+#include "../posix/files.c"
 #undef fsync
 
 static int32_t put(int root, const char *name, const char *text) {

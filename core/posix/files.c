@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Descriptor-rooted project reads for Linux and macOS. No shell, network,
-// filesystem writes or path-based reopen after validation.
+// Descriptor-rooted project access for Linux and macOS. The create-only
+// tool uses the same path checks and credential exclusions.
 #define _GNU_SOURCE 1
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
@@ -343,3 +343,5 @@ int64_t zarya_inspect(int32_t root, uint32_t mode, const uint8_t *path, uint64_t
 done:
     close_walk(&w); return result;
 }
+
+#include "project_publish.c"

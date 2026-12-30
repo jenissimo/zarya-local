@@ -220,6 +220,7 @@ core/native/worker_process.blood
 core/native/workers.blood
 core/native/workflow.blood
 core/posix/README.md
+core/posix/create.blood
 core/posix/files.blood
 core/posix/files.c
 core/posix/main.blood
@@ -412,6 +413,7 @@ core/test/native_workflow.py
 core/test/network.py
 core/test/orbit.lua
 core/test/orbit.py
+core/test/posix_create.py
 core/test/posix_files.py
 core/test/posix_project.py
 core/test/posix_publish.c

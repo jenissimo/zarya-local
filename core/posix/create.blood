@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+// POSIX create-only policy. The C boundary must enforce create-new atomically
+// under the checked root; no path parser is a substitute for that boundary.
+priv const POSIX_CREATE_ARGS: u64 = 1024 * 1024
+priv const POSIX_CREATE_PATHS: u64 = 128
+
+priv struct PosixCreate { path: str, content: str }
+
+// Accept one leading ./ but never reinterpret a backslash on POSIX. All
+// comparisons below use exactly this normalized UTF-8 spelling.
+priv fn posix_create_name(raw: str) -> Option<str> {
+    if raw == "" || raw.len() > 4096 || raw.contains("\\") || raw.contains("\x00") { return .None }
+    let name = project_posix_path(raw, false) ?? return .None
+    if name.len() > 4096 || !entry_rule(name, .Eligible) { return .None }
+    for part in std.text.split(name, "/") {
+        if part.len() > 255 { return .None }
+    }
+    .Some(move name)
+}
+
+// Inputs are bounded to 128 entries. Refuse duplicates and prefix conflicts
+// also under ASCII case-folding, conservatively on case-insensitive volumes.
+priv fn posix_assignment(paths: [str]) -> Option<str> {
+    if paths.len == 0 || paths.len > POSIX_CREATE_PATHS { return .None }
+    let names: Vec<str> = []
+    let rule = std.bytes.Bytes.new()
+    rule.push_str("The project is read-only except for creating these exact new files (JSON data). Never overwrite an existing file or create other paths: [")
+    for path in paths {
+        let name = posix_create_name(path) ?? return .None
+        let folded = std.text.ascii_lower_str(name)
+        for previous in names {
+            let old = std.text.ascii_lower_str(previous)
+            if folded == old || folded.starts_with("$old/") || old.starts_with("$folded/") { return .None }
+        }
+        if names.len() != 0 { rule.push_byte(',') }
+        std.json.push_str_bytes(mut rule, name)
+        names.push(move name)
+    }
+    rule.push_byte(']')
+    .Some(rule.into_str() ?? return .None)
+}
+
+// Reject the complete object before any filesystem operation, including
+// duplicate keys and extra fields. Empty content is a legitimate new file.
+priv fn posix_parse_create(row: std.json.DocNode, paths: [str]) -> Option<PosixCreate> {
+    // inspect_session validates the complete immutable assignment once.
+    if paths.len == 0 || paths.len > POSIX_CREATE_PATHS || row.raw_bytes().len > POSIX_CREATE_ARGS ||
+       !replay_keys(row, ["path", "content", "preserve"]) { return .None }
+    let raw = (row.get("path") ?? return .None).as_str() ?? return .None
+    let name = posix_create_name(raw) ?? return .None
+    let allowed = false
+    for path in paths {
+        if (posix_create_name(path) ?? return .None) == name { allowed = true; break }
+    }
+    if !allowed { return .None }
+    let content = (row.get("content") ?? return .None).as_str() ?? return .None
+    if content.len() > PROJECT_BYTES || content.contains("\x00") { return .None }
+    if row.get("preserve") is .Some(note) {
+        let text = note.as_str() ?? return .None
+        if text.contains("\x00") { return .None }
+    }
+    .Some(PosixCreate { path: name, content })
+}
+
+// The caller must stop the task if uncertain is set. A nonzero value other
+// than -1 may mean the new file was installed but durability or verification
+// could not be confirmed; it must never be retried automatically.
+priv fn posix_create(project: ProjectRoot, call: PosixCreate, mut uncertain: bool) -> str needs { ProjectFs } {
+    if uncertain { return "error: a previous file creation is unconfirmed. Stop and inspect the project." }
+    let path = posix_create_name(call.path) ?? return "error: invalid create path"
+    if call.content.len() > PROJECT_BYTES || call.content.contains("\x00") { return "error: invalid create content" }
+    let code = ProjectFs.publish(project.fd, path, path.len(), call.content, call.content.len())
+    if code == 0 { return "Successfully created $path." }
+    if code == -1 { return "error: cannot create file; destination exists or is inaccessible." }
+    uncertain = true
+    "error: file creation could not be confirmed. Stop and inspect the project."
+}
+
+test "POSIX create assignments preserve only exact ordinary paths" {
+    let rule = posix_assignment(["./src/новый.txt", "other.txt"]) ?? ""
+    assert rule.contains("src/новый.txt") && rule.contains("other.txt")
+    assert posix_assignment([]) is .None
+    assert posix_assignment(["same", "./same"]) is .None
+    assert posix_assignment(["same", "SAME"]) is .None
+    assert posix_assignment(["src", "src/a"]) is .None
+    for path in ["../x", "/absolute", ".env", ".git/config", "node_modules/file", "a\\b", "a//b", "a/./b"] {
+        assert posix_assignment([path]) is .None
+    }
+}
+
+test "POSIX create parsing rejects duplicate, extra, NUL and unassigned fields" {
+    provide { std.Unsafe } { provide { SseHost } {
+        let paths: Vec<str> = ["src/новый.txt"]
+        let doc = std.json.Doc.new()
+        assert decode(mut doc, "{\"path\":\"./src/новый.txt\",\"content\":\"кот\",\"preserve\":\"leave other files\"}", detached_sink()) == .Ok
+        let .Some(call) = posix_parse_create(doc.root(), paths) else { assert false; return }
+        assert call.path == "src/новый.txt" && call.content == "кот"
+        let big = std.text.repeat("x", POSIX_CREATE_ARGS)
+        let oversized = std.json.Doc.new()
+        assert decode(mut oversized, "{\"path\":\"src/новый.txt\",\"content\":\"$big\"}", detached_sink()) == .Ok
+        assert posix_parse_create(oversized.root(), paths) is .None
+        for raw in ["{\"path\":\"src/новый.txt\",\"content\":\"a\",\"content\":\"b\"}",
+                    "{\"path\":\"src/новый.txt\",\"content\":\"a\",\"extra\":true}",
+                    "{\"path\":\"src/НОВЫЙ.txt\",\"content\":\"a\"}",
+                    "{\"path\":\"src/новый.txt\",\"content\":\"\\u0000\"}",
+                    "{\"path\":\"src/новый.txt\",\"content\":\"a\",\"preserve\":true}"] {
+            let bad = std.json.Doc.new()
+            assert decode(mut bad, raw, detached_sink()) == .Ok
+            assert posix_parse_create(bad.root(), paths) is .None
+        }
+    } }
+}

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build an offline standalone chat or read-only project client on macOS 15+ Apple Silicon.
+"""Build an offline standalone chat or project client on macOS 15+ Apple Silicon.
 
 python3 -B tools/macos_chat.py --source luajit-src.crate --objects macos-objects --output /new/zarya-chat
 The pinned source and Blood objects must already be available locally.
@@ -133,7 +133,7 @@ def build(source, objects, output, project=False):
                 if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino): output.unlink()
             except OSError: pass
             raise
-    profile = 'read-only project client' if project else 'private chat'
+    profile = 'project client' if project else 'private chat'
     print(f'Built macOS arm64 {profile}: {output}')
 
 
@@ -142,7 +142,7 @@ def main():
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--objects', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--project', action='store_true', help='Link the read-only project profile')
+    parser.add_argument('--project', action='store_true', help='Link the project tools')
     args = parser.parse_args()
     try:
         build(args.source, args.objects, args.output, project=args.project)

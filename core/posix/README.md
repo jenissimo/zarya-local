@@ -1,4 +1,4 @@
-# Read-only project client for Linux and Apple Silicon
+# Project client for Linux and Apple Silicon
 
 The project build adds read, ls, find and grep to the [standalone client](../standalone/README.md). The Blood code for interpreting requests, reading pages, matching globs, filtering results and shortening large tool messages is shared with Windows. LuaJIT provides the embedded prompt. A small C adapter opens files relative to the project directory. There is no Rust runtime or launcher.
 
@@ -33,6 +33,7 @@ From the repository root, run the local tests. The second suite starts a tempora
 python3 -B core/test/posix_files.py
 python3 -B core/test/posix_project.py "$PWD/out/inspect/zarya-posix"
 python3 -B core/test/posix_sessions.py "$PWD/out/inspect/zarya-posix"
+python3 -B core/test/posix_create.py "$PWD/out/inspect/zarya-posix"
 ~~~
 
 Launch from a project you want the local model to inspect. Use a trusted external server bound to loopback. The server can retain prompts, tool results and cache entries. By default the client keeps history in memory. A literal prompt can remain in shell history. Use -p - to read it from standard input.
@@ -41,6 +42,7 @@ Launch from a project you want the local model to inspect. Use a trusted externa
 export ZARYA_URL=http://127.0.0.1:18089/v1
 out/inspect/zarya-posix --read-only -p 'Where are command line options parsed?'
 out/inspect/zarya-posix --read-only --interactive
+out/inspect/zarya-posix --allow-write notes.md -p 'Read the project and create notes.md with build instructions.'
 out/inspect/zarya-posix --private
 ~~~
 
@@ -48,7 +50,13 @@ Use `-p` for one task. For an ongoing read-only conversation, start at a termina
 
 Use `/private` or `/incognito` for a separate conversation without tools or project messages. Inside it, `/new` and `/clear` clear only private history. Use `/back` to discard that conversation and return to the previous project and effort setting. Use `/exit` to leave the client. Lines starting with a slash are treated as local commands in both parts of this interactive project session.
 
-The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid or interrupted model response ends the session. Neither mode provides shell commands, file writes, downloads, managed inference or project plug-ins.
+The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid or interrupted model response ends the session. The client has no shell, downloads, managed inference or project plug-ins.
+
+## Creating assigned files
+
+Give one --allow-write option per new project-relative filename, up to 128. This mode keeps the conversation in memory and adds write to the inspection tools. It cannot resume an existing session. The parent directory must exist. The model may create an assigned UTF-8 file with mode 0600. It cannot overwrite that file or edit existing files. Tool arguments for one write are limited to 1 MiB of JSON. The read-only profile still rejects all writes.
+
+The host validates the entire batch of tool arguments and assignments before acting. A filesystem error can occur after an earlier valid file was created. An occupied name always wins. If the final publication or durability check is inconclusive, the client stops the task. Inspect the destination before retrying.
 
 ## Saving project conversations
 
@@ -72,9 +80,9 @@ File locks are advisory. Keep the state directory away from other writers. An in
 * Find and grep use case-sensitive ignore rules on these targets. Ignore rules guide discovery. They do not protect a file from an explicit read. Keep secrets outside the project even when ignored.
 * Descriptor checks and metadata comparisons can reject concurrent changes. They cannot prevent another local process from rewriting a file. Inspect a stable tree. This preview provides bounded file access only and does not provide a sandbox for running programs.
 
-## Create-only adapter experiment
+## Checking file creation
 
-The project client remains read-only. A separate test exercises a candidate filesystem adapter in a temporary project. It covers a late arrival, simultaneous writers, failed flushes, credential paths, links, special files and cleanup.
+A separate test exercises the filesystem adapter in a temporary project. It covers a late arrival, simultaneous writers, failed flushes, credential paths, links, special files and cleanup.
 
 ~~~sh
 (

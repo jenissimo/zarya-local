@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Included after files.c in the same translation unit. The read-only
-// program does not link this adapter. Reuses the same project walk.
+// Included by files.c. The read-only profile never dispatches a write.
 
 #define Z_PUBLISH_LIMIT (8u * 1024u * 1024u)
 
@@ -68,8 +67,12 @@ int32_t zarya_publish_new(int32_t root, const uint8_t *path, uint64_t path_len,
     int parent=w.fd[w.count-1];
     if (!walk_ok(&w) || !policy_fd(&policy,parent) || !fd_path(parent,parent_path) ||
         hidden_ancestor(parent_path)) goto done;
+    // Refuse parent aliases, including case or normalization aliases.
+    char expected[Z_PATH_MAX+1];
+    int size=snprintf(expected,sizeof expected,"%s/%.*s",policy.root,(int)path_len,(const char *)path);
+    if (size<0 || (size_t)size>=sizeof expected) goto done;
     int n=snprintf(dest,sizeof dest,"%s/%s",parent_path,leaf);
-    if (n<0 || (size_t)n>=sizeof dest || blocked(&policy,dest)) goto done;
+    if (n<0 || (size_t)n>=sizeof dest || strcmp(expected,dest) || blocked(&policy,dest)) goto done;
 #ifdef __linux__
     // No source pathname to race or clean up. Require anonymous staging
     // on this filesystem. Never fall back to a partial destination.

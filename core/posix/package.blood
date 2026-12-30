@@ -6,7 +6,7 @@ Package {
     caps: [.Env, .Stdio, .Net, .Clock]
     ffi: Ffi {
         symbols: [
-            "@indirect", "zarya_root", "zarya_inspect", "zarya_release",
+            "@indirect", "zarya_root", "zarya_inspect", "zarya_release", "zarya_publish_new",
             "zarya_session_dir", "zarya_session_open", "zarya_session_read", "zarya_session_append",
             "luaL_newstate", "luaL_openlibs", "lua_close", "luaL_loadbufferx",
             "lua_pushlstring", "lua_pushnumber", "lua_pcall", "lua_tolstring",

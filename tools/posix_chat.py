@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compile the private or read-only client for Linux x64 or Apple Silicon without a target SDK.
+"""Compile the private or project client for Linux x64 or Apple Silicon without a target SDK.
 
 The first step produces relocatable objects. Only Linux x64 linking is tested.
 The inputs to the linker must come from a trusted local build.
@@ -117,6 +117,9 @@ def objects_for(directory, target, project=False):
 
 
 def project_sources():
+    included = blood_chat.CORE / 'posix' / 'project_publish.c'
+    if not included.is_file() or included.is_symlink():
+        raise ValueError('Missing checked project publication source.')
     for name in ('files.c', 'session_store.c'):
         source = blood_chat.CORE / 'posix' / name
         if not source.is_file() or source.is_symlink():
@@ -162,7 +165,7 @@ def main():
     link.add_argument('--luajit', type=Path, required=True)
     for cmd in (build, link):
         cmd.add_argument('--output', type=Path, required=True)
-        cmd.add_argument('--project', action='store_true', help='Include the read-only project tools.')
+        cmd.add_argument('--project', action='store_true', help='Include project inspection and assigned file creation.')
     args = parser.parse_args()
     try:
         if args.command == 'objects':
