@@ -236,6 +236,8 @@ core/posix/sandbox_linux.c
 core/posix/sandbox_linux.h
 core/posix/session.blood
 core/posix/session_store.c
+core/posix/supervise_linux.c
+core/posix/supervise_linux.h
 core/prompts/check.md
 core/prompts/implement-and-review.md
 core/prompts/implement.md
@@ -435,6 +437,7 @@ core/test/posix_sandbox.py
 core/test/posix_sandbox_seccomp.c
 core/test/posix_sandbox_vm.c
 core/test/posix_sessions.py
+core/test/posix_supervise.c
 core/test/private_switch.py
 core/test/process_meter.py
 core/test/profile_validation.py

@@ -17,9 +17,10 @@ import time
 CORE = Path(__file__).resolve().parents[1]
 
 
-def build(output, *sources, static=False):
+def build(output, *sources, static=False, defines=()):
     subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                     *(["-static"] if static else []),
+                    *("-D" + define for define in defines),
                     *(CORE / src for src in sources), "-o", output], check=True, timeout=60)
 
 
@@ -84,10 +85,15 @@ def main():
         root.mkdir()
         build(root / "sandbox", "test/posix_sandbox.c", "posix/sandbox_linux.c")
         build(root / "seccomp", "test/posix_sandbox_seccomp.c")
+        build(root / "supervise", "test/posix_supervise.c", "posix/supervise_linux.c", "posix/sandbox_linux.c")
         if args.kernel:
             guest(work, root, args.kernel.resolve(strict=True))
         else:
+            build(root / "supervise-stub", "test/posix_supervise.c", "posix/supervise_linux.c",
+                  defines=("ZARYA_SUPERVISE_TEST_STUB",))
             subprocess.run([root / "seccomp"], check=True, timeout=15)
+            subprocess.run([root / "supervise-stub"], check=True, timeout=15)
+            subprocess.run([root / "supervise"], check=True, timeout=15)
             result = subprocess.run([root / "sandbox", root / "sandbox"], check=True, timeout=15,
                                     stdout=subprocess.PIPE, text=True)
             print(result.stdout, end="")

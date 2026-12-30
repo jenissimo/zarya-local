@@ -30,7 +30,7 @@ int main(void) {
     setbuf(stdout, NULL);
     long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     printf("Landlock ABI %ld\n", abi);
-    int ok = abi >= 3 && !chmod("/tmp", 01777) && run("/seccomp") && run("/sandbox");
+    int ok = abi >= 3 && !chmod("/tmp", 01777) && run("/seccomp") && run("/sandbox") && run("/supervise");
     puts(ok ? "ZARYA_GUEST_OK" : "ZARYA_GUEST_FAILED");
     // The test runner owns the VM and stops it after observing the result.
     for (;;) pause();

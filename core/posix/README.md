@@ -96,7 +96,9 @@ File locks are advisory. Keep the state directory away from other writers. An in
 
 ## Linux command isolation experiment
 
-The child-side adapter in `sandbox_linux.c` is tested independently. The project client still exposes no command tool. A supervising process must supply an approved executable and libraries, select safe input versions using the project policy, enforce deadlines and memory limits, collect bounded output and confirm shutdown.
+The stand-alone supervisor in supervise_linux.c runs one program with the sandbox_linux.c adapter. It limits elapsed time, virtual address space and each output stream. The caller can signal cancellation through a file descriptor. The supervisor waits for the child on all normal and forced stops. It requires exclusive ownership of child reaping, stable descriptors and a single-threaded launch context.
+
+The project client still exposes no command tool. Integration requires trusted executable and library selection, approved input versions and output sanitization. The child cannot create processes or threads. These restrictions are too narrow for a general shell or build toolchain. The address space limit does not measure resident memory.
 
 The child requires Landlock ABI 3 or later, seccomp and `close_range`. It drops inherited descriptors, uses a fixed environment and accepts only pipes as standard streams. Its working directory grants no access. The caller grants specific regular files by open descriptor, up to 128 single-link inputs and 64 trusted program or library files. The filter denies network sockets, file writes and process creation. Programs needing subprocesses or threads cannot run in this profile. Metadata operations such as `stat` can still report file attributes outside the selected set. An open handle alone does not freeze the file contents.
 
@@ -106,7 +108,7 @@ Run as an ordinary user on Linux x86-64 with glibc, Linux development headers an
 python3 -B core/test/posix_sandbox.py --require-landlock
 ~~~
 
-On an older kernel, omit `--require-landlock` to check the refusal path and seccomp in isolation. For a full check without changing the host kernel, use a trusted local Ubuntu kernel with a built-in serial console, initramfs and Landlock support. This route needs QEMU x86, cpio, static glibc development files and Ubuntu's x86-64 loader and library paths. It boots a temporary RAM filesystem with no guest network, disk image or host shares. The init process runs both tests as an unprivileged user. No project, credentials, model or user home is copied.
+On an older kernel, omit `--require-landlock` to check the refusal path and seccomp in isolation. The local runner also tests supervisor cleanup with a test-only stub. The stub runs only the compiled test fixture and provides no isolation. For a full check without changing the host kernel, use a trusted local Ubuntu kernel with a built-in serial console, initramfs and Landlock support. This route needs QEMU x86, cpio, static glibc development files and Ubuntu's x86-64 loader and library paths. It boots a temporary RAM filesystem with no guest network, disk image or host shares. The init process runs all three tests as an unprivileged user using the real sandbox adapter. No project, credentials, model or user home is copied.
 
 ~~~sh
 python3 -B core/test/posix_sandbox.py --kernel /path/to/vmlinuz
