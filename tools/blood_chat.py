@@ -70,6 +70,11 @@ def stage_sources(stage, library, agent=False):
             if (stage / file.name).exists():
                 raise ValueError(f'Duplicate module {file.name}')
             shutil.copy2(file, stage)
+    if agent:
+        for file in (ROOT / 'reader/blood').glob('reader_*.blood'):
+            if (stage / file.name).exists():
+                raise ValueError(f'Duplicate reader module {file.name}')
+            shutil.copy2(file, stage)
     prompt = (CORE / 'lua/prompt.lua').read_text(encoding='utf-8')
     servers = (CORE / 'lua/servers.lua').read_text(encoding='utf-8') if agent else ''
     version = tomllib.loads((CORE / 'Cargo.toml').read_text(encoding='utf-8'))['package']['version']

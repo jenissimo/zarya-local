@@ -122,6 +122,12 @@ priv fn worker_combine(node: std.json.DocNode, mut staged: str) -> Option<str> n
     let pins: Vec<u64> = []
     defer project_release(pins)
     let group = worker_group(project, node, mut pins) ?? return .None
+    worker_delivery(project, group, mut staged)
+}
+
+priv fn worker_delivery(project: ProjectRoot, group: WorkerGroup, mut staged: str) -> Option<str>
+    needs { ProjectFs, ProjectWrite, std.sys.Env }
+{
     let tree = Inventory {}
     let proposed = Map.new<str, FileMark>()
     for name in group.base.names {

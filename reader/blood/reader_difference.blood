@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+// Word-level comparison from reader/src/compare.rs. Ranges are UTF-8 bytes.
+@derive(Copy)
+priv struct ReaderRange { from: u32, to: u32 }
+priv struct ReaderWords {
+    gone: Vec<ReaderRange>
+    added: Vec<ReaderRange>
+    readable: bool
+}
+
+priv fn reader_words(text: str) -> Vec<ReaderRange> {
+    let out: Vec<ReaderRange> = []
+    let at = 0u64
+    let inside = false
+    while at < text.len() {
+        let ch = std.text.decode_char(text, at)
+        let end = at + ch.len
+        let letter = std.text.is_alphanumeric(ch.c) || ch.c == 95
+        if letter && inside && out.len() > 0 {
+            out[out.len() - 1].to = end.to_u32()
+        } else if !std.text.is_whitespace(ch.c) {
+            out.push(ReaderRange { from: at.to_u32(), to: end.to_u32() })
+        }
+        inside = letter
+        at = end
+    }
+    out
+}
+
+priv fn reader_word_equal(a: str, ar: ReaderRange, b: str, br: ReaderRange) -> bool {
+    a[ar.from.to_u64()..ar.to.to_u64()] == b[br.from.to_u64()..br.to.to_u64()]
+}
+
+priv fn reader_gap_spaces(text: str, from: u64, to: u64) -> bool {
+    let at = from
+    while at < to {
+        let ch = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(ch.c) { return false }
+        at += ch.len
+    }
+    true
+}
+
+priv fn reader_changed_ranges(text: str, words: [ReaderRange], head: u64, keep: [bool]) -> Vec<ReaderRange> {
+    let out: Vec<ReaderRange> = []
+    for i in 0..keep.len {
+        if keep[i] { continue }
+        let word = words[head + i]
+        if out.len() > 0 && reader_gap_spaces(text, out[out.len() - 1].to.to_u64(), word.from.to_u64()) {
+            out[out.len() - 1].to = word.to
+        } else { out.push(word) }
+    }
+    out
+}
+
+priv fn reader_difference(old: str, new: str) -> ReaderWords {
+    let a = reader_words(old)
+    let b = reader_words(new)
+    let most = std.num.min(a.len(), b.len())
+    let head = 0u64
+    while head < most && reader_word_equal(old, a[head], new, b[head]) { head += 1 }
+    let tail = 0u64
+    while tail < most - head && reader_word_equal(old, a[a.len() - tail - 1], new, b[b.len() - tail - 1]) { tail += 1 }
+    let rows = a.len() - head - tail
+    let cols = b.len() - head - tail
+    let keep_a: Vec<bool> = Vec.filled(rows, false)
+    let keep_b: Vec<bool> = Vec.filled(cols, false)
+    let common = head + tail
+    // The Rust implementation skips the quadratic pass above this limit.
+    if rows > 0 && cols > 0 && cols <= 1000000 / rows {
+        let wide = cols + 1
+        let best: Vec<u16> = Vec.filled((rows + 1) * wide, 0u16)
+        let i = rows
+        while i > 0 {
+            i -= 1
+            let k = cols
+            while k > 0 {
+                k -= 1
+                best[i * wide + k] = if reader_word_equal(old, a[head + i], new, b[head + k]) {
+                    1 + best[(i + 1) * wide + k + 1]
+                } else { std.num.max(best[(i + 1) * wide + k], best[i * wide + k + 1]) }
+            }
+        }
+        let i = 0u64
+        let k = 0u64
+        while i < rows && k < cols {
+            if reader_word_equal(old, a[head + i], new, b[head + k]) {
+                keep_a[i] = true
+                keep_b[k] = true
+                i += 1
+                k += 1
+                common += 1
+            } else if best[(i + 1) * wide + k] >= best[i * wide + k + 1] { i += 1 }
+            else { k += 1 }
+        }
+    }
+    ReaderWords {
+        gone: reader_changed_ranges(old, a.view_linear(), head, keep_a.view_linear()),
+        added: reader_changed_ranges(new, b.view_linear(), head, keep_b.view_linear()),
+        readable: common * 5 >= std.num.max(a.len(), b.len()) * 2
+    }
+}
+
+test "reader word differences use byte ranges and merge whitespace" {
+    let d = reader_difference("Привет старый мир!", "Привет новый мир!")
+    assert d.readable && d.gone.len() == 1 && d.added.len() == 1
+    assert d.gone[0].from == 13 && d.gone[0].to == 25
+    assert d.added[0].from == 13 && d.added[0].to == 23
+    let d = reader_difference("a b c", "a x y c")
+    assert d.gone.len() == 1 && d.gone[0].from == 2 && d.gone[0].to == 3
+    assert d.added.len() == 1 && d.added[0].from == 2 && d.added[0].to == 5
+}
+
+test "reader word differences preserve punctuation and tie order" {
+    let d = reader_difference("a, b", "a! b")
+    assert d.gone.len() == 1 && d.gone[0].from == 1 && d.gone[0].to == 2
+    assert d.added.len() == 1 && d.added[0].from == 1 && d.added[0].to == 2
+    let d = reader_difference("x y", "y x")
+    assert d.gone.len() == 1 && d.gone[0].from == 0 && d.gone[0].to == 1
+    assert d.added.len() == 1 && d.added[0].from == 2 && d.added[0].to == 3
+    assert reader_difference("", "").readable
+}

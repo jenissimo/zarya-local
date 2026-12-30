@@ -22,6 +22,10 @@ $env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
 python -B core/test/native_sandbox.py out/native/zarya.exe
 python -B core/test/native_output.py out/native/zarya.exe
 python -B core/test/native_approval.py out/native/zarya.exe
+python -B core/test/native_workers.py out/native/zarya.exe
+# Offline comparison tests also need rustc on PATH
+python -B core/test/native_reader.py out/native/zarya.exe
+python -B core/test/native_blocks.py out/native/zarya.exe
 python -B core/test/native_safety.py out/native/zarya.exe
 python -B core/test/native_evidence.py out/native/zarya.exe
 # Optional cross-checks with a separate build of the full hybrid client
@@ -176,6 +180,38 @@ The parent must exist. Start with a new or completely empty directory. A missing
 
 With `--protect`, run tests again without an output grant. A command with a writable output cannot confirm a suite, even when the files stayed unchanged. The optional `ZARYA_TEST_BUN` executable also exercises a local build followed by a separate read-only invocation in `native_output.py`.
 
+## Running isolated workers
+
+Use a client installed outside the project. The trusted host sends one JSON plan on stdin to `zarya --workers`. The CLI prepares all working copies, runs the clients and collects their changes for review. The model cannot create workers or extend their assignments. For example, from PowerShell 7 in a project with these three files, run the following.
+
+~~~powershell
+$client = 'C:\path\to\native\zarya.exe'
+$plan = @{
+    parallel = 2
+    timeout = 900
+    tasks = @(
+        @{task='Fix the parser using the grammar.'; files=@('src/parser.c','grammar.txt'); write=@('src/parser.c')}
+        @{task='Add a case from the grammar.'; files=@('tests/parser.txt','grammar.txt'); write=@('tests/parser.txt')}
+    )
+}
+$wire = $plan | ConvertTo-Json -Depth 8 -Compress
+$result = $wire | & $client --workers
+if ($LASTEXITCODE) { throw 'Worker batch stopped. Inspect the retained copies.' }
+$proposal = $result | ConvertFrom-Json -AsHashtable
+$proposal.workers
+$proposal.view.path
+~~~
+
+The host chooses 1–8 independent tasks. Each task has up to 16,384 UTF-8 bytes, a list of existing input files and 1–128 exact writable inputs. Assignment sets must be disjoint. The input budget applies to their union, including shared reads. The complete plan must fit in 4 MiB. Keep installed dependencies, mutable caches, Git metadata and build products outside worker views. Review and test the combined proposal in a separate directory. Changes never flow back into the checkout automatically.
+
+The default is one client at a time. Set `parallel` to a number from one through the task count. This limits live client processes. A single-slot server can still serialize their inference. One batch holds a shared managed-server lease. Each worker uses its own history and verifies its own connection. The trusted external loopback option follows the usual project policy. Tasks travel over stdin. Zarya never puts their text on the command line. Worker session logs are disabled. The normal `ZARYA_PROTECT` recovery policy applies separately.
+
+Shell tools are disabled by default. Set `sandbox` to true to enable read-only PSEC checks inside each job. A worker cannot authorize output directories, start a nested batch through the model, or approve a tool. The host checks all selected bytes again before launch and collection. Workers share no writable files.
+
+The `timeout` is 1–7,200 seconds, default 1,800. It covers the queue from the start of scheduling through task completion. File preparation, managed model startup, shutdown and final collection have separate lifetimes. A failure cancels the remaining jobs and suppresses the combined result. Closing the host process also closes the Windows jobs. The client emits progress on stderr. On success stdout contains a `view` receipt plus `workers` in task order. Each entry contains its path and captured report, limited to 1 MiB including diagnostics. Treat reports as untrusted text. A successful queue does not certify the code.
+
+The host retains the worker copies under its temporary directory for inspection, even after a failed task. The CLI identifies those folders on stderr. Protect them like the project itself. Remove only the copies you own after reviewing them.
+
 ## Preparing worker inputs
 
 Use `--worker-view` as an offline host command from the source project. Pass a nonempty list of exact paths. For large lists, `--manifest -` reads a UTF-8 JSON array of path strings from stdin. No local server is required. The command reads current bytes including unstaged edits and new files. It never runs Git, scans the entire checkout, installs dependencies or writes a project journal.
@@ -226,6 +262,10 @@ Use a separate working copy containing only that worker's inputs. Supply one `--
 The client tells the model the exact names and checks every edit and write before running a batch. Names are relative and case sensitive. Slashes and backslashes are equivalent and a leading `./` is optional. An assignment grants no directory or wildcard access. Invalid, duplicate and overlapping names stop the task. New files can create their parent folders. The client checks the spelling of existing directories and files before publishing.
 
 Assignments limit project writes only. File tools can still read other accessible inputs. Commands with `--sandbox` still have read-only project access. `--protect` snapshots the entire eligible working copy, including shared inputs. Neither the original checkout nor a writable dependency cache belongs in a worker's view.
+
+## Reader comparison
+
+The [offline reader interface](../../reader/blood/README.md) compares blocks, highlights word changes and relocates marked text using UTF-8 byte offsets. The separate Rust reader still provides document parsing and the interactive review UI.
 
 ## Editing and limits
 

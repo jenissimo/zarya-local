@@ -120,6 +120,7 @@ core/native/paths.blood
 core/native/points.blood
 core/native/program.blood
 core/native/publish.blood
+core/native/reader_cli.blood
 core/native/recovery.blood
 core/native/report_detail.blood
 core/native/reports.blood
@@ -135,6 +136,9 @@ core/native/transcript.blood
 core/native/turn.blood
 core/native/versions.blood
 core/native/worker.blood
+core/native/worker_plan.blood
+core/native/worker_process.blood
+core/native/workers.blood
 core/prompts/check.md
 core/prompts/implement-and-review.md
 core/prompts/implement.md
@@ -241,6 +245,7 @@ core/test/managed_probe.py
 core/test/model_meter.py
 core/test/native_agent.py
 core/test/native_approval.py
+core/test/native_blocks.py
 core/test/native_changes.py
 core/test/native_collect.py
 core/test/native_console.py
@@ -249,12 +254,14 @@ core/test/native_events.py
 core/test/native_evidence.py
 core/test/native_iterations.py
 core/test/native_output.py
+core/test/native_reader.py
 core/test/native_recovery.py
 core/test/native_safety.py
 core/test/native_sandbox.py
 core/test/native_sessions.py
 core/test/native_terminal.py
 core/test/native_worker.py
+core/test/native_workers.py
 core/test/network.py
 core/test/orbit.lua
 core/test/orbit.py
@@ -485,6 +492,12 @@ plugins/radio/vibe.lua
 plugins/radio/voices.py
 reader/Cargo.lock
 reader/Cargo.toml
+reader/blood/README.md
+reader/blood/reader_blocks.blood
+reader/blood/reader_difference.blood
+reader/blood/reader_field.blood
+reader/blood/reader_refit.blood
+reader/blood/reader_words.blood
 reader/build.rs
 reader/page/index.html
 reader/page/page.css

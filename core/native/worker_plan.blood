@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+// The host accepts only a small, explicit plan before creating any workers.
+priv struct WorkerTask {
+    task: str
+    files: Vec<str>
+    write: Vec<str>
+}
+
+priv struct WorkerPlan {
+    tasks: Vec<WorkerTask> = []
+    parallel: u64 = 1
+    timeout: u64 = 1800
+    sandbox: bool = false
+}
+
+priv fn worker_plan_name(raw: str) -> Option<str> {
+    if raw.len() > 4096 { return .None }
+    let name = assigned_name(raw)
+    if extract_parts(name) is .None { return .None }
+    .Some(move name)
+}
+
+priv fn worker_plan(node: std.json.DocNode) -> Option<WorkerPlan> needs { ProjectFs } {
+    if !replay_keys(node, ["tasks", "parallel", "timeout", "sandbox"]) { return .None }
+    let tasks = node.get("tasks") ?? return .None
+    if !tasks.is_array() || tasks.len() == 0 || tasks.len() > 8 { return .None }
+    let plan = WorkerPlan {}
+    if node.get("parallel") is .Some(value) { plan.parallel = value.as_u64() ?? return .None }
+    if node.get("timeout") is .Some(value) { plan.timeout = value.as_u64() ?? return .None }
+    if node.get("sandbox") is .Some(value) { plan.sandbox = value.as_bool() ?? return .None }
+    if plan.parallel == 0 || plan.parallel > 8 || plan.parallel > tasks.len() ||
+       plan.timeout == 0 || plan.timeout > 7200 { return .None }
+    let union = Map.new<str, bool>()
+    let owners = Map.new<str, bool>()
+    let items = tasks.elems()
+    while items.next(tasks) is .Some(item) {
+        if !replay_keys(item, ["task", "files", "write"]) { return .None }
+        let task = (item.get("task") ?? return .None).as_str() ?? return .None
+        if task.len() == 0 || task.len() > 16384 || task.contains("\x00") || blank(task) { return .None }
+        let inputs = item.get("files") ?? return .None
+        let writes = item.get("write") ?? return .None
+        if !inputs.is_array() || inputs.len() == 0 || inputs.len() > INVENTORY_ENTRIES ||
+           !writes.is_array() || writes.len() == 0 || writes.len() > 128 { return .None }
+        let seen = Map.new<str, bool>()
+        let files: Vec<str> = []
+        let entries = inputs.elems()
+        while entries.next(inputs) is .Some(entry) {
+            let raw = entry.as_str() ?? return .None
+            let name = worker_plan_name(raw) ?? return .None
+            if seen.contains(name) { return .None }
+            seen.insert(name.clone(), true)
+            if !union.contains(name) {
+                if union.len() >= INVENTORY_ENTRIES { return .None }
+                union.insert(name.clone(), true)
+            }
+            files.push(move name)
+        }
+        files.sort()
+        let write: Vec<str> = []
+        let args = writes.elems()
+        while args.next(writes) is .Some(entry) {
+            let raw = entry.as_str() ?? return .None
+            let name = worker_plan_name(raw) ?? return .None
+            if !seen.contains(name) || owners.contains(name) { return .None }
+            let win = name.replace("/", "\\")
+            for old in write {
+                if scope_intersects(win, old.replace("/", "\\")) { return .None }
+            }
+            owners.insert(name.clone(), true)
+            write.push(move name)
+        }
+        plan.tasks.push(WorkerTask { task, files, write })
+    }
+    .Some(move plan)
+}
+
+test "worker plans validate fields, bounds and assignments" {
+    provide { std.Unsafe } {
+        provide { ProjectFs, SseHost } {
+            let doc = std.json.Doc.new()
+            assert decode(mut doc, "{\"tasks\":[{\"task\":\"one\",\"files\":[\"src/a\",\"shared\"],\"write\":[\"./src/a\"]},{\"task\":\"two\",\"files\":[\"src/b\",\"shared\"],\"write\":[\"src/b\"]}],\"parallel\":2}", detached_sink()) == .Ok
+            let .Some(plan) = worker_plan(doc.root()) else { assert false; return }
+            assert plan.tasks.len() == 2 && plan.parallel == 2 && plan.timeout == 1800 && !plan.sandbox
+            assert plan.tasks[0].write[0] == "src/a"
+            let bad = std.json.Doc.new()
+            assert decode(mut bad, "{\"tasks\":[{\"task\":\"x\",\"files\":[\"a\",\"./a\"],\"write\":[\"a\"]}]}", detached_sink()) == .Ok
+            assert worker_plan(bad.root()) is .None
+            let conflict = std.json.Doc.new()
+            assert decode(mut conflict, "{\"tasks\":[{\"task\":\"x\",\"files\":[\"a\",\"A\"],\"write\":[\"a\",\"A\"]}]}", detached_sink()) == .Ok
+            assert worker_plan(conflict.root()) is .None
+            let extra = std.json.Doc.new()
+            assert decode(mut extra, "{\"tasks\":[],\"unknown\":true}", detached_sink()) == .Ok
+            assert worker_plan(extra.root()) is .None
+        }
+    }
+}

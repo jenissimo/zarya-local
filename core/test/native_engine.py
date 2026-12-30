@@ -196,6 +196,31 @@ class Managed(unittest.TestCase):
             self.assertEqual(out.strip(), b"fixture-answer", err)
         return p.pid
 
+    def test_workers_join_one_managed_server_with_one_lease_per_request(self):
+        tasks = []
+        for name in ("one", "two"):
+            (self.work / name).write_bytes(b"input\n")
+            tasks.append(dict(task="review " + name, files=[name], write=[name]))
+        p = subprocess.run([self.exe, "--workers"], cwd=self.work, env=self.env,
+                           input=json.dumps(dict(tasks=tasks, parallel=2)).encode(),
+                           capture_output=True, timeout=24)
+        self.assertEqual(p.returncode, 0, (p.stderr, self.starts()))
+        data = json.loads(p.stdout)
+        self.assertEqual([r["report"] for r in data["workers"]], ["fixture-answer"] * 2)
+        self.assertEqual(set(data["view"]["files"]), {"one", "two"})
+        first, = self.starts()
+        calls = self.records("post")
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertEqual(call["pid"], first["pid"])
+            self.assertTrue(call["leased"])
+            self.assertTrue(call["tools"])
+            self.assertEqual(call["messages"], 2)
+            self.assertEqual(call["post"]["reasoning_effort"], "xhigh")
+        self.assertFalse((self.home / "sessions").exists())
+        self.client("--stop")
+        self.gone(first)
+
     def test_reuse_defaults_context_and_stop(self):
         self.client("-m", "glimmer", "-p", "first")
         first, = self.starts()
