@@ -290,6 +290,7 @@ core/test/native_agent.py
 core/test/native_approval.py
 core/test/native_blocks.py
 core/test/native_changes.py
+core/test/native_child_life.py
 core/test/native_collect.py
 core/test/native_console.py
 core/test/native_engine.py

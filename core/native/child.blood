@@ -98,134 +98,310 @@ priv fn child_cancel(mut report: ChildReport) -> u32 {
     995 // ERROR_OPERATION_ABORTED
 }
 
-// Check the deadline and process status even while the pipe is continuously
-// readable. Only this thread owns the read side. No blocking read waits for
-// a full buffer or for EOF from an inherited writer.
-priv fn child_collect(child: WinChild, reader: u64, deadline: u64, mut report: ChildReport,
-                      mut live: LiveTerminal, showing: bool, began: u64) -> u32
-    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.sys.Clock, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+// A lifecycle owns its pipe and its kill-on-close job/process handles. Its
+// caller must retain the existing PSEC handle, input pins and output grants
+// until child_life_finish has completed. Polling alone does not create a
+// background worker and does not make it safe to leave the owning scope.
+
+priv struct ChildLife {
+    child: WinChild = WinChild {}
+    reader: u64 = 0
+    writer: u64 = 0
+    began: u64 = 0
+    deadline: u64 = 0
+    received: u64 = 0
+    ended: bool = false
+    eof: bool = false
+    linger: u64 = 0
+    done: bool = false
+    result: u32 = 0
+    started: bool = false
+    finished: bool = false
+}
+
+// Allocate the output pipe independently of terminal setup, as in the
+// original synchronous path. Even a failed prepare needs finish.
+priv fn child_life_prepare(mut life: ChildLife) -> bool needs { ChildPipe, WinLaunch } {
+    if life.started || life.finished || life.done || life.reader != 0 || life.writer != 0 {
+        life.done = true
+        life.result = 87
+        return false
+    }
+    if ChildPipe.create(mut life.reader, mut life.writer, 0, 65536) == 0 {
+        life.result = win_failure()
+        life.done = true
+        return false
+    }
+    true
+}
+
+// On every outcome, including an error, the caller owns life until finish.
+// No partial child result can become a successful completion.
+priv fn child_life_start(mut life: ChildLife, exe: [u16], mut command: [u16], env: [u16], folder: [u16],
+                         psec: u64, timeout_ms: u64, mut report: ChildReport)
+    needs { ChildPipe, WinJobs, WinLaunch, std.Unsafe, std.sys.Clock }
 {
-    let data: [u8; 16384] = [0; 16384]
-    let received = 0u64
-    let eof = false
-    let ended = false
-    let linger = 0u64
-    let wait_ms = 0u64
-    let poll_at = began
-    let paint_at = began.saturating_add(200000000)
-    loop {
-        let now = std.sys.Clock.now()
-        if showing && now >= poll_at {
-            let choice = live_cancel(mut live) ?? return child_console_error(mut report)
-            if choice { return child_cancel(mut report) }
-            poll_at = now.saturating_add(50000000)
-            if now >= paint_at {
-                let seconds = now.saturating_sub(began) / 1000000000
-                if !live_paint(mut live, "Running bash  $seconds s  Esc stop") { return child_console_error(mut report) }
-                paint_at = now.saturating_add(200000000)
-            }
-        }
-        if now >= deadline { report.stop = .Timeout; return 1460 }
-        if !ended {
-            let status = process_wait(child.process, wait_ms, mut report.code)
-            if status == 0 {
-                ended = true
-                linger = std.sys.Clock.now().saturating_add(100000000)
-            } else if status != 258 { return win_failure() }
-        } else if now >= linger && job_active(child.job) {
-            // Descendants must never outlive a finished tool.
-            report.stop = .Descendants
-            return 128
-        }
-        if !eof {
-            let available = 0u32
-            if ChildPipe.peek(reader, 0, 0, 0, mut available, 0) == 0 {
-                let reason = win_failure()
-                if reason != 109 { return reason }
-                eof = true
-            } else if available != 0 {
-                let got = 0u32
-                let take = std.num.min(available.to_u64(), data.len())
-                if ProjectFs.read(reader, mut data, take.to_u32(), mut got, 0) == 0 { return win_failure() }
-                if got == 0 || got.to_u64() > take { return 30 }
-                if !child_payload(mut report, mut received, data[..got.to_u64()]) { report.stop = .Flood; return 223 }
-                wait_ms = 0
-                continue
-            }
-        }
-        if ended {
-            if eof && !job_active(child.job) {
-                // A single Esc first seen at the completion boundary has not
-                // yet aged through a second live_cancel tick; it still cancels.
-                if showing {
-                    let choice = live_cancel(mut live) ?? return child_console_error(mut report)
-                    if choice || live.escape { return child_cancel(mut report) }
-                }
-                report.drained = true
-                return 0
-            }
-            if now >= linger { report.stop = .Descendants; return 128 }
-            ChildPipe.pause(2)
-        } else {
-            wait_ms = 4
-        }
+    if life.started || life.finished || life.done || !win_owned(life.reader) || !win_owned(life.writer) {
+        life.done = true
+        life.result = 87
+        return
+    }
+    if !win_owned(psec) || timeout_ms == 0 || timeout_ms > 3600000 {
+        life.done = true
+        life.result = 87
+        return
+    }
+    life.began = std.sys.Clock.now()
+    life.deadline = life.began.saturating_add(timeout_ms * 1000000)
+    let started = child_launch(exe, mut command, env, folder, life.writer, psec, mut life.child)
+    let closed = WinLaunch.close(life.writer)
+    if closed != 0 { life.writer = 0 }
+    if started != 0 {
+        report.launch_error = true
+        life.result = started
+        life.done = true
+        return
+    }
+    life.started = true
+    if !win_owned(life.child.job) || !win_owned(life.child.process) {
+        if win_owned(life.child.process) { let _ = WinLaunch.stop(life.child.process, 1) }
+        report.stop = .Unconfirmed
+        life.result = 6
+        life.done = true
+        return
+    }
+    if closed == 0 {
+        life.result = win_failure()
+        life.done = true
     }
 }
 
+// One bounded, nonblocking observation: check deadline and process before
+// consuming at most 16 KiB. Call repeatedly even while another component is
+// busy. EOF alone and an exited parent alone never imply a completed job.
+priv fn child_life_poll(mut life: ChildLife, mut report: ChildReport) -> bool
+    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.sys.Clock, std.Unsafe }
+{
+    if life.done { return true }
+    if !life.started || life.finished {
+        life.result = 87
+        life.done = true
+        return true
+    }
+    let now = std.sys.Clock.now()
+    if now >= life.deadline {
+        report.stop = .Timeout
+        life.result = 1460
+        life.done = true
+        return true
+    }
+    if !life.ended {
+        let status = process_wait(life.child.process, 0, mut report.code)
+        if status == 0 {
+            life.ended = true
+            life.linger = std.sys.Clock.now().saturating_add(100000000)
+        } else if status != 258 {
+            life.result = win_failure()
+            life.done = true
+            return true
+        }
+    } else if now >= life.linger && job_active(life.child.job) {
+        report.stop = .Descendants
+        life.result = 128
+        life.done = true
+        return true
+    }
+    if !life.eof {
+        let available = 0u32
+        if ChildPipe.peek(life.reader, 0, 0, 0, mut available, 0) == 0 {
+            let reason = win_failure()
+            if reason != 109 {
+                life.result = reason
+                life.done = true
+                return true
+            }
+            life.eof = true
+        } else if available != 0 {
+            let data: [u8; 16384] = [0; 16384]
+            let got = 0u32
+            let take = std.num.min(available.to_u64(), data.len())
+            if ProjectFs.read(life.reader, mut data, take.to_u32(), mut got, 0) == 0 {
+                life.result = win_failure()
+                life.done = true
+                return true
+            }
+            if got == 0 || got.to_u64() > take {
+                life.result = 30
+                life.done = true
+                return true
+            }
+            if !child_payload(mut report, mut life.received, data[..got.to_u64()]) {
+                report.stop = .Flood
+                life.result = 223
+                life.done = true
+                return true
+            }
+            return false
+        }
+    }
+    if life.ended {
+        if life.eof && !job_active(life.child.job) {
+            report.drained = true
+            life.done = true
+            return true
+        }
+        if now >= life.linger {
+            report.stop = .Descendants
+            life.result = 128
+            life.done = true
+            return true
+        }
+    }
+    false
+}
+
+// Explicit interruption is always an error, even at a successful-completion
+// boundary. A terminal failure takes precedence over a previous cancel.
+priv fn child_life_abort(mut life: ChildLife, mut report: ChildReport, console_error: bool) {
+    if life.finished { return }
+    report.drained = false
+    life.result = if console_error { child_console_error(mut report) } else { child_cancel(mut report) }
+    life.done = true
+}
+
+// Finish is mandatory and idempotent. A still-running job is cancelled;
+// query failure counts as active. Never release kill-on-close. Retain every
+// handle until the kill and bounded confirmation attempt have completed.
+priv fn child_life_finish(mut life: ChildLife, mut report: ChildReport) -> u32
+    needs { ChildPipe, WinJobs, WinLaunch, std.sys.Clock }
+{
+    if life.finished { return life.result }
+    if !life.done {
+        if life.started { child_life_abort(mut life, mut report, false) }
+        else { life.result = 87; life.done = true }
+    }
+    if life.result != 0 && win_owned(life.child.job) {
+        let _ = job_kill(life.child.job)
+        let until = std.sys.Clock.now().saturating_add(2000000000)
+        while job_active(life.child.job) {
+            if std.sys.Clock.now() >= until {
+                report.stop = .Unconfirmed
+                life.result = 1067
+                break
+            }
+            ChildPipe.pause(2)
+        }
+    }
+    if win_owned(life.writer) { let _ = WinLaunch.close(life.writer); life.writer = 0 }
+    if win_owned(life.reader) { let _ = WinLaunch.close(life.reader); life.reader = 0 }
+    if win_owned(life.child.job) { let _ = WinLaunch.close(life.child.job); life.child.job = 0 }
+    if win_owned(life.child.process) { let _ = WinLaunch.close(life.child.process); life.child.process = 0 }
+    life.finished = true
+    life.result
+}
+
+// Synchronous adapter preserves the existing PSEC caller's lifetime and
+// interactive behavior. This adapter does not expose background execution.
 priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
                   psec: u64, timeout_ms: u64, mut report: ChildReport, interactive: bool) -> u32
     needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.Unsafe, std.sys.Clock, ReaderOS, ApprovalOS, std.sys.Stdio }
 {
-    let reader = 0u64
-    let writer = 0u64
-    if ChildPipe.create(mut reader, mut writer, 0, 65536) == 0 { return win_failure() }
-    defer { let _ = WinLaunch.close(reader) }
-    let writer_open = true
-    defer { if writer_open { let _ = WinLaunch.close(writer) } }
-    let child = WinChild {}
+    let life = ChildLife {}
+    let prepared = child_life_prepare(mut life)
+    // Also guard unexpected early returns during future changes.
+    defer { let _ = child_life_finish(mut life, mut report) }
+    if !prepared { return child_life_finish(mut life, mut report) }
     let live = LiveTerminal {}
     let showing = interactive && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
-    if showing && !live_open(mut live) { return child_console_error(mut report) }
+    if showing && !live_open(mut live) {
+        child_life_abort(mut life, mut report, true)
+        return child_life_finish(mut life, mut report)
+    }
     let live_opened = showing
     defer { if live_opened { let _ = live_close(mut live) } }
-    let began = std.sys.Clock.now()
-    let deadline = began.saturating_add(timeout_ms * 1000000)
-    let started = child_launch(exe, mut command, env, folder, writer, psec, mut child)
-    let closed = WinLaunch.close(writer)
-    if closed != 0 { writer_open = false }
-    if started != 0 {
-        if live_opened {
-            if !live_close(mut live) { return child_console_error(mut report) }
-            live_opened = false
+    child_life_start(mut life, exe, mut command, env, folder, psec, timeout_ms, mut report)
+    let poll_at = life.began
+    let paint_at = life.began.saturating_add(200000000)
+    while !life.done {
+        let now = std.sys.Clock.now()
+        if showing && now >= poll_at {
+            let choice = live_cancel(mut live)
+            if choice is .None { child_life_abort(mut life, mut report, true); break }
+            if choice == .Some(true) { child_life_abort(mut life, mut report, false); break }
+            poll_at = now.saturating_add(50000000)
+            if now >= paint_at {
+                let seconds = now.saturating_sub(life.began) / 1000000000
+                if !live_paint(mut live, "Running bash  $seconds s  Esc stop") {
+                    child_life_abort(mut life, mut report, true)
+                    break
+                }
+                paint_at = now.saturating_add(200000000)
+            }
         }
-        report.launch_error = true
-        return started
-    }
-    // Closing the last job handle always retains KILL_ON_JOB_CLOSE. A failed
-    // cancellation must not be able to use the successful completion path.
-    defer {
-        if win_owned(child.job) { let _ = WinLaunch.close(child.job) }
-        if win_owned(child.process) { let _ = WinLaunch.close(child.process) }
-    }
-    if !win_owned(child.job) || !win_owned(child.process) {
-        if win_owned(child.process) { let _ = WinLaunch.stop(child.process, 1) }
-        report.stop = .Unconfirmed
-        return 6
-    }
-    let result = if closed == 0 { win_failure() } else { child_collect(child, reader, deadline, mut report, mut live, showing, began) }
-    if result != 0 {
-        let _ = job_kill(child.job)
-        let until = std.sys.Clock.now().saturating_add(2000000000)
-        while job_active(child.job) {
-            if std.sys.Clock.now() >= until { report.stop = .Unconfirmed; return 1067 }
-            ChildPipe.pause(2)
+        let before = life.received
+        if child_life_poll(mut life, mut report) { break }
+        // Drain actively without an extra PeekNamedPipe. When quiet, wake
+        // immediately on process exit instead of sleeping through completion.
+        if before != life.received { continue }
+        if life.ended { ChildPipe.pause(2); continue }
+        let wait = WinJobs.wait(life.child.process, 4)
+        if wait != 0 && wait != 258 {
+            life.result = win_failure()
+            life.done = true
         }
     }
+    if life.done && life.result == 0 && report.drained && showing {
+        let choice = live_cancel(mut live)
+        if choice is .None { child_life_abort(mut life, mut report, true) }
+        else if choice == .Some(true) || live.escape { child_life_abort(mut life, mut report, false) }
+    }
+    let result = child_life_finish(mut life, mut report)
     if live_opened {
-        if !live_close(mut live) { return child_console_error(mut report) }
+        if !live_close(mut live) {
+            // Never hide failure to confirm termination behind a UI error.
+            if report.stop == .Unconfirmed { return result }
+            return child_console_error(mut report)
+        }
         live_opened = false
     }
     result
+}
+
+test "child lifecycle aborts are errors and finished states are immutable" {
+    let life = ChildLife { started: true }
+    let report = ChildReport { output: std.bytes.Bytes.new() }
+    child_life_abort(mut life, mut report, false)
+    assert life.done && life.result == 995 && report.cancelled && report.stop == .Cancelled
+    life.finished = true
+    child_life_abort(mut life, mut report, true)
+    assert life.result == 995 && report.stop == .Cancelled
+}
+
+test "child lifecycle console failure suppresses success" {
+    let life = ChildLife { started: true, done: true }
+    let report = ChildReport { output: std.bytes.Bytes.new(), drained: true }
+    child_life_abort(mut life, mut report, true)
+    assert life.result == 31 && report.stop == .Console && !report.drained
+}
+
+test "child lifecycle stops on deadline before reading and finish is idempotent" {
+    provide { std.Unsafe } {
+        provide { std.sys.Clock.Live, ChildPipe, ProjectFs, WinJobs, WinLaunch } {
+            // No real handles. A poll that touches the process before the
+            // already-expired deadline would return a handle error instead.
+            let life = ChildLife { started: true, deadline: 0 }
+            let report = ChildReport { output: std.bytes.Bytes.new() }
+            assert child_life_poll(mut life, mut report)
+            assert report.stop == .Timeout && life.result == 1460 && !report.drained
+            assert child_life_finish(mut life, mut report) == 1460
+            assert child_life_finish(mut life, mut report) == 1460
+            assert life.finished && life.done && !report.cancelled
+
+            let other = ChildLife {}
+            assert child_life_poll(mut other, mut report) && other.result == 87
+            assert child_life_finish(mut other, mut report) == 87
+        }
+    }
 }
 
 priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)], psec: u64, timeout_ms: u64,

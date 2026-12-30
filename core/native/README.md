@@ -24,6 +24,7 @@ python -B core/test/native_changes.py out/native/zarya.exe
 python -B core/test/native_events.py out/native/zarya.exe
 $env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
 python -B core/test/native_sandbox.py out/native/zarya.exe
+python -B core/test/native_child_life.py out/native/zarya.exe
 python -B core/test/native_output.py out/native/zarya.exe
 python -B core/test/native_approval.py out/native/zarya.exe
 python -B core/test/native_input.py out/native/zarya.exe
