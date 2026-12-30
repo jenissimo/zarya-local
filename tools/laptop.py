@@ -17,6 +17,7 @@ import time
 import hardware
 import llama_runtime
 import model_cache
+import native_setup
 import project
 import start
 import trial
@@ -91,7 +92,8 @@ def plan(recipe, runtime, cache):
     size = sum(f.size for f in recipe.files)
     if not runtime:
         size+=llama_runtime.DOWNLOAD_BYTES[recipe.backend]
-    print(f'Full download {size/1024**3:.2f} GiB, plus any Rust dependencies. Cache: {cache}')
+    extra = ', plus any Rust dependencies' if recipe.backend == 'metal' else ''
+    print(f'Full download {size/1024**3:.2f} GiB{extra}. Cache: {cache}')
     if recipe.backend=='metal':
         print('macOS and apps share this memory. Close large apps and monitor memory pressure and swap.')
     print('See docs/LAPTOPS.md for upstream terms, memory estimates and the test protocol.')
@@ -212,6 +214,36 @@ def readings(recipe):
         tick()
 
 
+def prepare_client(args, prefix, machine):
+    """Use the standalone client on Windows; leave legacy setup elsewhere."""
+    if (machine['os'], machine['arch']) != ('Windows', 'x86_64'):
+        project.setup(argparse.Namespace(prefix=prefix,target=args.target,offline=not args.download,
+                                        download_models=False,cache=None,connect=None,model=None,context=None))
+        return
+
+    launcher = prefix / 'start.py'
+    source = ROOT / 'tools/start.py'
+    expected = source.read_bytes()
+    if prefix.exists() or prefix.is_symlink():
+        if (not prefix.is_dir() or prefix.is_symlink() or
+                (prefix / 'zarya.exe').is_symlink() or not (prefix / 'zarya.exe').is_file() or
+                (prefix / 'native-blood.txt').is_symlink() or not (prefix / 'native-blood.txt').is_file() or
+                (prefix / 'native-blood.txt').read_bytes() != native_setup.MARKER):
+            raise ValueError('Choose a new prefix or an existing standalone Blood client.')
+        if launcher.is_symlink() or (launcher.exists() and
+                (not launcher.is_file() or launcher.read_bytes() != expected)):
+            raise ValueError('The existing start.py differs. Choose a new prefix.')
+    else:
+        lua = getattr(args, 'luajit_source', None) or Path(os.environ.get(
+            'ZARYA_LUAJIT_SOURCE', str(ROOT / 'out/luajit-src.crate')))
+        native_setup.build_client(ROOT, getattr(args, 'compiler', None), lua, prefix)
+    # Validate the binary before creating a launcher or touching its profile.
+    native_setup.smoke(prefix)
+    if not launcher.exists():
+        with launcher.open('xb') as dest:
+            dest.write(expected)
+
+
 def execute(args):
     cache=args.cache.expanduser().absolute()
     machine=hardware.detect(cache)
@@ -234,8 +266,7 @@ def execute(args):
         expected={'port':args.port,'model':recipe.alias,'context':recipe.context}
         if json.loads((prefix/start.NAME).read_bytes())!=expected:
             raise ValueError('This prefix has a different model profile. Specify a fresh --prefix.')
-    project.setup(argparse.Namespace(prefix=prefix,target=args.target,offline=not args.download,
-                                    download_models=False,cache=None,connect=None,model=None,context=None))
+    prepare_client(args,prefix,machine)
     exe=(args.server.expanduser().resolve(strict=True) if args.server else
          llama_runtime.ensure(recipe.backend,cache,download=args.download))
     check_device(exe,recipe)
@@ -270,12 +301,14 @@ def execute(args):
 def main():
     p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     p.add_argument('action',choices=('plan','prepare','test','serve'),default='plan',nargs='?')
-    p.add_argument('--download',action='store_true',help='Allow Cargo, pinned GitHub runtime and HF GGUF downloads')
+    p.add_argument('--download',action='store_true',help='Allow runtime and model downloads (and Cargo dependencies on non-Windows)')
     p.add_argument('--cache',type=Path,default=CACHE)
     p.add_argument('--server',type=Path,help='Use a trusted local llama-server binary instead of the pinned build')
     p.add_argument('--port',type=int,default=18095)
     p.add_argument('--prefix',type=Path,default=ROOT/'out/zarya')
-    p.add_argument('--target',type=Path)
+    p.add_argument('--target',type=Path,help='Cargo target directory on non-Windows')
+    p.add_argument('--compiler',type=Path,help='Windows Blood compiler (or ZARYA_BLOOD_COMPILER)')
+    p.add_argument('--luajit-source',type=Path,help='Pinned LuaJIT source archive for Windows')
     p.add_argument('--seconds',type=int,default=240)
     p.add_argument('--context',type=int,choices=(4096,8192,16384))
     p.add_argument('--no-draft',action='store_true',help='Run CUDA without the optional L3 assistant')

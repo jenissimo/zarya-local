@@ -22,6 +22,8 @@ python -B core/test/native_collect.py out/native/zarya.exe
 python -B core/test/native_console.py out/native/zarya.exe
 python -B core/test/native_controls.py out/native/zarya.exe
 python -B core/test/native_stats.py out/native/zarya.exe
+python -B core/test/native_rhythm.py out/native/zarya.exe
+python -B core/test/native_laptop.py out/native/zarya.exe
 python -B core/test/native_diff.py out/native/zarya.exe
 python -B core/test/native_terminal.py out/native/zarya.exe
 python -B core/test/native_changes.py out/native/zarya.exe
@@ -120,9 +122,9 @@ Enter `/help` to see the commands for the current mode. Use /effort to choose a 
 
 Use /access to review the current project permissions. /access -N revokes the numbered sandbox output directory or disables --ask-output until this client exits. Existing files remain in place. The command cannot add directories, change project edit permissions or grant network access. Run it between tasks. The next task sees the revised list, including after /new or /resume.
 
-Use /stats to inspect project tasks, cancellations, tool results, errors and accumulated tool time. Calls include failed attempts. Time measures how long the client waited for each tool, including job waits. A verified task is one that finished with a confirmed --protect snapshot. A completed task can still have failed checks. The counters reset on /new and /resume. Private chat cannot use these commands or change the counters.
+Use /stats to inspect project tasks, cancellations, tool results, errors and accumulated tool time. Calls include failed attempts. Time measures how long the client waited for each tool, including job waits. A verified task is one that finished with a confirmed --protect snapshot. A completed task can still have failed checks. The Activity row counts observed transitions into thinking, code generation, answering, tool execution and review. The pulse peak is an animation intensity in thousandths. The counters reset on /new and /resume. Private chat cannot use these commands or change the counters.
 
-A project dialog owns one LuaJIT state for trusted UI modules embedded at build time, including rhythm.lua. It receives task events and numeric tool results when the task settles. Neither the private chat nor the job worker can call it. It has no access to prompts or tool arguments through this interface. The adapter is not a sandbox for arbitrary Lua scripts. External extensions, Orbit and the radio plugin still require separate host support.
+A project dialog owns one LuaJIT state for trusted UI modules embedded at build time, including rhythm.lua. The client calls rhythm.sample during interactive generation and at tool and review boundaries. Tokens are tracked per reply. Without live token IDs, content-bearing events drive the animation without inventing a token rate. The meter appears at the end of a wide status line. Set ZARYA_MOTION=0 to hide the animation. This meter uses the same Lua rhythm as the original scenes. Neither the private chat nor the job worker can call it. It has no access to prompts or tool arguments through this interface. The adapter is not a sandbox for arbitrary Lua scripts. External extensions, Orbit and the radio plugin still require separate host support.
 
 In a project, /diff lists changes since the latest saved initial checkpoint. Use /diff FILE for a bounded text comparison. The baseline comes from --protect and can predate your last task. Binary and large files show status only. This command uses local files and never asks the model or starts Git.
 

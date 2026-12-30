@@ -208,8 +208,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     }
     if settings.task is .Some(task) {
         let review = TaskReview {}
-        return project_task(settings, active, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
-                            mut review, mut reader, mut ui)
+        return provide { QuietActivity } {
+            project_task(settings, active, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
+                         mut review, mut reader, mut ui)
+        }
     }
     let .Some(extensions) = ui_vm_open(UI_DISPATCH, UI_RHYTHM) else { return fail_chat("Cannot load built-in UI modules.") }
     defer ui_vm_close(move extensions)
@@ -240,7 +242,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if control.kind == .Help {
                 control.message.push("/access        review file rights and revoke sandbox outputs\n")
                 if healthy {
-                    let extra = ui_vm_invoke(mut extensions, "commands", "", "") ?? ""
+                    let extra = ui_vm_invoke(extensions, "commands", "", "") ?? ""
                     if extra.starts_with("/") { control.message.push(extra) }
                 }
             }
@@ -271,7 +273,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         }
         if task_command(input, "/stats") {
             let message = if cmd != "/stats" { "Use /stats without arguments." }
-                else if healthy { ui_vm_invoke(mut extensions, "command", "stats", "") ?? "Statistics unavailable." }
+                else if healthy { ui_vm_invoke(extensions, "command", "stats", "") ?? "Statistics unavailable." }
                 else { "Statistics unavailable." }
             if !tui_message(mut ui, .Note, message) { return 1 }
             continue
@@ -290,7 +292,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         if task_command(input, "/reader") {
             if !review_input_ready(mut reader) { return 1 }
             if !tui_close(mut ui) { return 1 }
-            if !reader_project(dialog_trim(input[7..].clone())) && !tui_message(mut ui, .Fail, READER_ISSUE) { return 1 }
+            if healthy { let _ = activity_sample(extensions, .Hold, std.sys.Clock.now(), 0, 0) }
+            let opened = reader_project(dialog_trim(input[7..].clone()))
+            if healthy { let _ = activity_sample(extensions, .Idle, std.sys.Clock.now(), 0, 0) }
+            if !opened && !tui_message(mut ui, .Fail, READER_ISSUE) { return 1 }
             if !review_input_ready(mut reader) || (!ui.enabled && !dialog_banner(settings, theme)) { return 1 }
             continue
         }
@@ -423,8 +428,11 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !tui_add(mut ui, .User, visible) || !tui_paint(mut ui) { return 1 }
         }
         healthy = healthy && ui_event(mut extensions, "task", "")
-        let status = project_task(settings, active, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
-                                  mut review, mut reader, mut ui)
+        let motion = std.sys.Env.var("ZARYA_MOTION") != .Some("0")
+        let status = provide { ProjectActivity(extensions, motion) } {
+            project_task(settings, active, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
+                         mut review, mut reader, mut ui)
+        }
         if status != 0 || review.leave { return status }
         healthy = healthy && ui_settled(mut extensions, review)
         enter_private = review.private_chat

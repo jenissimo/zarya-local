@@ -13,7 +13,7 @@ priv struct WatchState {
 }
 
 priv fn watch_sample(mut state: WatchState, mut pulse: Pulse, now: u64, final_poll: bool) -> bool
-    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
 {
     if state.failed || pulse.cancelled { return false }
     if !final_poll && now < state.poll_after { return true }
@@ -25,9 +25,11 @@ priv fn watch_sample(mut state: WatchState, mut pulse: Pulse, now: u64, final_po
         pulse.cancelled = true
         return false
     }
-    if final_poll || now < state.draw_after { return true }
+    if !final_poll && now < state.draw_after { return true }
+    let frame = Activity.sample(activity_phase(pulse, now), now, pulse.sequence, pulse.pieces)
+    if final_poll { return true }
     state.draw_after = now.saturating_add(90_000_000)
-    let line = pulse_line(pulse, now, state.terminal.width.saturating_sub(1), false)
+    let line = activity_line(pulse, now, state.terminal.width.saturating_sub(1), frame)
     if state.last != line {
         if !live_paint(mut state.terminal, line) { state.failed = true; return false }
         state.last = move line
@@ -35,7 +37,7 @@ priv fn watch_sample(mut state: WatchState, mut pulse: Pulse, now: u64, final_po
     true
 }
 
-priv layer ProjectMonitor: ChatMonitor needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } {
+priv layer ProjectMonitor: ChatMonitor needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity } {
     fn tick(mut state: WatchState, mut pulse: Pulse, now: u64) -> bool {
         watch_sample(mut state, mut pulse, now, false)
     }
@@ -47,7 +49,7 @@ priv fn watch_console() -> bool needs { std.sys.Stdio } {
 
 priv fn watch_post(link: ModelLink, body: [u8], mut stream: ChatStream) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck,
-            ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+            ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
 {
     let endpoint = chat_endpoint(link.address) ?? return false
     let document = ChatDocument { pid: link.pid }

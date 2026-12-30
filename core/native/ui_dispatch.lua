@@ -32,7 +32,7 @@ if type(rhythm_chunk) == "function" then
   local installed = pcall(setfenv, rhythm_chunk, env)
   if installed then ready = pcall(rhythm_chunk) end
 end
-if not (ready and type(zarya.share.rhythm) == "table" and type(zarya.share.rhythm.phase) == "function") then
+if not (ready and type(zarya.share.rhythm) == "table" and type(zarya.share.rhythm.phase) == "function" and type(zarya.share.rhythm.sample) == "function") then
   return function() return "error" end
 end
 
@@ -41,13 +41,15 @@ local stats = zarya.state("stats", {})
 local function reset()
   stats.tasks, stats.completed, stats.cancelled = 0, 0, 0
   stats.calls, stats.errors, stats.tool_ms, stats.passed = 0, 0, 0, 0
+  stats.activity = { think = 0, code = 0, answer = 0, tool = 0, hold = 0 }
+  stats.last_pulse, stats.peak = nil, 0
 end
 reset()
 local function add(a, b) return math.min(limit, a + b) end
 local function phase() return zarya.share.rhythm.phase(app) end
 
--- Only completion events are available to this protocol: calls counts results
--- observed by the host, including failed results, not speculative starts.
+-- Count completed calls, including failures. Activity samples may arrive
+-- multiple times while a single tool is running.
 zarya.on("task", function() stats.tasks = add(stats.tasks, 1) end)
 zarya.on("new", reset)
 zarya.on("settled", function(bad)
@@ -61,9 +63,42 @@ end)
 zarya.on("test_passed", function() stats.passed = add(stats.passed, 1) end)
 
 zarya.command("stats", "Show local task and tool statistics", function()
-  return string.format("Tasks: %.0f\nCompleted: %.0f\nCancelled: %.0f\nTool calls: %.0f\nTool errors: %.0f\nTool time: %.0f ms\nVerified tasks: %.0f\nPhase: %s",
-    stats.tasks, stats.completed, stats.cancelled, stats.calls, stats.errors, stats.tool_ms, stats.passed, phase())
+  local a = stats.activity
+  return string.format("Tasks: %.0f\nCompleted: %.0f\nCancelled: %.0f\nTool calls: %.0f\nTool errors: %.0f\nTool time: %.0f ms\nVerified tasks: %.0f\nPhase: %s\nActivity: think %.0f, code %.0f, answer %.0f, tool %.0f, hold %.0f\nPeak pulse: %d/1000",
+    stats.tasks, stats.completed, stats.cancelled, stats.calls, stats.errors, stats.tool_ms, stats.passed, phase(), a.think, a.code, a.answer, a.tool, a.hold, stats.peak)
 end)
+
+local last_ms
+local pulse_phases = { idle = true, wait = true, think = true, answer = true,
+  code = true, tool = true, hold = true, fold = true, done = true }
+local function scaled(value)
+  return math.floor(math.max(0, math.min(1, value)) * 1000 + 0.5)
+end
+local function pulse(name, data)
+  if not pulse_phases[name] then return "error" end
+  local m, t, p = data:match("^(%d+) (%d+) (%d+)$")
+  if not m or #m > 16 or #t > 10 or #p > 10 then return "error" end
+  local ms, tokens, pieces = tonumber(m), tonumber(t), tonumber(p)
+  if ms > limit or tokens > 1073741824 or pieces > 1073741824 or (last_ms and ms < last_ms) then return "error" end
+  last_ms = ms
+  app.now, app.live_tokens, app.pieces = ms, tokens, pieces
+  app.active, app.phase, app.tool, app.draft, app.loading, app.reading = true, name, nil, nil, false, false
+  if name == "idle" or name == "done" then app.active = false
+  elseif name == "hold" then app.phase = "ask"
+  elseif name == "answer" then app.phase, app.draft = "draft", "answer"
+  elseif name == "code" then app.phase, app.draft = "draft", "write"
+  elseif name == "tool" then app.phase, app.tool = "act", { mode = "run" } end
+  local f = zarya.share.rhythm.sample(app)
+  local actual = phase()
+  if actual ~= name then return "error" end
+  if stats.last_pulse ~= name and stats.activity[name] then
+    stats.activity[name] = add(stats.activity[name], 1)
+  end
+  stats.last_pulse = name
+  local level, strength, success, failure = scaled(f.level), scaled(f.pulse), scaled(f.success), scaled(f.error)
+  stats.peak = math.max(stats.peak, strength)
+  return string.format("%s %d %d %d %d", actual, level, strength, success, failure)
+end
 
 local function emit(name, value)
   for _, fn in ipairs(handlers[name] or {}) do
@@ -76,7 +111,8 @@ end
 local function dispatch(action, name, data)
   if type(action) ~= "string" or type(name) ~= "string" or type(data) ~= "string" then return "error" end
   -- Host input is a tiny fixed protocol, never model or user-provided text.
-  if #action > 16 or #name > 32 or #data > 32 then return "error" end
+  if #action > 16 or #name > 32 or #data > 40 then return "error" end
+  if action == "pulse" then return pulse(name, data) end
   if action == "commands" then
     if name ~= "" or data ~= "" then return "error" end
     local lines = {}

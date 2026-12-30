@@ -18,6 +18,8 @@ priv struct Pulse {
     hint_bytes: u64 = 0
     hint_tokens: u64 = 0
     sequence: u64 = 0
+    pieces: u64 = 0
+    code_draft: bool = false
     sample_at: u64 = 0
     sample_tokens: u64 = 0
     sampled: bool = false
@@ -81,7 +83,10 @@ priv fn pulse_observe(mut pulse: Pulse, now: u64, sequence: u64, thought_bytes: 
     else if answering { pulse.phase = .Answering }
     else if thinking { pulse.phase = .Thinking }
     else if progressed && pulse.phase == .Waiting { pulse.phase = .Thinking }
-    if writing || answering || thinking || progressed { pulse.changed = now }
+    if writing || answering || thinking || progressed {
+        pulse.changed = now
+        pulse.pieces = std.num.min(1073741824u64, pulse.pieces + 1)
+    }
     // Only actual usage is eligible to replace the provisional stream count
     // on completion. It never becomes a rate sample.
     if observation.has_completion && observation.completion <= 1073741824 {

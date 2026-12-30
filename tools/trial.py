@@ -1,10 +1,11 @@
-"""Check a small local project with the installed Rust and LuaJIT client.
+"""Check a small temporary project with the installed client.
 
-Use --self-test for scripted responses or --live for the trusted local server
-configured by project.py setup. The trial exposes two fixed-path tools in a
-temporary project. It never offers a shell or runs model-generated code.
+Use --self-test for scripted responses or --live for the saved local server.
+The native client may write only totals.json. The legacy client uses fixed-path
+Lua tools. Neither mode offers a shell or runs model-generated code.
 """
 import argparse
+from contextlib import ExitStack
 import http.client
 import json
 import math
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import time
 
+import native_setup
 import start
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,7 +70,7 @@ def accepted(path):
         return False
 
 
-def profile(prefix, live):
+def profile(prefix, live, native=False, cleanup=None):
     if live:
         config = json.loads((prefix / start.NAME).read_bytes())
         if (not isinstance(config, dict) or set(config) != {'port','model','context'}
@@ -77,11 +79,16 @@ def profile(prefix, live):
         return start.discover(**config)
 
     sys.path.insert(0, str(ROOT/'core/test'))
-    from console import serve
-    steps = [('tool','read_orders',{}),
-             ('tool','save_totals',{'content':json.dumps(EXPECTED)}),
-             ('content','Saved.')]
-    address, calls = serve(lambda n,_: [steps[min(n, len(steps))-1]])
+    try:
+        from console import serve
+    finally:
+        sys.path.pop(0)
+    steps = ([('tool','read',{'path':'orders.json'}),
+              ('tool','write',{'path':'totals.json','content':json.dumps(EXPECTED)}),
+              ('content','Saved.')] if native else
+             [('tool','read_orders',{}), ('tool','save_totals',{'content':json.dumps(EXPECTED)}),
+              ('content','Saved.')])
+    address, calls = serve(lambda n,_: [steps[min(n, len(steps))-1]], cleanup=cleanup)
     return dict(port=int(address.split(':')[1].split('/')[0]), model='scripted',
                 context=8192, calls=calls)
 
@@ -94,7 +101,7 @@ def duration(value):
     return type(value) in (int,float) and 0 <= value <= 1e9 and math.isfinite(value)
 
 
-def summarize(raw, code, elapsed, correct):
+def summarize(raw, code, elapsed, correct, native=False):
     # Construct the entire public report from a closed set of fields. Never
     # copy request IDs, model names, messages, filenames or exception strings.
     rows = []
@@ -119,19 +126,26 @@ def summarize(raw, code, elapsed, correct):
     answers = [r for r in rows if r.get('type') == 'answer' and not r.get('inner')]
     normal = bool(code == 0 and not malformed and answers and answers[-1].get('finish') == 'stop'
                   and rows[-1].get('type') == 'end' and rows[-1].get('trouble') is None)
-    calls = [r.get('name') for r in rows if r.get('type') == 'call']
+    calls = [r for r in rows if r.get('type') == 'call']
+    def key(row):
+        name = row.get('name')
+        if not native:
+            return (name, None)
+        args = row.get('args')
+        return (name, args.get('path') if isinstance(args, dict) else None)
+    read = ('read', 'orders.json') if native else ('read_orders', None)
+    write = ('write', 'totals.json') if native else ('save_totals', None)
     good = []
     pending = None
-    for r in rows:
-        if r.get('type') == 'call':
-            pending = r.get('name')
-        elif r.get('type') == 'result':
-            if r.get('bad') is False and pending:
+    for row in rows:
+        if row.get('type') == 'call':
+            pending = key(row)
+        elif row.get('type') == 'result':
+            if row.get('bad') is False and pending:
                 good.append(pending)
             pending = None
-    sequence = ('read_orders' in good and 'save_totals' in good and
-                good.index('read_orders') < good.index('save_totals') and
-                all(c in ('read_orders','save_totals') for c in calls))
+    sequence = (read in good and write in good and good.index(read) < good.index(write)
+                and all(key(call) in (read, write) for call in calls))
     return dict(passed=normal and correct and sequence and bool(requests), correct=correct,
                 normal_stop=normal, timeout=code is None, tool_sequence=sequence, calls=len(calls),
                 tool_errors=sum(bool(e.get('bad')) for e in rows if e.get('type')=='result'),
@@ -144,40 +158,54 @@ def run(prefix, live, effort, seconds):
     program = prefix/PROGRAM
     if not program.is_file():
         raise ValueError('Missing installation')
-    server = profile(prefix, live)
-    with tempfile.TemporaryDirectory(prefix='zarya-trial-') as tmp:
-        base = Path(tmp).resolve()
-        work, home, lua = base/'work', base/'state', base/'lua'
-        if os.pathsep in str(lua):
-            raise ValueError('Invalid extension path')
-        for path in (work, home, lua):
-            path.mkdir()
-        (lua/'trial.lua').write_text(LUA,encoding='utf8')
-        source = json.dumps(ORDERS).encode()
-        (work/'orders.json').write_bytes(source)
-        env = {k:v for k,v in os.environ.items() if not k.upper().startswith('ZARYA_')}
-        env.update(ZARYA_HOME=str(home), ZARYA_LUA=str(lua), ZARYA_CONTEXT=str(server['context']),
-                   ZARYA_URL=f"http://127.0.0.1:{server['port']}/v1", ZARYA_MODEL=server['model'],
-                   TEMP=tmp, TMP=tmp, TMPDIR=tmp)
-        began = time.monotonic()
-        try:
-            p = subprocess.run([program,'--protect','--json','--effort',effort,'-p',PROMPT],
-                               cwd=work, env=env, timeout=seconds, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            raw, code = p.stdout, p.returncode
-        except subprocess.TimeoutExpired as err:
-            raw, code = err.output or b'', None
-        elapsed = time.monotonic()-began
-        correct = (accepted(work/'totals.json') and (work/'orders.json').read_bytes() == source)
-        result = summarize(raw,code,elapsed,correct)
-        if not live:
-            scripted = server['calls']
-            if len(scripted)!=3 or any({t['function']['name'] for t in r.get('tools',[])}
-                                      != {'read_orders','save_totals'} for r in scripted):
-                raise ValueError('Invalid scripted exchange')
-        return dict(task='orders-v1', mode='live' if live else 'scripted',
-                    platform=sys.platform if sys.platform in ('win32','darwin','linux') else 'other',
-                    context=server['context'], effort=effort, limit_s=seconds, **result)
+    marker = prefix/'native-blood.txt'
+    native = marker.exists() or marker.is_symlink()
+    if native and (marker.is_symlink() or not marker.is_file() or marker.read_bytes() != native_setup.MARKER):
+        raise ValueError('Invalid native client marker')
+    with ExitStack() as cleanup:
+        server = profile(prefix, live, native=native, cleanup=cleanup)
+        with tempfile.TemporaryDirectory(prefix='zarya-trial-') as tmp:
+            base = Path(tmp).resolve()
+            work, home = base/'work', base/'state'
+            work.mkdir()
+            home.mkdir()
+            env = {k:v for k,v in os.environ.items() if not k.upper().startswith('ZARYA_')}
+            env.update(ZARYA_HOME=str(home), ZARYA_CONTEXT=str(server['context']),
+                       ZARYA_URL=f"http://127.0.0.1:{server['port']}/v1", ZARYA_MODEL=server['model'],
+                       TEMP=tmp, TMP=tmp, TMPDIR=tmp)
+            args = [program, '--protect']
+            if native:
+                env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home))
+                args.extend(['--allow-write', 'totals.json'])
+            else:
+                lua = base/'lua'
+                if os.pathsep in str(lua):
+                    raise ValueError('Invalid extension path')
+                lua.mkdir()
+                (lua/'trial.lua').write_text(LUA, encoding='utf8')
+                env['ZARYA_LUA'] = str(lua)
+            source = json.dumps(ORDERS).encode()
+            (work/'orders.json').write_bytes(source)
+            args.extend(['--json', '--effort', effort, '-p', PROMPT])
+            began = time.monotonic()
+            try:
+                p = subprocess.run(args, cwd=work, env=env, timeout=seconds, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                raw, code = p.stdout, p.returncode
+            except subprocess.TimeoutExpired as err:
+                raw, code = err.output or b'', None
+            elapsed = time.monotonic()-began
+            correct = accepted(work/'totals.json') and (work/'orders.json').read_bytes() == source
+            result = summarize(raw, code, elapsed, correct, native=native)
+            if not live:
+                scripted = server['calls']
+                expected = {'read','ls','find','grep','edit','write'} if native else {'read_orders','save_totals'}
+                if len(scripted)!=3 or any({t['function']['name'] for t in r.get('tools',[])} != expected
+                                          for r in scripted):
+                    raise ValueError('Invalid scripted exchange')
+            return dict(task='orders-v1', mode='live' if live else 'scripted',
+                        platform=sys.platform if sys.platform in ('win32','darwin','linux') else 'other',
+                        context=server['context'], effort=effort, limit_s=seconds, **result)
 
 
 def main(argv=None):

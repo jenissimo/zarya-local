@@ -64,6 +64,162 @@ class Profiles(unittest.TestCase):
             setup.assert_not_called()
             install.assert_not_called()
 
+    def test_windows_native_build_and_reuse_without_cargo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / 'install'
+            source = root / 'source.crate'
+            args = argparse.Namespace(target=root/'target', download=False,
+                                      compiler=root/'blood.exe', luajit_source=source)
+            def build(repo, compiler, archive, dest):
+                self.assertEqual((compiler, archive), (args.compiler, source))
+                dest.mkdir()
+                (dest/'zarya.exe').write_bytes(b'fixture')
+                (dest/'native-blood.txt').write_bytes(l.native_setup.MARKER)
+            with patch.object(l.project, 'setup') as cargo, \
+                 patch.object(l.native_setup, 'build_client', side_effect=build) as native, \
+                 patch.object(l.native_setup, 'smoke') as smoke:
+                l.prepare_client(args, prefix, windows())
+                self.assertEqual((prefix/'start.py').read_bytes(), (l.ROOT/'tools/start.py').read_bytes())
+                native.assert_called_once()
+                smoke.assert_called_once_with(prefix)
+                l.prepare_client(args, prefix, windows())
+                self.assertEqual(native.call_count, 1)
+                self.assertEqual(smoke.call_count, 2)
+                cargo.assert_not_called()
+
+    def test_windows_rejects_invalid_client_before_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            args = argparse.Namespace(target=None, download=False, compiler=None, luajit_source=None)
+            with patch.object(l.project, 'setup') as cargo, \
+                 patch.object(l.native_setup, 'build_client') as build, \
+                 patch.object(l.native_setup, 'smoke') as smoke:
+                with self.assertRaises(ValueError):
+                    l.prepare_client(args, prefix, windows())
+                (prefix/'zarya.exe').write_bytes(b'fixture')
+                (prefix/'native-blood.txt').write_bytes(b'wrong')
+                with self.assertRaises(ValueError):
+                    l.prepare_client(args, prefix, windows())
+                (prefix/'native-blood.txt').write_bytes(l.native_setup.MARKER)
+                (prefix/'start.py').write_bytes(b'foreign')
+                with self.assertRaises(ValueError):
+                    l.prepare_client(args, prefix, windows())
+                smoke.assert_not_called()
+                build.assert_not_called()
+                cargo.assert_not_called()
+
+    def test_windows_failing_smoke_does_not_install_launcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            (prefix/'zarya.exe').write_bytes(b'fixture')
+            (prefix/'native-blood.txt').write_bytes(l.native_setup.MARKER)
+            args = argparse.Namespace(target=None, download=False, compiler=None, luajit_source=None)
+            with patch.object(l.native_setup, 'smoke', side_effect=ValueError('bad client')):
+                with self.assertRaisesRegex(ValueError, 'bad client'):
+                    l.prepare_client(args, prefix, windows())
+            self.assertFalse((prefix/'start.py').exists())
+
+    def test_non_windows_preserves_original_setup(self):
+        args = argparse.Namespace(target=Path('target'), download=True)
+        prefix = Path('client')
+        with patch.object(l.project, 'setup') as legacy, \
+             patch.object(l.native_setup, 'build_client') as native:
+            l.prepare_client(args, prefix, mac())
+        native.assert_not_called()
+        setup, = legacy.call_args.args
+        self.assertEqual(setup.prefix, prefix)
+        self.assertEqual(setup.target, args.target)
+        self.assertFalse(setup.offline)
+        self.assertFalse(setup.download_models)
+
+    def test_windows_prepare_uses_native_client_and_preserves_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root/'client'
+            prefix.mkdir()
+            (prefix/'zarya.exe').write_bytes(b'client')
+            (prefix/'native-blood.txt').write_bytes(l.native_setup.MARKER)
+            profile = {'port': 18095, 'model': l.select(windows()).alias, 'context': 8192}
+            (prefix/l.start.NAME).write_text(json.dumps(profile), encoding='utf8')
+            server = root/'server.exe'
+            server.write_bytes(b'server')
+            args = argparse.Namespace(action='prepare', cache=root/'cache', no_draft=False,
+                context=None, server=server, seconds=240, prefix=prefix, out=None,
+                port=18095, target=None, download=False, compiler=None, luajit_source=None)
+            with patch('builtins.print'), patch.object(l.hardware, 'detect', return_value=windows()), \
+                 patch.object(l.hardware, 'format_report'), patch.object(l.project, 'setup') as cargo, \
+                 patch.object(l.native_setup, 'smoke') as smoke, \
+                 patch.object(l, 'check_device') as device, \
+                 patch.object(l.model_cache, '_ensure_files') as weights:
+                self.assertEqual(l.execute(args), 0)
+                cargo.assert_not_called()
+                smoke.assert_called_once_with(prefix)
+                device.assert_called_once()
+                self.assertFalse(weights.call_args.kwargs['download'])
+            self.assertEqual(json.loads((prefix/l.start.NAME).read_bytes()), profile)
+            self.assertTrue((prefix/'start.py').is_file())
+
+    def test_windows_rejects_profile_mismatch_before_client_or_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root/'client'
+            prefix.mkdir()
+            (prefix/l.start.NAME).write_text('{}', encoding='utf8')
+            args = argparse.Namespace(action='prepare', cache=root/'cache', no_draft=False,
+                context=None, server=None, seconds=240, prefix=prefix, out=None,
+                port=18095, target=None, download=False, compiler=None, luajit_source=None)
+            with patch('builtins.print'), patch.object(l.hardware, 'detect', return_value=windows()), \
+                 patch.object(l.hardware, 'format_report'), patch.object(l, 'prepare_client') as client, \
+                 patch.object(l.llama_runtime, 'ensure') as runtime:
+                with self.assertRaisesRegex(ValueError, 'different model profile'):
+                    l.execute(args)
+                client.assert_not_called()
+                runtime.assert_not_called()
+
+    def test_native_summary_requires_exact_paths_and_order(self):
+        events = [dict(type='inference', completion_tokens=4, first_delta_s=.2),
+                  dict(type='call', name='read', args={'path':'orders.json'}),
+                  dict(type='result', bad=False),
+                  dict(type='call', name='write', args={'path':'totals.json','content':'{}'}),
+                  dict(type='result', bad=False),
+                  dict(type='answer', finish='stop'), dict(type='end', trouble=None)]
+        raw = lambda: b'\n'.join(json.dumps(e).encode() for e in events)
+        self.assertTrue(l.trial.summarize(raw(), 0, 1.0, True, native=True)['passed'])
+        events[1]['args']['path'] = 'other.json'
+        self.assertFalse(l.trial.summarize(raw(), 0, 1.0, True, native=True)['passed'])
+        events[1]['args']['path'] = 'orders.json'
+        events[3]['args']['path'] = '../totals.json'
+        self.assertFalse(l.trial.summarize(raw(), 0, 1.0, True, native=True)['passed'])
+        self.assertFalse(l.trial.summarize(raw()+b'\n{', 0, 1.0, True, native=True)['passed'])
+
+    def test_native_trial_uses_restricted_project_without_lua_or_shell(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            (prefix/l.trial.PROGRAM).write_bytes(b'fixture')
+            (prefix/'native-blood.txt').write_bytes(l.native_setup.MARKER)
+            events = [dict(type='inference', completion_tokens=4),
+                      dict(type='call', name='read', args={'path':'orders.json'}),
+                      dict(type='result', bad=False),
+                      dict(type='call', name='write', args={'path':'totals.json','content':'{}'}),
+                      dict(type='result', bad=False), dict(type='answer', finish='stop'),
+                      dict(type='end', trouble=None)]
+            def run(cmd, **kw):
+                self.assertIn('--protect', cmd)
+                self.assertEqual(cmd[cmd.index('--allow-write')+1], 'totals.json')
+                self.assertNotIn('--sandbox', cmd)
+                self.assertNotIn('ZARYA_LUA', kw['env'])
+                self.assertEqual(json.loads((kw['cwd']/'orders.json').read_bytes()), l.trial.ORDERS)
+                (kw['cwd']/'totals.json').write_text(json.dumps(l.trial.EXPECTED), encoding='utf8')
+                return Mock(returncode=0, stdout=b'\n'.join(json.dumps(e).encode() for e in events))
+            server = {'port':18095, 'model':'model', 'context':8192}
+            with patch.object(l.trial, 'profile', return_value=server), \
+                 patch.object(l.subprocess, 'run', side_effect=run):
+                result = l.trial.run(prefix, True, 'xhigh', 20)
+            self.assertTrue(result['passed'])
+            self.assertEqual(result['mode'], 'live')
+            self.assertEqual(result['context'], 8192)
+
     def test_bad_runtime(self):
         for device in (b'  MTL0: Apple M1',b'Metal: Apple M1'):
             with patch.object(l.subprocess,'run',return_value=Mock(returncode=0,stdout=device,stderr=b'')):
@@ -103,3 +259,7 @@ class Profiles(unittest.TestCase):
                 l.model_cache._ensure_files(root,[f],report=lambda s:None)
             with self.assertRaises(ValueError):
                 l.model_cache._ensure_files(root,[l.gguf('../x',0,'')])
+
+
+if __name__ == "__main__":
+    unittest.main()

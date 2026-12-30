@@ -10,8 +10,7 @@ priv struct TaskReview {
     cancelled: bool = false
     leave: bool = false
     private_chat: bool = false
-    // Bounded by the per-task tool-call limit. Never collect text for UI extensions.
-    samples: Vec<UiSample> = []
+    stats_ok: bool = true
     verified: bool = false
 }
 

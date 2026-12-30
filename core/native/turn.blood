@@ -122,7 +122,7 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
                      mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants, mut last_job: u32,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity, std.tasks.Tasks }
 {
     space.declined.clear()
     fetch_reset(mut network)
@@ -241,7 +241,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                      mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen,
                      bus: std.sync.Mutex<JobQueue>, mut book: JobBook) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity }
 {
     let bytes = 0u64
     for i in 1..history.len() { bytes += history[i].len() }
@@ -254,6 +254,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
     loop {
         let link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: live }
         defer ModelAccess.close(mut link)
+        if interactive { activity_mark(.Wait) }
         let problem = ModelAccess.prepare(mut link, settings.model, config.effort, false)
         if link.cancelled {
             if first {
@@ -276,6 +277,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if !context_budget(history.view_linear(), schema, total, 0, 0, link.limit, mut turn, mut edits) {
             return "Project task exceeds the configured context."
         }
+        if interactive && edits.len() > 0 { activity_mark(.Fold) }
         versions_fold(mut versions, edits.view_linear())
         if first {
             let title = if review.title == "" { task.clone() } else { review.title.clone() }
@@ -353,6 +355,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 history.push(move saved)
                 if !tui_add(mut ui, .Answer, text) { return "Cannot display the proposal." }
                 if drafting(review) && !tui_close(mut ui) { return "Cannot release the screen for draft review." }
+                activity_mark(.Hold)
                 let choice = if drafting(review) {
                     draft_response(mut review, text, mut reader) ?? return "Spec review ended without a decision."
                 } else {
@@ -435,6 +438,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 return "Cannot confirm background check completion."
             }
             let overlap = book.leases.len_linear() != 0
+            let ask = c.name == "ask_user" || workflow_requested(c.name)
+            let approval = settings.ask_output && c.name == "bash" && c.check.output != ""
+            if interactive && !blocked { activity_mark(if ask || approval { .Hold } else { .Tool }) }
             let issue = if refusal != "" {
                 "error: No calls in this batch ran. $refusal"
             } else if intent {
@@ -444,6 +450,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             } else if c.error == "" && c.name == "bash" && c.check.output != "" {
                 output_permission(settings, c.check, mut space)
             } else { c.error.clone() }
+            if interactive && !blocked && approval && issue == "" { activity_mark(.Tool) }
             let tracked = settings.protect && issue == "" && (c.name == "edit" || c.name == "write" || c.name == "bash" || (c.name == "fetch" && c.fetch.path != ""))
             let accepted = true
             let risk = RiskClass.Ordinary
@@ -517,7 +524,8 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 let end = std.sys.Clock.now()
                 let seconds = event_seconds(began, end)
                 if interactive && !blocked {
-                    review.samples.push(UiSample { bad: status.bad, ms: end.saturating_sub(began) / 1000000 })
+                    activity_mark(.Wait)
+                    if !Activity.result(status.bad, end.saturating_sub(began) / 1000000) { review.stats_ok = false }
                 }
                 if !session_result(mut log, reply, c, status.bad, seconds) { return SESSION_ERROR }
                 if interactive && !blocked && !dialog_tool(c.name, index, true, status.bad, end.saturating_sub(began), status.running, mut ui) {

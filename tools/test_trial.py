@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import trial
 
@@ -66,6 +66,38 @@ class Trial(unittest.TestCase):
         self.events[2]['bad']=False
         self.events[1]['name']='bash'
         self.assertFalse(self.summary()['passed'])
+
+    def test_native_summary_checks_actual_names_and_paths(self):
+        self.events[1] = dict(type='call', name='read', args={'path':'orders.json'})
+        self.events[4] = dict(type='call', name='write', args={'path':'totals.json', 'content':'{}'})
+        raw = lambda: b'\n'.join(json.dumps(e).encode() for e in self.events)
+        self.assertTrue(trial.summarize(raw(), 0, 1.0, True, native=True)['passed'])
+        self.assertFalse(trial.summarize(raw(), 0, 1.0, True)['passed'])
+        self.events[4]['args']['path'] = '../totals.json'
+        self.assertFalse(trial.summarize(raw(), 0, 1.0, True, native=True)['passed'])
+        self.events[4]['name'] = 'save_totals'
+        self.assertFalse(trial.summarize(raw(), 0, 1.0, True, native=True)['passed'])
+
+    def test_marker_selection_and_legacy_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            (prefix/trial.PROGRAM).write_bytes(b'fixture')
+            profile = {'port':1234, 'model':'fixture', 'context':8192}
+            def child(cmd, **kw):
+                self.assertNotIn('--allow-write', cmd)
+                self.assertIn('ZARYA_LUA', kw['env'])
+                self.assertTrue((Path(kw['env']['ZARYA_LUA'])/'trial.lua').is_file())
+                (kw['cwd']/'totals.json').write_text(json.dumps(trial.EXPECTED), encoding='utf8')
+                return Mock(returncode=0, stdout=b'\n'.join(json.dumps(e).encode() for e in self.events))
+            with patch.object(trial, 'profile', return_value=profile) as select, \
+                 patch.object(trial.subprocess, 'run', side_effect=child):
+                self.assertTrue(trial.run(prefix, True, 'xhigh', 10)['passed'])
+                self.assertFalse(select.call_args.kwargs['native'])
+            (prefix/'native-blood.txt').write_bytes(b'bad')
+            with patch.object(trial, 'profile') as select:
+                with self.assertRaisesRegex(ValueError, 'marker'):
+                    trial.run(prefix, True, 'xhigh', 10)
+                select.assert_not_called()
 
     def test_only_saved_loopback(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(trial.start,'discover') as discover:

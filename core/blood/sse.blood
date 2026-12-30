@@ -43,6 +43,9 @@ priv struct Answer {
     think: std.bytes.Bytes
     text: std.bytes.Bytes
     draft: std.bytes.Bytes
+    code_draft: bool = false
+    draft_slot: u64 = 0
+    code_slots: [bool; 32] = [false; 32]
     calls: Vec<SseCall>
     stream: Stream
     now: Observation
@@ -161,6 +164,25 @@ priv fn progress(t: Transport, now: Observation, node: std.json.DocNode) -> bool
     report(t, SsePacket { kind: .Draft, index, bytes, tokens, draft_tokens: draft }, name.as_str_bytes() ?? "", "", "")
 }
 
+// A progress hint is untrusted presentation data. Keep only a bit for
+// the two code-producing tools. It never selects or authorizes a call.
+priv fn code_hint(name: [u8]) -> bool {
+    std.bytes.eq(name, "write") || std.bytes.eq(name, "edit")
+}
+
+// Some engines send a name only once per slot. Remember the classification,
+// never the hint text, and never apply it to an adjacent or invalid slot.
+priv fn update_hint(mut a: Answer, node: std.json.DocNode) {
+    if !node.is_object() { return }
+    if node.get("index") is .Some(value) { a.draft_slot = value.as_u64() ?? 32u64 }
+    let slot = a.draft_slot
+    if slot >= 32 { a.code_draft = false; return }
+    if node.get("name") is .Some(name) {
+        a.code_slots[slot] = code_hint(name.as_str_bytes() ?? "")
+    }
+    a.code_draft = a.code_slots[slot]
+}
+
 priv fn append_call(mut a: Answer, t: Transport, part: std.json.DocNode, missing: std.json.DocNode) -> SseStatus needs { SseHost } {
     a.draft.clear()
     let at = a.calls.len()
@@ -198,6 +220,9 @@ priv fn append_call(mut a: Answer, t: Transport, part: std.json.DocNode, missing
     }
     a.args += args.len()
     a.calls[at].name.push_bytes(name)
+    a.draft_slot = at
+    a.code_draft = code_hint(a.calls[at].name.view_of())
+    if at < 32 { a.code_slots[at] = a.code_draft }
     a.calls[at].args.push_bytes(args)
     let packet = SsePacket { kind: .Draft, index: at, bytes: a.calls[at].args.len() }
     if !report(t, packet, a.calls[at].name.view_of(), "", "") { return .Interrupted }
@@ -304,10 +329,12 @@ priv fn consume(mut a: Answer, t: Transport, event: std.json.DocNode, missing: s
     a.now.has_tokens = tokens is .Some(_)
     a.now.has_bytes = bytes is .Some(_)
     a.now.has_draft_tokens = draft_tokens is .Some(_)
+    update_hint(mut a, hints)
     if !progress(t, a.now, hints) { return .Interrupted }
     let draft = delta.get("tool_draft") ?? missing
     let fragment = (draft.get("text") ?? missing).as_str_bytes() ?? ""
     if fragment.len() > 0 {
+        update_hint(mut a, draft)
         a.draft.push_bytes(fragment)
         let packet = SsePacket { kind: .Draft, bytes: a.draft.len() }
         if !report(t, packet, (draft.get("name") ?? missing).as_str_bytes() ?? "", "", "") { return .Interrupted }

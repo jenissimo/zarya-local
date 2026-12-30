@@ -70,6 +70,7 @@ priv fn chat_event(mut stream: ChatStream, line: [u8]) -> bool needs { SseHost }
     if stream.pulse.active {
         // Only counts cross the UI boundary. One socket receive can hold
         // several SSE events, including a progress hint followed by usage.
+        stream.pulse.code_draft = stream.answer.code_draft
         pulse_observe(mut stream.pulse, stream.observed_at, stream.answer.stream.tokens,
                       stream.answer.think.len(), stream.answer.text.len(), stream.answer.args,
                       stream.answer.draft.len(), stream.answer.now)
@@ -130,6 +131,35 @@ priv fn chat_response(payload: [u8], thoughts: u64) -> Option<str> needs { SseHo
         if !chat_chunk(mut stream, payload[i..i + 1]) { return .None }
     }
     chat_reply(mut stream)
+}
+
+test "sparse tool progress keeps the right draft class for each index" {
+    provide { std.Unsafe } {
+        provide { SseHost } {
+            let s = chat_stream(0)
+            s.allow_tools = true
+            s.pulse.active = true
+            let samples = [
+                r#"{"tool_progress":{"index":0,"name":"write","bytes":1}}"#,
+                r#"{"tool_progress":{"index":0,"bytes":2}}"#,
+                r#"{"tool_progress":{"index":1,"bytes":3}}"#,
+                r#"{"tool_draft":{"index":0,"text":"fragment"}}"#,
+                r#"{"tool_draft":{"text":"without an index"}}"#,
+                r#"{"tool_progress":{"index":32,"name":"write","bytes":4}}"#,
+                r#"{"tool_progress":{"index":1,"name":"edit","bytes":5}}"#,
+                r#"{"tool_progress":{"index":0,"name":"read","bytes":6}}"#,
+                r#"{"tool_progress":{"index":1,"bytes":7}}"#,
+            ]
+            let expected = [true, true, false, true, true, false, true, false, true]
+            for i in 0u64..9 {
+                let delta = samples[i]
+                assert chat_event(mut s, "data: {\"choices\":[{\"delta\":$delta}]}")
+                assert s.pulse.code_draft == expected[i]
+                assert s.pulse.pieces == i + 1
+            }
+            assert s.answer.calls.len() == 0
+        }
+    }
 }
 
 test "private client commits only complete text without a call or a draft" {

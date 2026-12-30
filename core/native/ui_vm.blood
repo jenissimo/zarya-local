@@ -45,7 +45,7 @@ priv fn ui_vm_open(adapter: str, module: str) -> Option<UiVm> needs { ChatLua, U
 // mutated trusted Lua closure state, so None is not a transaction rollback.
 // Stack restoration also applies to errors and invalid replies. The copied
 // string is independent of the Lua allocation before this function returns.
-priv fn ui_vm_invoke(mut ui: UiVm, action: str, name: str, data: str) -> Option<str> needs { ChatLua, UiLua } {
+priv fn ui_vm_invoke(ui: UiVm, action: str, name: str, data: str) -> Option<str> needs { ChatLua, UiLua } {
     if action.len() == 0 || action.len() > UI_VM_ACTION_LIMIT || name.len() > UI_VM_NAME_LIMIT ||
        data.len() > UI_VM_DATA_LIMIT { return .None }
     let vm = ui.vm
@@ -76,8 +76,8 @@ end
 "#
         let .Some(ui) = ui_vm_open(adapter, "return 'модуль'") else { assert false; return }
         defer ui_vm_close(move ui)
-        assert ui_vm_invoke(mut ui, "emit", "", "") == .Some("emit:::модуль:1")
-        assert ui_vm_invoke(mut ui, "event", "имя", "🐈") == .Some("event:имя:🐈:модуль:2")
+        assert ui_vm_invoke(ui, "emit", "", "") == .Some("emit:::модуль:1")
+        assert ui_vm_invoke(ui, "event", "имя", "🐈") == .Some("event:имя:🐈:модуль:2")
     }
 }
 
@@ -100,11 +100,11 @@ end
         let .Some(ui) = ui_vm_open(adapter, "return true") else { assert false; return }
         defer ui_vm_close(move ui)
         for action in ["error", "nil", "number", "empty", "invalid", "large"] {
-            assert ui_vm_invoke(mut ui, action, "", "") is .None
-            assert ui_vm_invoke(mut ui, "ok", "", "after") == .Some("after")
+            assert ui_vm_invoke(ui, action, "", "") is .None
+            assert ui_vm_invoke(ui, "ok", "", "after") == .Some("after")
         }
-        assert ui_vm_invoke(mut ui, "ok", "", "a\x00b") == .Some("a\x00b")
-        assert ui_vm_invoke(mut ui, "cap", "", "") == .Some(std.text.repeat("x", 16384))
+        assert ui_vm_invoke(ui, "ok", "", "a\x00b") == .Some("a\x00b")
+        assert ui_vm_invoke(ui, "cap", "", "") == .Some(std.text.repeat("x", 16384))
     }
 }
 
@@ -117,11 +117,11 @@ return function(action, name, data) count = count + 1; return tostring(count) en
 "#
         let .Some(ui) = ui_vm_open(adapter, "return true") else { assert false; return }
         defer ui_vm_close(move ui)
-        assert ui_vm_invoke(mut ui, "", "", "") is .None
-        assert ui_vm_invoke(mut ui, std.text.repeat("a", 33), "", "") is .None
-        assert ui_vm_invoke(mut ui, "x", std.text.repeat("b", 65), "") is .None
-        assert ui_vm_invoke(mut ui, "x", "", std.text.repeat("c", 16385)) is .None
-        assert ui_vm_invoke(mut ui, std.text.repeat("a", 32), std.text.repeat("b", 64), std.text.repeat("c", 16384)) == .Some("1")
+        assert ui_vm_invoke(ui, "", "", "") is .None
+        assert ui_vm_invoke(ui, std.text.repeat("a", 33), "", "") is .None
+        assert ui_vm_invoke(ui, "x", std.text.repeat("b", 65), "") is .None
+        assert ui_vm_invoke(ui, "x", "", std.text.repeat("c", 16385)) is .None
+        assert ui_vm_invoke(ui, std.text.repeat("a", 32), std.text.repeat("b", 64), std.text.repeat("c", 16384)) == .Some("1")
     }
 }
 

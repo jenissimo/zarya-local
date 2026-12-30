@@ -111,7 +111,7 @@ priv fn private_dialog(settings: Options, config: ChatConfig, nested: bool, priv
             continue
         }
         let stream = chat_stream(turn.thoughts)
-        let sent = watch_post(link, body.view_of(), mut stream)
+        let sent = provide { QuietActivity } { watch_post(link, body.view_of(), mut stream) }
         if stream.pulse.cancelled {
             // Release the managed private server as well as the connection.
             // A new request must prepare a new link; the interrupted turn is
