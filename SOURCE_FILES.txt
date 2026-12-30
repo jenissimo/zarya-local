@@ -823,6 +823,7 @@ tools/native_setup.py
 tools/onboard.py
 tools/posix_chat.py
 tools/posix_luajit.py
+tools/posix_setup.py
 tools/project.py
 tools/start.py
 tools/test_blood_tools.py
@@ -837,6 +838,7 @@ tools/test_native_setup.py
 tools/test_onboard.py
 tools/test_posix_chat.py
 tools/test_posix_luajit.py
+tools/test_posix_setup.py
 tools/test_setup.py
 tools/test_sources.py
 tools/test_trial.py

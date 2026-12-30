@@ -24,6 +24,7 @@ import model_cache
 USAGE = """Zarya — local source preview
 
   python zarya.py setup [--offline]          Build the client and test without weights
+  python zarya.py setup --preview --help     Install a Blood project client on Linux or macOS
   python zarya.py setup --download           Build the client and provision the selected model
   python zarya.py app [--check]              Windows first run for an installed client
   python zarya.py check --offline            Check an installed client
@@ -191,6 +192,9 @@ def main(argv):
         print(USAGE)
         return 0
     action,*options=argv
+    if action == "setup" and "--preview" in options:
+        import posix_setup
+        return posix_setup.main(options)
     if action=="app":
         import onboard
         return onboard.start(CLIENT,run_client,options)
