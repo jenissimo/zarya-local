@@ -3,6 +3,7 @@
 // stay with the same project loop used by the line terminal.
 priv struct TuiScreen {
     enabled: bool = false
+    plain: bool = false
     active: bool = false
     changed: bool = false
     output: u64 = 0
@@ -19,7 +20,7 @@ priv struct TuiScreen {
 }
 
 priv fn tui_requested() -> bool needs { std.sys.Env, std.sys.Stdio } {
-    watch_console() && std.sys.Env.var("ZARYA_TUI") == .Some("1")
+    watch_console() && std.sys.Env.var("ZARYA_TUI") != .Some("0")
 }
 
 // Both the layout and VT encoder read this same packed Unicode width table.
@@ -76,6 +77,17 @@ priv fn tui_fit(mut ui: TuiScreen) -> bool needs { ApprovalOS } {
     true
 }
 
+// Only the first probe can fall back to plain lines. Once the console has
+// been modified, its owner must restore it before another reader takes over.
+priv fn tui_begin(mut ui: TuiScreen) -> bool needs { ApprovalOS, ReaderOS, std.sys.Stdio, std.Unsafe } {
+    if !ui.enabled { return true }
+    if tui_open(mut ui) { return true }
+    if ui.changed || ui.active { return false }
+    ui.enabled = false
+    ui.plain = true
+    true
+}
+
 priv fn tui_open(mut ui: TuiScreen) -> bool needs { ApprovalOS, ReaderOS, std.sys.Stdio, std.Unsafe } {
     if !ui.enabled || ui.active { return true }
     if ui.changed { return false }
@@ -83,7 +95,10 @@ priv fn tui_open(mut ui: TuiScreen) -> bool needs { ApprovalOS, ReaderOS, std.sy
     if output.address == 0 || ApprovalOS.mode(output.address, mut ui.original) == 0 { return false }
     ui.output = output.address
     if ui.widths.len() == 0 { ui.widths = tui_widths() }
-    if !tui_fit(mut ui) || ReaderOS.set_mode(ui.output, ui.original | 5u32) == 0 { return false }
+    let initial = ui.history.width == 0
+    if !tui_fit(mut ui) { return false }
+    if initial && (ui.tiny || ui.history.width < 12) { return false }
+    if ReaderOS.set_mode(ui.output, ui.original | 5u32) == 0 { return false }
     ui.changed = true
     ui.active = true
     reader_write("\x1b[?1049h\x1b[0m\x1b[2J\x1b[H")

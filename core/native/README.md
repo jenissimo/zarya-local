@@ -210,7 +210,9 @@ Only direct writes with a continuous record from the initial to the final checkp
 
 This version tracks one protected task. A new protected task replaces the previous candidate, even if it made no edits. An unprotected task has no checkpoint of its own. The undo log lives beside the recovery journal and survives restart even with --no-session. Each file has a pending and a completed record. If an operation stops, inspect the files and run the same command again to review any unchanged inputs still pending. A file whose installation could not be verified needs manual inspection. No automatic reversal of an entire batch is attempted. Keep the recovery directory private and trusted.
 
-Set ZARYA_TUI=1 to enable the experimental full-screen conversation in a Windows terminal. The same setting works in the project's private chat. Redirected input, single tasks and JSON output keep their existing protocol. The normal prompt remains the default.
+The Windows client opens a full-screen conversation when input, output and diagnostics are connected to a console. Set `ZARYA_TUI=0` for the line editor, including in private chat. The first screen setup falls back to plain input if the console is too small or cannot enter VT mode. Redirected streams, single tasks and JSON output keep their existing protocol.
+
+The session picker, workflow choices, interview questions and proposal reviews temporarily return to the normal terminal so you can scroll through long text. Text displayed there can remain in terminal scrollback.
 
 When you select a different theme, a color wave crosses the chat over 520 ms. The first input ends the effect and goes to the editor. Set ZARYA_MOTION=0 to switch instantly.
 

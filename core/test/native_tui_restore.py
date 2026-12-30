@@ -45,7 +45,7 @@ class Restore(unittest.TestCase):
 
     def setUp(self):
         self.setUp_base()
-        self.env["ZARYA_TUI"] = "1"
+        self.env.pop("ZARYA_TUI", None)
         self.directory = self.sessions / session_label(self.work)
         self.directory.mkdir(parents=True)
         self.a = self.directory / "2025-01-02 03-04-05.jsonl"

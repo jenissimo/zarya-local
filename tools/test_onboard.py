@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -223,11 +224,20 @@ class FirstRun(unittest.TestCase):
         with patch.object(launcher, "Server") as serve, patch.object(launcher.subprocess, "Popen", return_value=process) as popen:
             serve.return_value.__enter__.return_value = server
             self.blood_marker()
-            self.assertEqual(launcher.run_client(session, self.home, ["--chat"]), 0)
-            env = popen.call_args.kwargs["env"]
-            self.assertEqual(env["ZARYA_URL"], "http://127.0.0.1:31337/v1")
-            self.assertEqual(env["ZARYA_TUI"], "1")
-            self.assertNotIn("ZARYA_PROTECT", env)
+            for value, expected in ((None, "1"), ("0", "0"), ("1", "1"), ("2", "1"), ("00", "1")):
+                incoming = {"ZARYA_LUA": "untrusted", "ZARYA_PROTECT": "1"}
+                if value is not None:
+                    incoming["ZARYA_TUI"] = value
+                with self.subTest(value=value), patch.dict(os.environ, incoming, clear=True):
+                    self.assertEqual(launcher.run_client(session, self.home, ["--chat"]), 0)
+                    env = popen.call_args.kwargs["env"]
+                    self.assertEqual(env["ZARYA_URL"], "http://127.0.0.1:31337/v1")
+                    self.assertEqual(env["ZARYA_TUI"], expected)
+                    self.assertNotIn("ZARYA_PROTECT", env)
+                    self.assertNotIn("ZARYA_LUA", env)
             (self.home / "native-blood.txt").unlink()
-            self.assertEqual(launcher.run_client(session, self.home, ["--protect"]), 0)
-            self.assertNotIn("ZARYA_TUI", popen.call_args.kwargs["env"])
+            with patch.dict(os.environ, {"ZARYA_TUI": "0", "ZARYA_LUA": "untrusted"}, clear=True):
+                self.assertEqual(launcher.run_client(session, self.home, ["--protect"]), 0)
+                env = popen.call_args.kwargs["env"]
+                self.assertNotIn("ZARYA_TUI", env)
+                self.assertNotIn("ZARYA_LUA", env)

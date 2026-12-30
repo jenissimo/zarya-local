@@ -126,6 +126,25 @@ class Setup(unittest.TestCase):
                 self.assertEqual(env["ZARYA_STREAM_TIMEOUT"],"30")
                 self.assertNotIn("ZARYA_WALL",env)
                 self.assertNotIn("ZARYA_LUA",env)
+            (prefix / "native-blood.txt").write_bytes(b"zarya-blood-v1\n")
+            for value, expected in ((None, "1"), ("0", "0"), ("1", "1"), ("2", "1"), ("00", "1")):
+                incoming = {"ZARYA_LUA": "untrusted"}
+                if value is not None:
+                    incoming["ZARYA_TUI"] = value
+                with self.subTest(value=value), patch.object(start,"BASE",prefix), \
+                     patch.object(start,"discover",return_value={**row,"context":8192}), \
+                     patch.dict("os.environ",incoming,clear=True), patch("sys.argv",["start.py"]), \
+                     patch("subprocess.call",return_value=0) as run:
+                    self.assertEqual(start.launch(),0)
+                    env = run.call_args.kwargs["env"]
+                    self.assertEqual(env["ZARYA_TUI"],expected)
+                    self.assertNotIn("ZARYA_LUA",env)
+            (prefix / "native-blood.txt").unlink()
+            with patch.object(start,"BASE",prefix), patch.object(start,"discover",return_value=row), \
+                 patch.dict("os.environ",{"ZARYA_TUI":"0"},clear=True), patch("sys.argv",["start.py"]), \
+                 patch("subprocess.call",return_value=0) as run:
+                self.assertEqual(start.launch(),0)
+                self.assertNotIn("ZARYA_TUI",run.call_args.kwargs["env"])
             with patch("sys.argv",["start.py","--model","different"]),self.assertRaises(ValueError):
                 start.launch()
 

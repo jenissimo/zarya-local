@@ -32,7 +32,7 @@ python -B zarya.py check --offline
 python -B zarya.py app --check
 ~~~
 
-The setup demo uses a temporary folder and a scripted server on loopback. The command `check --wall` includes process isolation tests and needs a compatible Git for Windows installation. Set ZARYA_BASH to its absolute bin/bash.exe location. To check existing Rust builds and their recovery format, run the separate comparison suites in the client guide. On a real console the app enables the full-screen UI. With the client executable alone, set ZARYA_TUI=1 to opt in.
+The setup demo uses a temporary folder and a scripted server on loopback. The command `check --wall` includes process isolation tests and needs a compatible Git for Windows installation. Set ZARYA_BASH to its absolute bin/bash.exe location. To check existing Rust builds and their recovery format, run the separate comparison suites in the client guide. Both the app and the native client enable the full-screen UI on a real console. Set `$env:ZARYA_TUI = '0'` in PowerShell to use the line editor. Run `Remove-Item Env:ZARYA_TUI` to return to the default.
 
 ## Portable developer archive
 

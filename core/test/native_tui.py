@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the optional full-screen project chat in a real Windows ConPTY.
+"""Exercise the default full-screen project chat in a real Windows ConPTY.
 
     python -B -X utf8 core/test/native_tui.py path/to/zarya.exe
 
 The model is a scripted loopback SSE server. No GPU or external network is used.
 """
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,20 @@ PRIVATE_Q = "PRIVATE_QUESTION_719"
 PRIVATE_A = "PRIVATE_ANSWER_720"
 
 
+@contextmanager
+def frames_from_terminal():
+    import console
+    captured = []
+    feed = console.Grid.feed
+
+    def record(grid, data):
+        captured.append(data)
+        return feed(grid, data)
+
+    with patch.object(console.Grid, "feed", record):
+        yield captured
+
+
 class NativeTui(unittest.TestCase):
     terminal = tty.ConPTY.terminal
     expect = tty.ConPTY.expect
@@ -41,7 +56,7 @@ class NativeTui(unittest.TestCase):
 
     def setUp(self):
         live.Live.setUp(self)
-        self.env["ZARYA_TUI"] = "1"
+        self.env.pop("ZARYA_TUI", None)
 
     def start(self, *flags):
         import console
@@ -63,17 +78,9 @@ class NativeTui(unittest.TestCase):
         self.fail(f"{target!r} did not appear after paging:\n{app.screen()}")
 
     def test_submit_scroll_and_persistent_history(self):
-        import console
-        captured = []
-        feed = console.Grid.feed
-
-        def record(grid, data):
-            captured.append(data)
-            return feed(grid, data)
-
         stream = self.stream()
         answer = "\n".join([FIRST] + [f"line-{i:03d} for scrolling" for i in range(160)] + [LAST])
-        with patch.object(console.Grid, "feed", record):
+        with frames_from_terminal() as captured:
             app = self.start()
             app.key("Покажи длинный ответ 🐾\r")
             self.completed_answer(stream, answer)
@@ -96,6 +103,85 @@ class NativeTui(unittest.TestCase):
         saved = fixture.messages(path)
         self.assertEqual([m["content"] for m in saved], ["Покажи длинный ответ 🐾", answer])
 
+    def test_start_cancel_restores_full_screen_and_scroll(self):
+        stream = self.stream()
+        with frames_from_terminal() as captured:
+            app = self.start("--no-session")
+            app.key("scrollable question\r")
+            self.completed_answer(stream, FIRST + "\n" + "filler\n" * 100 + LAST)
+            self.expect(app, LAST)
+            app.key("/start choose a workflow\r")
+            self.expect(app, "1 Build now")
+            self.assertIn("\x1b[?1049l", "".join(captured))
+            app.key("0\r")
+            self.expect(app, lambda s: "ZARYA" in s and "›" in s and LAST in s)
+            self.page_until(app, PGUP, FIRST)
+            self.page_until(app, PGDN, LAST)
+            self.assertEqual(len(self.live_requests), 1)
+            frames = "".join(captured)
+            left = frames.index("\x1b[?1049l")
+            self.assertIn("\x1b[?1049h", frames[left:])
+            self.finish(app)
+
+    def test_long_interview_leaves_screen_until_answer_and_returns(self):
+        question = "QUESTION_731 " + "details " * 100
+        choice = "CHOICE_TWO_732"
+        ask, answer = self.stream(), self.stream()
+        with frames_from_terminal() as captured:
+            app = self.start("--no-session")
+            app.resize(70, 12)
+            app.key("/build choose an approach\r")
+            self.opened(ask)
+            ask.send(agent.call("ask-733", "ask_user", {"question": question,
+                     "options": [{"label": "CHOICE_ONE_731"}, {"label": choice}]}))
+            ask.finish()
+            self.expect(app, "Choose a number")
+            frames = "".join(captured)
+            left = frames.rfind("\x1b[?1049l")
+            self.assertGreaterEqual(left, 0, frames)
+            self.assertIn("QUESTION_731", frames[left:])
+            self.assertIn(choice, frames[left:])
+            self.assertNotIn("\x1b[?1049h", frames[left:])
+            app.key("2\r")
+            self.completed_answer(answer, "chosen-answer-734")
+            self.expect(app, "chosen-answer-734")
+            self.assertIn("\x1b[?1049h", "".join(captured)[left:])
+            self.assertEqual(self.live_requests[-1]["messages"][-1]["content"],
+                             "The user chose: " + choice)
+            self.finish(app)
+
+    def test_resume_picker_restores_session_and_screen(self):
+        stream = self.stream()
+        with frames_from_terminal() as captured:
+            app = self.start()
+            app.key("picker question-741\r")
+            self.completed_answer(stream, "picker answer-742")
+            self.expect(app, "picker answer-742")
+            app.key("/new\r")
+            self.expect(app, lambda s: "›" in s and "picker answer-742" not in s)
+            app.key("/resume\r")
+            self.expect(app, "Resume a conversation by number")
+            left = "".join(captured).rfind("\x1b[?1049l")
+            self.assertGreaterEqual(left, 0)
+            app.key("1\r")
+            self.expect(app, lambda s: "picker answer-742" in s and "›" in s)
+            self.assertIn("\x1b[?1049h", "".join(captured)[left:])
+            self.assertEqual(len(self.live_requests), 1)
+            self.finish(app)
+
+    def test_explicit_zero_keeps_line_terminal(self):
+        self.env["ZARYA_TUI"] = "0"
+        stream = self.stream()
+        with frames_from_terminal() as captured:
+            app = self.terminal("--no-session")
+            self.expect(app, "in memory")
+            app.key("line-mode-751\r")
+            self.completed_answer(stream, "line-answer-752")
+            self.expect(app, "line-answer-752")
+            self.finish(app)
+        self.assertNotIn("\x1b[?1049h", "".join(captured))
+        self.assertNotIn("\x1b[?1049l", "".join(captured))
+
     def test_ctrl_page_jumps_between_questions_and_back_to_tail(self):
         first, second = self.stream(), self.stream()
         app = self.start()
@@ -114,8 +200,6 @@ class NativeTui(unittest.TestCase):
         self.finish(app)
 
     def test_resume_restores_safe_tool_cards_without_private_data(self):
-        import console
-
         tool, answer, private = self.stream(), self.stream(), self.stream()
         name = "resume-argument-8451.txt"
         payload = "resume-tool-result-secret-8452"
@@ -146,15 +230,8 @@ class NativeTui(unittest.TestCase):
         self.expect(app, lambda screen: "PRIVATE" not in screen and "›" in screen)
         app.key("/new\r")
         self.expect(app, lambda screen: question not in screen and "›" in screen)
-        captured = []
-        feed = console.Grid.feed
-
-        def record(grid, data):
-            captured.append(data)
-            return feed(grid, data)
-
         before = len(self.live_requests)
-        with patch.object(console.Grid, "feed", record):
+        with frames_from_terminal() as captured:
             app.key(f"/resume {path.name}\r")
             self.expect(app, result)
             self.expect(app, "Tool")
@@ -224,16 +301,8 @@ class NativeTui(unittest.TestCase):
         self.assertFalse(self.files())
 
     def test_escape_cancels_generation_and_ctrl_c_exits(self):
-        import console
-        captured = []
-        feed = console.Grid.feed
-
-        def record(grid, data):
-            captured.append(data)
-            return feed(grid, data)
-
         interrupted, after = self.stream(), self.stream()
-        with patch.object(console.Grid, "feed", record):
+        with frames_from_terminal() as captured:
             app = self.start()
             app.key("draft-cleared-by-esc")
             self.expect(app, "draft-cleared-by-esc")
@@ -280,17 +349,9 @@ class NativeTui(unittest.TestCase):
         self.assertEqual(fixture.messages(path)[-1]["content"], source)
 
     def test_untrusted_answer_cannot_inject_terminal_sequences(self):
-        import console
-        captured = []
-        feed = console.Grid.feed
-
-        def record(grid, data):
-            captured.append(data)
-            return feed(grid, data)
-
         stream = self.stream()
         hostile = "safe-before-731\x1b]0;INJECTED_TITLE_732\x07safe-after-733\x1b[38;2;1;2;3m"
-        with patch.object(console.Grid, "feed", record):
+        with frames_from_terminal() as captured:
             app = self.start("--no-session")
             app.key("render data\r")
             self.completed_answer(stream, hostile)

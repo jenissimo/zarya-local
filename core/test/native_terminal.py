@@ -57,6 +57,42 @@ class ConPTY(unittest.TestCase):
         self.assertTrue(C.windll.kernel32.GetExitCodeProcess(W.HANDLE(app.pi.proc), C.byref(code)))
         self.assertEqual(code.value, 0, app.screen())
 
+    def test_default_private_and_tiny_console_fallback(self):
+        import console
+        self.env.pop("ZARYA_TUI", None)
+        captured = []
+        original = console.Grid.feed
+
+        def capture(grid, data):
+            captured.append(data)
+            return original(grid, data)
+
+        for rows, fullscreen in ((30, True), (3, False)):
+            with self.subTest(rows=rows), patch.object(console.Grid, "feed", capture):
+                captured.clear()
+                self.responses.append(wire.http(wire.answer("PRIVATE-OK")))
+                app = self.terminal("--private", rows=rows, cols=100)
+                self.expect(app, "/exit")
+                app.key("hello\r")
+                self.expect(app, "PRIVATE-OK")
+                self.finish(app)
+                frames = "".join(captured)
+                self.assertEqual("\x1b[?1049h" in frames, fullscreen)
+                self.assertEqual("\x1b[?1049l" in frames, fullscreen)
+                self.assertNotIn("tools", self.requests[-1][2])
+                self.assertFalse(self.files())
+
+    def test_tiny_project_console_uses_plain_input(self):
+        self.env.pop("ZARYA_TUI", None)
+        self.responses.append(wire.http(wire.answer("SMALL-OK")))
+        app = self.terminal("--no-session", rows=3, cols=110)
+        self.expect(app, "/exit")
+        app.key("/build hello\r")
+        self.expect(app, "SMALL-OK")
+        self.finish(app)
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.files())
+
     def test_private_then_continue(self):
         public = ["Привет, Заря", "Доброе утро", "Вернулись в проект", "Продолжаем работу"]
         private = ["Тайный вопрос", "Скрытый ответ"]

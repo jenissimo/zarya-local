@@ -45,7 +45,7 @@ class Rhythm(unittest.TestCase):
         live.Live.setUp(self)
         # The line console lets us assert the complete /stats response as a
         # new output segment. Private/TUI isolation is covered in native_stats.
-        self.env.pop("ZARYA_TUI", None)
+        self.env["ZARYA_TUI"] = "0"
         self.raw = []
         import console
         old = console.Grid.feed

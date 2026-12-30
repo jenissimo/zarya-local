@@ -213,7 +213,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     }
     if settings.flags.last || initial != "" { guide.push(RESUME_REMINDER) }
     active.system.push(guide)
-    if !tui_open(mut ui) { return 1 }
+    if !tui_begin(mut ui) { return 1 }
     let issue = dialog_open(active.system, settings.flags.last, initial, mut history, mut log, mut pins, mut pending, mut ui)
     if issue != "" {
         let head = Head { events: settings.flags.events }
@@ -237,7 +237,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     if !ui.enabled && (!dialog_banner(settings, theme) || !dialog_preview(history.view_linear())) { return 1 }
     let enter_private = false
     let past = ChatPast {}
-    let keyboard = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+    let keyboard = !ui.plain && watch_console()
     let radio = keyboard && ui_vm_invoke(extensions, "terminal", "open", "") == .Some("ok")
     let automatic_documents = true
     let refresh = false
@@ -441,6 +441,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                     continue
                 }
                 if cmd == "/resume" {
+                    if !tui_close(mut ui) { return 1 }
                     name = dialog_pick(log.name, mut reader) ?? return fail_chat("Cannot load the project session list.")
                     if name == "" { continue }
                 } else { name = dialog_trim(input[8..].clone()) }
@@ -477,7 +478,9 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 if !tui_message(mut ui, .Fail, "Provide a task after /start.") { return 1 }
                 continue
             }
+            if !tui_close(mut ui) { return 1 }
             let selected = choose_task_mode(mut reader) ?? return fail_chat("Cannot read the workflow choice.")
+            if !tui_open(mut ui) { return 1 }
             if selected == "" { continue }
             if selected == "/exit" { return 0 }
             if selected == "/private" { enter_private = true; continue }

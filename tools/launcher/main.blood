@@ -55,6 +55,19 @@ priv fn launcher_zarya_key(entry: [u16]) -> bool {
     true
 }
 
+// Only the native display choice crosses the launcher boundary. Match the
+// environment name case-insensitively, but accept exactly one ASCII digit.
+priv fn launcher_tui_entry(entry: [u16]) -> bool {
+    let name: [u16; 10] = [90, 65, 82, 89, 65, 95, 84, 85, 73, 61]
+    if entry.len != 11 { return false }
+    for i in 0..name.len {
+        let c = entry[i]
+        if c >= 97 && c <= 122 { c -= 32 }
+        if c != name[i] { return false }
+    }
+    entry[10] == 48 || entry[10] == 49
+}
+
 // Preserve raw UTF-16 and Windows hidden drive variables (=C:=...) exactly.
 // Case-fold only the ASCII prefix, like Rust's to_ascii_uppercase.
 priv fn launcher_environment() -> Option<Vec<u16>> needs { LauncherOS, std.Unsafe } {
@@ -75,7 +88,7 @@ priv fn launcher_environment() -> Option<Vec<u16>> needs { LauncherOS, std.Unsaf
             result.push(0)
             return .Some(move result)
         }
-        if !launcher_zarya_key(entry.view_linear()) {
+        if !launcher_zarya_key(entry.view_linear()) || launcher_tui_entry(entry.view_linear()) {
             for value in entry { result.push(value) }
             result.push(0)
         }
@@ -243,4 +256,18 @@ test "launcher quotes absolute Unicode paths and fixes Python arguments" {
     let cmd = launcher_command(python, script, true) ?? { assert false; return }
     let text = std.sys.utf16_slice_to_utf8(cmd.view_linear()[..cmd.len() - 1]) ?? { assert false; return }
     assert text == "\"C:\\Путь с пробелами\\runtime\\python.exe\" -I -B -X utf8 \"C:\\Путь с пробелами\\app\\zarya.py\" app --check"
+}
+
+
+test "launcher accepts only explicit native TUI settings" {
+    let zero = std.sys.utf8_to_utf16_nul("zarya_tui=0")
+    let one = std.sys.utf8_to_utf16_nul("ZARYA_TUI=1")
+    let other = std.sys.utf8_to_utf16_nul("ZARYA_TUI=2")
+    let long = std.sys.utf8_to_utf16_nul("ZARYA_TUI=00")
+    let wrong = std.sys.utf8_to_utf16_nul("ZARYA_TUI_EXTRA=0")
+    assert launcher_tui_entry(zero.view_linear()[..zero.len() - 1])
+    assert launcher_tui_entry(one.view_linear()[..one.len() - 1])
+    assert !launcher_tui_entry(other.view_linear()[..other.len() - 1])
+    assert !launcher_tui_entry(long.view_linear()[..long.len() - 1])
+    assert !launcher_tui_entry(wrong.view_linear()[..wrong.len() - 1])
 }

@@ -65,7 +65,8 @@ def run_client(session, prefix, args, port=0, *, cwd=None, bash=None):
         env = client_env(server.server_port, session.plan.context)
         if blood:
             # The native client itself enters the TUI only for a real console.
-            env["ZARYA_TUI"] = "1"
+            value = os.environ.get("ZARYA_TUI", "1")
+            env["ZARYA_TUI"] = value if value in ("0", "1") else "1"
         if "--chat" in args:
             env.pop("ZARYA_PROTECT",None)
         if bash is not None:

@@ -63,7 +63,10 @@ priv fn private_dialog(settings: Options, config: ChatConfig, nested: bool, priv
     let reader = chat_reader()
     let memory = chat_memory(active.system)
     let past = ChatPast {}
-    if !tui_open(mut ui) { return 1 }
+    if !tui_begin(mut ui) { return 1 }
+    if ui.plain {
+        return converse(settings.address, settings.model, config, settings.limit, .None, mut reader, nested, mut back)
+    }
     let notice = "Private chat keeps no local history. The local server controls its cache and logs."
     if !tui_message(mut ui, .Note, notice) { return 1 }
     if !ui.enabled && !private_live_banner(nested, private_mode, theme) { return 1 }

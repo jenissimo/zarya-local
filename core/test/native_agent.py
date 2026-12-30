@@ -56,6 +56,9 @@ class NativeAgent(unittest.TestCase):
     def setUp(self):
         # Reuse the same HTTP/1.1 fixture and isolated HOME as the chat tests.
         wire.Chat.setUp(self)
+        # The line-mode suites assert terminal scrollback. NativeTui and
+        # Restore remove this override to exercise real console defaults.
+        self.env["ZARYA_TUI"] = "0"
         # These isolated tool fixtures assert that *nothing* is persisted.
         # native_sessions.py exercises the normal, durable project mode.
         self.env.update(APPDATA=str(self.home), LOCALAPPDATA=str(self.home), ZARYA_NO_SESSION="1",

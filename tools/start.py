@@ -82,6 +82,12 @@ def launch():
                                                        "ZARYA_REQUIRE_SANDBOX","ZARYA_STREAM_TIMEOUT")}
     env = {**inherited, "ZARYA_URL": f"http://127.0.0.1:{live['port']}/v1",
            "ZARYA_MODEL": model, "ZARYA_CONTEXT": str(live["context"])}
+    # The marker identifies the native client; legacy clients keep their
+    # existing filtered environment, including no ZARYA_TUI variable.
+    marker = BASE / "native-blood.txt"
+    if not marker.is_symlink() and marker.is_file() and marker.read_bytes() == b"zarya-blood-v1\n":
+        value = os.environ.get("ZARYA_TUI", "1")
+        env["ZARYA_TUI"] = value if value in ("0", "1") else "1"
     exe = BASE / ("zarya.exe" if os.name == "nt" else "zarya")
     return subprocess.call([exe, *sys.argv[1:]], env=env)
 
