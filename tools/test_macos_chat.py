@@ -86,8 +86,20 @@ class MacBuilder(unittest.TestCase):
             calls.append((args, dict(env), description))
             if failing == description: raise ValueError('fixture failure')
             if description == 'macOS SDK lookup': return str(self.root)
-            if description == 'Project source compile': Path(args[args.index('-o') + 1]).write_bytes(obj())
-            if description == 'Chat link': Path(args[args.index('-o') + 1]).write_bytes(b'signed executable')
+            if description == 'Project source compile':
+                source = Path(args[args.index('-c') + 1])
+                if source.name == 'files.c':
+                    include = source.parent / 'project_publish.c'
+                    self.assertIn('#include "project_publish.c"', source.read_text(encoding='utf-8'))
+                    self.assertTrue(include.is_file(), 'include must exist while files.c is compiled')
+                    self.assertEqual(include.read_bytes(),
+                                     (mac.posix_chat.blood_chat.CORE / 'posix' / 'project_publish.c').read_bytes())
+                Path(args[args.index('-o') + 1]).write_bytes(obj())
+            if description == 'Chat link':
+                project = any(name == 'Project source compile' for _, _, name in calls)
+                self.assertEqual((Path(cwd) / 'project_publish.c').is_file(), project)
+                self.assertNotIn('project_publish.o', [Path(arg).name for arg in args])
+                Path(args[args.index('-o') + 1]).write_bytes(b'signed executable')
             if description == 'Dependency check': return args[-1] + ':\n\t' + dependency + ' (compatibility version 1.0)\n'
             return 'ok'
         def extract(data, tree): (tree / 'src').mkdir(parents=True)

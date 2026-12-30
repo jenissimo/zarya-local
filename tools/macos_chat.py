@@ -97,7 +97,12 @@ def build(source, objects, output, project=False):
                  'libluajit.a'], src, env, 'LuaJIT static build')
         archive = src / 'libluajit.a'
         verify_archive(archive, root, env)
-        for project_c in posix_chat.project_sources() if project else ():
+        project_sources = list(posix_chat.project_sources()) if project else []
+        if project_sources:
+            # files.c includes this checked source; it is not a separate
+            # translation unit or a dependency of the private client.
+            shutil.copyfile(project_sources[0].parent / 'project_publish.c', root / 'project_publish.c')
+        for project_c in project_sources:
             staged = root / project_c.name
             shutil.copyfile(project_c, staged)
             project_obj = root / (project_c.stem + '.o')
