@@ -44,6 +44,13 @@ local activity = live("command", "stats", "")
 assert(activity:find("Activity: think 1, code 1, answer 1, tool 1, hold 1", 1, true))
 assert(live("event", "new", "") == "ok")
 sample("think", "100 0 0")
+assert(live("event", "call", "0") == "ok")
+assert(live("event", "call", "not an argument") == "error")
+assert(live("event", "reply", "0") == "ok")
+assert(live("event", "rate", "1865") == "ok")
+for _, bad in ipairs { "", "0", "-1", "1.0", "1 2", "100000001" } do
+  assert(live("event", "rate", bad) == "error")
+end
 sample("think", "200 100 1") -- first telemetry counter establishes a baseline
 local _, burst = sample("think", "300 300 2")
 assert(burst > 0)

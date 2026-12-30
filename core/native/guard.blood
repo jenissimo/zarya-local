@@ -87,8 +87,8 @@ priv const CHECK_RUNNER: str = "builtin printf '\\0' && builtin eval -- \"unset 
 priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], command: str,
                     timeout: u64, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial,
                     output: str, mut space: OutputSpace, interactive: bool, mut cancelled: bool,
-                    bus: std.sync.Mutex<JobQueue>, mut book: JobBook, risk: RiskClass, mut pins: Vec<u64>)
-    -> str needs { ProjectFs, ProjectWrite, ProgramFs, Psec, std.sys.Clock, std.sys.Env, std.Unsafe, ChildPipe, WinJobs, WinLaunch, LogText, ReaderOS, ApprovalOS, std.sys.Stdio }
+                    bus: std.sync.Mutex<JobQueue>, mut book: JobBook, risk: RiskClass, mut pins: Vec<u64>, ui: TuiScreen)
+    -> str needs { ProjectFs, ProjectWrite, ProgramFs, Psec, std.sys.Clock, std.sys.Env, std.Unsafe, ChildPipe, WinJobs, WinLaunch, LogText, ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
     let system = program_system() ?? return CHECK_CLOSED
     if !check_install(project, git.root) || !check_install(project, system) { return CHECK_CLOSED }
@@ -124,7 +124,7 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
     if !probe { book.count += 1 }
     let id = book.count
     let report = check_attempts(exe, args, project.path, vars, sandbox_handle(sandbox), timeout, probe, handshake,
-                                trial, interactive, mut transfer)
+                                trial, interactive, mut transfer, ui)
     if transfer.pending is .Some(life) {
         let text = job_running(id, report, mut fields)
         book.leases.push_linear(JobLease { id, wall: move sandbox, command: command.clone(),
@@ -146,8 +146,8 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
 }
 
 priv fn check_attempts(exe: str, args: [str], cwd: str, vars: [(str, str)], wall: u64, timeout: u64, probe: bool,
-                       handshake: bool, trial: Trial, interactive: bool, mut transfer: JobTransfer)
-    -> ChildReport needs { std.sys.Clock, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio }
+                       handshake: bool, trial: Trial, interactive: bool, mut transfer: JobTransfer, ui: TuiScreen)
+    -> ChildReport needs { std.sys.Clock, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
     let count = if probe || handshake { 3u64 } else { 1u64 }
     let deadline = std.sys.Clock.now().saturating_add(timeout * 1000000)
@@ -155,7 +155,7 @@ priv fn check_attempts(exe: str, args: [str], cwd: str, vars: [(str, str)], wall
     let attempt = 0u64
     loop {
         attempt += 1
-        let result = protected_child(exe, args, cwd, vars, wall, budget, trial, handshake, interactive && !probe, mut transfer)
+        let result = protected_child(exe, args, cwd, vars, wall, budget, trial, handshake, interactive && !probe, mut transfer, ui)
         if transfer.pending is .Some(_) || attempt == count || result.error != 0 || result.stop != .None { return result }
         if probe {
             if result.code == 0 && result.output.view_of() == b"psec-ok" { return result }
@@ -167,8 +167,8 @@ priv fn check_attempts(exe: str, args: [str], cwd: str, vars: [(str, str)], wall
 }
 
 priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial, mut space: OutputSpace,
-                   interactive: bool, mut cancelled: bool, bus: std.sync.Mutex<JobQueue>, mut book: JobBook, risk: RiskClass)
-    -> str needs { ProjectWrite, std.sys.Env, std.sys.Clock, std.Unsafe, ProjectFs, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, ReaderOS, ApprovalOS, std.sys.Stdio }
+                   interactive: bool, mut cancelled: bool, bus: std.sync.Mutex<JobQueue>, mut book: JobBook, risk: RiskClass, ui: TuiScreen)
+    -> str needs { ProjectWrite, std.sys.Env, std.sys.Clock, std.Unsafe, ProjectFs, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
     if (std.sys.Env.var("ZARYA_WALL") ?? "") == "0" { return "error: PSEC disabled by ZARYA_WALL." }
     if !probe {
@@ -184,9 +184,9 @@ priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: 
     if !probe && check.words.len() > 0 {
         let program = resolve_program(project, check.words[0]) ?? return "error: executable not available from a trusted path. Use a regular executable in a host PATH folder outside the project. Links and aliases may be blocked."
         for h in program.handles { pins.push(h) }
-        return run_checked(project, git, program.path, check.words.view_linear()[1..], "", check.timeout, false, mut fields, mut stop, mut trial, check.output, mut space, interactive, mut cancelled, bus, mut book, risk, mut pins)
+        return run_checked(project, git, program.path, check.words.view_linear()[1..], "", check.timeout, false, mut fields, mut stop, mut trial, check.output, mut space, interactive, mut cancelled, bus, mut book, risk, mut pins, ui)
     }
     let command = if probe { CHECK_PROBE } else { CHECK_RUNNER }
     let args: Vec<str> = ["--noprofile", "--norc", "-c", command]
-    run_checked(project, git, git.path, args, check.command, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop, mut trial, check.output, mut space, interactive, mut cancelled, bus, mut book, risk, mut pins)
+    run_checked(project, git, git.path, args, check.command, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop, mut trial, check.output, mut space, interactive, mut cancelled, bus, mut book, risk, mut pins, ui)
 }

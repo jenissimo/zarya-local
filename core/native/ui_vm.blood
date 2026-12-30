@@ -58,9 +58,49 @@ priv fn ui_vm_invoke(ui: UiVm, action: str, name: str, data: str) -> Option<str>
     chat_string(vm, 2, UI_VM_REPLY_LIMIT)
 }
 
+// Frames have a separate fixed-size binary protocol, never a console string.
+// Copy before popping the only reference to the Lua string on the VM stack.
+priv fn ui_vm_frame(ui: UiVm, width: u64, height: u64, ms: u64) -> Option<std.bytes.Bytes>
+    needs { ChatLua, UiLua }
+{
+    if width == 0 || width > 256 || height == 0 || height > 200 { return .None }
+    let vm = ui.vm
+    defer UiLua.top(vm, 1)
+    UiLua.duplicate(vm, 1)
+    ChatLua.push(vm, "frame")
+    ChatLua.push(vm, "")
+    ChatLua.push(vm, "$width $height $ms")
+    if ChatLua.invoke(vm, 3, 1, 0) != 0 || ChatLua.kind(vm, 2) != 4 { return .None }
+    let size = std.ffi.CSize.from_u64(0)
+    let ptr = ChatLua.read_string(vm, 2, mut size) ?? return .None
+    let count = width * height * 16
+    if size.to_u64() != count { return .None }
+    let bytes = std.bytes.Bytes.zeroed(count)
+    let dst = bytes.slice_mut(0, count)
+    let _ = ChatLua.copy(mut dst, ptr, size)
+    .Some(move bytes)
+}
+
 priv fn ui_vm_close(move ui: UiVm) needs { ChatLua } {
     let UiVm { vm } = move ui
     ChatLua.close(vm)
+}
+
+test "built-in scenes accept binary frames only while open and reset with the project" {
+    provide { ChatLua, UiLua } {
+        let .Some(ui) = ui_vm_open(UI_DISPATCH, UI_RHYTHM) else { assert false; return }
+        defer ui_vm_close(move ui)
+        assert ui_vm_frame(ui, 80, 30, 1) is .None
+        assert ui_vm_invoke(ui, "scene", "orbit", "") == .Some("open")
+        assert ui_vm_frame(ui, 257, 1, 2) is .None
+        let .Some(data) = ui_vm_frame(ui, 80, 30, 3) else { assert false; return }
+        assert data.len() == 38400
+        assert ui_vm_invoke(ui, "frame", "", "80 30 4") is .None
+        assert ui_vm_invoke(ui, "event", "new", "") == .Some("ok")
+        assert ui_vm_invoke(ui, "scene", "state", "") == .Some("closed")
+        assert ui_vm_invoke(ui, "scene", "open", "") == .Some("open")
+        assert ui_vm_frame(ui, 1, 1, 5) is .Some(_)
+    }
 }
 
 test "persistent dispatcher keeps state and accepts empty arguments" {

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Built-in, project-only UI commands. The host supplies the trusted rhythm.lua
--- chunk as an argument; this adapter never reads files or loads modules.
-local rhythm_chunk = ...
+-- Built-in project UI only. The host provides trusted chunks and sources.
+local rhythm_chunk, scene_factory, scene_sources = ...
+local scenes
 local commands, handlers, states = {}, {}, {}
 local app = { active = false, phase = "wait", now = 0 }
 local zarya = { app = app, share = {} }
@@ -81,6 +81,9 @@ local function pulse(name, data)
   local ms, tokens, pieces = tonumber(m), tonumber(t), tonumber(p)
   if ms > limit or tokens > 1073741824 or pieces > 1073741824 or (last_ms and ms < last_ms) then return "error" end
   last_ms = ms
+  app.tps = nil
+  if app.active and not app.started then app.started = ms end
+  if app.started then app.elapsed = ms - app.started end
   app.now, app.live_tokens, app.pieces = ms, tokens, pieces
   app.active, app.phase, app.tool, app.draft, app.loading, app.reading = true, name, nil, nil, false, false
   if name == "idle" or name == "done" then app.active = false
@@ -113,6 +116,15 @@ local function dispatch(action, name, data)
   -- Host input is a tiny fixed protocol, never model or user-provided text.
   if #action > 16 or #name > 32 or #data > 40 then return "error" end
   if action == "pulse" then return pulse(name, data) end
+  if action == "scene" or action == "frame" then
+    if not scenes then
+      if action == "frame" then return "error" end
+      if name == "state" or name == "close" then return "closed" end
+      if type(scene_factory) ~= "function" then return "error" end
+      scenes = scene_factory(zarya, scene_sources)
+    end
+    return scenes(action, name, data)
+  end
   if action == "commands" then
     if name ~= "" or data ~= "" then return "error" end
     local lines = {}
@@ -138,6 +150,15 @@ local function dispatch(action, name, data)
     local n = tonumber(millis)
     if not n or n > limit then return "error" end
     value = { bad = bad == "1", ms = n }
+  elseif name == "rate" then
+    if #data > 9 or not data:match("^%d+$") then return "error" end
+    local tenths = tonumber(data)
+    if tenths <= 0 or tenths > 100000000 then return "error" end
+    app.tps = tenths / 10
+    return "ok"
+  elseif name == "call" or name == "reply" then
+    if data ~= "0" then return "error" end
+    if name == "reply" then app.turn = add(app.turn or 0, 1) end
   elseif name == "settled" then
     if data ~= "0" and data ~= "1" then return "error" end
     value = data == "1"
@@ -145,6 +166,10 @@ local function dispatch(action, name, data)
     if data ~= "" then return "error" end
   else
     return "unknown"
+  end
+  if name == "task" or name == "new" then
+    app.started, app.elapsed, app.tps, app.turn = nil, 0, nil, 0
+    app.live_tokens, app.pieces = 0, 0
   end
   if name == "task" then
     app.active, app.phase, app.tool = true, "wait", nil
@@ -154,6 +179,7 @@ local function dispatch(action, name, data)
     -- A result marks a completed call, not an actively running tool.
     app.phase, app.tool = "act", { mode = "done" }
   elseif name == "settled" then
+    app.tps, app.started = nil, nil
     app.active, app.phase, app.tool = false, value and "fail" or "done", nil
   end
   if not emit(name, value) then return "error" end
@@ -163,6 +189,7 @@ end
 -- Even an unexpected extension error must not throw through the host's C ABI.
 return function(action, name, data)
   local ok, value = pcall(dispatch, action, name, data)
-  if not ok or type(value) ~= "string" or #value == 0 or #value > 16384 then return "error" end
+  local cap = action == "frame" and 256 * 200 * 16 or 16384
+  if not ok or type(value) ~= "string" or #value == 0 or #value > cap then return "error" end
   return value
 end

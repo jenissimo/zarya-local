@@ -23,6 +23,7 @@ python -B core/test/native_console.py out/native/zarya.exe
 python -B core/test/native_controls.py out/native/zarya.exe
 python -B core/test/native_stats.py out/native/zarya.exe
 python -B core/test/native_rhythm.py out/native/zarya.exe
+python -B core/test/native_scenes.py out/native/zarya.exe
 python -B core/test/native_laptop.py out/native/zarya.exe
 python -B core/test/native_diff.py out/native/zarya.exe
 python -B core/test/native_terminal.py out/native/zarya.exe
@@ -33,6 +34,7 @@ python -B core/test/native_sandbox.py out/native/zarya.exe
 python -B core/test/native_access.py out/native/zarya.exe
 python -B core/test/native_child_life.py out/native/zarya.exe
 python -B core/test/native_jobs.py out/native/zarya.exe
+python -B core/test/native_scene_jobs.py out/native/zarya.exe
 python -B core/test/native_job_modes.py out/native/zarya.exe
 python -B core/test/native_job_checks.py out/native/zarya.exe
 python -B core/test/native_output.py out/native/zarya.exe
@@ -124,7 +126,11 @@ Use /access to review the current project permissions. /access -N revokes the nu
 
 Use /stats to inspect project tasks, cancellations, tool results, errors and accumulated tool time. Calls include failed attempts. Time measures how long the client waited for each tool, including job waits. A verified task is one that finished with a confirmed --protect snapshot. A completed task can still have failed checks. The Activity row counts observed transitions into thinking, code generation, answering, tool execution and review. The pulse peak is an animation intensity in thousandths. The counters reset on /new and /resume. Private chat cannot use these commands or change the counters.
 
-A project dialog owns one LuaJIT state for trusted UI modules embedded at build time, including rhythm.lua. The client calls rhythm.sample during interactive generation and at tool and review boundaries. Tokens are tracked per reply. Without live token IDs, content-bearing events drive the animation without inventing a token rate. The meter appears at the end of a wide status line. Set ZARYA_MOTION=0 to hide the animation. This meter uses the same Lua rhythm as the original scenes. Neither the private chat nor the job worker can call it. It has no access to prompts or tool arguments through this interface. The adapter is not a sandbox for arbitrary Lua scripts. External extensions, Orbit and the radio plugin still require separate host support.
+A project dialog owns one LuaJIT state for trusted UI modules embedded at build time, including rhythm.lua. The client calls rhythm.sample during interactive generation and at tool and review boundaries. Tokens are tracked per reply. Without live token IDs, content-bearing events drive the animation without inventing a token rate. The meter appears at the end of a wide status line. Set ZARYA_MOTION=0 to hide the animation. This meter uses the same Lua rhythm as the original scenes. Neither the private chat nor the job worker can call it. It has no access to prompts or tool arguments through this interface. The adapter is not a sandbox for arbitrary Lua scripts. External extensions and the radio plugin still require separate host support.
+
+Press F8 in the project editor, during a streamed reply, or while waiting for Bash or a background job. Use Tab and Shift+Tab to cycle through the seven built-in scenes, Enter to choose from the gallery, Space for the panels and the arrow keys for navigation or aspect ratio. The /orbit command opens the globe directly. Esc backs out one level at a time. With no scene open, Esc cancels the foreground operation. Ctrl+C cancels directly from a scene. The editor keeps its draft. The overlay releases the terminal before questions, approvals and reviews. Scenes are disabled in private chat, on redirected streams and with ZARYA_MOTION=0.
+
+Scene rendering uses the original embedded Lua modules. Only fixed event names, phase flags, timestamps and numeric counters cross into them. Blood checks each binary cell before emitting terminal output. F8 does not load a plugin from the project directory.
 
 In a project, /diff lists changes since the latest saved initial checkpoint. Use /diff FILE for a bounded text comparison. The baseline comes from --protect and can predate your last task. Binary and large files show status only. This command uses local files and never asks the model or starts Git.
 

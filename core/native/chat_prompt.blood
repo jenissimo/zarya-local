@@ -60,12 +60,24 @@ priv fn chat_action(input: ChatKey) -> Option<EditorInput> {
 }
 
 priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeColors, mut ui: TuiScreen) -> Option<str>
-    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } fails { ChatInputError }
+    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, Activity } fails { ChatInputError }
 {
     let draft = chat_editor_start(past)
     let overflow = false
     let dirty = ui.enabled
+    let scenes = Activity.scenes()
+    let open = scenes && Activity.scene("state")
     loop {
+        if open {
+            let surface = SceneSurface {}
+            let outcome = scene_idle(mut term, ui, mut surface)
+            let _ = Activity.scene("close")
+            open = false
+            if !scene_leave(mut surface, ui, false) || !chat_terminal_width(mut term) { fail ChatInputError {} }
+            let resume = outcome ?? fail ChatInputError {}
+            if !resume { return .None }
+            dirty = ui.enabled
+        }
         if dirty {
             if !tui_paint(mut ui) { fail ChatInputError {} }
             dirty = false
@@ -75,7 +87,15 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
                 else { chat_prompt_row(draft.chars.view_linear(), chat_editor_position(draft), term.width, style) }
             if !reader_write(row) { fail ChatInputError {} }
         }
-        let event = chat_terminal_key(mut term) ?? fail ChatInputError {}
+        let event = if scenes {
+            let next = chat_terminal_poll(mut term, 0x7fffffff) ?? fail ChatInputError {}
+            let .Key(key) = next else { continue }
+            key
+        } else { chat_terminal_key(mut term) ?? fail ChatInputError {} }
+        if event.key == CHAT_F8 {
+            open = scenes && Activity.scene("open")
+            continue
+        }
         if event.key == READER_RESIZE {
             if ui.selection.active {
                 let _ = tui_selection_clear(mut ui.selection)
@@ -126,7 +146,7 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
 }
 
 priv fn chat_prompt(past: ChatPast, theme: ThemeState, mut ui: TuiScreen) -> Option<str>
-    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env } fails { ChatInputError }
+    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env, Activity } fails { ChatInputError }
 {
     let palette = theme_current(theme) ?? fail ChatInputError {}
     let old = ui.colors

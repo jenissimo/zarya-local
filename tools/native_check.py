@@ -13,10 +13,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # No Cargo, legacy exe, developer worktree data or model weights. The
 # reader comparisons use fixed reference data. Live comparisons run separately.
 EDITOR = ("agent blocks changes console controls diff events fold guides ignore input laptop live markdown network "
-          "private_live reader reader_jump rhythm search stats terminal themes tui tui_restore workflow").split()
+          "private_live reader reader_jump rhythm scenes search stats terminal themes tui tui_restore workflow").split()
 ENGINE = "engine_stop engine worker collect safety sessions iterations recovery".split()
 WALL = "access approval child_life evidence intent interrupt judge output sandbox spec workers".split()
-JOBS = "jobs job_modes job_checks".split()
+JOBS = "jobs job_modes job_checks scene_jobs".split()
 
 
 def installed(prefix):

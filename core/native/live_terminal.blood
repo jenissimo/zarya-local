@@ -15,6 +15,13 @@ priv struct LiveTerminal {
     // VT cursor-key sequence. Neither sequence text nor other input survives.
     escape: bool = false
     sequence: u32 = 0
+    // Independent state used only by the opt-in project scene poller.
+    scene_escape: bool = false
+    scene_epoch: u64 = 0
+    scene_sequence: u8 = 0
+    scene_length: u32 = 0
+    scene_number: u32 = 0
+    scene_modifier: bool = false
 }
 
 priv fn live_width(mut term: LiveTerminal) -> bool needs { ApprovalOS } {
@@ -50,6 +57,11 @@ priv fn live_close(mut term: LiveTerminal) -> bool needs { ReaderOS, ApprovalOS,
     if term.input != 0 && ApprovalOS.flush(term.input) == 0 { ok = false }
     term.escape = false
     term.sequence = 0
+    term.scene_escape = false
+    term.scene_sequence = 0
+    term.scene_length = 0
+    term.scene_number = 0
+    term.scene_modifier = false
     ok
 }
 
@@ -72,6 +84,12 @@ priv fn live_open(mut term: LiveTerminal) -> bool needs { ReaderOS, ApprovalOS, 
     term.output_mode = out_mode
     term.escape = false
     term.sequence = 0
+    term.scene_escape = false
+    term.scene_epoch = 0
+    term.scene_sequence = 0
+    term.scene_length = 0
+    term.scene_number = 0
+    term.scene_modifier = false
     if !live_width(mut term) { return false }
     // Extended/window input, no mouse, quick edit, line, echo, processed
     // Ctrl+C or VT-input translation. Preserve all other mode bits.
@@ -176,6 +194,130 @@ priv fn live_cancel(mut term: LiveTerminal) -> Option<bool>
     .Some(false)
 }
 
+// Only the project watch loop opts into scenes. Other input owners continue
+// using live_cancel and never see these commands. Consumers must process the
+// complete returned batch in order, including a Cancel after Toggle/Escape.
+@derive(Copy, Eq)
+priv enum LiveSceneKey { Toggle, Next, Previous, Escape, Cancel, Enter, Left, Right, Up, Down, Space }
+
+priv fn live_scene_escape(mut keys: Vec<LiveSceneKey>) {
+    // Only the host knows whether Esc closes a gallery, a scene, or cancels.
+    keys.push(.Escape)
+}
+
+// Feed one key-down. ConPTY may deliver native VKs, or a split VT sequence:
+// F8 is CSI 19 ~ and Shift+Tab is CSI Z. Unknown CSI/SS3 sequences are eaten
+// as one key; they are never mistaken for a cancellation or pasted input.
+priv fn live_scene_key(mut term: LiveTerminal, vk: u32, c: u32, flags: u32,
+                      mut keys: Vec<LiveSceneKey>) {
+    if ((flags & 0x0c) != 0 && (flags & 3) == 0 && vk == 67) || c == 3 {
+        if term.scene_escape { term.scene_escape = false; live_scene_escape(mut keys) }
+        term.scene_sequence = 0
+        keys.push(.Cancel)
+        return
+    }
+    if term.scene_escape {
+        term.scene_escape = false
+        if c == '[' || c == 'O' {
+            term.scene_sequence = if c == '[' { 1u8 } else { 2u8 }
+            term.scene_number = 0
+            term.scene_length = 0
+            term.scene_modifier = false
+            return
+        }
+        live_scene_escape(mut keys)
+    }
+    if vk == 27 || c == 27 {
+        term.scene_sequence = 0
+        term.scene_escape = true
+        term.scene_epoch = term.scene_epoch.saturating_add(1)
+        return
+    }
+    if term.scene_sequence != 0 {
+        term.scene_length += 1
+        if term.scene_length > 32 { term.scene_sequence = 0; return }
+        if term.scene_sequence == 1 && c >= '0' && c <= '9' {
+            if !term.scene_modifier { term.scene_number = std.num.min(1000u32, term.scene_number * 10 + c - '0') }
+            return
+        }
+        if term.scene_sequence == 1 && c == ';' { term.scene_modifier = true; return }
+        if c >= 0x40 && c <= 0x7e {
+            if term.scene_sequence == 1 && c == '~' && term.scene_number == 19 {
+                keys.push(.Toggle)
+            } else if term.scene_sequence == 1 && c == 'Z' { keys.push(.Previous) }
+            else if term.scene_sequence == 1 {
+                match c { 'A' => keys.push(.Up), 'B' => keys.push(.Down),
+                          'C' => keys.push(.Right), 'D' => keys.push(.Left), _ => {} }
+            }
+            term.scene_sequence = 0
+        }
+        return
+    }
+    if vk == 119 { keys.push(.Toggle); return }
+    if vk == 9 || c == 9 {
+        keys.push(if (flags & 0x10) != 0 { .Previous } else { .Next })
+        return
+    }
+    match vk {
+        13 => keys.push(.Enter), 37 => keys.push(.Left), 38 => keys.push(.Up),
+        39 => keys.push(.Right), 40 => keys.push(.Down),
+        _ => if c == 32 { keys.push(.Space) } else if c == 13 { keys.push(.Enter) },
+    }
+}
+
+// Keep keys in order. Only the host knows whether a prior key in the
+// same batch dismissed the gallery or the entire scene. A standalone
+// Esc is held for one poll to distinguish a split VT sequence. At the final
+// network boundary flush it and fail closed on an unconsumed input backlog.
+priv fn live_scene_poll(mut term: LiveTerminal, final_poll: bool) -> Option<Vec<LiveSceneKey>>
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    if !term.input_changed || !term.output_changed || !live_width(mut term) {
+        return .None
+    }
+    let was_escape = term.scene_escape
+    let epoch = term.scene_epoch
+    let keys: Vec<LiveSceneKey> = []
+    let event: [u32; 320] = [0; 320]
+    let batches = 0u64
+    while batches < 64 {
+        let available = 0u32
+        if ReaderOS.peek(term.input, mut event, 64, mut available) == 0 || available > 64 {
+            return .None
+        }
+        if available == 0 { break }
+        let got = 0u32
+        if ApprovalOS.read(term.input, mut event, available, mut got) == 0 || got == 0 || got > available {
+            return .None
+        }
+        for i in 0..got.to_u64() {
+            let pos = i * 5
+            let kind = event[pos] & 65535
+            if kind == 4 {
+                if !live_width(mut term) { return .None }
+                continue
+            }
+            if kind != 1 || event[pos + 1] == 0 { continue }
+            let vk = event[pos + 2] >> 16
+            let c = event[pos + 3] >> 16
+            if c == 0 && vk != 27 && vk != 67 && vk != 119 && vk != 9 &&
+               vk != 13 && (vk < 37 || vk > 40) { continue }
+            live_scene_key(mut term, vk, c, event[pos + 4], mut keys)
+        }
+        batches += 1
+    }
+    if term.scene_escape && (final_poll || (was_escape && epoch == term.scene_epoch)) {
+        term.scene_escape = false
+        live_scene_escape(mut keys)
+    }
+    if final_poll && batches == 64 {
+        let pending = 0u32
+        if ReaderOS.peek(term.input, mut event, 64, mut pending) == 0 { return .None }
+        if pending > 0 { keys.push(.Cancel) }
+    }
+    .Some(move keys)
+}
+
 test "live status is bounded to one ASCII console line" {
     assert live_line("Downloading 42%", 12) == .Some("Downloading")
     assert live_line("ok", 1) == .Some("")
@@ -193,4 +335,55 @@ test "live cancel distinguishes arrows, modifiers and direct cancellation" {
     assert live_key(mut t, 67, 3, 8)
     assert !live_key(mut t, 27, 27, 0) && t.escape
     assert live_key(mut t, 88, 'x', 0)
+}
+
+test "scene input preserves ordering and distinguishes close from cancel" {
+    let term = LiveTerminal {}
+    let keys: Vec<LiveSceneKey> = []
+    live_scene_key(mut term, 119, 0, 0, mut keys)
+    live_scene_key(mut term, 9, 9, 0, mut keys)
+    live_scene_key(mut term, 9, 9, 16, mut keys)
+    live_scene_key(mut term, 27, 27, 0, mut keys)
+    live_scene_key(mut term, 67, 3, 8, mut keys)
+    assert keys.len() == 5 && keys[0] == .Toggle && keys[1] == .Next && keys[2] == .Previous
+    assert keys[3] == .Escape && keys[4] == .Cancel
+}
+
+test "scene input decodes split VT F8 and backtab without false escape" {
+    let term = LiveTerminal {}
+    let keys: Vec<LiveSceneKey> = []
+    for c in [27u32, '[', '1', '9', '~'] { live_scene_key(mut term, 0, c, 0, mut keys) }
+    for c in [27u32, '[', 'Z'] { live_scene_key(mut term, 0, c, 0, mut keys) }
+    for c in [27u32, '[', 'A'] { live_scene_key(mut term, 0, c, 0, mut keys) }
+    assert keys.len() == 3 && keys[0] == .Toggle && keys[1] == .Previous && keys[2] == .Up
+    live_scene_key(mut term, 27, 27, 0, mut keys)
+    live_scene_key(mut term, 119, 0, 0, mut keys)
+    assert keys.len() == 5 && keys[3] == .Escape && keys[4] == .Toggle
+}
+
+test "gallery escapes remain separate in one batch" {
+    let term = LiveTerminal {}
+    let keys: Vec<LiveSceneKey> = []
+    live_scene_key(mut term, 119, 0, 0, mut keys)
+    live_scene_key(mut term, 13, 13, 0, mut keys)
+    live_scene_key(mut term, 39, 0, 0, mut keys)
+    live_scene_key(mut term, 32, 32, 0, mut keys)
+    live_scene_key(mut term, 27, 27, 0, mut keys)
+    live_scene_key(mut term, 27, 27, 0, mut keys)
+    assert term.scene_escape
+    term.scene_escape = false
+    live_scene_escape(mut keys)
+    assert keys.len() == 6 && keys[0] == .Toggle && keys[1] == .Enter && keys[2] == .Right
+    assert keys[3] == .Space && keys[4] == .Escape && keys[5] == .Escape
+}
+
+test "Esc followed by reopen and Tab preserves every key for the host" {
+    let term = LiveTerminal {}
+    let keys: Vec<LiveSceneKey> = []
+    live_scene_key(mut term, 119, 0, 0, mut keys)
+    live_scene_key(mut term, 27, 27, 0, mut keys)
+    live_scene_key(mut term, 119, 0, 0, mut keys)
+    live_scene_key(mut term, 9, 9, 0, mut keys)
+    assert keys.len() == 4 && keys[0] == .Toggle && keys[1] == .Escape
+    assert keys[2] == .Toggle && keys[3] == .Next
 }

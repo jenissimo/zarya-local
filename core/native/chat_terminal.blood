@@ -3,6 +3,7 @@
 // rendering, input flush or history ownership belongs to this adapter.
 priv const CHAT_DELETE: u32 = 0x110009
 priv const CHAT_MOUSE: u32 = 0x11000a
+priv const CHAT_F8: u32 = 0x11000b
 
 @derive(Copy)
 priv struct ChatKey {
@@ -34,6 +35,12 @@ priv struct ChatTerminal {
     count: u64 = 0
     last_text: u64 = 0
     high: u32 = 0
+    // Only the timed poller interprets split VT sequences. Ordinary input is
+    // replayed in order when an Esc prefix is not a recognised key.
+    poll_escape: bool = false
+    poll_since: u64 = 0
+    poll_seq: Vec<ChatKey> = []
+    poll_queue: Vec<ChatKey> = []
 }
 
 priv fn chat_terminal_width(mut term: ChatTerminal) -> bool needs { ApprovalOS, ReaderOS } {
@@ -63,6 +70,9 @@ priv fn chat_terminal_close(mut term: ChatTerminal) -> bool needs { ReaderOS } {
     term.count = 0
     term.last_text = 0
     term.high = 0
+    term.poll_escape = false
+    term.poll_seq.clear()
+    term.poll_queue.clear()
     ok
 }
 
@@ -107,7 +117,9 @@ priv fn chat_terminal_event(down: u32, vk: u32, scalar: u32, control: u32) -> Op
     let ctrl = (control & 0x0cu32) != 0
     let alt = (control & 3u32) != 0
     let shift = (control & 0x10u32) != 0
-    let special: Option<u32> = if vk == 46 && down != 0 { .Some(CHAT_DELETE) } else { reader_special(vk, control) }
+    let special: Option<u32> = if vk == 119 && down != 0 { .Some(CHAT_F8) }
+        else if vk == 9 && down != 0 { .Some(9) }
+        else if vk == 46 && down != 0 { .Some(CHAT_DELETE) } else { reader_special(vk, control) }
     if special is .Some(key) { return .Some(ChatKey { key, ctrl, alt, shift }) }
     if scalar == 0 || scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff) { return .None }
     let text = scalar >= 32 && scalar != 127
@@ -119,7 +131,7 @@ priv fn chat_terminal_event(down: u32, vk: u32, scalar: u32, control: u32) -> Op
 
 priv fn chat_terminal_repeat(mut term: ChatTerminal, key: ChatKey, count: u32) -> Option<ChatKey> {
     // Never replay decisions or termination keys from a single record.
-    if count > 1 && key.key != 13 && key.key != 3 && key.key != 27 {
+    if count > 1 && key.key != 13 && key.key != 3 && key.key != 27 && key.key != CHAT_F8 {
         term.repeated = key
         term.remaining = std.num.min(count, 128u32) - 1
     }
@@ -239,6 +251,123 @@ priv fn chat_terminal_buffered(mut term: ChatTerminal) -> Option<ChatKey> {
     .None
 }
 
+// Timed polling is opt-in; None means an input/console failure, whereas a
+// timeout is an ordinary animation tick. No input is flushed or discarded.
+priv enum ChatPoll { Key(ChatKey), Timeout }
+
+priv fn chat_poll_release(mut term: ChatTerminal) -> ChatKey {
+    term.poll_escape = false
+    let pending = std.mem.replace(mut term.poll_seq, [])
+    for key in pending { term.poll_queue.push(key) }
+    ChatKey { key: 27 }
+}
+
+// Recognise the VT encodings most commonly delivered through ConPTY. An
+// unknown sequence is replayed as Esc followed by its original characters.
+priv fn chat_poll_sequence(keys: [ChatKey]) -> Option<ChatKey> {
+    if keys.len < 2 || keys[0].key != '[' { return .None }
+    let end = keys[keys.len - 1].key
+    if keys.len == 2 {
+        return match end {
+            'Z' => .Some(ChatKey { key: 9, shift: true }),
+            'A' => .Some(ChatKey { key: READER_UP }),
+            'B' => .Some(ChatKey { key: READER_DOWN }),
+            'C' => .Some(ChatKey { key: READER_RIGHT }),
+            'D' => .Some(ChatKey { key: READER_LEFT }),
+            'H' => .Some(ChatKey { key: READER_HOME }),
+            'F' => .Some(ChatKey { key: READER_END }),
+            _ => .None,
+        }
+    }
+    if end == '~' {
+        if keys.len >= 4 && keys[1].key == '1' && keys[2].key == '9' &&
+           (keys.len == 4 || keys[3].key == ';') { return .Some(ChatKey { key: CHAT_F8 }) }
+        if keys.len == 3 {
+            return match keys[1].key {
+                '1' | '7' => .Some(ChatKey { key: READER_HOME }),
+                '4' | '8' => .Some(ChatKey { key: READER_END }),
+                '3' => .Some(ChatKey { key: CHAT_DELETE }),
+                '5' => .Some(ChatKey { key: READER_PGUP }),
+                '6' => .Some(ChatKey { key: READER_PGDN }),
+                _ => .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn chat_poll_feed(mut term: ChatTerminal, key: ChatKey, now: u64) -> Option<ChatKey> {
+    if !term.poll_escape {
+        if key.key != 27 { return .Some(key) }
+        term.poll_escape = true
+        term.poll_since = now
+        term.poll_seq.clear()
+        return .None
+    }
+    if term.poll_seq.len() == 0 && key.key != '[' {
+        term.poll_queue.push(key)
+        return .Some(chat_poll_release(mut term))
+    }
+    term.poll_seq.push(key)
+    if term.poll_seq.len() > 32 { return .Some(chat_poll_release(mut term)) }
+    if term.poll_seq.len() >= 2 && key.key >= 0x40 && key.key <= 0x7e {
+        let found = chat_poll_sequence(term.poll_seq.view_linear())
+        if found is .Some(result) {
+            term.poll_seq.clear()
+            term.poll_escape = false
+            return .Some(result)
+        }
+        return .Some(chat_poll_release(mut term))
+    }
+    .None
+}
+
+// Peek first: a wait can be satisfied by irrelevant key-up/focus events and
+// chat_terminal_fill would otherwise block after they have been consumed.
+priv fn chat_terminal_ready(mut term: ChatTerminal) -> Option<bool> needs { ApprovalOS, ReaderOS } {
+    let got = 0u32
+    if ReaderOS.peek(term.input, mut term.events, 64, mut got) == 0 || got > 64 { return .None }
+    if got == 0 { return .Some(false) }
+    let want = chat_terminal_chunk(term.events[..got.to_u64() * 5]).to_u32()
+    if ApprovalOS.read(term.input, mut term.events, want, mut got) == 0 || got == 0 || got > want { return .None }
+    term.next = 0
+    term.count = got.to_u64()
+    term.last_text = chat_last_text(term.events[..term.count * 5], false)
+    .Some(true)
+}
+
+priv fn chat_terminal_poll(mut term: ChatTerminal, timeout_ms: u32) -> Option<ChatPoll>
+    needs { ApprovalOS, ReaderOS, WinJobs, std.sys.Clock, std.Unsafe }
+{
+    if term.input == 0 || !term.input_changed { return .None }
+    let start = std.sys.Clock.now()
+    let deadline = start.saturating_add(timeout_ms.to_u64() * 1000000)
+    let attempted = false
+    loop {
+        if term.poll_queue.len() > 0 {
+            let key = term.poll_queue.try_remove(0) ?? return .None
+            return .Some(.Key(key))
+        }
+        if chat_terminal_buffered(mut term) is .Some(key) {
+            if chat_poll_feed(mut term, key, std.sys.Clock.now()) is .Some(result) { return .Some(.Key(result)) }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if term.poll_escape && now.saturating_sub(term.poll_since) >= 40000000 {
+            return .Some(.Key(chat_poll_release(mut term)))
+        }
+        if attempted && now >= deadline { return .Some(.Timeout) }
+        let until = if term.poll_escape { std.num.min(deadline, term.poll_since.saturating_add(40000000)) } else { deadline }
+        let remaining = until.saturating_sub(now)
+        let wait_ms = std.num.min((remaining + 999999) / 1000000, 0xffffffffu64).to_u32()
+        let status = WinJobs.wait(term.input, wait_ms)
+        attempted = true
+        if status == 258 { continue }
+        if status != 0 { return .None }
+        let _ = chat_terminal_ready(mut term) ?? return .None
+    }
+}
+
 test "ConPTY Alt numpad pairs survive intervening zero records but not editing keys" {
     let high = 0u32
     assert chat_text_key(mut high, 0, 18, 0xd83d, 0) is .None
@@ -288,4 +417,36 @@ test "chat repeated keys exclude submit and preserve modifier state" {
     let _ = chat_terminal_repeat(mut term, enter, 4)
     assert term.remaining == 0
     assert reader_surrogate(0xd83d, 0xdc08) == .Some(0x1f408)
+}
+
+test "native F8 and shifted Tab are explicit editor keys" {
+    let .Some(f8) = chat_terminal_event(1, 119, 0, 0) else { assert false; return }
+    assert f8.key == CHAT_F8
+    let .Some(tab) = chat_terminal_event(1, 9, 0, 16) else { assert false; return }
+    assert tab.key == 9 && tab.shift
+    let term = ChatTerminal {}
+    let _ = chat_terminal_repeat(mut term, f8, 5)
+    assert term.remaining == 0
+}
+
+test "timed VT decoder handles F8 backtab arrows and replays other input" {
+    let term = ChatTerminal {}
+    let now = 100u64
+    assert chat_poll_feed(mut term, ChatKey { key: 27 }, now) is .None
+    assert chat_poll_feed(mut term, ChatKey { key: '[' }, now) is .None
+    assert chat_poll_feed(mut term, ChatKey { key: '1' }, now) is .None
+    assert chat_poll_feed(mut term, ChatKey { key: '9' }, now) is .None
+    let .Some(f8) = chat_poll_feed(mut term, ChatKey { key: '~' }, now) else { assert false; return }
+    assert f8.key == CHAT_F8 && !term.poll_escape
+    assert chat_poll_feed(mut term, ChatKey { key: 27 }, now) is .None
+    assert chat_poll_feed(mut term, ChatKey { key: '[' }, now) is .None
+    let .Some(tab) = chat_poll_feed(mut term, ChatKey { key: 'Z' }, now) else { assert false; return }
+    assert tab.key == 9 && tab.shift
+    assert chat_poll_feed(mut term, ChatKey { key: 27 }, now) is .None
+    assert chat_poll_feed(mut term, ChatKey { key: '[' }, now) is .None
+    let .Some(up) = chat_poll_feed(mut term, ChatKey { key: 'A' }, now) else { assert false; return }
+    assert up.key == READER_UP
+    assert chat_poll_feed(mut term, ChatKey { key: 27 }, now) is .None
+    let .Some(esc) = chat_poll_feed(mut term, ChatKey { key: 3, ctrl: true }, now) else { assert false; return }
+    assert esc.key == 27 && term.poll_queue.len() == 1 && term.poll_queue[0].key == 3
 }

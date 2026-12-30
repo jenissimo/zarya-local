@@ -167,7 +167,8 @@ priv fn run_project(mut settings: Options, config: ChatConfig) -> u8
         else if settings.sandbox { "sandbox" } else { "project edits" }
     let save = if settings.save { "local history" } else { "in memory" }
     let ui = TuiScreen { enabled: settings.task is .None && tui_requested(), title: "ZARYA   $access   /   $save",
-        hint: "/intent   /build   /spec   /private   /theme   /exit" }
+        hint: if std.sys.Env.var("ZARYA_MOTION") == .Some("0") { "/intent   /build   /spec   /private   /theme   /exit" }
+              else { "/intent   /build   /spec   /private   /theme   F8 scenes   /exit" } }
     let result = project_dialog(mut settings, config, mut ui)
     if !tui_close(mut ui) { let _ = tui_close(mut ui); return 1 }
     result
@@ -221,12 +222,15 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     let enter_private = false
     let past = ChatPast {}
     let keyboard = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+    let motion = std.sys.Env.var("ZARYA_MOTION") != .Some("0")
     loop {
         let line: Option<str> = if enter_private { .Some("/private") } else if keyboard {
             // Console events and buffered UTF-8 lines never own stdin at the
             // same time. Review prompts still flush queued answers themselves.
             reader = chat_reader()
-            chat_prompt(past, theme, mut ui) catch { ChatInputError { .. } => return fail_chat("Cannot edit the terminal input.") }
+            provide { ProjectActivity(extensions, motion) } {
+                chat_prompt(past, theme, mut ui) catch { ChatInputError { .. } => return fail_chat("Cannot edit the terminal input.") }
+            }
         } else {
             read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
         }
@@ -241,6 +245,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         if chat_controls_dispatch(input, mut controls, efforts, features) is .Some(control) {
             if control.kind == .Help {
                 control.message.push("/access        review file rights and revoke sandbox outputs\n")
+                if keyboard && motion { control.message.push("/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n") }
                 if healthy {
                     let extra = ui_vm_invoke(extensions, "commands", "", "") ?? ""
                     if extra.starts_with("/") { control.message.push(extra) }
@@ -268,6 +273,15 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                     space = OutputSpace {}
                 }
             }
+            if !tui_message(mut ui, .Note, message) { return 1 }
+            continue
+        }
+        if task_command(input, "/orbit") {
+            let message = if cmd != "/orbit" { "Use /orbit without arguments." }
+                else if !keyboard { "Scenes require an interactive terminal." }
+                else if !motion { "Scenes disabled by ZARYA_MOTION=0." }
+                else if healthy && ui_vm_invoke(extensions, "scene", "orbit", "") == .Some("open") { continue }
+                else { "Scenes unavailable." }
             if !tui_message(mut ui, .Note, message) { return 1 }
             continue
         }
@@ -428,7 +442,6 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !tui_add(mut ui, .User, visible) || !tui_paint(mut ui) { return 1 }
         }
         healthy = healthy && ui_event(mut extensions, "task", "")
-        let motion = std.sys.Env.var("ZARYA_MOTION") != .Some("0")
         let status = provide { ProjectActivity(extensions, motion) } {
             project_task(settings, active, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
                          mut review, mut reader, mut ui)

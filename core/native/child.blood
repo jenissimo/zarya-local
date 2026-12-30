@@ -313,41 +313,32 @@ priv fn child_life_reap(mut life: ChildLife, mut report: ChildReport) -> bool
 
 // Transfer only after Bash acknowledges startup and the terminal is restored.
 priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
-                  psec: u64, timeout_ms: u64, mut report: ChildReport, interactive: bool, mut handoff: JobTransfer) -> u32
-    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.Unsafe, std.sys.Clock, ReaderOS, ApprovalOS, std.sys.Stdio }
+                  psec: u64, timeout_ms: u64, mut report: ChildReport, interactive: bool, mut handoff: JobTransfer, ui: TuiScreen) -> u32
+    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.Unsafe, std.sys.Clock, ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
     let life = ChildLife {}
     let prepared = child_life_prepare(mut life)
     // Also guard unexpected early returns during future changes.
     defer { let _ = child_life_finish(mut life, mut report) }
     if !prepared { return child_life_finish(mut life, mut report) }
-    let live = LiveTerminal {}
+    let watch = WatchState {}
     let showing = interactive && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
-    if showing && !live_open(mut live) {
+    if showing && !wait_open(mut watch) {
         child_life_abort(mut life, mut report, true)
         return child_life_finish(mut life, mut report)
     }
     let live_opened = showing
-    defer { if live_opened { let _ = live_close(mut live) } }
+    defer { if live_opened { let _ = wait_finish(mut watch, ui) } }
     child_life_start(mut life, exe, mut command, env, folder, psec, timeout_ms, mut report)
     let heard = life.began
     let poll_at = life.began
-    let paint_at = life.began.saturating_add(200000000)
     while !life.done {
         let now = std.sys.Clock.now()
         if showing && now >= poll_at {
-            let choice = live_cancel(mut live)
+            let choice = wait_control(mut watch, ui, "Running bash", life.began, now, false)
             if choice is .None { child_life_abort(mut life, mut report, true); break }
             if choice == .Some(true) { child_life_abort(mut life, mut report, false); break }
             poll_at = now.saturating_add(50000000)
-            if now >= paint_at {
-                let seconds = now.saturating_sub(life.began) / 1000000000
-                if !live_paint(mut live, "Running bash  $seconds s  Esc stop") {
-                    child_life_abort(mut life, mut report, true)
-                    break
-                }
-                paint_at = now.saturating_add(200000000)
-            }
         }
         let before = life.received
         if child_life_poll(mut life, mut report) { break }
@@ -355,10 +346,10 @@ priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
         if handoff.quiet != 0 && !report.awaiting_shell && !life.ended &&
            (now.saturating_sub(heard) >= handoff.quiet || now.saturating_sub(life.began) >= handoff.patience) {
             if live_opened {
-                let key = live_cancel(mut live)
+                let key = wait_control(mut watch, ui, "Running bash", life.began, std.sys.Clock.now(), true)
                 if key is .None { child_life_abort(mut life, mut report, true); break }
-                if key == .Some(true) || live.escape { child_life_abort(mut life, mut report, false); break }
-                if !live_close(mut live) {
+                if key == .Some(true) { child_life_abort(mut life, mut report, false); break }
+                if !wait_finish(mut watch, ui) {
                     child_life_abort(mut life, mut report, true)
                     break
                 }
@@ -377,14 +368,16 @@ priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
             life.done = true
         }
     }
-    if life.done && life.result == 0 && report.drained && showing {
-        let choice = live_cancel(mut live)
-        if choice is .None { child_life_abort(mut life, mut report, true) }
-        else if choice == .Some(true) || live.escape { child_life_abort(mut life, mut report, false) }
+    if live_opened {
+        let choice = wait_control(mut watch, ui, "Running bash", life.began, std.sys.Clock.now(), true)
+        if report.stop != .Unconfirmed {
+            if choice is .None { child_life_abort(mut life, mut report, true) }
+            else if choice == .Some(true) { child_life_abort(mut life, mut report, false) }
+        }
     }
     let result = child_life_finish(mut life, mut report)
     if live_opened {
-        if !live_close(mut live) {
+        if !wait_finish(mut watch, ui) {
             // Never hide failure to confirm termination behind a UI error.
             if report.stop == .Unconfirmed { return result }
             return child_console_error(mut report)
@@ -432,8 +425,8 @@ test "child lifecycle stops on deadline before reading and finish is idempotent"
 }
 
 priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)], psec: u64, timeout_ms: u64,
-                        trial: Trial, handshake: bool, interactive: bool, mut handoff: JobTransfer)
-    -> ChildReport needs { std.sys.Clock, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio }
+                        trial: Trial, handshake: bool, interactive: bool, mut handoff: JobTransfer, ui: TuiScreen)
+    -> ChildReport needs { std.sys.Clock, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
     let bad = ChildReport { output: std.bytes.Bytes.new(), error: 87 }
     if !child_valid(program, cwd, psec, timeout_ms) { return bad }
@@ -450,7 +443,7 @@ priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)],
     result.log.report.explicit_only = trial.reporter
     result.log.report.go_verbose = trial.verbose
     let n = command.len()
-    let status = child_run(exe, mut command.slice_mut(0, n), env, folder, psec, timeout_ms, mut result, interactive, mut handoff)
+    let status = child_run(exe, mut command.slice_mut(0, n), env, folder, psec, timeout_ms, mut result, interactive, mut handoff, ui)
     result.error = status
     child_trim(mut result)
     result
@@ -468,13 +461,13 @@ test "protected tools require an absolute path, a PSEC handle and a finite deadl
 
 test "invalid protected requests fail before creating a child" {
     provide { std.Unsafe } {
-        provide { std.sys.Clock.Live, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.SystemStdio } {
+        provide { std.sys.Clock.Live, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.SystemStdio, QuietActivity } {
             let args: Vec<str> = []
             let vars: Vec<(str, str)> = []
             let handoff = JobTransfer {}
-            let result = protected_child("X:\\tools\\test.exe", args, "X:\\fixture", vars, 0, 500, Trial {}, false, false, mut handoff)
+            let result = protected_child("X:\\tools\\test.exe", args, "X:\\fixture", vars, 0, 500, Trial {}, false, false, mut handoff, TuiScreen {})
             assert result.error == 87 && result.output.len() == 0
-            let malformed = protected_child("X:\\tools\\test.exe", ["a\x00b"], "X:\\fixture", vars, 44, 500, Trial {}, false, false, mut handoff)
+            let malformed = protected_child("X:\\tools\\test.exe", ["a\x00b"], "X:\\fixture", vars, 44, 500, Trial {}, false, false, mut handoff, TuiScreen {})
             assert malformed.error == 87 && malformed.output.len() == 0
         }
     }

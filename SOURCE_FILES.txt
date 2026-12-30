@@ -162,6 +162,9 @@ core/native/recovery.blood
 core/native/report_detail.blood
 core/native/reports.blood
 core/native/restore.blood
+core/native/scene_frame.blood
+core/native/scene_host.lua
+core/native/scenes.blood
 core/native/scope.blood
 core/native/session.blood
 core/native/session_index.blood
@@ -340,6 +343,8 @@ core/test/native_recovery.py
 core/test/native_rhythm.py
 core/test/native_safety.py
 core/test/native_sandbox.py
+core/test/native_scene_jobs.py
+core/test/native_scenes.py
 core/test/native_search.py
 core/test/native_sessions.py
 core/test/native_spec.py
@@ -363,6 +368,7 @@ core/test/protection_jobs.py
 core/test/protection_judge.py
 core/test/protection_wall.py
 core/test/reliability.py
+core/test/scene_host.lua
 core/test/spec_flow.py
 core/test/themes.lua
 core/test/themes.py

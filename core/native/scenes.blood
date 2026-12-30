@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+// One transient overlay on an existing terminal owner. Only a line terminal
+// needs a new alternate screen. The full-screen editor already has one.
+priv struct SceneSurface {
+    shown: bool = false
+    widths: Vec<u8> = []
+    cols: u64 = 0
+    rows: u64 = 0
+}
+
+priv fn scene_write(text: str, live: bool) -> bool needs { std.sys.Stdio } {
+    if live { live_write(text) } else { reader_write(text) }
+}
+
+priv fn scene_paint(mut surface: SceneSurface, output: u64, ui: TuiScreen, now: u64, live: bool) -> bool
+    needs { Activity, ApprovalOS, std.sys.Stdio }
+{
+    let info: [u16; 11] = [0; 11]
+    if ApprovalOS.info(output, mut info) == 0 { return false }
+    let (cols, rows) = reader_dimensions(info) ?? return false
+    let w = std.num.min(256u64, cols)
+    let h = std.num.min(200u64, rows)
+    let data = Activity.frame(w, h, now) ?? return false
+    if !ui.active && surface.widths.len() == 0 { surface.widths = tui_widths() }
+    let encoded = if ui.active { scene_frame(data.view_of(), w, h, ui.widths.view_linear()) }
+        else { scene_frame(data.view_of(), w, h, surface.widths.view_linear()) }
+    let frame = encoded ?? return false
+    if !surface.shown {
+        surface.shown = true
+        if !ui.active && !scene_write("\x1b[?1049h", live) { return false }
+    }
+    if cols != surface.cols || rows != surface.rows {
+        if !scene_write("\x1b[2J", live) { return false }
+        surface.cols = cols
+        surface.rows = rows
+    }
+    scene_write("\x1b[?25l\x1b[?7l\x1b[H$frame\x1b[0m\x1b[?7h", live)
+}
+
+priv fn scene_leave(mut surface: SceneSurface, ui: TuiScreen, live: bool) -> bool
+    needs { std.sys.Stdio }
+{
+    if !surface.shown { return true }
+    let reset = "\x1b[0m\x1b[?7h\x1b[?25h"
+    if !ui.active { reset.push("\x1b[?1049l") }
+    else { reset.push("\x1b[2J\x1b[H") }
+    if !scene_write(reset, live) { return false }
+    surface.shown = false
+    // The editor repaints its own screen on return. A live stream can last
+    // for minutes, so restore its background immediately on closing F8.
+    if ui.active && live && !ui.tiny {
+        let status = if ui.status == "" { ui.hint.clone() } else { ui.status.clone() }
+        let grid = tui_frame(ui.history, ui.widths.view_linear(), ui.colors, ui.title, status, ui.selection) ?? return false
+        return tui_write_frame(grid, ui.history.height)
+    }
+    true
+}
+
+priv fn scene_key(key: ChatKey) -> str {
+    match key.key {
+        CHAT_F8 => "close", 27 => "esc", 13 => "enter", 32 => "space",
+        9 => if key.shift { "backtab" } else { "tab" },
+        READER_LEFT => "left", READER_RIGHT => "right", READER_HOME => "home",
+        READER_UP => "up", READER_DOWN => "down", _ => "",
+    }
+}
+
+// Esc belongs to the topmost overlay. Ctrl+C exits the editor from any layer.
+priv fn scene_idle(mut term: ChatTerminal, ui: TuiScreen, mut surface: SceneSurface) -> Option<bool>
+    needs { Activity, ApprovalOS, ReaderOS, WinJobs, std.sys.Clock, std.sys.Stdio, std.Unsafe }
+{
+    loop {
+        let now = std.sys.Clock.now()
+        if !scene_paint(mut surface, term.output, ui, now, false) { return .Some(true) }
+        loop {
+            let event = chat_terminal_poll(mut term, 80) ?? return .None
+            let .Key(key) = event else { break }
+            if key.key == 3 { return .Some(false) }
+            if key.key == READER_RESIZE { break }
+            let action = scene_key(key)
+            if action != "" {
+                if !Activity.scene(action) { return .Some(true) }
+                break
+            }
+            if std.sys.Clock.now().saturating_sub(now) >= 80000000 { break }
+        }
+    }
+}

@@ -131,39 +131,73 @@ priv fn job_collect(bus: std.sync.Mutex<JobQueue>, mut book: JobBook, mut state:
 }
 
 priv fn job_follow(bus: std.sync.Mutex<JobQueue>, id: u32, duration: u64, stop: bool,
-                   live: bool, mut cancelled: bool) -> bool
-    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, ChildPipe, std.sys.Clock }
+                   live: bool, mut cancelled: bool, ui: TuiScreen) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, ChildPipe, std.sys.Clock, Activity }
 {
-    let term = LiveTerminal {}
-    if live && !live_open(mut term) { return false }
-    let until = std.sys.Clock.now().saturating_add(duration)
-    let paint = 0u64
+    let watch = WatchState {}
+    let opened = false
     let ok = true
-    while pump_pending(bus, id, stop || cancelled) {
+    let began = std.sys.Clock.now()
+    let until = began.saturating_add(duration)
+    let poll_at = 0u64
+    if live {
+        if wait_open(mut watch) { opened = true }
+        else { ok = false }
+    }
+    while ok && pump_pending(bus, id, stop || cancelled) {
         let now = std.sys.Clock.now()
         if !stop && !cancelled && now >= until { break }
-        if live && !cancelled && now >= paint {
-            let key = live_cancel(mut term)
-            if key is .None { ok = false; break }
-            if key == .Some(true) || term.escape { cancelled = true; continue }
+        if opened && !cancelled && now >= poll_at {
             let left = until.saturating_sub(now) / 1000000000
-            if !live_paint(mut term, "Job $id   $left s left   Esc stop") { ok = false; break }
-            paint = now.saturating_add(100000000)
+            let key = wait_control(mut watch, ui, "Job $id   $left s left", began, now, false)
+            if key is .None { ok = false; break }
+            if key == .Some(true) { cancelled = true; continue }
+            poll_at = now.saturating_add(50000000)
         }
         ChildPipe.pause(5)
     }
-    if live && !live_close(mut term) { ok = false }
+    if opened && ok {
+        let now = std.sys.Clock.now()
+        let left = until.saturating_sub(now) / 1000000000
+        let key = wait_control(mut watch, ui, "Job $id   $left s left", began, now, true)
+        if key is .None { ok = false }
+        else if key == .Some(true) { cancelled = true }
+    }
+    // Cancellation or a lost terminal must not leave this job executing.
+    // The pump retains all handles and confirms the selected job's exit.
+    if cancelled || !ok {
+        while pump_pending(bus, id, true) { ChildPipe.pause(5) }
+    }
+    if opened && !wait_finish(mut watch, ui) {
+        let _ = wait_finish(mut watch, ui)
+        // A restoration failure is fatal and terminates this job as well.
+        while pump_pending(bus, id, true) { ChildPipe.pause(5) }
+        ok = false
+    }
     ok
 }
 
+
+test "noninteractive job wait needs no terminal and tolerates an absent job" {
+    provide { std.Unsafe } {
+        provide { std.sys.Clock.Live, ReaderOS, ApprovalOS, std.sys.SystemStdio, ChildPipe, QuietActivity } {
+            let bus = std.sync.Mutex.new(JobQueue {})
+            let cancelled = false
+            assert job_follow(bus, 17, 0, false, false, mut cancelled, TuiScreen {})
+            assert !cancelled
+            let _ = std.sync.Mutex.into_inner(move bus)
+        }
+    }
+}
+
 priv fn job_tool(request: JobRequest, bus: std.sync.Mutex<JobQueue>, mut book: JobBook, mut state: Recovery,
-                  link: ModelLink, model: str, mut fields: Fields, mut stop: bool, live: bool, mut cancelled: bool) -> str
+                  link: ModelLink, model: str, mut fields: Fields, mut stop: bool, live: bool, mut cancelled: bool, ui: TuiScreen) -> str
     needs { Psec, LogText, ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock,
-            std.sys.Net, std.sys.Poll, PeerCheck, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+            std.sys.Net, std.sys.Poll, PeerCheck, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
 {
     let id = if request.id == 0 { job_latest(book) } else { request.id }
     let duration = if request.wait_ms == 0 { 60000000000u64 } else { request.wait_ms * 1000000 }
-    if !job_follow(bus, id, duration, request.stop, live, mut cancelled) ||
+    if !job_follow(bus, id, duration, request.stop, live, mut cancelled, ui) ||
        !job_collect(bus, mut book, mut state, link, model) {
         stop = true
         return "error: cannot confirm job state."

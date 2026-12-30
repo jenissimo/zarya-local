@@ -296,7 +296,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if !settings.read_only { stream.argument_limit = CHANGE_ARGS }
         if interactive && !live && !say("  Thinking ...", true) { return "Cannot write the task status." }
         let start = if head.events { std.sys.Clock.now() } else { 0u64 }
-        let received = if live { watch_post(link, body.view_of(), mut stream) }
+        let received = if live { watch_post(link, body.view_of(), mut stream, ui) }
             else { post_chat(link, body.view_of(), mut stream) }
         // Keep the peer lease for an advisory exchange during a tool batch.
         // Release it before a human review or a turn with no tool calls.
@@ -441,6 +441,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let ask = c.name == "ask_user" || workflow_requested(c.name)
             let approval = settings.ask_output && c.name == "bash" && c.check.output != ""
             if interactive && !blocked { activity_mark(if ask || approval { .Hold } else { .Tool }) }
+            if live && !blocked { let _ = Activity.metric("call", 0) }
             let issue = if refusal != "" {
                 "error: No calls in this batch ran. $refusal"
             } else if intent {
@@ -485,10 +486,10 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                         book.quiet = job_seconds("ZARYA_QUIET", 10000000000)
                         book.patience = job_seconds("ZARYA_PATIENCE", 20000000000)
                     }
-                    run_check(c.check, false, mut status, mut stop, mut trial, mut space, live, mut cancelled, bus, mut book, risk)
+                    run_check(c.check, false, mut status, mut stop, mut trial, mut space, live, mut cancelled, bus, mut book, risk, ui)
                 }
                 else if c.name == "job" && settings.sandbox && !settings.read_only {
-                    job_tool(c.job, bus, mut book, mut state, link, settings.model, mut status, mut stop, live, mut cancelled)
+                    job_tool(c.job, bus, mut book, mut state, link, settings.model, mut status, mut stop, live, mut cancelled, ui)
                 }
                 else {
                     let ok = false

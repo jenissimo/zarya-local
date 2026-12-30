@@ -99,6 +99,29 @@ def stage_regex(root):
         'Workspace { toolchain: "0.0.26", members: ["project", "regex"] }\n', encoding="ascii")
 
 
+def lua_source(path):
+    # Keep the source opaque, including interpolation and Lua long comments.
+    source = path.read_text(encoding='utf-8')
+    delimiter = '='
+    while ']' + delimiter + ']' in source:
+        delimiter += '='
+    return f'[{delimiter}[\n{source}]{delimiter}]'
+
+
+def ui_adapter():
+    adapter = (CORE / 'native/ui_dispatch.lua').read_text(encoding='utf-8')
+    host = (CORE / 'native/scene_host.lua').read_text(encoding='utf-8')
+    files = {'core': CORE / 'src/core.lua'}
+    for key in ('look', 'scenes', 'orbit', 'scene_city', 'scene_road', 'scene_nature'):
+        files[key] = CORE / 'lua' / (key + '.lua')
+    sources = ',\n'.join(f'{key} = {lua_source(path)}' for key, path in files.items())
+    # Only the built-in preloader is needed for LuaJIT FFI. A project's
+    # ffi.lua or DLL must never be searched, even with a custom LUA_PATH.
+    return ("package.path, package.cpath = '', ''\n"
+            "for i = #package.loaders, 2, -1 do package.loaders[i] = nil end\n"
+            f"return (function(...)\n{adapter}\nend)(..., function(...)\n{host}\nend, {{\n{sources}\n}})")
+
+
 def stage_sources(stage, library, agent=False):
     (stage / 'lib').mkdir()
     shutil.copy2(library, stage / 'lib' / 'luajit.lib')
@@ -122,7 +145,7 @@ def stage_sources(stage, library, agent=False):
         from blood_themes import stage_themes
         stage_themes(stage)
         # No project path, external plugin search or user settings in this VM.
-        adapter = (CORE / 'native/ui_dispatch.lua').read_text(encoding='utf-8')
+        adapter = ui_adapter()
         rhythm = (CORE / 'lua/rhythm.lua').read_text(encoding='utf-8')
         (stage / 'ui_sources.blood').write_text(
             f'priv const UI_DISPATCH: str = {literal(adapter)}\n'
