@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: Apache-2.0
+// Windows x64. Read individual console events without changing the input
+// mode or taking an answer from a line reader (which may have read ahead).
+@repr(transparent) @derive(Copy)
+priv struct ApprovalHandle { priv address: u64 }
+
+priv extern service ApprovalOS {
+    fn handle(which: i32) -> Option<ApprovalHandle> = "GetStdHandle"
+    fn mode(h: u64, mut bits: u32) -> i32 = "GetConsoleMode"
+    fn info(h: u64, @ptr mut data: [u16]) -> i32 = "GetConsoleScreenBufferInfo"
+    fn flush(h: u64) -> i32 = "FlushConsoleInputBuffer"
+    fn read(h: u64, @ptr mut event: [u32], n: u32, mut got: u32) -> i32 = "ReadConsoleInputW"
+}
+
+// ASCII JSON strings make every displayed byte exactly one cell. Escape
+// even printable Unicode to expose bidi, combining marks and lookalikes.
+priv fn approval_quote(mut out: std.bytes.Bytes, text: str) {
+    let units = std.sys.utf8_to_utf16_nul(text)
+    out.push_byte('"')
+    for i in 0..(units.len() - 1) {
+        let c = units[i]
+        if c < 32 || c > 126 {
+            out.push_str("\\u")
+            out.push_hex(c.to_u64(), 4, .Lower)
+        } else {
+            if c == 34 || c == 92 { out.push_byte('\\') }
+            out.push_byte(c.to_u8())
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn approval_prompt(check: ShellCheck, width: u64, challenge: str) -> Option<str> {
+    if width < 64 || check.output == "" || check.output.len() > 240 || check.command.len() > 240 { return .None }
+    if (check.command == "") == (check.words.len() == 0) { return .None }
+    let path = std.bytes.Bytes.new()
+    path.push_str("Output ")
+    approval_quote(mut path, check.output)
+    let action = std.bytes.Bytes.new()
+    if check.command != "" {
+        action.push_str("Bash ")
+        approval_quote(mut action, check.command)
+    } else {
+        action.push_str("Argv [")
+        for i in 0..check.words.len() {
+            if action.len() > 240 || check.words[i].len() > 240 { return .None }
+            if i > 0 { action.push_byte(',') }
+            approval_quote(mut action, check.words[i])
+        }
+        action.push_byte(']')
+    }
+    if path.len() >= width || action.len() >= width || path.len() + action.len() > 240 { return .None }
+    let output = path.into_str() ?? return .None
+    let command = action.into_str() ?? return .None
+    .Some("\nWrite access for one command\n$output\n$command\nType $challenge then Enter to allow once. Esc cancels. No echo.")
+}
+
+// CONSOLE_SCREEN_BUFFER_INFO has 11 WORDs. A horizontally scrolled buffer
+// or a viewport that excludes the cursor could hide part of the request.
+priv fn approval_size(h: u64) -> u64 needs { ApprovalOS } {
+    let info: [u16; 11] = [0; 11]
+    if ApprovalOS.info(h, mut info) == 0 || info[5] != 0 || info[7].to_u64() + 1 != info[0].to_u64() ||
+       info[3] < info[6] || info[3] > info[8] || info[8].to_u64() < info[6].to_u64() + 7 { return 0 }
+    ((info[8] - info[6]).to_u64() << 16) | info[0].to_u64()
+}
+
+priv struct ApprovalAnswer {
+    matched: u64 = 0
+    invalid: bool = false
+}
+
+priv fn approval_key(mut answer: ApprovalAnswer, expected: str, code: u32, count: u32) -> Option<bool> {
+    if code == 27 { return .Some(false) }
+    if count != 1 { answer.invalid = true }
+    if code == 13 { return .Some(!answer.invalid && answer.matched == 6) }
+    if code < 48 || code > 57 || answer.matched >= expected.len() || expected.byte(answer.matched).to_u32() != code {
+        answer.invalid = true
+    } else {
+        answer.matched += 1
+    }
+    .None
+}
+
+priv fn approve_output(check: ShellCheck) -> bool needs { std.sys.Stdio, ProjectWrite, ApprovalOS, std.Unsafe } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return false }
+    let input = ApprovalOS.handle(-10) ?? return false
+    let output = ApprovalOS.handle(-12) ?? return false
+    let mode = 0u32
+    if ApprovalOS.mode(input.address, mut mode) == 0 || ApprovalOS.mode(output.address, mut mode) == 0 ||
+       (mode & 9) != 1 { return false }
+    let size = approval_size(output.address)
+    let bytes: [u8; 4] = [0; 4]
+    if ProjectWrite.random(0, mut bytes, 4, 2) != 0 { return false }
+    let nonce = 100000 + std.bytes.load_u32_le(bytes, 0).to_u64() % 900000
+    let expected = "$nonce"
+    let prompt = approval_prompt(check, size & 65535, expected) ?? return false
+    if ApprovalOS.flush(input.address) == 0 || !say(prompt, true) { return false }
+    let answer = ApprovalAnswer {}
+    // INPUT_RECORD: event type, key down, repeat/VK, scan/UTF-16, flags.
+    let event: [u32; 5] = [0; 5]
+    loop {
+        let got = 0u32
+        if ApprovalOS.read(input.address, mut event, 1, mut got) == 0 || got != 1 { return false }
+        let kind = event[0] & 65535
+        if kind == 4 || approval_size(output.address) != size { return false }
+        if kind != 1 || event[1] == 0 { continue }
+        let vk = event[2] >> 16
+        if vk == 27 { return false }
+        if vk == 16 { continue } // Shift is needed for digits on some layouts.
+        if approval_key(mut answer, expected, event[3] >> 16, event[2] & 65535) is .Some(ok) { return ok }
+    }
+}
+
+test "output approval exposes exact strings and refuses wrapping or truncation" {
+    let check = ShellCheck { output: "build", command: "echo \"ж\"\n\x1b\u{202e}🐈" }
+    let prompt = approval_prompt(check, 80, "123456") ?? ""
+    assert prompt.contains("Output \"build\"\nBash \"echo \\\"\\u0436\\\"\\u000a\\u001b\\u202e\\ud83d\\udc08\"")
+    assert approval_prompt(check, 63, "123456") is .None
+    let direct = ShellCheck { output: "out", words: ["cmd", "", "a b", "\\"] }
+    assert (approval_prompt(direct, 80, "123456") ?? "").contains("Argv [\"cmd\",\"\",\"a b\",\"\\\\\"]")
+    let long = ShellCheck { output: "out", command: "🐈🐈🐈🐈🐈🐈" }
+    assert approval_prompt(long, 79, "123456") is .None
+    assert approval_prompt(long, 80, "123456") is .Some(_)
+    long.command = "🐈🐈🐈🐈🐈🐈🐈🐈🐈🐈🐈🐈🐈🐈🐈🐈🐈🐈🐈🐈"
+    assert approval_prompt(long, 320, "123456") is .None
+}
+
+test "only a fresh exact six digit answer followed by Enter grants output" {
+    let answer = ApprovalAnswer {}
+    assert approval_key(mut answer, "123456", 13, 1) is .Some(false)
+    assert approval_key(mut answer, "123456", 27, 1) is .Some(false)
+    for i in 49..55 { assert approval_key(mut answer, "123456", i.to_u32(), 1) is .None }
+    assert approval_key(mut answer, "123456", 13, 1) is .Some(true)
+    assert approval_key(mut answer, "123456", 55, 1) is .None
+    assert approval_key(mut answer, "123456", 13, 1) is .Some(false)
+    answer = ApprovalAnswer {}
+    assert approval_key(mut answer, "123456", 49, 2) is .None
+    for i in 50..55 { assert approval_key(mut answer, "123456", i.to_u32(), 1) is .None }
+    assert approval_key(mut answer, "123456", 13, 1) is .Some(false)
+    answer = ApprovalAnswer {}
+    assert approval_key(mut answer, "123456", 0x202e, 1) is .None
+    for i in 49..55 { assert approval_key(mut answer, "123456", i.to_u32(), 1) is .None }
+    assert approval_key(mut answer, "123456", 13, 1) is .Some(false)
+}

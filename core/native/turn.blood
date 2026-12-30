@@ -12,7 +12,7 @@ priv struct ProjectCall {
     error: str
 }
 
-priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str]) -> Option<Vec<ProjectCall>> needs { SseHost } {
+priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str], outputs: [str], ask_output: bool) -> Option<Vec<ProjectCall>> needs { SseHost } {
     let batch: Vec<ProjectCall> = []
     let doc = std.json.Doc.new()
     for i in 0..a.calls.len() {
@@ -36,6 +36,13 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str])
         }
         if changing && error == "" && !may_change(writable, change.path) {
             error = "error: file outside assigned write scope"
+        }
+        if error == "" && check.output != "" {
+            if writable.len != 0 || (!ask_output && !output_allowed(outputs, check.output)) {
+                error = "error: no permission for this output directory"
+            } else if ask_output && a.calls.len() > 1 {
+                return .None
+            }
         }
         if error != "" && a.calls.len() > 1 { return .None }
         batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, error })
@@ -86,10 +93,11 @@ priv fn result_row(id: str, content: str) -> str {
 }
 
 priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
-                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str]) -> u8
+                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ModelAccess, PeerCheck }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ModelAccess, PeerCheck }
 {
+    space.declined.clear()
     let head = Head { events: settings.flags.events }
     let pins: Vec<u64> = []
     defer project_release(pins)
@@ -109,7 +117,7 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
     }
     let answer = FinalAnswer {}
     let error = project_loop(settings, config, task, mut head, mut state, mut answer, mut history,
-                             mut log, mut session_pins, aborted)
+                             mut log, mut session_pins, aborted, mut space)
     if !recovery_finish(mut state, false) {
         return project_end(mut head, "Cannot save the final recovery point. Check the project before proceeding.")
     }
@@ -131,7 +139,7 @@ priv struct FinalAnswer {
 }
 
 priv fn project_schema(settings: Options) -> str {
-    if settings.read_only { INSPECT_SCHEMA } else if settings.sandbox { SANDBOX_SCHEMA } else { AGENT_SCHEMA }
+    if settings.read_only { INSPECT_SCHEMA } else if settings.ask_output || settings.outputs.len() > 0 { OUTPUT_SCHEMA } else if settings.sandbox { SANDBOX_SCHEMA } else { AGENT_SCHEMA }
 }
 
 // Keep the current dialog alive if a pasted question cannot fit. Do this
@@ -146,9 +154,9 @@ priv fn dialog_room(settings: Options, history: [str], question: str) -> bool {
 
 priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head: Head, mut state: Recovery,
                      mut answer: FinalAnswer, mut history: Vec<str>, mut log: SessionLog, mut pins: Vec<u64>,
-                     aborted: [str]) -> str
+                     aborted: [str], mut space: OutputSpace) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ModelAccess, PeerCheck }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ModelAccess, PeerCheck }
 {
     let schema = project_schema(settings)
     let bytes = schema.len()
@@ -228,7 +236,8 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             answer = FinalAnswer { text, fields, finish: stream.answer.finish.clone() }
             return ""
         }
-        let batch = instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear())
+        let batch = instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear(),
+                                 settings.outputs.view_linear(), settings.ask_output)
             ?? return "Invalid tool call batch."
         calls += batch.len()
         if calls > 128 { return "Project tool call limit reached." }
@@ -246,19 +255,25 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let began = if interactive || head.events || settings.save { std.sys.Clock.now() } else { 0u64 }
             let status = Fields { bad: true }
             let stop = false
-            let tracked = settings.protect && c.error == "" && (c.name == "edit" || c.name == "write" || c.name == "bash")
+            let issue = if c.error == "" && c.name == "bash" && c.check.output != "" {
+                output_permission(settings, c.check, mut space)
+            } else { c.error.clone() }
+            let tracked = settings.protect && issue == "" && (c.name == "edit" || c.name == "write" || c.name == "bash")
             let accepted = true
             let risk = RiskClass.Ordinary
             let trial = Trial {}
             if tracked {
-                if c.name == "bash" { trial = trial_command(c.check) }
+                if c.name == "bash" {
+                    trial = trial_command(c.check)
+                    if c.check.output != "" { trial.direct = false }
+                }
                 risk = recovery_risk(c)
                 let refusal = recovery_begin(mut state, c.name, risk) ?? return "Cannot save the recovery point. Tool not run."
                 accepted = refusal == .Allow
             }
             let result = if !accepted { "error: recovery policy refused this action. Use a focused project edit or a read-only inspection." }
-                else if c.error != "" { c.error.clone() }
-                else if c.name == "bash" && settings.sandbox && !settings.read_only { run_check(c.check, false, mut status, mut stop, mut trial) }
+                else if issue != "" { issue.clone() }
+                else if c.name == "bash" && settings.sandbox && !settings.read_only { run_check(c.check, false, mut status, mut stop, mut trial, mut space) }
                 else {
                     let ok = false
                     let text = project_tool(c, settings, state, mut versions, mut ok)
@@ -316,7 +331,7 @@ test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs
             args.push_str("{\"path\":\"я\"}")
             a.calls.push(SseCall { id: "\"x", name, args })
             let writable: Vec<str> = []
-            let .Some(batch) = instructions(a, true, false, writable) else { assert false; return }
+            let .Some(batch) = instructions(a, true, false, writable, writable, false) else { assert false; return }
             assert batch[0].valid
             let row = assistant_row(a, batch.view_linear())
             let doc = std.json.Doc.new()

@@ -4,6 +4,7 @@
 priv struct ShellCheck {
     command: str = ""
     words: Vec<str> = []
+    output: str = ""
     timeout: u64 = 30000
 }
 
@@ -15,7 +16,7 @@ priv fn check_args(args: std.json.DocNode, mut check: ShellCheck) -> str {
     while fields.next(args) is .Some(field) {
         let key = std.bytes.to_str(field.key()) ?? return CHECK_FORM
         let bit = match key {
-            "command" => 1u64, "argv" => 2u64, "timeout" => 4u64,
+            "command" => 1u64, "argv" => 2u64, "timeout" => 4u64, "output" => 8u64,
             _ => return "error: unsupported bash argument",
         }
         if (seen & bit) != 0 { return "error: duplicate bash argument" }
@@ -27,6 +28,10 @@ priv fn check_args(args: std.json.DocNode, mut check: ShellCheck) -> str {
             return "error: timeout must be positive and at most 300 seconds"
         }
         check.timeout = std.num.max(1u64, (seconds * 1000.0).to_u64())
+    }
+    if args.get("output") is .Some(v) {
+        let path = v.as_str() ?? return "error: output must be a project-relative directory"
+        check.output = output_name(path) ?? return "error: invalid output directory"
     }
     if (seen & 3) == 1 {
         let command = (args.get("command") ?? return CHECK_FORM).as_str() ?? return CHECK_FORM

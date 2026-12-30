@@ -23,7 +23,7 @@ def literal(value):
     return json.dumps(value, ensure_ascii=False).replace('$', '$$')
 
 
-def agent_constants(read_only, sandbox=False):
+def agent_constants(read_only, sandbox=False, outputs=False):
     native = CORE / 'native'
     specs = json.loads((native / 'tools.json').read_text(encoding='utf-8'))
     allowed = ['read', 'ls', 'find', 'grep']
@@ -34,15 +34,19 @@ def agent_constants(read_only, sandbox=False):
     schema, descriptions = [], []
     for name in allowed:
         tool = specs[name]
+        if name == 'bash' and outputs:
+            tool['properties']['output'] = dict(type='string', description='One project-relative build directory for this command.')
+            tool['about'] += ' Optional output enables writes to one granted build directory for this command.'
         params = dict(type='object', properties=tool['properties'],
                       required=tool.get('required', []), additionalProperties=False)
         fn = dict(name=name, description=tool['about'], parameters=params)
         schema.append(dict(type='function', function=fn))
         descriptions.append('{ name = %s, about = %s }' % (json.dumps(name), json.dumps(tool['about'], ensure_ascii=False)))
-    adapter = ('local read_only = ' + json.dumps(read_only) + '\nlocal sandbox = ' + json.dumps(sandbox) + '\nlocal tools = {'
+    adapter = ('local read_only = ' + json.dumps(read_only) + '\nlocal sandbox = ' + json.dumps(sandbox)
+               + '\nlocal outputs = ' + json.dumps(outputs) + '\nlocal tools = {'
                + ','.join(descriptions) + '}\n' + (native / 'setup.lua').read_text(encoding='utf-8'))
     wire = json.dumps(schema, ensure_ascii=False, separators=(',', ':'))
-    label = 'SANDBOX' if sandbox else 'INSPECT' if read_only else 'AGENT'
+    label = 'OUTPUT' if outputs else 'SANDBOX' if sandbox else 'INSPECT' if read_only else 'AGENT'
     return (f'priv const {label}_PROMPT: str = {literal(adapter)}\n'
             f'priv const {label}_SCHEMA: str = {literal(wire)}\n')
 
@@ -74,6 +78,7 @@ def stage_sources(stage, library, agent=False):
         f'priv const PROMPT_SOURCE: str = {literal(prompt)}\n'
         + (f'priv const SERVERS_SOURCE: str = {literal(servers)}\n'
            + agent_constants(True) + agent_constants(False) + agent_constants(False, True)
+           + agent_constants(False, True, True)
            if agent else ''), encoding='utf-8')
 
 

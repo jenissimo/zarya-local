@@ -14,7 +14,9 @@ local api = {
 }
 setfenv(configure, { zarya = api, ipairs = ipairs, table = { concat = table.concat } })
 configure()
-if sandbox then
+if sandbox and outputs then
+  api.rule("Use project-relative paths. Bash runs in a Windows sandbox with read-only project inputs and no external network. Direct build products into the one directory named by output. Omit output for independent verification. Use edit and write for source changes. Respect refusals and report blocked checks.")
+elseif sandbox then
   api.rule("Use relative paths inside the project. Run checks with bash. Commands have read-only access to selected project files in a Windows sandbox. No external network or permission prompts. Use edit and write to change files. If a check is blocked, report the limit and do not try to bypass it.")
 else
   api.rule("Use relative paths inside the project. You have no shell, external network or permission prompts.")

@@ -93,6 +93,7 @@ core/lua/shows.lua
 core/lua/themes.lua
 core/lua/tools.lua
 core/native/README.md
+core/native/approval.blood
 core/native/changes.blood
 core/native/check.blood
 core/native/child.blood
@@ -112,6 +113,7 @@ core/native/inventory.blood
 core/native/journal.blood
 core/native/log_text.blood
 core/native/main.blood
+core/native/outputs.blood
 core/native/package.blood
 core/native/paths.blood
 core/native/points.blood
@@ -237,12 +239,14 @@ core/test/loopback.py
 core/test/managed_probe.py
 core/test/model_meter.py
 core/test/native_agent.py
+core/test/native_approval.py
 core/test/native_changes.py
 core/test/native_console.py
 core/test/native_engine.py
 core/test/native_events.py
 core/test/native_evidence.py
 core/test/native_iterations.py
+core/test/native_output.py
 core/test/native_recovery.py
 core/test/native_safety.py
 core/test/native_sandbox.py

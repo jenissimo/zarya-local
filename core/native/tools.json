@@ -36,7 +36,7 @@
     }
   },
   "bash": {
-    "about": "Run a foreground check with read-only project access and closed stdin. Provide either command for Git Bash or argv for a trusted local executable. Up to 50 KiB of output.",
+    "about": "Run a foreground check with read-only project inputs and closed stdin. Provide either command for Git Bash or argv for a trusted local executable. Up to 50 KiB of output.",
     "properties": {
       "command": {"type": "string", "description": "Git Bash command"},
       "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 256},

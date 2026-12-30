@@ -19,6 +19,8 @@ python -B core/test/native_changes.py out/native/zarya.exe
 python -B core/test/native_events.py out/native/zarya.exe
 $env:ZARYA_BASH = 'C:\path\to\Git\bin\bash.exe'
 python -B core/test/native_sandbox.py out/native/zarya.exe
+python -B core/test/native_output.py out/native/zarya.exe
+python -B core/test/native_approval.py out/native/zarya.exe
 python -B core/test/native_safety.py out/native/zarya.exe
 python -B core/test/native_evidence.py out/native/zarya.exe
 # Optional cross-checks with a separate build of the full hybrid client
@@ -39,6 +41,8 @@ out/native/zarya.exe --read-only
 out/native/zarya.exe --read-only -p 'Find the project entry point and explain how it handles input.'
 out/native/zarya.exe --json --read-only -p 'Inspect the build instructions.'
 out/native/zarya.exe --sandbox -p 'Check the text fixtures using Git Bash.'
+out/native/zarya.exe --sandbox --protect --allow-output build -p 'Build into build and check the result separately.'
+out/native/zarya.exe --sandbox --ask-output
 out/native/zarya.exe --protect --allow-write src/parser.c --allow-write tests/parser.txt -p 'Fix parsing and add a case.'
 out/native/zarya.exe -p 'Create an example under examples and read it back.'
 out/native/zarya.exe --private
@@ -148,15 +152,28 @@ Before opening a project file the client requires a complete HTTP response and a
 
 ## Windows command checks
 
-Only use `--sandbox` with a trusted toolchain and a disposable or version-controlled project. This option adds commands to the usual editable project tools. **Read-only access applies to the child processes. The model can still use edit and write.** The client rejects combinations with `--read-only`, `--private`, `--incognito` or `--chat`. A compatible Git for Windows and Windows PSEC 1.1 are required. A missing or failed probe, or `ZARYA_WALL=0`, prevents the task from starting. There is no unprotected retry.
+Only use `--sandbox` with a trusted toolchain and a disposable or version-controlled project. This option adds commands to the usual editable project tools. **By default, child processes have read-only project access. The model can still use edit and write.** The client rejects combinations with `--read-only`, `--private`, `--incognito` or `--chat`. A compatible Git for Windows and Windows PSEC 1.1 are required. A missing or failed probe, or `ZARYA_WALL=0`, prevents the task from starting. There is no unprotected retry.
 
 The [launcher](guard.blood) rebuilds the file list before each command, pins the selected files and directories against replacement, and gives the job a fresh temporary area. It skips protected paths, hidden files, links, selected binaries and generated folders. More than 4,096 selected entries can prevent a check. A command can read regular project files including ignored files and run project code. Keep secrets outside the project. Use the tool only with trusted local Git and PATH directories. The process has read grants for System32 and parts of Git. An extra executable must come from a checked absolute PATH directory or System32. Its adjacent DLLs and supporting files may be unavailable. The sandbox requests denial of external traffic and retains the host loopback policy described in [SECURITY.md](../../SECURITY.md).
 
-Use exactly one of `command` for Git Bash or `argv` for an executable. Arguments remain separate, including empty and quoted values. Shell startup files are disabled. Each command has closed stdin and runs inside a Windows Job Object with a 30 second default timeout, configurable up to 300 seconds. The client retains the last 50 KiB and up to 2,000 lines of merged output and stops the job above 50 MiB. It attempts UTF-8, then the system ANSI and OEM code pages line by line. Failure to confirm job termination stops the task. The sandbox does not persist build products between calls.
+Use exactly one of `command` for Git Bash or `argv` for an executable. Arguments remain separate, including empty and quoted values. Shell startup files are disabled. Each command has closed stdin and runs inside a Windows Job Object with a 30 second default timeout, configurable up to 300 seconds. The client retains the last 50 KiB and up to 2,000 lines of merged output and stops the job above 50 MiB. It attempts UTF-8, then the system ANSI and OEM code pages line by line. Failure to confirm job termination stops the task. The per-job temporary area is disposable. To keep build products, grant a specific project directory.
 
 When commands fail, the client can add a fixed PSEC hint about launch permissions, a possible loader failure, file access or external networking. A hint leaves the reported exit status intact. It does not grant permission or trigger a replay. In particular, a silent Windows exit with `0xC0000142` alone does not establish which side effects occurred. Check the files before repeating a command.
 
 The Git Bash wrapper acknowledges startup before evaluating the command. It removes the transport variable first. Only a silent `0xC0000142` before this acknowledgement, with a fully drained pipe and confirmed job termination, permits another shell launch. All three attempts share the command timeout. The client never retries an acknowledged command or a direct argv invocation.
+
+### Output directories
+
+Choose one option with `--sandbox` for a lead session. Workers with `--allow-write` reject both.
+
+* Repeat `--allow-output DIR` up to eight times to authorize distinct relative paths. The model must select one exact directory with the optional bash argument `output` for each writable command. Omission keeps the job read-only. Point the tool's own output option there too. The working directory stays at the project root.
+* Run `--ask-output` in a Windows terminal for one-command approval. The model must submit one bash call by itself. The console displays the directory and exact command or argument array as escaped strings. Enter the six digits shown and press Enter. Esc denies the request. Refusing a directory suppresses more requests for it during that user task. The challenge stays out of the model request and session file. The terminal can pass a fresh paste as keystrokes. Never enter a code from the model.
+
+Interactive approval refuses redirected streams, batch input and requests that do not fit in full. Neither option authorizes network or destructive operations. The shell still runs inside PSEC. Authorize only trusted builds. A program with write permission can change or remove **everything** in its output directory.
+
+The parent must exist. Start with a new or completely empty directory. A missing leaf is created only on use. The host checks protected paths and retains directory handles until the conversation changes or ends. Reuse requires a bounded tree of ordinary files, without hidden entries, dot names, links or protected files. Keep dependency installations and shared caches separate. The client leaves files on disk even after a failed command. Changing conversations releases the handles. A later conversation cannot adopt nonempty output from an earlier one.
+
+With `--protect`, run tests again without an output grant. A command with a writable output cannot confirm a suite, even when the files stayed unchanged. The optional `ZARYA_TEST_BUN` executable also exercises a local build followed by a separate read-only invocation in `native_output.py`.
 
 ## Preparing worker inputs
 
@@ -187,7 +204,7 @@ Assignments limit project writes only. File tools can still read other accessibl
 
 ## Editing and limits
 
-The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for the independent risk judge, commands that write project files, background jobs, network requests, permissions, the reader and the terminal UI. Those features still use the Rust session host.
+The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for the independent risk judge, commands that write source files, background jobs, network requests, broader permissions, the reader and the terminal UI. Those features still use the Rust session host.
 
 An existing file needs a complete read in an earlier response before `write`, or a previous successful write in the same task. A partial or clipped result grants no permission to overwrite the entire file. A targeted `edit` can select a unique block directly. After an observation, both tools check the SHA-256 digest of the original bytes. Write refuses to empty a populated file. Each change is limited to 1 MiB of accumulated JSON arguments and 8 MiB of resulting text. Large calls must arrive in fragments within the event limit. Schema errors reject a multi-call response before any writes. File operations then commit individually, so a later filesystem error does not undo an earlier success.
 

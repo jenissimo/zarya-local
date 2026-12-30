@@ -123,13 +123,15 @@ priv fn dialog_preview(rows: [str]) -> bool needs { std.sys.Stdio, SseHost } {
 
 priv fn run_project(settings: Options, config: ChatConfig) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ModelAccess, PeerCheck }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ModelAccess, PeerCheck }
 {
     let pins: Vec<u64> = []
     defer project_release(pins)
     let log = SessionLog {}
     let history: Vec<str> = []
     let pending: Vec<str> = []
+    let space = OutputSpace {}
+    defer project_release(space.pins)
     let reader = chat_reader()
     let initial = settings.resume.clone()
     if settings.flags.pick && initial == "" {
@@ -141,7 +143,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
         return project_end(mut head, issue)
     }
     if settings.task is .Some(task) {
-        return project_task(settings, config, task, mut history, mut log, mut pins, pending.view_linear())
+        return project_task(settings, config, task, mut history, mut log, mut pins, pending.view_linear(), mut space)
     }
     if !dialog_banner(settings) || !dialog_preview(history.view_linear()) { return 1 }
     loop {
@@ -178,7 +180,12 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             let failure = dialog_open(config.system, false, name, mut history, mut log, mut pins, mut pending)
             if failure != "" {
                 if !say(failure, true) { return 1 }
-            } else if !dialog_banner(settings) || !dialog_preview(history.view_linear()) { return 1 }
+            } else {
+                // A new conversation must not adopt a previous build tree.
+                project_release(space.pins)
+                space = OutputSpace {}
+                if !dialog_banner(settings) || !dialog_preview(history.view_linear()) { return 1 }
+            }
             continue
         }
         if cmd.starts_with("/") && !cmd.starts_with("//") {
@@ -190,7 +197,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
             continue
         }
-        let status = project_task(settings, config, question, mut history, mut log, mut pins, pending.view_linear())
+        let status = project_task(settings, config, question, mut history, mut log, mut pins, pending.view_linear(), mut space)
         if status != 0 { return status }
         pending.clear()
     }

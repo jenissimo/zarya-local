@@ -10,7 +10,7 @@ priv fn check_drive(mut rules: SandboxRules, path: str) {
     rules.list.push(drive)
 }
 
-priv fn check_sources(project: ProjectRoot, mut rules: SandboxRules, mut pins: Vec<u64>) -> bool needs { ProjectFs } {
+priv fn check_sources(project: ProjectRoot, output: str, mut rules: SandboxRules, mut pins: Vec<u64>) -> bool needs { ProjectFs } {
     let size = 0u64
     pins.push(project_open(project.path, project.closed.view_linear(), true, mut size) ?? return false)
     let folders: Vec<str> = ["."]
@@ -28,6 +28,7 @@ priv fn check_sources(project: ProjectRoot, mut rules: SandboxRules, mut pins: V
                 let leaf = entry[..entry.len() - 1].clone()
                 if entry_rule(leaf, .SkipDir) || same_name(leaf, "target") { continue }
                 let folder = tool_join(path, leaf)
+                if folder == output { continue }
                 let full = secret_join(project.path, folder.replace("/", "\\"))
                 pins.push(project_open(full, project.closed.view_linear(), true, mut size) ?? return false)
                 folders.push(folder)
@@ -44,7 +45,10 @@ priv fn check_sources(project: ProjectRoot, mut rules: SandboxRules, mut pins: V
 }
 
 priv fn check_install(project: ProjectRoot, root: str) -> bool needs { ProjectFs } {
-    if scope_intersects(project.path, root) { return false }
+    !scope_intersects(project.path, root) && check_sensitive(project, root)
+}
+
+priv fn check_sensitive(project: ProjectRoot, root: str) -> bool needs { ProjectFs } {
     for item in project.closed {
         let name = std.sys.utf16_slice_to_utf8(item.view_linear()[..item.len() - 1]) ?? return false
         if scope_intersects(name, root) { return false }
@@ -81,8 +85,9 @@ priv const CHECK_CLOSED: str = "error: PSEC command unavailable. Check the Windo
 priv const CHECK_RUNNER: str = "builtin printf '\\0' && builtin eval -- \"unset ZARYA_COMMAND; $$ZARYA_COMMAND\""
 
 priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], command: str,
-                    timeout: u64, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial)
-    -> str needs { ProjectFs, ProgramFs, Psec, std.sys.Clock, std.sys.Env, std.Unsafe, ChildPipe, WinJobs, WinLaunch, LogText }
+                    timeout: u64, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial,
+                    output: str, mut space: OutputSpace)
+    -> str needs { ProjectFs, ProjectWrite, ProgramFs, Psec, std.sys.Clock, std.sys.Env, std.Unsafe, ChildPipe, WinJobs, WinLaunch, LogText }
 {
     let system = program_system() ?? return CHECK_CLOSED
     if !check_install(project, git.root) || !check_install(project, system) { return CHECK_CLOSED }
@@ -109,7 +114,12 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
     }
     let pins: Vec<u64> = []
     defer project_release(pins)
-    if !check_sources(project, mut rules, mut pins) { return "error: PSEC cannot establish a bounded project file list." }
+    if !check_sources(project, output, mut rules, mut pins) { return "error: PSEC cannot establish a bounded project file list." }
+    if output != "" {
+        if probe { return CHECK_CLOSED }
+        let full = output_acquire(project, output, mut space) ?? return OUTPUT_DENIED
+        rules.write.push(move full)
+    }
     let sandbox = sandbox_open(rules) ?? return "error: PSEC policy unavailable."
     defer sandbox_close(move sandbox)
     let count = if probe || handshake { 3u64 } else { 1u64 }
@@ -145,8 +155,8 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
     CHECK_CLOSED
 }
 
-priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial)
-    -> str needs { std.sys.Env, std.sys.Clock, std.Unsafe, ProjectFs, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText }
+priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial, mut space: OutputSpace)
+    -> str needs { ProjectWrite, std.sys.Env, std.sys.Clock, std.Unsafe, ProjectFs, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText }
 {
     if (std.sys.Env.var("ZARYA_WALL") ?? "") == "0" { return "error: PSEC disabled by ZARYA_WALL." }
     if !probe {
@@ -161,9 +171,9 @@ priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: 
     if !probe && check.words.len() > 0 {
         let program = resolve_program(project, check.words[0]) ?? return "error: executable not available from a trusted path. Use a regular executable in a host PATH folder outside the project. Links and aliases may be blocked."
         defer project_release(program.handles)
-        return run_checked(project, git, program.path, check.words.view_linear()[1..], "", check.timeout, false, mut fields, mut stop, mut trial)
+        return run_checked(project, git, program.path, check.words.view_linear()[1..], "", check.timeout, false, mut fields, mut stop, mut trial, check.output, mut space)
     }
     let command = if probe { CHECK_PROBE } else { CHECK_RUNNER }
     let args: Vec<str> = ["--noprofile", "--norc", "-c", command]
-    run_checked(project, git, git.path, args, check.command, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop, mut trial)
+    run_checked(project, git, git.path, args, check.command, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop, mut trial, check.output, mut space)
 }

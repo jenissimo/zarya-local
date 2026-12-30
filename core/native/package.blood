@@ -11,6 +11,7 @@ Package {
             "lua_pushlstring", "lua_pushnumber", "lua_pcall", "lua_tolstring",
             "lua_tonumber", "lua_type", "memcpy",
             "CreateFileW", "GetFinalPathNameByHandleW",
+            "GetStdHandle", "GetConsoleMode", "GetConsoleScreenBufferInfo", "ReadConsoleInputW", "FlushConsoleInputBuffer",
             "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFullPathNameW",
             "GetSystemTimePreciseAsFileTime", "GetLocalTime", "GetCurrentProcessId",
             "OpenProcess", "QueryFullProcessImageNameW", "GetProcessTimes", "CreateToolhelp32Snapshot",

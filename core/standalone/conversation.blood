@@ -92,6 +92,8 @@ priv struct Options {
     sandbox: bool = false
     protect: bool = false
     writable: Vec<str> = []
+    outputs: Vec<str> = []
+    ask_output: bool = false
     save: bool = false
     resume: str = ""
 }
@@ -108,6 +110,8 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     let sandbox = false
     let protect = false
     let writable: Vec<str> = []
+    let outputs: Vec<str> = []
+    let ask_output = false
     let ephemeral = chat_only || (std.sys.Env.var("ZARYA_NO_SESSION") ?? "") == "1"
     let resume = ""
     let picked = false
@@ -124,6 +128,14 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         if !chat_only && arg == "--interactive" { interactive = true; continue }
         if !chat_only && arg == "--sandbox" { sandbox = true; continue }
         if !chat_only && arg == "--protect" { protect = true; continue }
+        if !chat_only && arg == "--ask-output" && !ask_output { ask_output = true; continue }
+        if !chat_only && arg == "--allow-output" {
+            let path = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
+            if path == "" || path.starts_with("-") || outputs.len() >= 8 { fail Exit { code: fail_chat(help) } }
+            outputs.push(move path)
+            i += 1
+            continue
+        }
         if !chat_only && arg == "--allow-write" {
             let path = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
             if path == "" || path.starts_with("-") || writable.len() >= 128 {
@@ -165,6 +177,13 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     if (sandbox || protect || writable.len() > 0) && (flags.private_chat || flags.chat || read_only) {
         fail Exit { code: fail_chat(help) }
     }
+    if (outputs.len() > 0 || ask_output) && (!sandbox || writable.len() > 0) {
+        fail Exit { code: fail_chat(help) }
+    }
+    if ask_output && (outputs.len() > 0 || interactive || flags.events || task is .Some(_) ||
+                      !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2)) {
+        fail Exit { code: fail_chat("--ask-output requires an interactive project terminal and --sandbox.") }
+    }
     let save = !ephemeral && !flags.private_chat && !flags.chat && writable.len() == 0
     if (flags.pick && flags.last) || (!save && (flags.last || flags.pick)) {
         fail Exit { code: fail_chat(help) }
@@ -194,7 +213,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         task = read_task()
         if task is .None { fail Exit { code: fail_chat("Unable to read UTF-8 input.") } }
     }
-    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, save, resume }
+    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, outputs, ask_output, save, resume }
 }
 
 priv fn private_session(settings: Options) -> u8

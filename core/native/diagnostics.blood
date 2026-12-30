@@ -3,7 +3,7 @@
 // Select fixed wording without changing the process result or retrying work.
 priv const PSEC_START_HINT: str = "A permission error occurred during launch in the Windows PSEC sandbox. The tool did not run. Check executable access and policy before diagnosing the tool."
 priv const PSEC_LOADER_HINT: str = "Windows status 0xC0000142 with no output can mean DLL initialization failed. This has occurred intermittently under PSEC. The exit code alone cannot prove whether the program ran. Check for partial work before repeating anything. Retry only an operation known to be safe to repeat."
-priv const PSEC_PERMISSION_HINT: str = "The Windows PSEC sandbox was active. Output suggests a permission error. Shell commands have read-only project access. Policy can restrict staging, linking or execution. ACLs and locks are also possible. A tool bug is unproven. Check for partial work, verify the affected step separately if safe, and report any remaining limit."
+priv const PSEC_PERMISSION_HINT: str = "The Windows PSEC sandbox was active. Output suggests a permission error. Shell commands have read-only project access outside explicitly granted output directories. Policy can restrict staging, linking or execution. ACLs and locks are also possible. A tool bug is unproven. Check for partial work, verify the affected step separately if safe, and report any remaining limit."
 priv const PSEC_NETWORK_HINT: str = "The Windows PSEC sandbox was active. Output suggests a network error. Shell programs cannot reach external hosts. Check the host and DNS as well. This alone does not establish a tool bug. Respect any access refusal."
 
 // An echo can mask a failure. Require both a status expression and a final
