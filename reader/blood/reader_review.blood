@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whole-line source annotations for one already-normalized document.
+priv struct ReaderReviewNote { from: u64, to: u64, quote: str, comment: str }
+priv struct ReaderReview { notes: Vec<ReaderReviewNote> = [], bytes: u64 = 0 }
+
+priv fn reader_review_blank(text: str) -> bool {
+    let at = 0u64
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(c.c) { return false }
+        at += c.len
+    }
+    true
+}
+
+priv fn reader_review_number(text: str) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return .None } }
+    .Some(std.num.parse_u64(text) ?? return .None)
+}
+
+// input: N comment or N-M comment, lines one-based and inclusive. The quote
+// includes line separators within a range, but not the following separator.
+priv fn reader_review_note(mut notes: ReaderReview, text: str, input: str) -> bool {
+    if notes.notes.len() >= 16 || input.len() == 0 || input.len() > 4096 { return false }
+    let end = 0u64
+    while end < input.len() && input.byte(end) != ' ' && input.byte(end) != '\t' { end += 1 }
+    if end == input.len() || end == 0 { return false }
+    let comment_at = end
+    while comment_at < input.len() && (input.byte(comment_at) == ' ' || input.byte(comment_at) == '\t') { comment_at += 1 }
+    let comment = input[comment_at..]
+    if reader_review_blank(comment) || comment.contains("\x00") { return false }
+    let spec = input[..end]
+    let dash = std.bytes.find_byte(spec, 0, spec.len(), '-')
+    let from = reader_review_number(spec[..dash]) ?? return false
+    let to = if dash < spec.len() { reader_review_number(spec[dash + 1..]) ?? return false } else { from }
+    if from == 0 || to < from { return false }
+    let line = 1u64
+    let pos = 0u64
+    let start = 0u64
+    let finish = 0u64
+    let found = false
+    while true {
+        let e = std.bytes.find_byte(text, pos, text.len(), '\n')
+        if line == from { start = pos }
+        if line == to { finish = e; found = true; break }
+        if e == text.len() { break }
+        pos = e + 1
+        line += 1
+    }
+    if !found { return false }
+    let quote = text[start..finish]
+    if quote.len() > 8192 || reader_review_blank(quote) || quote.contains("\x00") { return false }
+    if notes.bytes + quote.len() + comment.len() > 65536 { return false }
+    notes.bytes += quote.len() + comment.len()
+    notes.notes.push(ReaderReviewNote { from, to, quote: quote.clone(), comment: comment.clone() })
+    true
+}
+
+priv fn reader_review_count(notes: ReaderReview) -> u64 { notes.notes.len() }
+
+// JSON encoding keeps quoted source and user comments inside their fields.
+priv fn reader_review_feedback(notes: ReaderReview) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..notes.notes.len() {
+        if i > 0 { out.push_byte(',') }
+        let n = notes.notes[i]
+        out.push_str("{\"from\":")
+        out.push_u64(n.from)
+        out.push_str(",\"to\":")
+        out.push_u64(n.to)
+        out.push_str(",\"quote\":")
+        std.json.push_str_bytes(mut out, n.quote)
+        out.push_str(",\"comment\":")
+        std.json.push_str_bytes(mut out, n.comment)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str() ?? "[]"
+}
+
+test "reader review quotes whole Unicode lines and JSON escapes comments" {
+    let notes = ReaderReview {}
+    assert reader_review_note(mut notes, "first\nкот\nlast\n", "2-3 fix \"this\"")
+    assert reader_review_count(notes) == 1
+    assert reader_review_feedback(notes) == "[{\"from\":2,\"to\":3,\"quote\":\"кот\\nlast\",\"comment\":\"fix \\\"this\\\"\"}]"
+    assert reader_review_note(mut notes, "first\nкот\nlast\n", "1 good")
+    assert reader_review_count(notes) == 2
+}
+
+test "reader review rejects bad ranges empty text and excess notes" {
+    let notes = ReaderReview {}
+    for input in ["", "0 no", "2-1 no", "1- no", "1-2-3 no", "4 no", "1", "1  ", "+1 no", "18446744073709551616 no"] {
+        assert !reader_review_note(mut notes, "one\n \nthree", input)
+    }
+    assert !reader_review_note(mut notes, "one\n \nthree", "2 no")
+    for _ in 0..16 { assert reader_review_note(mut notes, "one", "1 ok") }
+    assert !reader_review_note(mut notes, "one", "1 too many")
+    assert reader_review_count(notes) == 16
+}

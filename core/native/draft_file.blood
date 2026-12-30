@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+// A reviewed specification retains exactly the bytes observed on disk.
+priv struct DraftFile {
+    reviewed: bool = false
+    original: str = ""
+    root: str = ""
+}
+
+priv fn draft_target(path: str) -> bool {
+    path == "SPEC.md" || path == "./SPEC.md" || path == ".\\SPEC.md"
+}
+
+// The displayed read is normalized only for CRLF, just like Rust's
+// reviewed_bytes. Keep the original untouched for the approval recheck.
+priv fn draft_review_matches(original: str, result: str) -> bool {
+    original.len() <= 2 * TOOL_BYTES && !blank(result) &&
+        !original.contains("\x00") && original.replace("\r\n", "\n") == result
+}
+
+// Call only after a successful, complete, unclipped read of root SPEC.md.
+// Failed observations leave an earlier review untouched, as in Rust.
+priv fn draft_observe(mut file: DraftFile, result: str) -> bool needs { ProjectFs, std.sys.Env } {
+    let project = project_root() ?? return false
+    project.exact = true
+    let maybe = project_read(project, "SPEC.md") catch { ProjectLimit {} => return false }
+    let data = maybe ?? return false
+    let original = data.into_str() ?? return false
+    if !draft_review_matches(original, result) { return false }
+    file.original = move original
+    file.root = project.path.clone()
+    file.reviewed = true
+    true
+}
+
+priv fn draft_current(file: DraftFile) -> bool needs { ProjectFs, std.sys.Env } {
+    if !file.reviewed { return false }
+    let project = project_root() ?? return false
+    if project.path != file.root { return false }
+    project.exact = true
+    let maybe = project_read(project, "SPEC.md") catch { ProjectLimit {} => return false }
+    let data = maybe ?? return false
+    std.bytes.eq(data.view_of(), file.original)
+}
+
+priv fn draft_matches(file: DraftFile, digest: [u8; 32]) -> bool {
+    file.reviewed && std.crypto.sha256(file.original) == digest
+}
+
+priv fn draft_text(file: DraftFile) -> str {
+    if !file.reviewed { return "" }
+    file.original.replace("\r\n", "\n")
+}
+
+test "draft target permits only exact root specification paths" {
+    for path in ["SPEC.md", "./SPEC.md", ".\\SPEC.md"] { assert draft_target(path) }
+    for path in ["spec.md", "./spec.md", "sub/SPEC.md", "../SPEC.md", "sub/../SPEC.md", "././SPEC.md", "SPEC.md.", "SPEC.md:stream", "SPEC.md/", ""] {
+        assert !draft_target(path)
+    }
+}
+
+test "draft review compares full normalized content and preserves original bytes" {
+    assert draft_review_matches("Title\r\nBody\n", "Title\nBody\n")
+    assert !draft_review_matches("Title\r\nBody", "Title")
+    assert !draft_review_matches("Title\r\nBody", "Title\r\nBody")
+    assert !draft_review_matches(" \r\n\t", " \n\t")
+    assert !draft_review_matches("a\x00b", "a\x00b")
+    let file = DraftFile { reviewed: true, original: "Title\r\nBody", root: "C:\\project" }
+    assert draft_text(file) == "Title\nBody" && file.original == "Title\r\nBody"
+    assert draft_matches(file, std.crypto.sha256("Title\r\nBody"))
+    assert !draft_matches(file, std.crypto.sha256("Title\nBody"))
+    assert !draft_matches(DraftFile {}, std.crypto.sha256(""))
+    assert draft_text(DraftFile {}) == ""
+}

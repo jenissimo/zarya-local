@@ -42,7 +42,7 @@ priv fn remember_file(mut versions: Versions, path: str, data: [u8], whole: bool
 
 priv const FILE_CONFLICT: str = "error: file changed or became inaccessible since the last read. Read it again before retrying."
 
-priv fn change_file(project: ProjectRoot, change: FileChange, state: Recovery, mut versions: Versions, mut ok: bool)
+priv fn change_file(project: ProjectRoot, change: FileChange, state: Recovery, mut versions: Versions, mut ok: bool, draft: bool)
     -> str needs { ProjectFs, ProjectWrite } fails { ProjectLimit }
 {
     let path = change.path
@@ -55,6 +55,7 @@ priv fn change_file(project: ProjectRoot, change: FileChange, state: Recovery, m
     let whole = seen && versions.files[at].whole
     let old: Option<str> = .None
     if project_read(project, path)? is .Some(bytes) {
+        if draft && bytes.len() > 1048576 { return "error: existing SPEC.md exceeds the draft limit" }
         if seen && versions.files[at].digest != std.crypto.sha256(bytes.view_of()) { return FILE_CONFLICT }
         if change.write && !whole { return "error: file exists. Read the whole file before overwriting it or use edit for a precise change." }
         let text = bytes.to_str() ?? return "error: cannot modify a file that is not UTF-8 text"

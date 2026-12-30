@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+// Host adapter for the same SpecState used by the hybrid client. Permissions
+// are decided before dispatch. Only successful tools advance the workflow.
+priv const DRAFT_SCOPE: str = "While drafting, inspect the project and change only SPEC.md at the project root. Implementation, commands and delegation require user approval first."
+priv const DRAFT_READ: str = "Read the complete current SPEC.md in one call after the last change. Keep the file concise enough to fit. Check every requirement, example and verification step before ending the turn."
+priv const DRAFT_QUESTION: str = "Ask one question with ask_user before drafting. Give two to four distinct choices, recommended first, and accept a custom answer."
+priv const DRAFT_INSPECT: str = "Inspect the project first using ls, find, grep or read. Then use ask_user for an important design decision."
+
+priv fn drafting(review: TaskReview) -> bool {
+    review.spec.mode == .Spec || review.spec.mode == .Interview
+}
+
+priv fn draft_request(idea: str, interview: bool) -> str {
+    let mode = if interview { "Interview" } else { "Autonomous" }
+    "$mode mode selected by the host. $DRAFT_SCOPE\n\n$SPEC_BEFORE$idea$SPEC_AFTER"
+}
+
+priv fn draft_batch(mut review: TaskReview, batch: [ProjectCall]) -> str {
+    for c in batch {
+        if c.error != "" { return c.error.clone() }
+        let name = if c.name == "ask_user" { "ask" } else { c.name.clone() }
+        let reply = spec_step(mut review.spec, .Permit, name, false)
+        match reply {
+            .CheckTarget => if !draft_target(c.change.path) { return DRAFT_SCOPE },
+            .CheckQuestion => if batch.len != 1 { return "Call ask_user by itself, one question at a time." },
+            .Inspect => return DRAFT_INSPECT,
+            .Reminder => return if review.spec.explored { DRAFT_QUESTION } else { DRAFT_INSPECT },
+            .Autonomous => return "This specification is autonomous. Resolve open questions and document assumptions.",
+            .Finished => return "The interview is over. Finish SPEC.md using your existing answers.",
+            .Yes => if !inspecting(name) { return DRAFT_SCOPE },
+            _ => return DRAFT_SCOPE,
+        }
+    }
+    ""
+}
+
+// Certify the actual tool result, after clipping and UTF-8 decoding. A second
+// read must have the same raw digest, even if only line endings have changed.
+priv fn draft_complete(mut review: TaskReview, c: ProjectCall, versions: Versions, result: str)
+    needs { ProjectFs, std.sys.Env }
+{
+    let name = if c.name == "ask_user" { "ask" } else { c.name.clone() }
+    if spec_step(mut review.spec, .Completed, name, false) == .CheckProject {
+        let _ = spec_step(mut review.spec, .Observed, "", false)
+    }
+    if name == "write" || name == "edit" {
+        review.draft = DraftFile {}
+        return
+    }
+    if name != "read" || !review.spec.wrote || !draft_target(c.input.path) { return }
+    let at = seen_index(versions, seen_name(c.input.path)) ?? return
+    if at >= versions.files.len() { return }
+    let seen = versions.files[at]
+    if !seen.whole || seen.turn != versions.turn { return }
+    let snapshot = DraftFile {}
+    if draft_observe(mut snapshot, result) && draft_matches(snapshot, seen.digest) {
+        review.draft = move snapshot
+        let _ = spec_step(mut review.spec, .Review, "", true)
+    }
+}
+
+priv fn draft_reminder(mut review: TaskReview) -> str {
+    match spec_step(mut review.spec, .Reminder, "", false) {
+        .Inspect => DRAFT_INSPECT,
+        .Question => DRAFT_QUESTION,
+        .Write => "Draft the requested specification in SPEC.md at the root and read the complete file back.",
+        _ => DRAFT_READ,
+    }
+}
+
+priv fn draft_response(mut review: TaskReview, summary: str, mut reader: std.io.StdinLineReader) -> Option<str>
+    needs { std.sys.Stdio, ApprovalOS, std.Unsafe, ProjectFs, std.sys.Env }
+{
+    if spec_step(mut review.spec, .Ready, "", draft_current(review.draft)) != .Yes {
+        review.reminders += 1
+        if review.reminders > 3 {
+            review.cancelled = true
+            if !say("No complete SPEC.md review after three reminders. No implementation approved.", true) { return .None }
+            return .Some("The draft was not ready for approval. Stop here.")
+        }
+        let reminder = draft_reminder(mut review)
+        if !say("  Waiting for a verified SPEC.md. $reminder", true) { return .None }
+        return .Some(reminder)
+    }
+    review.reminders = 0
+    let text = draft_text(review.draft)
+    if !say(summary, false) || !say("\n--- SPEC.md ---", false) || !say(text, false) || !say("--- end SPEC.md ---", false) {
+        return .None
+    }
+    let feedback = draft_review_input(mut review, text, mut reader) ?? return .None
+    if review.cancelled {
+        if !say("Spec review cancelled. SPEC.md remains in the project.", true) { return .None }
+        return .Some("The user cancelled draft review. Do not implement it.")
+    }
+    if feedback == "" {
+        // Check again AFTER the operator has inspected the document.
+        let current = draft_current(review.draft)
+        if spec_step(mut review.spec, .Approve, "", current) == .Yes {
+            let _ = spec_step(mut review.spec, .Task, "", false)
+            review.draft = DraftFile {}
+            return .Some("The user approved the latest verified SPEC.md. Implement and verify the accepted specification now. Keep all original requirements and corrections. Do not restart the interview.")
+        }
+        if !say("SPEC.md changed during review. Requesting a fresh read before approval.", true) { return .None }
+    }
+    let _ = spec_step(mut review.spec, .RequestReview, "", false)
+    review.draft = DraftFile {}
+    if feedback == "" { return .Some("The document changed during review. Do not implement. $DRAFT_READ") }
+    .Some("User feedback on SPEC.md:\n$feedback\n\nRevise SPEC.md only. Keep previous answers. $DRAFT_READ")
+}

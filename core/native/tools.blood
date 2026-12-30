@@ -258,7 +258,7 @@ priv fn tool_execute(project: ProjectRoot, name: str, input: ToolInput, mut vers
     text
 }
 
-priv fn project_tool(call: ProjectCall, settings: Options, state: Recovery, mut versions: Versions, mut ok: bool)
+priv fn project_tool(call: ProjectCall, settings: Options, state: Recovery, mut versions: Versions, mut ok: bool, draft: bool)
     -> str needs { ProjectFs, ProjectWrite, std.sys.Env }
 {
     let change = call.name == "write" || call.name == "edit"
@@ -266,8 +266,8 @@ priv fn project_tool(call: ProjectCall, settings: Options, state: Recovery, mut 
     let project = project_root() ?? return "error: project access is unavailable"
     if change {
         if !may_change(settings.writable.view_linear(), call.change.path) { return "error: file outside assigned write scope" }
-        project.exact = settings.writable.len() > 0
-        return change_file(project, call.change, state, mut versions, mut ok) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
+        project.exact = draft || settings.writable.len() > 0
+        return change_file(project, call.change, state, mut versions, mut ok, draft) catch { ProjectLimit {} => "error: file exceeds the editing limit" }
     }
     tool_execute(project, call.name, call.input, mut versions, mut ok) catch { ProjectLimit {} => "error: project file or directory exceeds the inspection limit" }
 }

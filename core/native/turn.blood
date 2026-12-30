@@ -9,10 +9,11 @@ priv struct ProjectCall {
     input: ToolInput
     change: FileChange
     check: ShellCheck
+    question: InterviewQuestion
     error: str
 }
 
-priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str], outputs: [str], ask_output: bool) -> Option<Vec<ProjectCall>> needs { SseHost } {
+priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str], outputs: [str], ask_output: bool, mode: SpecMode) -> Option<Vec<ProjectCall>> needs { SseHost } {
     let batch: Vec<ProjectCall> = []
     let doc = std.json.Doc.new()
     for i in 0..a.calls.len() {
@@ -26,7 +27,11 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
         let input = ToolInput {}
         let change = FileChange {}
         let check = ShellCheck {}
+        let question = InterviewQuestion {}
         let error = if !valid { "error: expected a JSON argument object" }
+            else if name == "ask_user" && !read_only && (mode == .Interview || mode == .Auto || mode == .Direct) {
+                interview_args(doc.root(), mut question)
+            } else if workflow_requested(name) && !read_only && mode == .Auto { workflow_args(name, doc.root()) }
             else if changing && read_only { "error: read-only project access" }
             else if changing { change_arguments(name, doc.root(), mut change) }
             else if name == "bash" && sandbox && !read_only { check_args(doc.root(), mut check) }
@@ -44,8 +49,10 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
                 return .None
             }
         }
-        if error != "" && a.calls.len() > 1 { return .None }
-        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, error })
+        // A UI decision must not change the interpretation of other calls
+        // decoded in the same answer, even when it is the last call.
+        if a.calls.len() > 1 && (error != "" || name == "ask_user" || workflow_requested(name)) { return .None }
+        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, question, error })
     }
     .Some(move batch)
 }
@@ -140,14 +147,22 @@ priv struct FinalAnswer {
     finish: str = ""
 }
 
-priv fn project_schema(settings: Options) -> str {
-    if settings.read_only { INSPECT_SCHEMA } else if settings.ask_output || settings.outputs.len() > 0 { OUTPUT_SCHEMA } else if settings.sandbox { SANDBOX_SCHEMA } else { AGENT_SCHEMA }
+priv fn project_schema(settings: Options, review: TaskReview) -> str {
+    if settings.read_only || review.spec.mode == .Intent { return INSPECT_SCHEMA }
+    let output = settings.ask_output || settings.outputs.len() > 0
+    match review.spec.mode {
+        .Spec => AGENT_SCHEMA,
+        .Interview => if review.spec.wrote || review.spec.answers >= 4 { AGENT_SCHEMA } else { DIRECT_AGENT_SCHEMA },
+        .Auto => if output { AUTO_OUTPUT_SCHEMA } else if settings.sandbox { AUTO_SANDBOX_SCHEMA } else { AUTO_AGENT_SCHEMA },
+        .Direct => if output { DIRECT_OUTPUT_SCHEMA } else if settings.sandbox { DIRECT_SANDBOX_SCHEMA } else { DIRECT_AGENT_SCHEMA },
+        _ => if output { OUTPUT_SCHEMA } else if settings.sandbox { SANDBOX_SCHEMA } else { AGENT_SCHEMA },
+    }
 }
 
 // Keep the current dialog alive if a pasted question cannot fit. Do this
 // before appending the user row or reserving a project recovery point.
-priv fn dialog_room(settings: Options, history: [str], question: str) -> bool {
-    let bytes = project_schema(settings).len() + chat_row("user", question).len()
+priv fn dialog_room(settings: Options, history: [str], question: str, review: TaskReview) -> bool {
+    let bytes = project_schema(settings, review).len() + chat_row("user", question).len()
     for row in history { bytes += row.len() }
     let turn = Budget {}
     answer_budget(settings.limit, bytes / 3 + 8 * (history.len + 1), 48000, mut turn)
@@ -161,9 +176,8 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ModelAccess, PeerCheck }
 {
-    let schema = project_schema(settings)
-    let bytes = schema.len()
-    for row in history { bytes += row.len() }
+    let bytes = 0u64
+    for i in 1..history.len() { bytes += history[i].len() }
     let first = true
     let versions = Versions {}
     let trail: Vec<u64> = []
@@ -175,10 +189,16 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         let problem = ModelAccess.prepare(mut link, settings.model, config.effort, false)
         if problem != "" { return problem }
         let turn = Budget {}
-        answer_budget(link.limit, bytes / 3 + 8 * history.len(), 48000, mut turn)
-        if bytes > CHAT_INPUT_LIMIT || turn.answer <= 1 { return "Project task exceeds the configured context." }
+        let schema = project_schema(settings, review)
+        if interactive && !settings.read_only {
+            history[0] = chat_row("system", workflow_system(config.system, review.spec.mode))
+        }
+        let total = bytes + schema.len() + history[0].len()
+        answer_budget(link.limit, total / 3 + 8 * history.len(), 48000, mut turn)
+        if total > CHAT_INPUT_LIMIT || turn.answer <= 1 { return "Project task exceeds the configured context." }
         if first {
-            if !session_first(mut log, mut pins, task, aborted, history[history.len() - 1]) { return SESSION_ERROR }
+            let title = if review.title == "" { task.clone() } else { review.title.clone() }
+            if !session_first(mut log, mut pins, title, aborted, history[history.len() - 1]) { return SESSION_ERROR }
             first = false
         }
         let body = request_json(history.view_linear(), RequestOptions {
@@ -212,12 +232,16 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let empty: Vec<ProjectCall> = []
             let saved = if settings.save || settings.task is .None { assistant_row(stream.answer, empty) } else { "" }
             let text = chat_reply(mut stream) ?? return "Expected a final response."
-            if review.spec.mode == .Intent {
+            if review.spec.mode == .Intent || drafting(review) {
                 if !session_message(mut log, saved) { return SESSION_ERROR }
                 bytes += saved.len()
                 history.push(move saved)
-                if !say(text, false) { return "Cannot show the proposal." }
-                let choice = intent_decision(mut review, mut reader) ?? return "Intent ended without a decision."
+                let choice = if drafting(review) {
+                    draft_response(mut review, text, mut reader) ?? return "Spec review ended without a decision."
+                } else {
+                    if !say(text, false) { return "Cannot show the proposal." }
+                    intent_decision(mut review, mut reader) ?? return "Intent ended without a decision."
+                }
                 let decision = chat_row("user", choice)
                 if !session_message(mut log, decision) { return SESSION_ERROR }
                 bytes += decision.len()
@@ -236,7 +260,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                     let draft = chat_row("assistant", text)
                     let review = chat_row("user", follow_up)
                     let extra = draft.len() + review.len()
-                    if bytes + extra > CHAT_INPUT_LIMIT || (bytes + extra) / 3 + 8 * (history.len() + 2) + 2 >= settings.limit {
+                    if total + extra > CHAT_INPUT_LIMIT || (total + extra) / 3 + 8 * (history.len() + 2) + 2 >= settings.limit {
                         return "Insufficient context for the final verification. Review the project."
                     }
                     if head.events && !event_line(mut head, .Note, Fields {}, why, "", "") { return "Cannot write the task output." }
@@ -254,12 +278,15 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             return ""
         }
         let batch = instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear(),
-                                 settings.outputs.view_linear(), settings.ask_output)
+                                 settings.outputs.view_linear(), settings.ask_output, review.spec.mode)
             ?? return "Invalid tool call batch."
-        let blocked = intent_blocked(mut review, batch.view_linear())
+        let draft = drafting(review)
+        let refusal = if draft { draft_batch(mut review, batch.view_linear()) } else { "" }
+        let intent = intent_blocked(mut review, batch.view_linear())
+        let blocked = intent || refusal != ""
         calls += batch.len()
         if calls > 128 { return "Project tool call limit reached." }
-        if blocked && !say("  Intent review required. No calls in this batch ran.", true) {
+        if intent && !say("  Intent review required. No calls in this batch ran.", true) {
             return "Cannot write the task status."
         }
         if head.events && !event_line(mut head, .Answer, fields, stream.answer.text.view_of(), stream.answer.finish, "") { return "Cannot write the task output." }
@@ -276,7 +303,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let began = if interactive || head.events || settings.save { std.sys.Clock.now() } else { 0u64 }
             let status = Fields { bad: true }
             let stop = false
-            let issue = if blocked {
+            let issue = if refusal != "" {
+                "error: No calls in this batch ran. $refusal"
+            } else if intent {
                 "error: No calls in this batch ran. $INTENT_REQUEST"
             } else if c.error == "" && c.name == "bash" && c.check.output != "" {
                 output_permission(settings, c.check, mut space)
@@ -296,10 +325,18 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             }
             let result = if !accepted { "error: recovery policy refused this action. Use a focused project edit or a read-only inspection." }
                 else if issue != "" { issue.clone() }
+                else if workflow_requested(c.name) {
+                    workflow_decision(mut review, c.name, settings, mut reader, mut status.bad) ?? return "Cannot read the workflow selection."
+                }
+                else if c.name == "ask_user" {
+                    let value = interview_ask(c.question, mut review, mut reader) ?? return "Unable to collect the interview answer."
+                    status.bad = review.cancelled
+                    value
+                }
                 else if c.name == "bash" && settings.sandbox && !settings.read_only { run_check(c.check, false, mut status, mut stop, mut trial, mut space) }
                 else {
                     let ok = false
-                    let text = project_tool(c, settings, state, mut versions, mut ok)
+                    let text = project_tool(c, settings, state, mut versions, mut ok, draft)
                     status.bad = !ok
                     text
                 }
@@ -314,6 +351,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 }
                 result.push(note)
             }
+            if !status.bad && (draft || (review.spec.mode == .Auto && inspecting(c.name))) {
+                draft_complete(mut review, c, versions, result)
+            }
             let reply = result_row(c.id, result)
             if interactive || head.events || settings.save {
                 let end = std.sys.Clock.now()
@@ -327,6 +367,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             if stop { return "Cannot confirm that all sandbox processes stopped." }
             bytes += reply.len()
             history.push(move reply)
+            if review.cancelled { return "" }
             // IDs change on every retry. A committed change breaks a cycle.
             if (c.name == "edit" || c.name == "write") && !status.bad {
                 trail.clear()
@@ -354,7 +395,7 @@ test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs
             args.push_str("{\"path\":\"я\"}")
             a.calls.push(SseCall { id: "\"x", name, args })
             let writable: Vec<str> = []
-            let .Some(batch) = instructions(a, true, false, writable, writable, false) else { assert false; return }
+            let .Some(batch) = instructions(a, true, false, writable, writable, false, .Open) else { assert false; return }
             assert batch[0].valid
             let row = assistant_row(a, batch.view_linear())
             let doc = std.json.Doc.new()

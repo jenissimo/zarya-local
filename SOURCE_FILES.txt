@@ -100,6 +100,9 @@ core/native/child.blood
 core/native/collect.blood
 core/native/diagnostics.blood
 core/native/dialog.blood
+core/native/draft.blood
+core/native/draft_file.blood
+core/native/draft_review.blood
 core/native/engine.blood
 core/native/engine_config.blood
 core/native/engine_health.blood
@@ -111,6 +114,7 @@ core/native/extract.blood
 core/native/files.blood
 core/native/guard.blood
 core/native/intent.blood
+core/native/interview.blood
 core/native/inventory.blood
 core/native/journal.blood
 core/native/log_text.blood
@@ -140,6 +144,7 @@ core/native/worker.blood
 core/native/worker_plan.blood
 core/native/worker_process.blood
 core/native/workers.blood
+core/native/workflow.blood
 core/prompts/check.md
 core/prompts/implement-and-review.md
 core/prompts/implement.md
@@ -261,9 +266,11 @@ core/test/native_recovery.py
 core/test/native_safety.py
 core/test/native_sandbox.py
 core/test/native_sessions.py
+core/test/native_spec.py
 core/test/native_terminal.py
 core/test/native_worker.py
 core/test/native_workers.py
+core/test/native_workflow.py
 core/test/network.py
 core/test/orbit.lua
 core/test/orbit.py
@@ -499,8 +506,10 @@ reader/blood/reader_blocks.blood
 reader/blood/reader_difference.blood
 reader/blood/reader_field.blood
 reader/blood/reader_refit.blood
+reader/blood/reader_review.blood
 reader/blood/reader_rows.blood
 reader/blood/reader_sections.blood
+reader/blood/reader_source.blood
 reader/blood/reader_words.blood
 reader/build.rs
 reader/page/index.html

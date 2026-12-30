@@ -77,13 +77,33 @@ priv fn dialog_pick(current: str, mut reader: std.io.StdinLineReader) -> Option<
     }
 }
 
+priv fn choose_task_mode(mut reader: std.io.StdinLineReader) -> Option<str>
+    needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
+{
+    if !review_input_ready(mut reader) { return .None }
+    loop {
+        if !say("1 Build now   2 Write a spec   3 Interview then spec   4 Intent   0 Cancel", true) { return .None }
+        let line = read_prompt(mut reader) catch { ChatInputError { .. } => return .None }
+        match std.text.ascii_lower_str(dialog_trim(line ?? "")) {
+            "1" => return .Some("/build"),
+            "2" => return .Some("/spec"),
+            "3" => return .Some("/interview"),
+            "4" => return .Some("/intent"),
+            "0" | "" | "/cancel" => return .Some(""),
+            "/private" | "/incognito" => return .Some("/private"),
+            "/exit" | "/quit" => return .Some("/exit"),
+            _ => if !say("Choose a listed number.", true) { return .None },
+        }
+    }
+}
+
 priv fn dialog_banner(settings: Options) -> bool needs { std.sys.Stdio } {
     let access = if settings.read_only { "read only" } else if settings.writable.len() > 0 { "assigned files" }
         else { "project edits" }
     let saved = if settings.save { "local history" } else { "in memory" }
     let extra = if settings.protect { "  /  recovery on" } else { "" }
     let commands = if settings.save { "/resume   " } else { "" }
-    say("ZARYA   $access  /  $saved$extra\n$commands/new   /private   /intent   /build   /exit", true)
+    say("ZARYA   $access  /  $saved$extra\n$commands/new   /private   /start   /intent   /build   /spec   /interview   /exit", true)
 }
 
 // The model controls the tool name and arguments. Do not print paths, URLs,
@@ -92,7 +112,7 @@ priv fn dialog_tool(name: str, index: u64, finished: bool, bad: bool, elapsed: u
     needs { std.sys.Stdio }
 {
     let label = match name {
-        "ls" | "read" | "grep" | "find" | "edit" | "write" | "bash" => name.clone(),
+        "ls" | "read" | "grep" | "find" | "edit" | "write" | "bash" | "ask_user" | "start_intent" | "choose_workflow" => name.clone(),
         _ => "unknown",
     }
     if !finished { return say("  [$index] $label ...", true) }
@@ -195,7 +215,34 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             continue
         }
         let review = TaskReview {}
-        if task_command(input, "/intent") || task_command(input, "/build") {
+        if task_command(input, "/start") {
+            let idea = dialog_trim(input[6..].clone())
+            if idea == "" {
+                if !say("Provide a task after /start.", true) { return 1 }
+                continue
+            }
+            let selected = choose_task_mode(mut reader) ?? return fail_chat("Cannot read the workflow choice.")
+            if selected == "" { continue }
+            if selected == "/exit" { return 0 }
+            if selected == "/private" { enter_private = true; continue }
+            input = "$selected $idea"
+        }
+        if task_command(input, "/spec") || task_command(input, "/interview") {
+            let interview = task_command(input, "/interview")
+            let at = if interview { 10u64 } else { 5u64 }
+            let idea = dialog_trim(input[at..].clone())
+            if idea == "" {
+                if !say("Provide a task after /spec or /interview.", true) { return 1 }
+                continue
+            }
+            if settings.read_only || !may_change(settings.writable.view_linear(), "SPEC.md") {
+                if !say("Drafting requires permission to edit the project root SPEC.md.", true) { return 1 }
+                continue
+            }
+            let _ = spec_step(mut review.spec, .Start, "", interview)
+            review.title = idea.clone()
+            question = draft_request(idea, interview)
+        } else if task_command(input, "/intent") || task_command(input, "/build") {
             let intent = task_command(input, "/intent")
             let at = if intent { 7u64 } else { 6u64 }
             question = dialog_trim(input[at..].clone())
@@ -205,7 +252,8 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             }
             if intent {
                 let _ = spec_step(mut review.spec, .StartIntent, "", false)
-                question = "$question\n\n$INTENT_REQUEST"
+                review.title = question.clone()
+                question = "$INTENT_BEFORE$question$INTENT_AFTER"
             } else {
                 let _ = spec_step(mut review.spec, .Direct, "", false)
                 let _ = spec_step(mut review.spec, .Task, "", false)
@@ -218,7 +266,10 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             if cmd.starts_with("//") { question = input[1..].clone() }
             let _ = spec_step(mut review.spec, .Ordinary, "", false)
         }
-        if !dialog_room(settings, history.view_linear(), question) {
+        if !settings.read_only {
+            history[0] = chat_row("system", workflow_system(config.system, review.spec.mode))
+        }
+        if !dialog_room(settings, history.view_linear(), question, review) {
             if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
             continue
         }

@@ -23,6 +23,8 @@ python -B core/test/native_sandbox.py out/native/zarya.exe
 python -B core/test/native_output.py out/native/zarya.exe
 python -B core/test/native_approval.py out/native/zarya.exe
 python -B core/test/native_intent.py out/native/zarya.exe
+python -B core/test/native_spec.py out/native/zarya.exe
+python -B core/test/native_workflow.py out/native/zarya.exe
 python -B core/test/native_workers.py out/native/zarya.exe
 # Offline comparison tests also need rustc on PATH
 python -B core/test/native_reader.py out/native/zarya.exe
@@ -82,7 +84,10 @@ In a terminal, start without `-p` and enter one question per line. Answers go to
 
 | Command | Action |
 | --- | --- |
+| `/start TASK` | Choose Build, Spec, Interview or Intent from the console. |
 | `/intent TASK` | Ask for a proposal before starting work, even when no tool is needed. |
+| `/spec TASK` | Draft the root `SPEC.md` autonomously and review it before implementation. |
+| `/interview TASK` | Inspect the project and ask one to four questions before drafting the spec. |
 | `/build TASK` | Run this task directly with the current permissions. |
 | `/resume` or start with `-r` | Choose one of the nine most recent other sessions. Enter 0 to cancel. |
 | `/resume NAME` | Continue a named session. A rejected selection preserves the current conversation. |
@@ -95,11 +100,28 @@ In project mode, start a literal slash with `//`. The private chat has its own h
 
 ### Intent review
 
-Ordinary interactive questions can use the inspection tools immediately. Before the first valid edit, write or shell command, the client stops the entire batch and asks the model for a proposal. Expect a concrete example and a verification plan. A plain answer to a question needs no approval.
+Ordinary interactive questions can use the inspection tools immediately. The model can call `start_intent` to begin a [short review](../prompts/intent.md) or `choose_workflow` to display the same menu as `/start`. Only the operator can choose a mode. If the model attempts an edit, write or shell command before a decision, the client stops the entire batch and asks for a proposal. Expect a concrete example and a verification plan. A plain answer to a question needs no approval.
 
 Read the proposal on stdout. At the review prompt, type feedback to request a revision or enter `/approve` to proceed with the current task. An empty line, `/cancel` or EOF cancels it. Switching to `/private` cancels the proposal before entering a separate chat. Review comments and the decision are part of the project conversation. With `--no-session` they stay in memory.
 
-The model must submit fresh tool calls after approval. File observations, sandbox restrictions, assigned paths and separate command permissions still apply. Resuming a conversation never restores an approval. On Windows the console discards input queued before the decision prompt. With redirected `--interactive` input, the script supplies the decisions. Only use trusted input. Single tasks with `-p` run directly and reject a leading `/intent`.
+The model must submit fresh tool calls after approval. File observations, sandbox restrictions, assigned paths and separate command permissions still apply. Resuming a conversation never restores an approval. On Windows the console discards input queued before the decision prompt. With redirected `--interactive` input, the script supplies the decisions. Only use trusted input. Single tasks with `-p` run directly and reject a leading `/intent`, `/spec`, `/interview` or `/start`.
+
+### Spec and Interview
+
+Both modes use the project's [specification template](../prompts/spec.md). Selecting one allows changes to the root `SPEC.md` immediately, including replacing an existing draft after a full read. Use `--protect` for recovery. The client blocks shell commands and all other project changes until approval. In Interview, answer each question by number or in your own words. Questions require a successful inspection and must precede the first draft. Replying to a question never approves implementation.
+
+The model has to write or edit the draft, read the latest full file in one call and finish its response. The console checks the returned text against the original bytes and displays the verified document. A clipped or incomplete read does not qualify. After three unsuccessful reminders the task stops. The host checks the file again when you approve. A change as small as converting line endings requires another read and review.
+
+| During document review | Action |
+| --- | --- |
+| `/view 10` | Show up to 20 numbered source lines starting at line 10. |
+| `/note 3-5 Explain what happens on failure` | Attach a comment to lines 3 through 5. A single line also works. |
+| `/send` or a line of feedback | Send the accumulated notes, quoted text and any general feedback for revision. |
+| `/clear` | Discard unsent notes for this version. |
+| `/approve` | Accept this version and continue implementation within the existing permissions. Send or clear pending comments first. |
+| `/cancel`, `/cancel-spec`, blank or EOF | End the task and leave the draft on disk. |
+
+The console accepts up to 16 notes per revision. The selection and comment can take up to 4 KiB of input per note, with an 8 KiB quote limit and 64 KiB total for quotes and comments. Notes go to the local model only when sent. Enter `/private` to abandon review and switch to private chat.
 
 ## Project conversations
 
@@ -276,7 +298,7 @@ Assignments limit project writes only. File tools can still read other accessibl
 
 ## Reader comparison
 
-The [offline reader interface](../../reader/blood/README.md) compares blocks, highlights word changes and relocates marked text using UTF-8 byte offsets. The separate Rust reader still provides document parsing and the interactive review UI.
+The [Blood reader](../../reader/blood/README.md) provides source previews and line comments in the console, plus offline comparison and annotation tools. The Rust reader still provides full Markdown rendering and the full-screen review UI.
 
 ## Editing and limits
 

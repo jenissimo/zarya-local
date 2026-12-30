@@ -3,6 +3,9 @@
 // a tool name, a slash command in model output or a previous operator answer.
 priv struct TaskReview {
     spec: SpecState = SpecState {}
+    draft: DraftFile = DraftFile {}
+    reminders: u64 = 0
+    title: str = ""
     cancelled: bool = false
     leave: bool = false
     private_chat: bool = false
@@ -29,16 +32,31 @@ priv fn intent_blocked(mut review: TaskReview, batch: [ProjectCall]) -> bool {
     false
 }
 
-priv fn intent_decision(mut review: TaskReview, mut reader: std.io.StdinLineReader) -> Option<str>
+priv fn review_input_ready(mut reader: std.io.StdinLineReader) -> bool
     needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
 {
     // On a console, discard pasted or buffered answers from before the
     // proposal. Explicit --interactive pipes use one trusted script instead.
     if std.sys.Stdio.is_tty(0) {
-        let input = ApprovalOS.handle(-10) ?? return .None
+        let input = ApprovalOS.handle(-10) ?? return false
         reader = chat_reader()
-        if ApprovalOS.flush(input.address) == 0 { return .None }
+        if ApprovalOS.flush(input.address) == 0 { return false }
     }
+    true
+}
+
+priv fn review_cancelled(mut review: TaskReview, input: str, eof: bool) -> bool {
+    let cmd = std.text.ascii_lower_str(dialog_trim(input))
+    review.private_chat = cmd == "/private" || cmd == "/incognito"
+    review.leave = cmd == "/exit" || cmd == "/quit" || eof
+    review.cancelled = review.leave || review.private_chat || cmd == "" || cmd == "/cancel" || cmd == "/cancel-spec"
+    review.cancelled
+}
+
+priv fn intent_decision(mut review: TaskReview, mut reader: std.io.StdinLineReader) -> Option<str>
+    needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
+{
+    if !review_input_ready(mut reader) { return .None }
     loop {
         if !say("Intent   /approve to proceed   /cancel to stop   or enter feedback to revise", true) { return .None }
         let line = read_prompt(mut reader) catch { ChatInputError { .. } => return .None }
@@ -49,12 +67,7 @@ priv fn intent_decision(mut review: TaskReview, mut reader: std.io.StdinLineRead
             return .Some(INTENT_APPROVED)
         }
         // The outer dialog switches modes before reading the next line.
-        review.private_chat = cmd == "/private" || cmd == "/incognito"
-        if cmd == "/exit" || cmd == "/quit" || line is .None {
-            review.leave = true
-        }
-        if review.leave || review.private_chat || cmd == "" || cmd == "/cancel" {
-            review.cancelled = true
+        if review_cancelled(mut review, input, line is .None) {
             if !say("Intent cancelled. No changes approved.", true) { return .None }
             return .Some("The user cancelled this proposal. Do not implement it.")
         }

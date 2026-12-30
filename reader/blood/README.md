@@ -1,6 +1,6 @@
 # Reader code in the standalone Blood client
 
-The native Windows client includes the functions in this directory. These two offline commands use UTF-8 JSON on stdin and stdout. Neither needs a model or writes a session. Build the [project client](../../core/native/README.md) with the `--agent` option. The Rust reader still handles Markdown, document rendering, navigation and the review UI.
+The native Windows client includes the functions in this directory. [Interactive review](../../core/native/README.md#spec-and-interview) uses [source previews](reader_source.blood) and [range comments](reader_review.blood) to review a verified snapshot. The two offline commands below use UTF-8 JSON on stdin and stdout. Neither needs a model or writes a session. Build the [project client](../../core/native/README.md) with the `--agent` option. The Rust reader still handles full Markdown rendering, navigation and the full-screen UI.
 
 ## Relocating a note and comparing words
 

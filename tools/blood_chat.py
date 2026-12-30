@@ -31,8 +31,12 @@ def agent_constants(read_only, sandbox=False, outputs=False):
         allowed += ['edit', 'write']
     if sandbox:
         allowed.append('bash')
-    schema, descriptions = [], []
-    for name in allowed:
+    groups = {'': allowed}
+    if not read_only:
+        groups['DIRECT_'] = [*allowed, 'ask_user']
+        groups['AUTO_'] = [*groups['DIRECT_'], 'start_intent', 'choose_workflow']
+    schema, descriptions = {}, []
+    for name in groups.get('AUTO_', allowed):
         tool = specs[name]
         if name == 'bash' and outputs:
             tool['properties']['output'] = dict(type='string', description='One project-relative build directory for this command.')
@@ -40,15 +44,36 @@ def agent_constants(read_only, sandbox=False, outputs=False):
         params = dict(type='object', properties=tool['properties'],
                       required=tool.get('required', []), additionalProperties=False)
         fn = dict(name=name, description=tool['about'], parameters=params)
-        schema.append(dict(type='function', function=fn))
+        schema[name] = dict(type='function', function=fn)
+        if name not in allowed:
+            continue
         descriptions.append('{ name = %s, about = %s }' % (json.dumps(name), json.dumps(tool['about'], ensure_ascii=False)))
     adapter = ('local read_only = ' + json.dumps(read_only) + '\nlocal sandbox = ' + json.dumps(sandbox)
                + '\nlocal outputs = ' + json.dumps(outputs) + '\nlocal tools = {'
                + ','.join(descriptions) + '}\n' + (native / 'setup.lua').read_text(encoding='utf-8'))
-    wire = json.dumps(schema, ensure_ascii=False, separators=(',', ':'))
     label = 'OUTPUT' if outputs else 'SANDBOX' if sandbox else 'INSPECT' if read_only else 'AGENT'
-    return (f'priv const {label}_PROMPT: str = {literal(adapter)}\n'
-            f'priv const {label}_SCHEMA: str = {literal(wire)}\n')
+    result = f'priv const {label}_PROMPT: str = {literal(adapter)}\n'
+    for mode, names in groups.items():
+        wire = json.dumps([schema[name] for name in names], ensure_ascii=False, separators=(',', ':'))
+        result += f'priv const {mode}{label}_SCHEMA: str = {literal(wire)}\n'
+    return result
+
+
+def review_template(name):
+    source = (CORE / 'prompts' / (name + '.md')).read_text(encoding='utf-8')
+    front, _, body = source.partition('\n---\n')
+    if not front.startswith('---\n') or body.count('$@') != 1:
+        raise ValueError(f'Expected {name}.md front matter and one task placeholder')
+    return body.strip().split('$@')
+
+
+def draft_constants():
+    before, after = review_template('spec')
+    opening, closing = review_template('intent')
+    return (f'priv const SPEC_BEFORE: str = {literal(before)}\n'
+            f'priv const SPEC_AFTER: str = {literal(after)}\n'
+            f'priv const INTENT_BEFORE: str = {literal(opening)}\n'
+            f'priv const INTENT_AFTER: str = {literal(closing)}\n')
 
 
 def stage_sources(stage, library, agent=False):
@@ -83,7 +108,7 @@ def stage_sources(stage, library, agent=False):
         f'priv const PROMPT_SOURCE: str = {literal(prompt)}\n'
         + (f'priv const SERVERS_SOURCE: str = {literal(servers)}\n'
            + agent_constants(True) + agent_constants(False) + agent_constants(False, True)
-           + agent_constants(False, True, True)
+           + agent_constants(False, True, True) + draft_constants()
            if agent else ''), encoding='utf-8')
 
 

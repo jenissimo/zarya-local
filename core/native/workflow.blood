@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+// The model may ask for an interactive decision. Only operator input can
+// choose direct execution, and only the console can approve a review.
+priv fn workflow_requested(name: str) -> bool {
+    name == "choose_workflow" || name == "start_intent"
+}
+
+priv fn workflow_args(name: str, node: std.json.DocNode) -> str {
+    if name == "choose_workflow" {
+        return if node.len() == 0 { "" } else { "error: only the operator may select a workflow" }
+    }
+    let issue = "error: start_intent requires only a nonempty preserve string"
+    if !replay_keys(node, ["preserve"]) { return issue }
+    let preserve = (node.get("preserve") ?? return issue).as_str() ?? return issue
+    if blank(preserve) || preserve.contains("\x00") { return issue }
+    ""
+}
+
+priv fn workflow_system(system: str, mode: SpecMode) -> str {
+    let rules = match mode {
+        .Auto => "For an implementation request, call start_intent once before edits or commands. Inspect first if useful. Answer information requests directly. Only call choose_workflow if explicitly asked for a menu. Let the operator choose. Never approve your own work.",
+        .Direct => "A mode was already selected. Implement and verify the task within your permissions. Use ask_user only to resolve an important ambiguity the project cannot answer.",
+        .Intent => "Intent review is pending. Only inspection tools are available. End the turn with your proposal and wait for the user's decision.",
+        .Spec => "Autonomous specification mode. Inspect files and draft only SPEC.md. Do not use commands or ask questions.",
+        .Interview => "Interview mode. Inspect files, ask the user one to four questions with ask_user before writing, then draft only SPEC.md. Do not use commands.",
+        _ => return system.clone(),
+    }
+    "$system\n\nThe current tool schema determines which tools are available. $rules"
+}
+
+priv fn workflow_decision(mut review: TaskReview, name: str, settings: Options,
+                          mut reader: std.io.StdinLineReader, mut bad: bool) -> Option<str>
+    needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
+{
+    if review.spec.mode != .Auto || settings.read_only || settings.task is .Some(_) ||
+       spec_step(mut review.spec, .Permit, "workflow", false) != .CheckMenu {
+        return .Some("error: no workflow choice is available")
+    }
+    let mode = if name == "start_intent" { "/intent" } else { choose_task_mode(mut reader) ?? return .None }
+    if mode == "/private" || mode == "/exit" || mode == "" {
+        let _ = review_cancelled(mut review, mode, false)
+        return .Some("error: No workflow selected. Stop here.")
+    }
+    if mode == "/build" {
+        let _ = spec_step(mut review.spec, .Completed, "workflow", false)
+        bad = false
+        return .Some("The user selected direct implementation. Build and verify now without further workflow menus.")
+    }
+    let task = "Use the original request in this conversation, including all constraints."
+    if mode == "/intent" {
+        let _ = spec_step(mut review.spec, .StartIntent, "", false)
+        bad = false
+        return .Some("$INTENT_BEFORE$task$INTENT_AFTER")
+    }
+    if !may_change(settings.writable.view_linear(), "SPEC.md") {
+        review.cancelled = true
+        if !say("Drafting requires permission to edit the project root SPEC.md.", true) { return .None }
+        return .Some("error: the assigned write scope does not allow SPEC.md")
+    }
+    let interview = mode == "/interview"
+    let _ = spec_step(mut review.spec, .Selected, "", interview)
+    bad = false
+    .Some(draft_request(task, interview))
+}

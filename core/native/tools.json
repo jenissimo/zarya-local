@@ -1,4 +1,32 @@
 {
+  "start_intent": {
+    "about": "Begin a short proposal for review before acting. Call this once on a new implementation request, after any needed inspection.",
+    "required": ["preserve"],
+    "properties": {
+      "preserve": {"type": "string", "description": "What persistent state must survive interruption or conflict? Use none if no existing data can change."}
+    }
+  },
+  "choose_workflow": {
+    "about": "Only on an explicit request for a menu, let the operator select the workflow. Call this by itself.",
+    "properties": {}
+  },
+  "ask_user": {
+    "about": "Ask one question in the user's language and wait. Give two to four distinct answers, recommended first. The user may also type a custom answer.",
+    "required": ["question", "options"],
+    "properties": {
+      "question": {"type": "string"},
+      "options": {
+        "type": "array", "minItems": 2, "maxItems": 4,
+        "items": {
+          "type": "object", "required": ["label"], "additionalProperties": false,
+          "properties": {
+            "label": {"type": "string", "description": "Short answer"},
+            "about": {"type": "string", "description": "What this choice implies"}
+          }
+        }
+      }
+    }
+  },
   "read": {
     "about": "Read a UTF-8 project file up to 8 MiB. The first line is 1. Page long files with offset and limit.",
     "required": ["path"],
