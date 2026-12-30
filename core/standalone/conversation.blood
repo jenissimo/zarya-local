@@ -94,6 +94,7 @@ priv struct Options {
     writable: Vec<str> = []
     outputs: Vec<str> = []
     ask_output: bool = false
+    network: bool = false
     save: bool = false
     resume: str = ""
 }

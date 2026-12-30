@@ -85,7 +85,17 @@ priv fn win_start(mode: WinMode, explicit: bool, exe: [u16], mut command: [u16],
                   input: u64, output: u64, psec: u64, mut result: WinChild) -> u32
     needs { WinLaunch, std.Unsafe }
 {
+    win_start_with_error(mode, explicit, exe, mut command, env, cwd, input, output, 0, psec, mut result)
+}
+
+// An explicit guarded helper can use a private metadata pipe. Other jobs
+// still merge their two output streams and inherit exactly two handles.
+priv fn win_start_with_error(mode: WinMode, explicit: bool, exe: [u16], mut command: [u16], env: [u16], cwd: [u16],
+                             input: u64, output: u64, error_pipe: u64, psec: u64, mut result: WinChild) -> u32
+    needs { WinLaunch, std.Unsafe }
+{
     result = WinChild {}
+    if error_pipe != 0 && (mode != .Guarded || !explicit || !win_owned(error_pipe)) { return 87 }
     if (mode == .Protected) != (psec != 0) || (mode == .Protected && !explicit) { return 87 }
     if input == 0 || output == 0 || !win_string(exe) || !win_string(command)
         || !win_string(cwd) || command.len > 32767 || env.len < 2 || env[env.len - 1] != 0
@@ -99,6 +109,10 @@ priv fn win_start(mode: WinMode, explicit: bool, exe: [u16], mut command: [u16],
     defer { let _ = WinLaunch.close(reader) }
     if WinLaunch.duplicate(parent, output, parent, mut writer, 0, 1, 2) == 0 { return win_failure() }
     defer { let _ = WinLaunch.close(writer) }
+    let separate = error_pipe != 0
+    let errors = writer
+    if separate && WinLaunch.duplicate(parent, error_pipe, parent, mut errors, 0, 1, 2) == 0 { return win_failure() }
+    defer { if separate { let _ = WinLaunch.close(errors) } }
     let grouped = mode != .Detached
     let job = if grouped { WinLaunch.job(0, 0) } else { 0u64 }
     if grouped && job == 0 { return win_failure() }
@@ -110,21 +124,23 @@ priv fn win_start(mode: WinMode, explicit: bool, exe: [u16], mut command: [u16],
     let size = 0u64
     let _ = WinLaunch.prepare(0, count, 0, mut size)
     if size == 0 || size > 1048576 { return 87 }
-    let block = WinLaunch.memory(0x40, size + 32)
+    let block = WinLaunch.memory(0x40, size + 48)
     if block == 0 { return 8 }
     defer { let _ = WinLaunch.release(block) }
-    let list = block + 32
+    let list = block + 48
     let slots = std.ffi.MutPtr.from_raw<u64>(block)
     slots.write(reader)
     slots.add(1).write(writer)
-    slots.add(2).write(job)
-    slots.add(3).write(psec)
+    slots.add(2).write(errors)
+    slots.add(3).write(job)
+    slots.add(4).write(psec)
+    let handle_bytes = if separate { 24u64 } else { 16u64 }
     if WinLaunch.prepare(list, count, 0, mut size) == 0 { return win_failure() }
     defer WinLaunch.dispose(list)
-    if WinLaunch.set(list, 0, 0x20002, block, 16, 0, 0) == 0
-        || grouped && WinLaunch.set(list, 0, 0x2000d, block + 16, 8, 0, 0) == 0
-        || mode == .Protected && WinLaunch.set(list, 0, 0x20023, block + 24, 8, 0, 0) == 0 { return win_failure() }
-    let startup = WinStartup { input: reader, output: writer, error: writer, attributes: list }
+    if WinLaunch.set(list, 0, 0x20002, block, handle_bytes, 0, 0) == 0
+        || grouped && WinLaunch.set(list, 0, 0x2000d, block + 24, 8, 0, 0) == 0
+        || mode == .Protected && WinLaunch.set(list, 0, 0x20023, block + 32, 8, 0, 0) == 0 { return win_failure() }
+    let startup = WinStartup { input: reader, output: writer, error: errors, attributes: list }
     let made = WinCreated {}
     // CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT |
     // CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED.

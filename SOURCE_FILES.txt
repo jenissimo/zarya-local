@@ -111,6 +111,15 @@ core/native/engine_launch.blood
 core/native/events.blood
 core/native/evidence.blood
 core/native/extract.blood
+core/native/fetch.blood
+core/native/fetch_args.blood
+core/native/fetch_curl.blood
+core/native/fetch_dns.blood
+core/native/fetch_grants.blood
+core/native/fetch_progress.blood
+core/native/fetch_resolve.blood
+core/native/fetch_store.blood
+core/native/fetch_ui.blood
 core/native/files.blood
 core/native/guard.blood
 core/native/incident.blood
@@ -264,6 +273,7 @@ core/test/native_evidence.py
 core/test/native_intent.py
 core/test/native_iterations.py
 core/test/native_judge.py
+core/test/native_network.py
 core/test/native_output.py
 core/test/native_reader.py
 core/test/native_recovery.py

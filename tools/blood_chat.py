@@ -23,7 +23,7 @@ def literal(value):
     return json.dumps(value, ensure_ascii=False).replace('$', '$$')
 
 
-def agent_constants(read_only, sandbox=False, outputs=False):
+def agent_constants(read_only, sandbox=False, outputs=False, network=False):
     native = CORE / 'native'
     specs = json.loads((native / 'tools.json').read_text(encoding='utf-8'))
     allowed = ['read', 'ls', 'find', 'grep']
@@ -31,6 +31,8 @@ def agent_constants(read_only, sandbox=False, outputs=False):
         allowed += ['edit', 'write']
     if sandbox:
         allowed.append('bash')
+    if network:
+        allowed.append('fetch')
     groups = {'': allowed}
     if not read_only:
         groups['DIRECT_'] = [*allowed, 'ask_user']
@@ -49,9 +51,12 @@ def agent_constants(read_only, sandbox=False, outputs=False):
             continue
         descriptions.append('{ name = %s, about = %s }' % (json.dumps(name), json.dumps(tool['about'], ensure_ascii=False)))
     adapter = ('local read_only = ' + json.dumps(read_only) + '\nlocal sandbox = ' + json.dumps(sandbox)
+               + '\nlocal network = ' + json.dumps(network)
                + '\nlocal outputs = ' + json.dumps(outputs) + '\nlocal tools = {'
                + ','.join(descriptions) + '}\n' + (native / 'setup.lua').read_text(encoding='utf-8'))
     label = 'OUTPUT' if outputs else 'SANDBOX' if sandbox else 'INSPECT' if read_only else 'AGENT'
+    if network:
+        label = 'WEB_' + label
     result = f'priv const {label}_PROMPT: str = {literal(adapter)}\n'
     for mode, names in groups.items():
         wire = json.dumps([schema[name] for name in names], ensure_ascii=False, separators=(',', ':'))
@@ -108,7 +113,9 @@ def stage_sources(stage, library, agent=False):
         f'priv const PROMPT_SOURCE: str = {literal(prompt)}\n'
         + (f'priv const SERVERS_SOURCE: str = {literal(servers)}\n'
            + agent_constants(True) + agent_constants(False) + agent_constants(False, True)
-           + agent_constants(False, True, True) + draft_constants()
+           + agent_constants(False, True, True)
+           + agent_constants(False, network=True) + agent_constants(False, True, network=True)
+           + agent_constants(False, True, True, network=True) + draft_constants()
            if agent else ''), encoding='utf-8')
 
 

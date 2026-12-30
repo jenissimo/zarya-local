@@ -102,8 +102,9 @@ priv fn dialog_banner(settings: Options) -> bool needs { std.sys.Stdio } {
         else { "project edits" }
     let saved = if settings.save { "local history" } else { "in memory" }
     let extra = if settings.protect { "  /  recovery on" } else { "" }
+    let web = if settings.network { "/network   " } else { "" }
     let commands = if settings.save { "/resume   " } else { "" }
-    say("ZARYA   $access  /  $saved$extra\n$commands/new   /private   /start   /intent   /build   /spec   /interview   /exit", true)
+    say("ZARYA   $access  /  $saved$extra\n$commands$web/new   /private   /start   /intent   /build   /spec   /interview   /exit", true)
 }
 
 // The model controls the tool name and arguments. Do not print paths, URLs,
@@ -112,7 +113,7 @@ priv fn dialog_tool(name: str, index: u64, finished: bool, bad: bool, elapsed: u
     needs { std.sys.Stdio }
 {
     let label = match name {
-        "ls" | "read" | "grep" | "find" | "edit" | "write" | "bash" | "ask_user" | "start_intent" | "choose_workflow" => name.clone(),
+        "ls" | "read" | "grep" | "find" | "edit" | "write" | "bash" | "fetch" | "ask_user" | "start_intent" | "choose_workflow" => name.clone(),
         _ => "unknown",
     }
     if !finished { return say("  [$index] $label ...", true) }
@@ -143,13 +144,14 @@ priv fn dialog_preview(rows: [str]) -> bool needs { std.sys.Stdio, SseHost } {
 
 priv fn run_project(settings: Options, config: ChatConfig) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ModelAccess, PeerCheck }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, ApprovalOS, ModelAccess, PeerCheck, EngineOS }
 {
     let pins: Vec<u64> = []
     defer project_release(pins)
     let log = SessionLog {}
     let history: Vec<str> = []
     let pending: Vec<str> = []
+    let network = FetchGrants {}
     let space = OutputSpace {}
     defer project_release(space.pins)
     let reader = chat_reader()
@@ -164,7 +166,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
     }
     if settings.task is .Some(task) {
         let review = TaskReview {}
-        return project_task(settings, config, task, mut history, mut log, mut pins, pending.view_linear(), mut space,
+        return project_task(settings, config, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network,
                             mut review, mut reader)
     }
     if !dialog_banner(settings) || !dialog_preview(history.view_linear()) { return 1 }
@@ -179,6 +181,13 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
         let input = dialog_trim(question)
         let cmd = if input.starts_with("/") { std.text.ascii_lower_str(input) } else { "" }
         if cmd == "/exit" || cmd == "/quit" { return 0 }
+        if task_command(input, "/network") {
+            let message = if settings.network {
+                fetch_manage(mut network, dialog_trim(input[8..].clone()))
+            } else { "Network permissions require an interactive project terminal." }
+            if !say(message, true) { return 1 }
+            continue
+        }
         if cmd == "/private" || cmd == "/incognito" {
             // A nested prompt must consume the same buffered reader. Starting
             // another stdin reader can lose /back or send private lines later.
@@ -210,6 +219,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
                 // A new conversation must not adopt a previous build tree.
                 project_release(space.pins)
                 space = OutputSpace {}
+                network = FetchGrants {}
                 if !dialog_banner(settings) || !dialog_preview(history.view_linear()) { return 1 }
             }
             continue
@@ -273,7 +283,7 @@ priv fn run_project(settings: Options, config: ChatConfig) -> u8
             if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
             continue
         }
-        let status = project_task(settings, config, question, mut history, mut log, mut pins, pending.view_linear(), mut space,
+        let status = project_task(settings, config, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network,
                                   mut review, mut reader)
         if status != 0 || review.leave { return status }
         enter_private = review.private_chat

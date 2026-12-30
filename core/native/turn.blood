@@ -9,11 +9,12 @@ priv struct ProjectCall {
     input: ToolInput
     change: FileChange
     check: ShellCheck
+    fetch: FetchArgs = FetchArgs {}
     question: InterviewQuestion
     error: str
 }
 
-priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str], outputs: [str], ask_output: bool, mode: SpecMode) -> Option<Vec<ProjectCall>> needs { SseHost } {
+priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str], outputs: [str], ask_output: bool, network: bool, mode: SpecMode) -> Option<Vec<ProjectCall>> needs { SseHost } {
     let batch: Vec<ProjectCall> = []
     let doc = std.json.Doc.new()
     for i in 0..a.calls.len() {
@@ -28,14 +29,22 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
         let change = FileChange {}
         let check = ShellCheck {}
         let question = InterviewQuestion {}
+        let fetch = FetchArgs {}
+        if name == "fetch" && a.calls.len() != 1 { return .None }
         let error = if !valid { "error: expected a JSON argument object" }
             else if name == "ask_user" && !read_only && (mode == .Interview || mode == .Auto || mode == .Direct) {
                 interview_args(doc.root(), mut question)
             } else if workflow_requested(name) && !read_only && mode == .Auto { workflow_args(name, doc.root()) }
+            else if name == "fetch" {
+                if network && !read_only && writable.len == 0 && fetch_mode(mode) {
+                    fetch_args(doc.root(), mut fetch)
+                } else { "error: downloads require the interactive lead agent after review" }
+            }
             else if changing && read_only { "error: read-only project access" }
             else if changing { change_arguments(name, doc.root(), mut change) }
             else if name == "bash" && sandbox && !read_only { check_args(doc.root(), mut check) }
             else { tool_arguments(name, doc.root(), mut input) }
+        if name == "fetch" && error == "" { change.path = fetch.path.clone() }
         if changing && error == "" && project_parts(change.path, false) is .None {
             error = "error: expected an ordinary project-relative file path"
         }
@@ -52,7 +61,7 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
         // A UI decision must not change the interpretation of other calls
         // decoded in the same answer, even when it is the last call.
         if a.calls.len() > 1 && (error != "" || name == "ask_user" || workflow_requested(name)) { return .None }
-        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, question, error })
+        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, fetch, question, error })
     }
     .Some(move batch)
 }
@@ -100,12 +109,13 @@ priv fn result_row(id: str, content: str) -> str {
 }
 
 priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
-                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace,
+                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ModelAccess, PeerCheck }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ModelAccess, PeerCheck, EngineOS }
 {
     space.declined.clear()
+    fetch_reset(mut network)
     let head = Head { events: settings.flags.events }
     let pins: Vec<u64> = []
     defer project_release(pins)
@@ -125,7 +135,7 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
     }
     let answer = FinalAnswer {}
     let error = project_loop(settings, config, task, mut head, mut state, mut answer, mut history,
-                             mut log, mut session_pins, aborted, mut space, mut review, mut reader)
+                             mut log, mut session_pins, aborted, mut space, mut network, mut review, mut reader)
     if !recovery_finish(mut state, false) {
         return project_end(mut head, "Cannot save the final recovery point. Check the project before proceeding.")
     }
@@ -147,9 +157,20 @@ priv struct FinalAnswer {
     finish: str = ""
 }
 
+priv fn fetch_mode(mode: SpecMode) -> bool {
+    mode != .Spec && mode != .Interview && mode != .Intent
+}
+
 priv fn project_schema(settings: Options, review: TaskReview) -> str {
     if settings.read_only || review.spec.mode == .Intent { return INSPECT_SCHEMA }
     let output = settings.ask_output || settings.outputs.len() > 0
+    if settings.network && fetch_mode(review.spec.mode) {
+        match review.spec.mode {
+            .Auto => return if output { AUTO_WEB_OUTPUT_SCHEMA } else if settings.sandbox { AUTO_WEB_SANDBOX_SCHEMA } else { AUTO_WEB_AGENT_SCHEMA },
+            .Direct => return if output { DIRECT_WEB_OUTPUT_SCHEMA } else if settings.sandbox { DIRECT_WEB_SANDBOX_SCHEMA } else { DIRECT_WEB_AGENT_SCHEMA },
+            _ => return if output { WEB_OUTPUT_SCHEMA } else if settings.sandbox { WEB_SANDBOX_SCHEMA } else { WEB_AGENT_SCHEMA },
+        }
+    }
     match review.spec.mode {
         .Spec => AGENT_SCHEMA,
         .Interview => if review.spec.wrote || review.spec.answers >= 4 { AGENT_SCHEMA } else { DIRECT_AGENT_SCHEMA },
@@ -171,10 +192,10 @@ priv fn dialog_room(settings: Options, history: [str], question: str, review: Ta
 
 priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head: Head, mut state: Recovery,
                      mut answer: FinalAnswer, mut history: Vec<str>, mut log: SessionLog, mut pins: Vec<u64>,
-                     aborted: [str], mut space: OutputSpace,
+                     aborted: [str], mut space: OutputSpace, mut network: FetchGrants,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ModelAccess, PeerCheck }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ModelAccess, PeerCheck, EngineOS }
 {
     let bytes = 0u64
     for i in 1..history.len() { bytes += history[i].len() }
@@ -280,12 +301,12 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             return ""
         }
         let batch = instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear(),
-                                 settings.outputs.view_linear(), settings.ask_output, review.spec.mode)
+                                 settings.outputs.view_linear(), settings.ask_output, settings.network, review.spec.mode)
             ?? return "Invalid tool call batch."
         if state.advice.enabled {
             let action = false
             for call in batch {
-                if call.name == "write" || call.name == "edit" || call.name == "bash" { action = true }
+                if call.name == "write" || call.name == "edit" || call.name == "bash" || (call.name == "fetch" && call.fetch.path != "") { action = true }
             }
             if !action { ModelAccess.close(mut link) }
         }
@@ -319,7 +340,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             } else if c.error == "" && c.name == "bash" && c.check.output != "" {
                 output_permission(settings, c.check, mut space)
             } else { c.error.clone() }
-            let tracked = settings.protect && issue == "" && (c.name == "edit" || c.name == "write" || c.name == "bash")
+            let tracked = settings.protect && issue == "" && (c.name == "edit" || c.name == "write" || c.name == "bash" || (c.name == "fetch" && c.fetch.path != ""))
             let accepted = true
             let risk = RiskClass.Ordinary
             let trial = Trial {}
@@ -334,6 +355,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             }
             let result = if !accepted { "error: recovery policy refused this action. Use a focused project edit or a read-only inspection." }
                 else if issue != "" { issue.clone() }
+                else if c.name == "fetch" {
+                    fetch_tool(c.fetch, mut network, state, mut versions, mut status.bad)
+                }
                 else if workflow_requested(c.name) {
                     workflow_decision(mut review, c.name, settings, mut reader, mut status.bad) ?? return "Cannot read the workflow selection."
                 }
@@ -404,7 +428,7 @@ test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs
             args.push_str("{\"path\":\"я\"}")
             a.calls.push(SseCall { id: "\"x", name, args })
             let writable: Vec<str> = []
-            let .Some(batch) = instructions(a, true, false, writable, writable, false, .Open) else { assert false; return }
+            let .Some(batch) = instructions(a, true, false, writable, writable, false, false, .Open) else { assert false; return }
             assert batch[0].valid
             let row = assistant_row(a, batch.view_linear())
             let doc = std.json.Doc.new()

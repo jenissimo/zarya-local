@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// Win64 synchronous resolver. Run only after host permission is granted,
+// in a kill-on-close helper with a host-enforced twelve-second deadline.
+// ws2_32.dll exports: WSAStartup, WSACleanup, GetAddrInfoW, FreeAddrInfoW.
+priv extern service FetchDns {
+    fn startup(version: u16, @ptr mut data: [u64]) -> i32 = "WSAStartup"
+    fn cleanup() -> i32 = "WSACleanup"
+    fn resolve(@ptr host: [u16], @ptr service: [u16], @ptr hints: [u64], mut result: u64) -> i32 = "GetAddrInfoW"
+    fn free(result: u64) = "FreeAddrInfoW"
+}
+
+// Exact Rust https::allowed predicate over network-order octets. This does
+// not purport to classify every IANA special-purpose range.
+priv fn fetch_ipv4_allowed(ip: [u8; 4]) -> bool {
+    let a = ip[0]; let b = ip[1]; let c = ip[2]
+    if a == 0 || a >= 224 || a == 10 || a == 127 { return false }
+    if a == 100 && b >= 64 && b <= 127 { return false }
+    if a == 169 && b == 254 { return false }
+    if a == 172 && b >= 16 && b <= 31 { return false }
+    if a == 192 && b == 168 { return false }
+    if a == 192 && b == 0 && (c == 0 || c == 2) { return false }
+    if a == 192 && b == 88 && c == 99 { return false }
+    if a == 198 && b == 51 && c == 100 { return false }
+    if a == 203 && b == 0 && c == 113 { return false }
+    true
+}
+
+priv fn fetch_ipv4(host: str) -> Option<str> needs { FetchDns, std.Unsafe } {
+    // Caller's permission check must precede even this entry point.
+    if !fetch_host(host) || host.ends_with(".invalid") { return .None }
+    // WSADATA is 408 bytes on Win64. The aligned 512-byte buffer covers it.
+    let wsa: [u64; 64] = [0; 64]
+    if FetchDns.startup(0x0202u16, mut wsa) != 0 { return .None }
+    defer { let _ = FetchDns.cleanup() }
+    if (wsa[0] & 0xffffu64) != 0x0202u64 { return .None }
+    let name = std.sys.utf8_to_utf16_nul(host)
+    let service = std.sys.utf8_to_utf16_nul("443")
+    // Win64 ADDRINFOW: flags/family at 0/4, socktype/protocol at 8/12,
+    // addrlen at 16, canonname at 24, sockaddr* at 32, next at 40.
+    let hints: [u64; 6] = [0; 6]
+    hints[1] = 1 // SOCK_STREAM, AF_UNSPEC
+    let head = 0u64
+    if FetchDns.resolve(name, service, hints, mut head) != 0 || head == 0 { return .None }
+    defer FetchDns.free(head)
+    let at = head
+    let visited = 0u64
+    while at != 0 && visited < 4096 {
+        visited += 1
+        let entry = std.ffi.Ptr.from_raw<u64>(at)
+        let family = entry.read_at(0) >> 32
+        let length = entry.read_at(2)
+        let sockaddr = entry.read_at(4)
+        if family == 2 && length >= 16 && sockaddr != 0 {
+            let data = std.ffi.Ptr.from_raw<u8>(sockaddr)
+            let a = data.read_at(4)
+            let b = data.read_at(5)
+            let c = data.read_at(6)
+            let d = data.read_at(7)
+            if data.read_at(0) == 2 && data.read_at(1) == 0 && fetch_ipv4_allowed([a, b, c, d]) {
+                return .Some("$a.$b.$c.$d")
+            }
+        }
+        at = entry.read_at(5)
+    }
+    .None
+}
+
+test "fetch IPv4 policy matches Rust exclusion boundaries" {
+    for ip in [[0u8, 0, 0, 0], [10u8, 1, 2, 3], [127u8, 0, 0, 1],
+               [100u8, 64, 0, 1], [100u8, 127, 255, 1], [169u8, 254, 1, 1],
+               [172u8, 16, 0, 1], [172u8, 31, 255, 1], [192u8, 168, 0, 1],
+               [192u8, 0, 0, 1], [192u8, 0, 2, 1], [192u8, 88, 99, 1],
+               [198u8, 51, 100, 1], [203u8, 0, 113, 1], [224u8, 0, 0, 1], [255u8, 255, 255, 255]] {
+        assert !fetch_ipv4_allowed(ip)
+    }
+    for ip in [[1u8, 1, 1, 1], [100u8, 63, 0, 1], [100u8, 128, 0, 1],
+               [172u8, 15, 0, 1], [172u8, 32, 0, 1], [192u8, 0, 1, 1],
+               [198u8, 18, 0, 1], [223u8, 255, 255, 255]] {
+        assert fetch_ipv4_allowed(ip)
+    }
+    assert std.sys.format_ipv4([1u8, 2, 3, 4]) == "1.2.3.4"
+}

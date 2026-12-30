@@ -10,6 +10,7 @@ Package {
             "luaL_newstate", "luaL_openlibs", "lua_close", "luaL_loadbufferx",
             "lua_pushlstring", "lua_pushnumber", "lua_pcall", "lua_tolstring",
             "lua_tonumber", "lua_type", "memcpy",
+            "WSAStartup", "WSACleanup", "GetAddrInfoW", "FreeAddrInfoW",
             "CreateFileW", "GetFinalPathNameByHandleW",
             "GetStdHandle", "GetConsoleMode", "GetConsoleScreenBufferInfo", "ReadConsoleInputW", "FlushConsoleInputBuffer",
             "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFullPathNameW",

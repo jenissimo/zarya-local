@@ -210,6 +210,14 @@ priv fn project_publish(project: ProjectRoot, path: str, old: Option<str>, conte
     needs { ProjectFs, ProjectWrite }
 {
     if content.len() > PROJECT_BYTES { return false }
+    publish_content(project, path, old, content, true)
+}
+
+// Only create-new downloads may exceed the editor's byte limit.
+priv fn publish_content(project: ProjectRoot, path: str, old: Option<str>, content: [u8], parents: bool) -> bool
+    needs { ProjectFs, ProjectWrite }
+{
+    if content.len > FETCH_FILE_LIMIT || (old is .Some(_) && content.len > PROJECT_BYTES) { return false }
     let parts = project_parts(path, false) ?? return false
     if parts.len() == 0 { return false }
     let relative = path.replace("/", "\\")
@@ -217,7 +225,7 @@ priv fn project_publish(project: ProjectRoot, path: str, old: Option<str>, conte
     let dest = publish_path(project, secret_join(project.path, clean)) ?? return false
     let view = ProjectView { path: project.path.clone() }
     defer project_release(view.handles)
-    if !publish_parent(project, mut view, parts.view_linear()[..parts.len() - 1], old is .None) { return false }
+    if !publish_parent(project, mut view, parts.view_linear()[..parts.len() - 1], parents && old is .None) { return false }
     let original = 0u64
     let previous: Option<PublishId> = .None
     if old is .Some(text) {

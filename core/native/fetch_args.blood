@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure validation for the HTTPS fetch proposal; no network or filesystem I/O.
+priv struct FetchUrl { host: str = "", full: str = "" }
+priv struct FetchArgs { url: FetchUrl = FetchUrl {}, why: str = "", path: str = "", related: Vec<str> = [] }
+
+// Only canonical lowercase DNS names. DNS resolution/public-address checks
+// are a separate mandatory gate, not established by this syntax validator.
+priv fn fetch_host(host: str) -> bool {
+    if host.len() > 253 || !host.contains(".") || host.ends_with(".localhost") || host.ends_with(".local") { return false }
+    let last = host.rfind(".") ?? return false
+    let tld = host[last + 1..]
+    if tld.len() < 2 { return false }
+    for i in 0..tld.len() { if tld.byte(i) < 'a' || tld.byte(i) > 'z' { return false } }
+    for part in std.text.split(host, ".") {
+        if part.len() == 0 || part.len() > 63 || part.byte(0) == '-' || part.byte(part.len() - 1) == '-' { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+        }
+    }
+    true
+}
+
+priv fn fetch_url(input: str) -> Option<FetchUrl> {
+    if input.len() > 8192 { return .None }
+    for i in 0..input.len() {
+        let c = input.byte(i)
+        if c < 33 || c > 126 || c == '\\' || c == '#' || c == '"' || c == '<' || c == '>' { return .None }
+    }
+    let rest = std.text.strip_prefix(input, "https://") ?? return .None
+    let at = 0u64
+    while at < rest.len() && rest.byte(at) != '/' && rest.byte(at) != '?' { at += 1 }
+    let authority = rest[..at]
+    let name = if authority.ends_with(":443") { authority[..authority.len() - 4].clone() } else { authority.clone() }
+    let host = std.text.ascii_lower_str(name)
+    if !fetch_host(host) { return .None }
+    let full = std.bytes.Bytes.new()
+    full.push_str("https://")
+    full.push_str(host)
+    full.push_str(rest[at..])
+    .Some(FetchUrl { host, full: full.into_str() ?? return .None })
+}
+
+priv fn fetch_unsafe_text(s: str) -> bool {
+    let at = 0u64
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if c.c < 32 || (c.c >= 127 && c.c <= 159) || c.c == 0x061c ||
+           (c.c >= 0x200b && c.c <= 0x200f) || (c.c >= 0x2028 && c.c <= 0x202e) ||
+           (c.c >= 0x2066 && c.c <= 0x2069) { return true }
+        at += c.len
+    }
+    false
+}
+
+priv fn fetch_blank(s: str) -> bool {
+    let at = 0u64
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(c.c) { return false }
+        at += c.len
+    }
+    true
+}
+
+priv fn fetch_path(path: str) -> bool {
+    if path.len() == 0 || path.len() > 240 || fetch_unsafe_text(path) || path.starts_with("@") || path.starts_with("~") { return false }
+    for bad in [":", "\\", "*", "?", "\"", "|", "<", ">"] { if path.contains(bad) { return false } }
+    for part in std.text.split(path, "/") {
+        if part.len() == 0 || part.starts_with(".") || part.ends_with(".") { return false }
+        let first = std.text.decode_char(part, 0)
+        let last = std.text.decode_char(part, part.floor_char_boundary(part.len() - 1))
+        if std.text.is_whitespace(first.c) || std.text.is_whitespace(last.c) { return false }
+        let dot = part.find(".") ?? part.len()
+        let stem_end = dot
+        while stem_end > 0 {
+            let before = part.floor_char_boundary(stem_end - 1)
+            if !std.text.is_whitespace(std.text.decode_char(part, before).c) { break }
+            stem_end = before
+        }
+        let base = part[..stem_end].clone()
+        let stem = std.text.ascii_upper_str(base)
+        if stem == "NUL" || stem == "CON" || stem == "AUX" || stem == "PRN" || stem == "CONIN$" || stem == "CONOUT$" { return false }
+        if stem.starts_with("COM") || stem.starts_with("LPT") {
+            let suffix = stem[3..]
+            if suffix.len() > 0 {
+                let c = std.text.decode_char(suffix, 0)
+                // std.text has no Unicode Numeric property. Reject every
+                // single non-ASCII scalar to avoid accepting numeric devices.
+                if c.len == suffix.len() && ((c.c >= 48 && c.c <= 57) || c.c >= 128) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn fetch_args(args: std.json.DocNode, mut out: FetchArgs) -> str {
+    if !replay_keys(args, ["url", "why", "path", "related_hosts"]) {
+        return "fetch accepts url, why and optional path and related_hosts only."
+    }
+    let related: Vec<str> = []
+    if args.get("related_hosts") is .Some(value) {
+        if !value.is_array() || value.len() > 4 { return "fetch.related_hosts: supply up to four additional exact DNS names." }
+        let it = value.elems()
+        while it.next(value) is .Some(item) {
+            let name = item.as_str() ?? return "fetch.related_hosts: supply up to four additional exact DNS names."
+            let host = std.text.ascii_lower_str(name)
+            if !fetch_host(host) { return "Use exact HTTPS hostnames only, without paths, ports or wildcards." }
+            let duplicate = false
+            for old in related { if old == host { duplicate = true; break } }
+            if !duplicate { related.push(move host) }
+        }
+    }
+    related.sort()
+    let total = 0u64
+    for host in related { total += host.len() }
+    if total > 180 { return "fetch.related_hosts: keep the proposed list within 180 characters." }
+    let urltext = (args.get("url") ?? return "fetch.url: expected a string").as_str() ?? return "fetch.url: expected a string"
+    if urltext.len() > 384 { return "Use a shorter, inspectable public HTTPS URL (384 bytes max)." }
+    let url = fetch_url(urltext) ?? return "fetch requires an HTTPS URL with an exact DNS name, standard port, no credentials or fragment. Encode spaces."
+    let why = (args.get("why") ?? return "fetch.why: expected a string").as_str() ?? return "fetch.why: expected a string"
+    if fetch_blank(why) || fetch_unsafe_text(why) { return "fetch.why: give a brief reason on one line, at most 160 characters" }
+    let count = 0u64
+    let at = 0u64
+    while at < why.len() { let c = std.text.decode_char(why, at); at += c.len; count += 1 }
+    if count > 160 { return "fetch.why: give a brief reason on one line, at most 160 characters" }
+    let path = ""
+    if args.get("path") is .Some(value) && !value.is_null() {
+        path = (value.as_str() ?? return "fetch.path: expected a string").clone()
+        if !fetch_path(path) { return "fetch.path: use a new relative project filename, forward slashes, no dot directories or devices" }
+    }
+    out = FetchArgs { url, why: why.clone(), path: path.clone(), related }
+    ""
+}
+
+test "fetch URL canonicalizes names and refuses unsafe authorities" {
+    let .Some(url) = fetch_url("https://ExAmPle.COM:443/path?q=1") else { assert false; return }
+    assert url.host == "example.com" && url.full == "https://example.com/path?q=1"
+    for value in ["http://example.com", "https://user@example.com", "https://example.com:444/", "https://example.com/#x", "https://127.0.0.1/", "https://x.local/", "https://x.localhost/", "https://example.com/space here", "https://example.com/\\x"] { assert fetch_url(value) is .None }
+    assert fetch_host("a-b.example") && !fetch_host("EXAMPLE.COM") && !fetch_host("a..com")
+}
+
+test "fetch path rejects traversal whitespace controls and Windows devices" {
+    assert fetch_path("notes/отчёт.md") && fetch_path("comet.txt")
+    for value in ["../a", "/a", "a//b", "a/", "a\\b", "a.", "a ", "a/\u{00a0}b", "NUL.txt", "coM1 .txt", "LPT².txt", "COMя.txt", "a:stream", "@home", "a\u{202e}b"] { assert !fetch_path(value) }
+}
+
+test "fetch argument validation rejects unknown duplicate and malformed proposals" {
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into_with("{\"url\":\"https://ExAmPle.com:443/x\",\"why\":\"документация\",\"path\":\"docs/a.md\",\"related_hosts\":[\"CDN.example.com\",\"cdn.example.com\"]}", std.json.ParseOptions { max_depth: 127, surrogates: .Reject }) catch { std.json.Bad { .. } => { assert false; return } }
+    let result = FetchArgs {}
+    assert fetch_args(doc.root(), mut result) == ""
+    assert result.url.host == "example.com" && result.related.len() == 1 && result.related[0] == "cdn.example.com"
+    let bad = std.json.Doc.new()
+    bad.parse_bytes_into_with("{\"url\":\"https://example.com\",\"url\":\"https://example.com\",\"why\":\"x\"}", std.json.ParseOptions { max_depth: 127, surrogates: .Reject }) catch { std.json.Bad { .. } => { assert false; return } }
+    assert fetch_args(bad.root(), mut result) != ""
+}

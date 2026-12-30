@@ -31,6 +31,7 @@ python -B core/test/native_reader.py out/native/zarya.exe
 python -B core/test/native_blocks.py out/native/zarya.exe
 python -B core/test/native_safety.py out/native/zarya.exe
 python -B core/test/native_judge.py out/native/zarya.exe
+python -B core/test/native_network.py out/native/zarya.exe
 python -B core/test/native_evidence.py out/native/zarya.exe
 # Optional cross-checks with a separate build of the full hybrid client
 python -B core/test/native_recovery.py out/native/zarya.exe out/full/zarya.exe
@@ -138,6 +139,27 @@ out/native/zarya.exe --read-only --no-session -p 'Inspect the tests in memory on
 `--sessions` works offline and returns names and first-question previews in descending modification order. The preview stops at a UTF-8 boundary within 512 bytes. `--continue` (`-c`) opens the newest listed session. `--resume NAME` (`-r NAME`) takes an exact filename from that list. The project directory must match the recorded header. A busy writer, a damaged record or a missing selection stops the request. An interrupted tool batch receives an aborted result for each pending call. Resuming does not execute saved calls or restore file permissions and read coverage. Use a fresh read before overwriting a file.
 
 Use `--no-session` or `ZARYA_NO_SESSION=1` for tasks that must leave no conversation log. The tool-free private chat modes and scoped workers with `--allow-write` always omit the log. All these modes reject continuation. Project snapshots and their audit records are independent and remain enabled when using `--protect`. The session log is limited to 32 MiB and 65,536 lines. The active request must still fit the configured model context. Large projects may need a fresh session.
+
+## HTTPS downloads
+
+In an interactive Windows terminal the main project agent can use `fetch` for a public HTTPS GET. Run the executable from a trusted installation outside the project. The client pins its own resolver executable and the Windows system copy of curl. An executable inside the working folder cannot serve as a trusted helper. The command sandbox keeps its network restrictions.
+
+The agent submits one request at a time. For an unknown host, review the host, URL, reason and destination. Type the option number followed immediately by the six-digit code on screen and press Enter. Esc declines. A denial lasts for the current task. The client discards queued keystrokes before each prompt. Enlarge the terminal if the entire request cannot fit.
+
+| Key | Effect |
+| --- | --- |
+| 0 | Deny |
+| 1 | Allow one download, including redirects to the same host |
+| 2 | Allow for this conversation |
+| 3 | Remember this exact host for the current project |
+| 4 | Allow for the current task |
+| 5 | Allow the displayed group of exact hosts for this task, when offered |
+
+Use `/network` to inspect grants. Use `/network session HOST` to grant a host until a new or resumed conversation, `/network revoke HOST` to revoke a session or project grant and `/network clear` to clear both lists. The latter two commands also affect later runs. Project permissions use the same files under `ZARYA_HOME\network` as the hybrid client. A saved grant applies to all paths and queries at the specified host. Avoid secrets in URLs. Ordinary tool calls and their arguments can be included in local history. Private chat, read-only sessions, redirected input, one-shot tasks, assigned workers and unapproved Intent or Spec drafts have no download tool.
+
+The client checks each redirect before DNS and allows at most five redirects. The prompt hides query parameters on redirects. The client resolves the host in a separate job, filters the IPv4 results and pins the chosen address for that hop. It uses no inherited proxy, curl configuration, custom headers, upload body or automatic redirect handling. It reports byte counts, adding a bar and percentage when a supported curl version supplies one consistent length.
+
+Text previews accept up to 4 MiB and return up to 50 KiB of untrusted text. A file download requires an unused name in an existing project directory. The limit is 256 MiB, reduced under `--protect` to 8 MiB or the remaining recovery budget, whichever is smaller. The protected client rechecks the project before publication. A file that appears during transfer wins the name. As an extra Windows device-name check, the client rejects COM or LPT followed by just one non-ASCII character in a filename stem.
 
 ## Recovery
 
@@ -309,7 +331,7 @@ The [Blood reader](../../reader/blood/README.md) provides source previews and li
 
 ## Editing and limits
 
-The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for commands that write source files, background jobs, network requests, broader permissions, the reader and the terminal UI. Those features still use the Rust session host.
+The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for commands that write source files, background jobs, broader permissions, the reader and the terminal UI. Those features still use the Rust session host.
 
 An existing file needs a complete read in an earlier response before `write`, or a previous successful write in the same task. A partial or clipped result grants no permission to overwrite the entire file. A targeted `edit` can select a unique block directly. After an observation, both tools check the SHA-256 digest of the original bytes. Write refuses to empty a populated file. Each change is limited to 1 MiB of accumulated JSON arguments and 8 MiB of resulting text. Large calls must arrive in fragments within the event limit. Schema errors reject a multi-call response before any writes. File operations then commit individually, so a later filesystem error does not undo an earlier success.
 

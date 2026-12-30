@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const AGENT_HELP: str = "zarya [-m model] [--effort level] [--read-only | --sandbox] [--json] [--protect] [--allow-write FILE]... [--allow-output DIR ... | --ask-output] [-c | -r [NAME] | --no-session] [-p -|text | --interactive]\nzarya --check-engine | --stop | --unload\nzarya --worker-view (--only FILE ... | --manifest -)\nzarya --worker-collect\nzarya --workers\nzarya --reader-diff | --reader-blocks\nzarya --sessions\nzarya --iterations\nzarya --compare BEFORE AFTER\nzarya --extract ID NEW_FOLDER [--only PATH]...\nIn a terminal, enter one question per line. Use --interactive for redirected lines. Use /resume, /new, /private, /back or /exit.\nInteractive changes require Intent review. Use /start TASK for a menu or /intent, /spec, /interview or /build followed by a task.\nProject tasks save local sessions by default. Use --no-session to opt out.\n-c, --continue resumes the latest session. -r, --resume NAME uses a name from --sessions. Use -r alone for the menu.\n--allow-write restricts edits and writes to assigned files. Repeat for multiple files.\n--protect saves project snapshots outside the workspace.\nRun a task with project file access. By default the model may write and edit project files.\nUse --read-only for inspection or --private for tool-free chat.\n--sandbox also enables PSEC commands with read-only project access.\nWith --sandbox choose up to eight --allow-output DIR grants or use --ask-output for one command at a time in a terminal. Each directory must start empty or be a new leaf inside the project.\n--json requires -p and includes tool arguments and results. Only use it with trusted consumers.\nSet ZARYA_URL to a loopback HTTP server or ZARYA_INSTALL to a trusted QEngine installation. Use -p - for UTF-8 stdin."
+priv const AGENT_HELP: str = "zarya [-m model] [--effort level] [--read-only | --sandbox] [--json] [--protect] [--allow-write FILE]... [--allow-output DIR ... | --ask-output] [-c | -r [NAME] | --no-session] [-p -|text | --interactive]\nzarya --check-engine | --stop | --unload\nzarya --worker-view (--only FILE ... | --manifest -)\nzarya --worker-collect\nzarya --workers\nzarya --reader-diff | --reader-blocks\nzarya --sessions\nzarya --iterations\nzarya --compare BEFORE AFTER\nzarya --extract ID NEW_FOLDER [--only PATH]...\nIn a terminal, enter one question per line. Use --interactive for redirected lines. Use /resume, /new, /private, /back or /exit.\nInteractive changes require Intent review. Use /start TASK for a menu or /intent, /spec, /interview or /build followed by a task.\nProject tasks save local sessions by default. Use --no-session to opt out.\n-c, --continue resumes the latest session. -r, --resume NAME uses a name from --sessions. Use -r alone for the menu.\n--allow-write restricts edits and writes to assigned files. Repeat for multiple files.\n--protect saves project snapshots outside the workspace.\nRun a task with project file access. By default the model may write and edit project files.\nUse /network in a terminal to review HTTPS download permissions.\nUse --read-only for inspection or --private for tool-free chat.\n--sandbox also enables PSEC commands with read-only project access.\nWith --sandbox choose up to eight --allow-output DIR grants or use --ask-output for one command at a time in a terminal. Each directory must start empty or be a new leaf inside the project.\n--json requires -p and includes tool arguments and results. Only use it with trusted consumers.\nSet ZARYA_URL to a loopback HTTP server or ZARYA_INSTALL to a trusted QEngine installation. Use -p - for UTF-8 stdin."
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
@@ -7,6 +7,12 @@ pub fn main() -> u8 {
                   std.sys.Clock.Live, ChatLua, SseHost, ProjectFs, ProjectWrite, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, EngineOS, TrustedEnv } {
             provide { ManagedPeer } {
                 let args = std.os.args()
+                if args.len() == 2 && args[0] == "--resolve-fetch-host" {
+                    provide { FetchDns } {
+                        let ip = fetch_ipv4(args[1]) ?? return 1
+                        return if say(ip, false) { 0 } else { 1 }
+                    }
+                }
                 if args.len() == 1 && args[0] == "--reader-diff" { return reader_cli(false) }
                 if args.len() == 1 && args[0] == "--reader-blocks" { return reader_cli(true) }
                 if args.len() == 1 && args[0] == "--workers" {
@@ -46,7 +52,12 @@ pub fn main() -> u8 {
                     let error = run_check(ShellCheck {}, true, mut fields, mut stop, mut probe, mut empty)
                     if fields.bad || stop { return fail_chat(error) }
                 }
-                let adapter = if settings.read_only { INSPECT_PROMPT } else if settings.ask_output || settings.outputs.len() > 0 { OUTPUT_PROMPT } else if settings.sandbox { SANDBOX_PROMPT } else { AGENT_PROMPT }
+                settings.network = settings.task is .None && !settings.read_only && settings.writable.len() == 0 &&
+                    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+                let adapter = if settings.network {
+                    if settings.ask_output || settings.outputs.len() > 0 { WEB_OUTPUT_PROMPT }
+                    else if settings.sandbox { WEB_SANDBOX_PROMPT } else { WEB_AGENT_PROMPT }
+                } else if settings.read_only { INSPECT_PROMPT } else if settings.ask_output || settings.outputs.len() > 0 { OUTPUT_PROMPT } else if settings.sandbox { SANDBOX_PROMPT } else { AGENT_PROMPT }
                 let config = prompt_config(adapter, PROMPT_SOURCE, settings.model, settings.effort, 98304)
                     ?? return fail_chat("Invalid Lua prompt or model settings.")
                 config.system.push(rule)
