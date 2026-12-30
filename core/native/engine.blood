@@ -276,16 +276,24 @@ priv layer ManagedAccess: ModelAccess
     fn close(mut link: ModelLink) { close_link(mut link) }
 }
 
+priv fn stop_managed(model: str, effort: str) -> str
+    needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, ChildPipe, JournalClock,
+            std.Unsafe, std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck, std.sys.Env, ChatLua, std.sys.Stdio,
+            ReaderOS, ApprovalOS }
+{
+    if std.sys.Env.var("ZARYA_URL") is .Some(_) { return "Cannot stop an external server." }
+    let profile = engine_profile(model, effort) ?? return ENGINE_CONFIG_ERROR
+    let link = ModelLink { address: "", limit: 0 }
+    defer close_link(mut link)
+    managed_link(mut link, profile, false, true)
+}
+
 priv fn stop_engine() -> u8
     needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, ChildPipe, JournalClock,
             std.Unsafe, std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck, std.sys.Env, ChatLua, std.sys.Stdio,
             ReaderOS, ApprovalOS }
 {
-    if std.sys.Env.var("ZARYA_URL") is .Some(_) { return fail_chat("Cannot stop an external server.") }
-    let profile = engine_profile("muse-sm86", "xhigh") ?? return fail_chat(ENGINE_CONFIG_ERROR)
-    let link = ModelLink { address: "", limit: 0 }
-    defer close_link(mut link)
-    let issue = managed_link(mut link, profile, false, true)
+    let issue = stop_managed("muse-sm86", "xhigh")
     if issue != "" { return fail_chat(issue) }
     0
 }

@@ -382,6 +382,12 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         } else if interactive && !settings.read_only {
             history[0] = chat_row("system", workflow_system(config.system, review.spec.mode))
         }
+        if live && !first && Activity.pending() {
+            let issue = steer_deliver(mut history, mut log, mut ui, mut bytes, schema, link.limit)
+            if issue != "" { return issue }
+            trail.clear()
+            if ui.enabled && !tui_paint(mut ui) { return "Cannot update the project screen." }
+        }
         let total = bytes + schema.len() + history[0].len()
         let edits: Vec<ContextReplacement> = []
         if !context_budget(history.view_linear(), schema, total, 0, 0, link.limit, mut turn, mut edits) {
@@ -407,8 +413,10 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if !settings.read_only { stream.argument_limit = CHANGE_ARGS }
         if interactive && !live && !say("  Thinking ...", true) { return "Cannot write the task status." }
         let start = if head.events { std.sys.Clock.now() } else { 0u64 }
-        let received = if live { watch_post(link, body.view_of(), mut stream, ui) }
+        let lost = false
+        let received = if live { watch_post_checked(link, body.view_of(), mut stream, ui, mut lost) }
             else { post_chat(link, body.view_of(), mut stream) }
+        if lost { return "Cannot restore the project terminal." }
         // Keep the peer lease for an advisory exchange during a tool batch.
         // Release it before a human review or a turn with no tool calls.
         let hire = stream.answer.calls.len() == 1 && stream.answer.calls[0].name.view_of() == b"subagent"
@@ -416,6 +424,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if stream.pulse.cancelled {
             return cancel_task(mut review, mut log, mut history, [], "Generation")
         }
+        // An explicit second Enter abandons *only* this generation. No
+        // partial assistant message, tool ID or cancellation is committed.
+        if live && Activity.urgent() { continue }
         let complete = received && finish_stream(mut stream)
         if live && complete {
             let label = pulse_line(stream.pulse, std.sys.Clock.now(), 96, true)
@@ -461,6 +472,13 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let empty: Vec<ProjectCall> = []
             let saved = if settings.save || settings.task is .None { assistant_row(stream.answer, empty) } else { "" }
             let text = chat_reply(mut stream) ?? return "Expected a final response."
+            if live && Activity.pending() {
+                if !session_message(mut log, saved) { return SESSION_ERROR }
+                bytes += saved.len()
+                history.push(move saved)
+                if !tui_message(mut ui, .Answer, text) { return "Cannot display the previous answer." }
+                continue
+            }
             if review.spec.mode == .Intent || drafting(review) {
                 if !session_message(mut log, saved) { return SESSION_ERROR }
                 bytes += saved.len()
@@ -568,7 +586,11 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 let tool = match c.name { "bash" => 1u64, "job" => 2u64, "edit" => 3u64, "write" => 4u64, _ => 0u64 }
                 let _ = Activity.metric("call", tool)
             }
-            let issue = if refusal != "" {
+            // Once corrected, let a read-only batch finish, but do not
+            // apply stale effects or present stale permission questions.
+            let issue = if live && Activity.pending() && (c.extension || !inspecting(c.name)) {
+                STEER_SKIPPED
+            } else if refusal != "" {
                 "error: No calls in this batch ran. $refusal"
             } else if intent {
                 "error: No calls in this batch ran. $INTENT_REQUEST"
@@ -584,7 +606,11 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             // small console. Never accept input on top of a clipped frame.
             let question = ui.active && ask && issue == ""
             if question && !tui_close(mut ui) { return "Cannot release the screen for the question." }
-            let failure = if c.extension {
+            let failure = if c.extension && issue != "" {
+                if plugin_step(review.plugin.handle, "skip", c.name, "", 1) != .Some("") { return PLUGIN_RUN_ERROR }
+                result = issue.clone()
+                ""
+            } else if c.extension {
                 plugin_action(c, settings, link, history.len(), live, draft, overlap, mut versions, mut state,
                               mut space, mut network, mut review, mut reader, ui, bus, mut book, mut log.crew,
                               mut status, mut stop, mut cancelled, mut result)
@@ -652,7 +678,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             let key = "$name\x00$args\x00$result"
             trail.push(key.hash())
             trail.push(1)
-            if stalled(trail.view_linear(), 0) { return "Repeated tool results. Stopped project task." }
+            if stalled(trail.view_linear(), 0) && !(live && Activity.pending()) { return "Repeated tool results. Stopped project task." }
         }
     }
 }

@@ -8,9 +8,16 @@ priv fn chat_prompt_width(c: u32) -> u64 {
 // Work on the visible slice around the caret even for very large pasted
 // prompts. Bound runs of combining marks on both sides of the caret.
 priv fn chat_prompt_row(chars: [u32], pos: u64, width: u64, style: ThemeColors) -> str {
+    chat_labeled_row(chars, pos, width, style, "")
+}
+
+// Prefix is host-generated ASCII only. Keep the editable text and cursor
+// within one row, including when a live draft scrolls horizontally.
+priv fn chat_labeled_row(chars: [u32], pos: u64, width: u64, style: ThemeColors, label: str) -> str {
     let out = "\r\x1b[2K"
+    let prefix = if width >= label.len() + 7 { label.clone() } else { "" }
     if width < 7 { out.push(">"); return out }
-    let room = width - 4
+    let room = width - 4 - prefix.len()
     let at = std.num.min(pos, chars.len)
     let left = at
     let before = 0u64
@@ -22,6 +29,7 @@ priv fn chat_prompt_row(chars: [u32], pos: u64, width: u64, style: ThemeColors) 
         left -= 1
     }
     out.push(theme_escape(style.accent, style.back))
+    out.push(prefix)
     out.push(if left == 0 { "› " } else { "‹ " })
     out.push(theme_escape(style.text, style.back))
     let used = 0u64
@@ -37,7 +45,7 @@ priv fn chat_prompt_row(chars: [u32], pos: u64, width: u64, style: ThemeColors) 
         i += 1
     }
     if i < chars.len { out.push("…") }
-    let column = 3 + before
+    let column = 3 + before + prefix.len()
     out.push("\x1b[0m\x1b[")
     out.push("$column")
     out.push("G")
@@ -62,7 +70,8 @@ priv fn chat_action(input: ChatKey) -> Option<EditorInput> {
 priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeColors, mut ui: TuiScreen) -> Option<str>
     needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, Activity } fails { ChatInputError }
 {
-    let draft = chat_editor_start(past)
+    let draft = std.mem.replace(mut ui.unsent, ChatDraft {})
+    draft.place = past.entries.len()
     let overflow = false
     let dirty = ui.enabled
     let scenes = Activity.scenes()

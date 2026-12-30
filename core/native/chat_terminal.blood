@@ -5,7 +5,7 @@ priv const CHAT_DELETE: u32 = 0x110009
 priv const CHAT_MOUSE: u32 = 0x11000a
 priv const CHAT_F8: u32 = 0x11000b
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct ChatKey {
     key: u32
     ctrl: bool = false

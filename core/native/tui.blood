@@ -11,6 +11,7 @@ priv struct TuiScreen {
     title: str = ""
     hint: str = ""
     status: str = ""
+    unsent: ChatDraft = ChatDraft {}
     history: TuiHistory = TuiHistory {}
     widths: Vec<u8> = []
     colors: ThemeColors = theme_base()
@@ -121,6 +122,7 @@ priv fn tui_write_frame(frame: str, height: u64) -> bool needs { std.sys.Stdio }
 }
 
 priv fn tui_reset(mut ui: TuiScreen) {
+    ui.unsent = ChatDraft {}
     let _ = tui_selection_clear(mut ui.selection)
     ui.animate = false
     ui.history = TuiHistory { width: ui.history.width, height: ui.history.height }

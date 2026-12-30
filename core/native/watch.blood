@@ -2,6 +2,9 @@
 // TTY ownership is restricted to one foreground operation. The socket code,
 // renderer and background pump never receive permission to run a tool.
 priv struct WatchState {
+    editor: SteerInput = SteerInput {}
+    borrowed: bool = false
+    streaming: bool = false
     terminal: LiveTerminal = LiveTerminal {}
     surface: SceneSurface = SceneSurface {}
     scenes: bool = false
@@ -18,19 +21,38 @@ priv struct WatchState {
 priv fn watch_keys(mut state: WatchState, final_poll: bool) -> Option<bool>
     needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
 {
-    if !state.scenes {
+    if !state.scenes && !state.editor.enabled {
         let stop = live_cancel(mut state.terminal) ?? return .None
         return .Some(stop || (final_poll && state.terminal.escape))
     }
-    let keys = live_scene_poll(mut state.terminal, final_poll) ?? return .None
+    let keys = live_scene_poll(mut state.terminal, final_poll, state.editor.enabled) ?? return .None
+    let submitted = false
     for key in keys.view_linear() {
         if key == .Cancel || (key == .Escape && !state.overlay) { return .Some(true) }
+        if !state.overlay && state.editor.enabled && key != .Toggle {
+            if steer_event(key) is .Some(event) {
+                if submitted {
+                    if !state.editor.overflow && state.editor.notice == "" {
+                        state.editor.notice = "Extra input discarded after Enter"
+                    }
+                } else {
+                    submitted = steer_edit(mut state.editor, event, state.streaming, state.terminal.width)
+                }
+                state.draw_after = 0
+            }
+            continue
+        }
+        if !state.scenes { continue }
         if !state.overlay && key != .Toggle { continue }
         let action = match key {
             .Toggle => if state.overlay { "close" } else { "open" },
             .Escape => "esc", .Next => "tab", .Previous => "backtab", .Enter => "enter",
             .Left => "left", .Right => "right", .Up => "up", .Down => "down",
             .Space => "space", .Cancel => return .Some(true),
+            .Edit(event) => match event.key {
+                13 => "enter", 32 => "space", READER_LEFT => "left", READER_RIGHT => "right",
+                READER_UP => "up", READER_DOWN => "down", _ => continue,
+            },
         }
         state.overlay = Activity.scene(action)
         state.draw_after = 0
@@ -42,12 +64,19 @@ priv fn wait_open(mut state: WatchState) -> bool
     needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
 {
     state.scenes = Activity.scenes()
-    live_open(mut state.terminal)
+    if !live_open(mut state.terminal) { return false }
+    Activity.exchange(mut state.editor)
+    state.borrowed = true
+    true
 }
 
 priv fn wait_finish(mut state: WatchState, ui: TuiScreen) -> bool
     needs { ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
+    if state.borrowed {
+        Activity.exchange(mut state.editor)
+        state.borrowed = false
+    }
     if state.overlay { let _ = Activity.scene("close"); state.overlay = false }
     let restored = scene_leave(mut state.surface, ui, true)
     if !restored { let _ = scene_leave(mut state.surface, ui, true) }
@@ -69,6 +98,15 @@ priv fn watch_draw(mut state: WatchState, ui: TuiScreen, now: u64, line: str) ->
     if state.surface.shown {
         if !scene_leave(mut state.surface, ui, true) { return false }
         state.last = ""
+    }
+    if state.editor.enabled && steer_visible(state.editor) {
+        let row = steer_row(state.editor, state.terminal.width, ui.colors, state.streaming, line)
+        if state.last != row {
+            state.terminal.painted = true
+            if !live_write(row) { return false }
+            state.last = move row
+        }
+        return true
     }
     if state.last != line {
         if !live_paint(mut state.terminal, line) { return false }
@@ -107,6 +145,7 @@ priv fn watch_sample(mut state: WatchState, mut pulse: Pulse, now: u64, final_po
         pulse.cancelled = true
         return false
     }
+    if state.editor.hurry { return false }
     if !final_poll && now < state.draw_after { return true }
     let frame = Activity.sample(activity_phase(pulse, now), now, pulse.sequence, pulse.pieces)
     if final_poll { return true }
@@ -145,7 +184,7 @@ priv fn watch_post_checked(link: ModelLink, body: [u8], mut stream: ChatStream, 
 {
     let endpoint = chat_endpoint(link.address) ?? return false
     let document = ChatDocument { pid: link.pid }
-    let state = WatchState {}
+    let state = WatchState { streaming: true }
     if !wait_open(mut state) { fatal = true; return false }
     if state.scenes { let _ = Activity.metric("reply", 0) }
     let now = std.sys.Clock.now()

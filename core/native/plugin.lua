@@ -255,6 +255,11 @@ return function(op, name, data)
     local tool = assert(tools[name])
     pending[#pending+1] = {name, arguments(data, tool.def.parameters)}
     return ""
+  elseif op == "skip" then
+    -- Keep validation and dispatch in lockstep when the operator has
+    -- superseded a pending tool. Never start the old coroutine.
+    assert(not running and table.remove(pending, 1)[1] == name)
+    return ""
   elseif op == "run" then
     assert(not running)
     local entry = table.remove(pending, 1)

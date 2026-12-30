@@ -155,6 +155,7 @@ core/native/live_terminal.blood
 core/native/log_text.blood
 core/native/main.blood
 core/native/message.blood
+core/native/model_command.blood
 core/native/outputs.blood
 core/native/package.blood
 core/native/path_parts.blood
@@ -184,6 +185,7 @@ core/native/scope.blood
 core/native/session.blood
 core/native/session_index.blood
 core/native/setup.lua
+core/native/steer.blood
 core/native/store.blood
 core/native/template_cmd.blood
 core/native/template_fill.blood
@@ -376,6 +378,7 @@ core/test/native_judge.py
 core/test/native_laptop.py
 core/test/native_live.py
 core/test/native_markdown.py
+core/test/native_model.py
 core/test/native_network.py
 core/test/native_output.py
 core/test/native_plugin_dialog.py
@@ -399,6 +402,7 @@ core/test/native_search.py
 core/test/native_sessions.py
 core/test/native_spec.py
 core/test/native_stats.py
+core/test/native_steer.py
 core/test/native_templates.py
 core/test/native_terminal.py
 core/test/native_themes.py

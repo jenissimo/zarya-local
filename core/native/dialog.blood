@@ -171,12 +171,14 @@ priv fn run_project(mut settings: Options, config: ChatConfig) -> u8
     let ui = TuiScreen { enabled: settings.task is .None && tui_requested(), title: "ZARYA   $access   /   $save",
         hint: if std.sys.Env.var("ZARYA_MOTION") == .Some("0") { "/intent   /build   /spec   /private   /theme   /exit" }
               else { "/intent   /build   /spec   /private   /theme   F8 scenes   /exit" } }
-    let result = project_dialog(mut settings, config, mut ui)
+    let inbox = std.sync.Mutex.new(SteerInput {})
+    let result = project_dialog(mut settings, config, mut ui, inbox)
+    let _ = std.sync.Mutex.into_inner(move inbox)
     if !tui_close(mut ui) { let _ = tui_close(mut ui); return 1 }
     result
 }
 
-priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScreen) -> u8
+priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScreen, inbox: std.sync.Mutex<SteerInput>) -> u8
     needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, UiLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
@@ -247,7 +249,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             // Console events and buffered UTF-8 lines never own stdin at the
             // same time. Review prompts still flush queued answers themselves.
             reader = chat_reader()
-            provide { ProjectActivity(extensions, motion) } {
+            provide { ProjectActivity(extensions, motion, inbox) } {
                 chat_prompt(past, theme, mut ui) catch { ChatInputError { .. } => return fail_chat("Cannot edit the terminal input.") }
             }
         } else {
@@ -263,11 +265,13 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             network: settings.network, terminal: keyboard, full_screen: ui.enabled }
         if chat_controls_dispatch(input, mut controls, efforts, features) is .Some(control) {
             if control.kind == .Help {
+                control.message.push("/model [NAME|off]  select the managed model or free the GPU\n")
                 control.message.push("/access        review rights, grant DIR to file tools or revoke -N\n")
                 control.message.push("/diff [--task] [path]  compare live files or a saved task\n")
                 control.message.push("/undo  /redo   review confirmed writes from the latest protected task\n")
                 control.message.push("/gloss [PATH]  read a file or folder, auto toggles opening new documents\n")
                 control.message.push("/compact [FOCUS]  ask for shorter context and keep recent turns\n")
+                if keyboard { control.message.push("During a task, type an update and press Enter. Up recalls it. Enter again interrupts generation.\n") }
                 control.message.push("/plan  /spec-review  /skill:fix-bug  /skill:review-code  use a template\n")
                 control.message.push("/check  /implement  /implement-and-review  /scout-and-plan  delegate by role\n")
                 if keyboard && motion { control.message.push("/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n") }
@@ -280,9 +284,15 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             active.effort = controls.effort.clone()
             continue
         }
+        if task_command(input, "/model") {
+            if !model_command(mut settings, active.effort, dialog_trim(input[6..].clone()), keyboard, mut reader, mut ui) {
+                return 1
+            }
+            continue
+        }
         if task_command(input, "/compact") {
             let result = if history.len() <= 1 { CompactResult.Nothing } else {
-                provide { ProjectActivity(extensions, motion) } {
+                provide { ProjectActivity(extensions, motion, inbox) } {
                     activity_mark(.Fold)
                     let outcome = compact_command(settings, active, mut history, mut log, pending.view_linear(),
                                                   dialog_trim(input[8..].clone()), ui)
@@ -554,11 +564,19 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !tui_add(mut ui, .User, visible) || !tui_paint(mut ui) { return 1 }
         }
         healthy = healthy && ui_event(mut extensions, "task", "")
-        let status = provide { ProjectActivity(extensions, motion) } {
+        inbox.with { mut slot => slot = SteerInput { enabled: keyboard } }
+        let status = provide { ProjectActivity(extensions, motion, inbox) } {
             project_task(settings, active, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
                          mut review, mut reader, mut ui)
         }
+        let leftover = inbox.with { mut slot => std.mem.replace(mut slot, SteerInput {}) }
+        if status != 0 && !review.cancelled && !review.private_chat && steer_visible(leftover) {
+            if !tui_close(mut ui) || !steer_recover(leftover) { return 1 }
+        }
         if status != 0 || review.leave { return status }
+        if !review.cancelled && !review.private_chat && !leftover.overflow {
+            ui.unsent = std.mem.replace(mut leftover.draft, ChatDraft {})
+        }
         healthy = healthy && ui_settled(mut extensions, review)
         enter_private = review.private_chat
         if keyboard && automatic_documents && !review.cancelled && !enter_private &&

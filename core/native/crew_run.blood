@@ -98,6 +98,10 @@ priv fn crew_run(request: CrewRequest, settings: Options, config: ChatConfig, li
             result = "error: subagent cancelled."
             break
         }
+        // Corrections belong to the lead even when a worker has the TTY.
+        // A completed report may still be useful. Never run a new worker
+        // action based on the superseded assignment.
+        if live && Activity.urgent() { result = "error: subagent interrupted by the operator."; break }
         result = "error: subagent returned an incomplete response."
         if !received || !finish_stream(mut stream) { break }
         if stream.answer.calls.len() == 0 {
@@ -110,6 +114,7 @@ priv fn crew_run(request: CrewRequest, settings: Options, config: ChatConfig, li
             result = move report
             break
         }
+        if live && Activity.pending() { result = STEER_SKIPPED; break }
         result = "error: invalid subagent tool batch."
         let outputs: Vec<str> = []
         let batch = instructions(stream.answer, inspect, shell, settings.writable.view_linear(), outputs.view_linear(),
@@ -122,6 +127,7 @@ priv fn crew_run(request: CrewRequest, settings: Options, config: ChatConfig, li
         versions.turn += 1
         let repeated = false
         for i in 0..batch.len() {
+            if live && Activity.pending() { break }
             let c = batch[i]
             let issue = if !crew_tool_allowed(c.name, inspect, shell) || c.check.output != "" {
                 "error: this tool or output is not permitted for the current role."
@@ -158,6 +164,7 @@ priv fn crew_run(request: CrewRequest, settings: Options, config: ChatConfig, li
             }
         }
         if cancelled || stop { result = "error: subagent command interrupted."; break }
+        if live && Activity.pending() { result = "error: subagent stopped for an operator update."; break }
         if repeated { result = "error: subagent stopped after repeated tool results."; break }
     }
     if changed != "" { result.push("\nFiles changed by $agent:"); result.push(changed) }

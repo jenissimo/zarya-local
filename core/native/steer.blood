@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+// One per interactive project task. The current foreground watch owns
+// this editor until the terminal is released. It never reads stdin itself.
+priv const STEER_SKIPPED: str = "error: operator supplied a correction. This operation did not run. Review the update before retrying."
+
+priv struct SteerInput {
+    enabled: bool = false
+    waiting: Vec<str> = []
+    draft: ChatDraft = ChatDraft {}
+    notice: str = ""
+    overflow: bool = false
+    hurry: bool = false
+}
+
+priv fn steer_event(key: LiveSceneKey) -> Option<ChatKey> {
+    match key {
+        .Edit(event) => .Some(event),
+        .Up => .Some(ChatKey { key: READER_UP }),
+        .Down => .Some(ChatKey { key: READER_DOWN }),
+        .Left => .Some(ChatKey { key: READER_LEFT }),
+        .Right => .Some(ChatKey { key: READER_RIGHT }),
+        .Space => .Some(ChatKey { key: 32 }),
+        .Enter => .Some(ChatKey { key: 13 }),
+        _ => .None,
+    }
+}
+
+// A submission consumes the rest of this input burst. Do not let an
+// extra pasted CR turn a queued request into an urgent interruption.
+priv fn steer_edit(mut input: SteerInput, event: ChatKey, streaming: bool, width: u64) -> bool {
+    if input.hurry { return true }
+    let count = input.waiting.len()
+    if input.overflow {
+        if event.key == 8 {
+            input.overflow = false
+            input.notice = ""
+            input.draft = ChatDraft {}
+        }
+        return true
+    }
+    if event.key == READER_UP && input.draft.bytes == 0 && count > 0 {
+        chat_editor_set(mut input.draft, input.waiting[count - 1])
+        input.waiting.truncate(count - 1)
+        input.notice = ""
+        return false
+    }
+    if event.key == 13 && !event.shift && !event.alt {
+        if input.draft.bytes == 0 {
+            if count > 0 && streaming { input.hurry = true }
+            return true
+        }
+        let text = chat_editor_take(input.draft)
+        let clean = dialog_trim(text)
+        if clean.starts_with("/") {
+            input.notice = "Wait for prompt to use commands"
+        } else if clean != "" {
+            if count >= 8 {
+                input.notice = "Queue full"
+                return true
+            }
+            input.waiting.push(move text)
+            input.notice = ""
+            input.hurry = streaming && event.ctrl
+        }
+        input.draft = ChatDraft {}
+        return true
+    }
+    let action = chat_action(event) ?? return false
+    input.notice = ""
+    if !chat_editor_step(mut input.draft, ChatPast {}, action, event.key, event.ctrl, event.alt, width.saturating_sub(10)) ||
+       input.draft.bytes > 8192 {
+        // Never send a truncated correction, even after a paste.
+        input.overflow = true
+        input.notice = "Update too long. Backspace clears it."
+        return true
+    }
+    false
+}
+
+priv fn steer_visible(input: SteerInput) -> bool {
+    input.notice != "" || input.draft.bytes != 0 || input.waiting.len() > 0
+}
+
+priv fn steer_row(input: SteerInput, width: u64, style: ThemeColors, streaming: bool, status: str) -> str {
+    let count = input.waiting.len()
+    if input.draft.bytes > 0 && !input.overflow {
+        let prefix = if input.notice != "" { "Queue full " } else if count > 0 { "Queued $count  Steer " } else { "Steer " }
+        return chat_labeled_row(input.draft.chars.view_linear(), input.draft.at, width, style, prefix)
+    }
+    let notice = input.notice
+    let line = if notice != "" && count > 0 { "Queued $count   $notice" }
+        else if notice != "" { notice.clone() }
+        else if streaming { "Queued $count   Enter now   Up edit  |  $status" }
+        else { "Queued $count for lead   Up edit  |  $status" }
+    let row = live_line(line, width) ?? ""
+    "\r\x1b[2K$row"
+}
+
+// The task cannot safely continue after an incomplete exchange or failed
+// journal write. Leave the operator a copyable local recovery message on
+// the original TTY. Never log these drafts or print a potential command.
+priv fn steer_recover(input: SteerInput) -> bool needs { std.sys.Stdio } {
+    if !input.enabled || !watch_console() { return true }
+    for text in input.waiting.view_linear() {
+        if !say("Undelivered update: $text", true) { return false }
+    }
+    if input.draft.bytes != 0 {
+        let text = chat_editor_take(input.draft)
+        if !dialog_trim(text).starts_with("/") && !say("Unsubmitted draft: $text", true) { return false }
+    }
+    true
+}
+
+// Dispatch only between complete model exchanges. Never send user input
+// through a slash-command parser or a menu and never split a tool group.
+priv fn steer_deliver(mut history: Vec<str>, mut log: SessionLog, mut ui: TuiScreen,
+                      mut bytes: u64, schema: str, limit: u64) -> str
+    needs { Activity, ProjectFs, ProjectWrite, std.sys.Stdio } {
+    let editor = SteerInput {}
+    Activity.exchange(mut editor)
+    defer Activity.exchange(mut editor)
+    let rows: Vec<str> = []
+    let extra = 0u64
+    for text in editor.waiting.view_linear() {
+        let row = chat_row("user", text)
+        extra += row.len()
+        rows.push(move row)
+    }
+    let budget = Budget {}
+    let edits: Vec<ContextReplacement> = []
+    let total = bytes + schema.len() + history[0].len()
+    if !context_budget(history.view_linear(), schema, total, extra, rows.len(), limit, mut budget, mut edits) {
+        return "Queued input exceeds the configured context. No queued message was sent."
+    }
+    for i in 0..rows.len() {
+        if !session_message(mut log, rows[i]) { return SESSION_ERROR }
+        bytes += rows[i].len()
+        history.push(std.mem.replace(mut rows[i], ""))
+        if !tui_message(mut ui, .User, editor.waiting[i]) { return "Cannot show the queued message." }
+    }
+    editor.waiting.clear()
+    editor.hurry = false
+    editor.notice = ""
+    ""
+}
+
+test "live corrections are bounded and commands cannot enter project history" {
+    let editor = SteerInput { enabled: true }
+    let enter = ChatKey { key: 13 }
+    for i in 0u64..8 {
+        chat_editor_set(mut editor.draft, "entry $i")
+        assert steer_edit(mut editor, enter, true, 80)
+    }
+    chat_editor_set(mut editor.draft, "ninth")
+    assert steer_edit(mut editor, enter, true, 80)
+    assert editor.waiting.len() == 8 && chat_editor_take(editor.draft) == "ninth"
+    chat_editor_set(mut editor.draft, "  \u{feff}/private secret")
+    assert steer_edit(mut editor, enter, true, 80)
+    assert editor.waiting.len() == 8 && editor.draft.bytes == 0 && editor.notice.starts_with("Wait")
+    assert !steer_edit(mut editor, ChatKey { key: READER_UP }, true, 80)
+    assert chat_editor_take(editor.draft) == "entry 7" && editor.waiting.len() == 7
+    assert steer_edit(mut editor, enter, false, 80)
+    assert steer_edit(mut editor, enter, false, 80)
+    assert !editor.hurry
+    assert steer_edit(mut editor, enter, true, 80) && editor.hurry
+}

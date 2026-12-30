@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // One temporary status line on the ordinary screen. During a running task,
-// keyboard input belongs exclusively to this poller and is never queued for
-// a subsequent task or an approval prompt.
+// keyboard input belongs exclusively to this poller. The project watch
+// may edit a follow-up. Raw events never cross into approval prompts.
 priv struct LiveTerminal {
     width: u64 = 0
     input: u64 = 0
@@ -22,6 +22,7 @@ priv struct LiveTerminal {
     scene_length: u32 = 0
     scene_number: u32 = 0
     scene_modifier: bool = false
+    high: u32 = 0
 }
 
 priv fn live_width(mut term: LiveTerminal) -> bool needs { ApprovalOS } {
@@ -198,7 +199,7 @@ priv fn live_cancel(mut term: LiveTerminal) -> Option<bool>
 // using live_cancel and never see these commands. Consumers must process the
 // complete returned batch in order, including a Cancel after Toggle/Escape.
 @derive(Copy, Eq)
-priv enum LiveSceneKey { Toggle, Next, Previous, Escape, Cancel, Enter, Left, Right, Up, Down, Space }
+priv enum LiveSceneKey { Toggle, Next, Previous, Escape, Cancel, Enter, Left, Right, Up, Down, Space, Edit(ChatKey) }
 
 priv fn live_scene_escape(mut keys: Vec<LiveSceneKey>) {
     // Only the host knows whether Esc closes a gallery, a scene, or cancels.
@@ -269,7 +270,7 @@ priv fn live_scene_key(mut term: LiveTerminal, vk: u32, c: u32, flags: u32,
 // same batch dismissed the gallery or the entire scene. A standalone
 // Esc is held for one poll to distinguish a split VT sequence. At the final
 // network boundary flush it and fail closed on an unconsumed input backlog.
-priv fn live_scene_poll(mut term: LiveTerminal, final_poll: bool) -> Option<Vec<LiveSceneKey>>
+priv fn live_scene_poll(mut term: LiveTerminal, final_poll: bool, editing: bool) -> Option<Vec<LiveSceneKey>>
     needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
     if !term.input_changed || !term.output_changed || !live_width(mut term) {
@@ -297,9 +298,23 @@ priv fn live_scene_poll(mut term: LiveTerminal, final_poll: bool) -> Option<Vec<
                 if !live_width(mut term) { return .None }
                 continue
             }
-            if kind != 1 || event[pos + 1] == 0 { continue }
+            if kind != 1 { continue }
+            let down = event[pos + 1]
             let vk = event[pos + 2] >> 16
             let c = event[pos + 3] >> 16
+            let flags = event[pos + 4]
+            // Prefixes belong to the VT decoder. Decode ordinary text as
+            // UTF-16 here, including Alt releases synthesized by ConPTY.
+            if editing && !term.scene_escape && term.scene_sequence == 0 &&
+               vk != 27 && c != 27 && vk != 119 && vk != 9 && c != 9 && c != 3 &&
+               !(vk == 67 && (flags & 12) != 0 && (flags & 3) == 0) {
+                if chat_text_key(mut term.high, down, vk, c, flags) is .Some(key) {
+                    keys.push(.Edit(key))
+                }
+                continue
+            }
+            if down == 0 { continue }
+            term.high = 0
             if c == 0 && vk != 27 && vk != 67 && vk != 119 && vk != 9 &&
                vk != 13 && (vk < 37 || vk > 40) { continue }
             live_scene_key(mut term, vk, c, event[pos + 4], mut keys)

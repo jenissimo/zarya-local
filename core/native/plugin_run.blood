@@ -33,6 +33,7 @@ priv fn plugin_action(tool: ProjectCall, settings: Options, link: ModelLink, res
         if batch.len() != 1 { return PLUGIN_RUN_ERROR }
         let c = batch[0]
         let issue = c.error.clone()
+        if live && Activity.pending() && !inspecting(name) { issue = STEER_SKIPPED }
         if issue == "" && failed != "" && (name == "edit" || name == "write") {
             issue = "error: a previous operation failed. Submit a new call."
         }
