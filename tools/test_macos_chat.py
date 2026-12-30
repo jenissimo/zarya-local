@@ -123,6 +123,11 @@ class MacBuilder(unittest.TestCase):
         calls = self.mock_build()
         mac.build(self.source, self.objects, self.output, project=True)
         by_name = {name: args for args, _, name in calls}
+        commands = [args for args, _, name in calls if name == 'Project source compile']
+        self.assertEqual([Path(args[args.index('-c') + 1]).name for args in commands],
+                         ['files.c', 'session_store.c'])
+        for args in commands:
+            self.assertIn(Path(args[args.index('-o') + 1]), [Path(arg) for arg in by_name['Chat link']])
         compile_args = by_name['Project source compile']
         self.assertEqual(compile_args[1:4], ['--sdk', 'macosx', 'clang'])
         self.assertIn('-arch', compile_args)

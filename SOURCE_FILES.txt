@@ -172,6 +172,7 @@ core/native/reader_cli.blood
 core/native/reader_terminal.blood
 core/native/reader_view.blood
 core/native/recovery.blood
+core/native/replay_rows.blood
 core/native/report_detail.blood
 core/native/reports.blood
 core/native/restore.blood
@@ -217,6 +218,8 @@ core/posix/files.blood
 core/posix/files.c
 core/posix/main.blood
 core/posix/package.blood
+core/posix/session.blood
+core/posix/session_store.c
 core/prompts/check.md
 core/prompts/implement-and-review.md
 core/prompts/implement.md
@@ -400,6 +403,7 @@ core/test/orbit.lua
 core/test/orbit.py
 core/test/posix_files.py
 core/test/posix_project.py
+core/test/posix_sessions.py
 core/test/private_switch.py
 core/test/process_meter.py
 core/test/profile_validation.py

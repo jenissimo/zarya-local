@@ -116,6 +116,14 @@ def objects_for(directory, target, project=False):
     return parts
 
 
+def project_sources():
+    for name in ('files.c', 'session_store.c'):
+        source = blood_chat.CORE / 'posix' / name
+        if not source.is_file() or source.is_symlink():
+            raise ValueError('Missing trusted POSIX project source.')
+        yield source
+
+
 def link_linux(objects, luajit, output, project=False):
     new_path(output)
     if sys.platform != 'linux' or platform.machine().lower() != 'x86_64':
@@ -126,11 +134,8 @@ def link_linux(objects, luajit, output, project=False):
         env = {'PATH': '/usr/bin:/bin', 'HOME': temp, 'LC_ALL': 'C'}
         archive = luajit.resolve(strict=True)
         posix_luajit.verify(archive, root, env, 'x86_64')
-        if project:
-            boundary = blood_chat.CORE / 'posix' / 'files.c'
-            if not boundary.is_file() or boundary.is_symlink():
-                raise ValueError('Missing trusted POSIX project source.')
-            obj = root / 'files.o'
+        for boundary in project_sources() if project else ():
+            obj = root / (boundary.stem + '.o')
             subprocess.run(['/usr/bin/gcc', '-std=c11', '-O2', '-fPIC', '-c', boundary, '-o', obj],
                            cwd=root, check=True, env=env, stdin=subprocess.DEVNULL)
             validate_object(obj, 'linux-x64')

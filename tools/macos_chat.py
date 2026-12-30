@@ -97,13 +97,10 @@ def build(source, objects, output, project=False):
                  'libluajit.a'], src, env, 'LuaJIT static build')
         archive = src / 'libluajit.a'
         verify_archive(archive, root, env)
-        if project:
-            project_c = Path(__file__).resolve().parents[1] / 'core' / 'posix' / 'files.c'
-            if not project_c.is_file() or project_c.is_symlink():
-                raise ValueError('Missing trusted POSIX project source.')
-            staged = root / 'files.c'
+        for project_c in posix_chat.project_sources() if project else ():
+            staged = root / project_c.name
             shutil.copyfile(project_c, staged)
-            project_obj = root / 'files.o'
+            project_obj = root / (project_c.stem + '.o')
             command(['/usr/bin/xcrun', '--sdk', 'macosx', 'clang', '-arch', 'arm64',
                      '-mmacosx-version-min=15.0', '-std=c11', '-O2', '-c', staged,
                      '-o', project_obj], root, env, 'Project source compile')

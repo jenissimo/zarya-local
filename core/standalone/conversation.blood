@@ -147,6 +147,7 @@ priv struct Options {
     network: bool = false
     save: bool = false
     resume: str = ""
+    record_as: str = ""
 }
 
 @derive(Copy)
@@ -166,6 +167,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     let ask_output = false
     let ephemeral = chat_only || (std.sys.Env.var("ZARYA_NO_SESSION") ?? "") == "1"
     let resume = ""
+    let record_as = ""
     let picked = false
     let interactive = false
     let task: Option<str> = .None
@@ -178,6 +180,13 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         if !chat_only && arg == "--read-only" { read_only = true; continue }
         if !chat_only && arg == "--no-session" { ephemeral = true; continue }
         if !chat_only && arg == "--interactive" { interactive = true; continue }
+        if program == "zarya-posix" && arg == "--save-session" {
+            if record_as != "" { fail Exit { code: fail_chat(help) } }
+            record_as = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
+            if record_as == "" || record_as.starts_with("-") { fail Exit { code: fail_chat(help) } }
+            i += 1
+            continue
+        }
         if !chat_only && arg == "--sandbox" { sandbox = true; continue }
         if !chat_only && arg == "--protect" { protect = true; continue }
         if !chat_only && program == "zarya" && arg == "--allow" {
@@ -250,6 +259,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         fail Exit { code: fail_chat("--ask-output requires an interactive project terminal and --sandbox.") }
     }
     let save = !ephemeral && !flags.private_chat && !flags.chat && writable.len() == 0
+    if record_as != "" && (!save || !read_only || picked || flags.last) { fail Exit { code: fail_chat(help) } }
     if (flags.pick && flags.last) || (!save && (flags.last || flags.pick)) {
         fail Exit { code: fail_chat(help) }
     }
@@ -278,7 +288,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         task = read_task()
         if task is .None { fail Exit { code: fail_chat("Unable to read UTF-8 input.") } }
     }
-    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, allowed, outputs, ask_output, save, resume }
+    Options { address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, allowed, outputs, ask_output, save, resume, record_as }
 }
 
 priv fn private_session(settings: Options) -> u8

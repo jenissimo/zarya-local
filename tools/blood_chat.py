@@ -251,7 +251,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
                 raise ValueError(f'Duplicate module {file.name}')
             shutil.copy2(file, stage)
     if inspect:
-        for name in 'message path_parts inspect grep glob ignore_rules context_fold'.split():
+        for name in 'message replay_rows path_parts inspect grep glob ignore_rules context_fold'.split():
             shutil.copy2(CORE / 'native' / (name + '.blood'), stage)
     if agent:
         from blood_themes import stage_themes

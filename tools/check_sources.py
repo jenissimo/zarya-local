@@ -31,7 +31,8 @@ REQUIRED = set(PINS) | {
     "engine/licenses/QEngine.txt", "engine/licenses/Strata-ggml.txt", "engine/licenses/ggml.txt",
     "tools/models.json", "engine/ze/models.json", "zarya.py", "tools/build_luajit.py",
     "tools/launcher/main.blood", "core/native/main.blood", "core/standalone/main.blood",
-    "core/posix/main.blood", "core/posix/files.c", "reader/blood/reader_blocks.blood",
+    "core/posix/main.blood", "core/posix/files.c", "core/posix/session_store.c",
+    "core/posix/session.blood", "core/native/replay_rows.blood", "reader/blood/reader_blocks.blood",
 }
 RUST_LOCKS = {"core/Cargo.lock", "reader/Cargo.lock"}
 SUFFIXES = set(".md .txt .lua .py .rs .blood .toml .lock .h .c .cpp .cu .cuh .inc .css .html .js "

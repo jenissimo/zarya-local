@@ -32,9 +32,10 @@ From the repository root, run the local tests. The second suite starts a tempora
 ~~~sh
 python3 -B core/test/posix_files.py
 python3 -B core/test/posix_project.py "$PWD/out/inspect/zarya-posix"
+python3 -B core/test/posix_sessions.py "$PWD/out/inspect/zarya-posix"
 ~~~
 
-Launch from a project you want the local model to inspect. Use a trusted external server bound to loopback. The server can retain prompts, tool results and cache entries. This client keeps no session journal. A literal prompt can remain in shell history. Use -p - to read it from standard input.
+Launch from a project you want the local model to inspect. Use a trusted external server bound to loopback. The server can retain prompts, tool results and cache entries. By default the client keeps history in memory. A literal prompt can remain in shell history. Use -p - to read it from standard input.
 
 ~~~sh
 export ZARYA_URL=http://127.0.0.1:18089/v1
@@ -48,6 +49,21 @@ Use `-p` for one task. For an ongoing read-only conversation, start at a termina
 Use `/private` or `/incognito` for a separate conversation without tools or project messages. Inside it, `/new` and `/clear` clear only private history. Use `/back` to discard that conversation and return to the previous project and effort setting. Use `/exit` to leave the client. Lines starting with a slash are treated as local commands in both parts of this interactive project session.
 
 The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid or interrupted model response ends the session. Neither mode provides shell commands, file writes, downloads, managed inference or project plug-ins.
+
+## Saving project conversations
+
+Choose an explicit name to record a new conversation or resume an existing one in the same project. Use 1 to 64 ASCII letters, digits, underscores or hyphens, without a leading hyphen or extension.
+
+~~~sh
+out/inspect/zarya-posix --read-only --save-session parser -p 'Find the parser tests.'
+out/inspect/zarya-posix --read-only --resume parser --interactive
+~~~
+
+`/resume NAME` switches to a validated project session. A failed switch keeps the current conversation. `/new` and `/clear` close the project journal and start an in-memory conversation. Inside `/private` these commands affect only private memory. The client never records private messages. `--no-session` or `ZARYA_NO_SESSION=1` disables all project history on disk, including resume.
+
+Sessions are plaintext under `$ZARYA_HOME/sessions` or `$HOME/.zarya/sessions`, grouped by project device and inode. The recorded project path must still match. Use a private local directory outside the project with an absolute path and no symlinks. Directories use 0700 and files use 0600. Tool inputs and results can contain sensitive material. The host locks each journal for one writer and appends a turn after the model completes it. A failed first turn can leave a header with the project path. No historical tool calls execute during replay.
+
+File locks are advisory. Keep the state directory away from other writers. An interrupted filesystem write can leave an incomplete journal. The client refuses to resume damaged or incomplete turns and leaves the file available for inspection.
 
 ## File access
 

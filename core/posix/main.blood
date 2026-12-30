@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const POSIX_HELP: str = "zarya-posix --read-only [-p TEXT | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Read-only project tools use the current directory. Use -p - for stdin. No session files. Use --private for tool-free chat."
+priv const POSIX_HELP: str = "zarya-posix --read-only [-p TEXT | --interactive] [--save-session NAME | --resume NAME] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Read-only project tools use the current directory. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
 
 priv struct ProjectCall {
     id: str
@@ -31,9 +31,13 @@ priv fn inspection_batch(answer: Answer) -> Option<Vec<ProjectCall>> needs { Sse
 // A failed or incomplete tool batch terminates the session. Never issue a
 // later request from partially updated history.
 priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot,
-                     mut memory: ChatMemory, user: str) -> u8
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua }
+                     mut memory: ChatMemory, user: str, task: str, mut file: PosixLog) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua, PosixStore }
 {
+    if file.name != "" && file.fd < 0 && !posix_log_open(project, mut file, true, mut memory) {
+        return fail_chat("Cannot create this session. Choose a new name and a private state directory.")
+    }
+    let start = memory.history.len()
     let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
     memory.bytes += user.len()
     memory.history.push(user.clone())
@@ -57,11 +61,13 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         }
         if stream.answer.calls.len() == 0 {
             let reply = chat_reply(mut stream) ?? return fail_chat("No complete answer.")
-            if !say(reply, false) { return 1 }
             let final_row = chat_row("assistant", reply)
             memory.bytes += final_row.len()
             memory.history.push(move final_row)
-            return 0
+            if !posix_log_commit(mut file, memory, start, task) {
+                return fail_chat("Cannot save the completed turn. Check the session before continuing.")
+            }
+            return if say(reply, false) { 0 } else { 1 }
         }
         count += stream.answer.calls.len()
         if count > 128 { return fail_chat("Project tool call limit reached.") }
@@ -88,22 +94,35 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
     }
 }
 
-priv const INSPECT_BANNER: str = "ZARYA   read-only project   /new   /private   /effort   /exit\nHistory stays in memory. The local server controls its cache and logs."
+priv fn inspect_banner(file: PosixLog) -> bool needs { std.sys.Stdio } {
+    let name = file.name
+    let mode = if name == "" { "In-memory history." } else { "Saving project turns to $name.jsonl." }
+    say("ZARYA   read-only project   /new   /resume NAME   /private   /effort   /exit\n$mode The local server controls its cache and logs.", true)
+}
 
 priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
-    needs { ModelAccess, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua }
+    needs { ModelAccess, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua, PosixStore }
 {
     let config = prompt_config(INSPECT_PROMPT, PROMPT_SOURCE, settings.model, settings.effort, 98304)
         ?? return fail_chat("Invalid Lua prompt or model settings.")
     let memory = chat_memory(config.system)
+    let file = PosixLog { name: settings.record_as.clone() }
+    defer posix_log_close(mut file)
+    if file.name != "" && !posix_log_name(file.name) { return fail_chat("Invalid session name.") }
+    if settings.flags.pick {
+        file.name = settings.resume.clone()
+        if !posix_log_open(project, mut file, false, mut memory) {
+            return fail_chat("Cannot resume this session. Check the name, project, permissions and journal.")
+        }
+    }
     if settings.task is .Some(task) {
         if blank(task) { return fail_chat(POSIX_HELP) }
-        return inspect_turn(settings, config, project, mut memory, chat_row("user", task))
+        return inspect_turn(settings, config, project, mut memory, chat_row("user", task), task, mut file)
     }
     let reader = chat_reader()
     let controls = ChatControlState { effort: config.effort.clone() }
     let efforts = GLIMMER_EFFORTS
-    if !say(INSPECT_BANNER, true) { return 1 }
+    if !inspect_banner(file) { return 1 }
     loop {
         let line = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
         let task = line ?? return 0
@@ -113,8 +132,23 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
             let cmd = std.text.ascii_lower_str(trimmed)
             if cmd == "/exit" || cmd == "/quit" { return 0 }
             if cmd == "/new" || cmd == "/clear" {
+                posix_log_close(mut file)
                 memory = chat_memory(config.system)
-                if !say("New project conversation.", true) { return 1 }
+                if !inspect_banner(file) { return 1 }
+                continue
+            }
+            if cmd.starts_with("/resume ") && settings.save {
+                let next = PosixLog { name: dialog_trim(trimmed[8..].clone()) }
+                let restored = chat_memory(config.system)
+                if !posix_log_open(project, mut next, false, mut restored) {
+                    posix_log_close(mut next)
+                    if !say("Cannot resume. Current conversation unchanged.", true) { return 1 }
+                    continue
+                }
+                posix_log_close(mut file)
+                file = move next
+                memory = move restored
+                if !inspect_banner(file) { return 1 }
                 continue
             }
             if cmd == "/private" || cmd == "/incognito" {
@@ -125,11 +159,11 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                 let back = false
                 let result = converse(settings.address, settings.model, chat, settings.limit, .None, mut reader, true, mut back)
                 if result != 0 || !back { return result }
-                if !say(INSPECT_BANNER, true) { return 1 }
+                if !inspect_banner(file) { return 1 }
                 continue
             }
             if cmd == "/help" {
-                if !say(INSPECT_BANNER, true) { return 1 }
+                if !inspect_banner(file) { return 1 }
                 continue
             }
             let features = ChatControlFeatures { read_only: true }
@@ -147,7 +181,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
             if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
             continue
         }
-        let result = inspect_turn(settings, config, project, mut memory, user)
+        let result = inspect_turn(settings, config, project, mut memory, user, task, mut file)
         if result != 0 { return result }
     }
 }
@@ -158,13 +192,13 @@ pub fn main() -> u8 {
                   std.sys.Clock.Live, ChatLua, SseHost, ExternalAccess } {
             let settings = options("zarya-posix", POSIX_HELP, false) catch { Exit { code } => return code }
             if settings.address == "" || settings.flags.events || settings.flags.trust_project ||
-               settings.flags.last || settings.flags.pick { return fail_chat(POSIX_HELP) }
+               settings.flags.last || (settings.flags.pick && (!settings.read_only || settings.resume == "")) { return fail_chat(POSIX_HELP) }
             if settings.flags.private_chat || settings.flags.chat {
                 if settings.read_only { return fail_chat(POSIX_HELP) }
                 return private_session(settings)
             }
             if !settings.read_only { return fail_chat(POSIX_HELP) }
-            provide { ProjectFs } {
+            provide { ProjectFs, PosixStore } {
                 let project = project_root() ?? return fail_chat("Cannot open this project.")
                 defer { let _ = project_close(project) }
                 inspect_session(settings, project)

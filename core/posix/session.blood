@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only an operator-selected name can open a session. The file boundary has
+// no tool dispatch and the private conversation never receives this service.
+priv extern service PosixStore {
+    fn directory(root: i32, create: u32, @ptr mut cwd: [u8], cap: u64) -> i32 = "zarya_session_dir"
+    fn open(dir: i32, @ptr name: [u8], len: u64, create: u32) -> i32 = "zarya_session_open"
+    fn read(dir: i32, fd: i32, @ptr name: [u8], len: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_session_read"
+    fn append(dir: i32, fd: i32, @ptr name: [u8], len: u64, offset: u64,
+              @ptr data: [u8], count: u64) -> i32 = "zarya_session_append"
+}
+
+priv const POSIX_LOG_BYTES: u64 = 32 * 1024 * 1024
+priv const POSIX_LOG_LINES: u64 = 65536
+priv struct PosixLog {
+    name: str = ""
+    dir: i32 = -1
+    fd: i32 = -1
+    size: u64 = 0
+    lines: u64 = 0
+    folder: str = ""
+}
+
+priv fn posix_log_name(name: str) -> bool {
+    if name == "" || name.len() > 64 || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn posix_log_close(mut log: PosixLog) needs { ProjectFs } {
+    if log.fd >= 0 { let _ = ProjectFs.release(log.fd) }
+    if log.dir >= 0 { let _ = ProjectFs.release(log.dir) }
+    log = PosixLog {}
+}
+
+// Restrict this profile to complete, text-only inspection turns. Reuse the
+// native reader's key, role, tool ID and batch validation. Saved calls are
+// historical data, never instructions to read a file on the current host.
+priv fn posix_log_replay(data: [u8], mut file: PosixLog, mut memory: ChatMemory) -> bool needs { SseHost } {
+    if data.len == 0 || data.len > POSIX_LOG_BYTES || data[data.len - 1] != '\n' { return false }
+    let doc = std.json.Doc.new()
+    let log = ReplayLog {}
+    let at = 0u64
+    let lines = 0u64
+    let complete = true
+    let bytes = memory.bytes
+    while at < data.len {
+        let end = std.bytes.find_byte(data, at, data.len, '\n')
+        if end == at || end - at > CHAT_INPUT_LIMIT || lines >= POSIX_LOG_LINES { return false }
+        let line = data[at..end]
+        if !std.bytes.is_valid_utf8(line) || decode(mut doc, line, detached_sink()) != .Ok { return false }
+        let row = doc.root()
+        if lines == 0 {
+            if !replay_keys(row, ["folder"]) || (row.get("folder") ?? return false).as_str() != .Some(file.folder.clone()) {
+                return false
+            }
+        } else {
+            if !replay_keys(row, ["m", "asked"]) || !replay_message(row, mut log) { return false }
+            let msg = row.get("m") ?? return false
+            let role = (msg.get("role") ?? return false).as_str() ?? return false
+            if complete {
+                if role != "user" { return false }
+                let question = (row.get("asked") ?? return false).as_str() ?? return false
+                if blank(question) || (msg.get("content") ?? return false).as_str() != .Some(question) { return false }
+                complete = false
+            } else if role == "assistant" {
+                if msg.get("tool_calls") is .Some(calls) {
+                    let items = calls.elems()
+                    while items.next(calls) is .Some(call) {
+                        let fun = call.get("function") ?? return false
+                        let name = (fun.get("name") ?? return false).as_str() ?? return false
+                        if name != "read" && name != "ls" && name != "find" && name != "grep" { return false }
+                    }
+                } else { complete = true }
+            } else if role != "tool" { return false }
+            bytes += log.rows[log.rows.len() - 1].wire.len()
+            if bytes + INSPECT_SCHEMA.len() > CHAT_INPUT_LIMIT { return false }
+        }
+        at = end + 1
+        lines += 1
+    }
+    // A valid header alone is an empty session after a failed first turn.
+    if !complete || log.pending.len() != 0 { return false }
+    for i in 0..log.rows.len() {
+        memory.history.push(std.mem.replace(mut log.rows[i].wire, ""))
+    }
+    memory.bytes = bytes
+    file.lines = lines
+    file.size = data.len
+    true
+}
+
+// The caller owns all handles, including on a partial failure. Nothing has
+// been added to memory until the complete transcript has been validated.
+priv fn posix_log_open(project: ProjectRoot, mut file: PosixLog, create: bool, mut memory: ChatMemory)
+    -> bool needs { PosixStore, SseHost }
+{
+    if file.dir >= 0 || file.fd >= 0 || !posix_log_name(file.name) { return false }
+    let cwd = Vec.filled<u8>(4096, 0)
+    let how = if create { 1u32 } else { 0u32 }
+    file.dir = PosixStore.directory(project.fd, how, mut cwd.slice_mut(0, 4096), 4096)
+    if file.dir < 0 { return false }
+    let n = std.bytes.find_byte(cwd.view_linear(), 0, 4096, 0)
+    if n == 0 || n >= 4096 || cwd[0] != '/' { return false }
+    file.folder = std.bytes.to_str(cwd.view_linear()[..n]) ?? return false
+    file.fd = PosixStore.open(file.dir, file.name, file.name.len(), how)
+    if file.fd < 0 { return false }
+    if create {
+        // Keep the name resumable even when the first model call fails.
+        let header = std.bytes.Bytes.new()
+        header.push_str("{\"folder\":")
+        std.json.push_str_bytes(mut header, file.folder)
+        header.push_str("}\n")
+        if PosixStore.append(file.dir, file.fd, file.name, file.name.len(), 0, header.view_of(), header.len()) != 0 {
+            return false
+        }
+        file.size = header.len()
+        file.lines = 1
+        return true
+    }
+    let size = PosixStore.read(file.dir, file.fd, file.name, file.name.len(), mut cwd.slice_mut(0, 1), 0)
+    if size <= 0 || size.to_u64() > POSIX_LOG_BYTES { return false }
+    let count = size.to_u64()
+    let data = Vec.filled<u8>(count, 0)
+    if PosixStore.read(file.dir, file.fd, file.name, file.name.len(), mut data.slice_mut(0, count), count) != size {
+        return false
+    }
+    posix_log_replay(data.view_linear(), mut file, mut memory)
+}
+
+// Persist one whole turn, including all call/results, only after a valid stop.
+// Never write the system prompt or rows from the separate private memory.
+priv fn posix_log_commit(mut file: PosixLog, memory: ChatMemory, start: u64, task: str) -> bool needs { PosixStore } {
+    if file.name == "" { return true }
+    let count = memory.history.len()
+    if file.fd < 0 || start == 0 || start + 2 > count || memory.bytes + INSPECT_SCHEMA.len() > CHAT_INPUT_LIMIT {
+        return false
+    }
+    let data = std.bytes.Bytes.new()
+    let added = count - start
+    if added > POSIX_LOG_LINES - file.lines { return false }
+    for i in start..count {
+        let offset = data.len()
+        data.push_byte('{')
+        if i == start {
+            data.push_str("\"asked\":")
+            std.json.push_str_bytes(mut data, task)
+            data.push_byte(',')
+        }
+        data.push_str("\"m\":")
+        data.push_str(memory.history[i])
+        data.push_str("}\n")
+        if data.len() - offset - 1 > CHAT_INPUT_LIMIT || data.len() > POSIX_LOG_BYTES - file.size { return false }
+    }
+    if PosixStore.append(file.dir, file.fd, file.name, file.name.len(), file.size, data.view_of(), data.len()) != 0 {
+        return false
+    }
+    file.size += data.len()
+    file.lines += added
+    true
+}
