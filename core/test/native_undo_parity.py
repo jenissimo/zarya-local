@@ -133,7 +133,11 @@ class UndoParity(unittest.TestCase):
                                          ("/resume " + saved.name, "REOPENED-781D", True)):
             if command:
                 app.key(command + "\r")
-                self.expect(app, lambda s: s.rfind("›") > s.rfind(command) >= 0)
+                # The banner already lists /new. Wait for the submitted
+                # command and the *following* prompt, or a fast second
+                # submit can correctly trigger the pasted-input guard.
+                self.expect(app, lambda s: s.rfind("›") > s.rfind("› " + command) >= 0)
+                self.assertNotIn("Queued input discarded", app.screen())
             app.key("/build check project\r")
             self.expect(app, result)
             messages = self.requests[-1][2]["messages"]
