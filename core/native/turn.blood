@@ -88,7 +88,7 @@ priv fn result_row(id: str, content: str) -> str {
 priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
                      mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str]) -> u8
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ModelAccess, PeerCheck }
 {
     let head = Head { events: settings.flags.events }
     let pins: Vec<u64> = []
@@ -148,7 +148,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                      mut answer: FinalAnswer, mut history: Vec<str>, mut log: SessionLog, mut pins: Vec<u64>,
                      aborted: [str]) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ModelAccess, PeerCheck }
 {
     let schema = project_schema(settings)
     let bytes = schema.len()
@@ -159,8 +159,12 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
     let calls = 0u64
     let interactive = settings.task is .None
     loop {
+        let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
+        defer ModelAccess.close(mut link)
+        let problem = ModelAccess.prepare(mut link, settings.model, config.effort, false)
+        if problem != "" { return problem }
         let turn = Budget {}
-        answer_budget(settings.limit, bytes / 3 + 8 * history.len(), 48000, mut turn)
+        answer_budget(link.limit, bytes / 3 + 8 * history.len(), 48000, mut turn)
         if bytes > CHAT_INPUT_LIMIT || turn.answer <= 1 { return "Project task exceeds the configured context." }
         if first {
             if !session_first(mut log, mut pins, task, aborted, history[history.len() - 1]) { return SESSION_ERROR }
@@ -169,6 +173,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         let body = request_json(history.view_linear(), RequestOptions {
             model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
             effort: config.effort.clone(), tools: schema.clone(),
+            defaults: link.defaults.clone(),
         })
         let stream = chat_stream(turn.thoughts)
         stream.allow_tools = true
@@ -176,7 +181,8 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         if !settings.read_only { stream.argument_limit = CHANGE_ARGS }
         if interactive && !say("  Thinking ...", true) { return "Cannot write the task status." }
         let start = if head.events { std.sys.Clock.now() } else { 0u64 }
-        let received = post_chat(settings.address, body.view_of(), mut stream)
+        let received = post_chat(link, body.view_of(), mut stream)
+        ModelAccess.close(mut link)
         let complete = received && finish_stream(mut stream)
         if interactive && complete && stream.answer.now.has_completion {
             let tokens = stream.answer.now.completion

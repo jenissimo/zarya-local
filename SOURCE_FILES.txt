@@ -98,6 +98,11 @@ core/native/check.blood
 core/native/child.blood
 core/native/diagnostics.blood
 core/native/dialog.blood
+core/native/engine.blood
+core/native/engine_config.blood
+core/native/engine_health.blood
+core/native/engine_identity.blood
+core/native/engine_launch.blood
 core/native/events.blood
 core/native/evidence.blood
 core/native/extract.blood
@@ -233,6 +238,7 @@ core/test/model_meter.py
 core/test/native_agent.py
 core/test/native_changes.py
 core/test/native_console.py
+core/test/native_engine.py
 core/test/native_events.py
 core/test/native_evidence.py
 core/test/native_iterations.py

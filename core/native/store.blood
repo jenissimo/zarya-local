@@ -22,9 +22,13 @@ priv fn store_name(path: str) -> Option<Vec<u16>> {
 // Compare normalized long names as well as checking OPEN_REPARSE_POINT.
 // A short DOS alias must not provide a second spelling of a reserved file.
 priv fn store_metadata(h: u64, path: [u16], folder: bool) -> Option<StoreMeta> needs { ProjectFs } {
+    checked_metadata(h, path, folder, false)
+}
+
+priv fn checked_metadata(h: u64, path: [u16], folder: bool, shared_weight: bool) -> Option<StoreMeta> needs { ProjectFs } {
     let info: [u32; 13] = [0; 13]
     if ProjectFs.info(h, mut info) == 0 || (info[0] & 0x440) != 0
-        || ((info[0] & 0x10) != 0) != folder || (!folder && info[10] != 1) { return .None }
+        || ((info[0] & 0x10) != 0) != folder || (!folder && !shared_weight && info[10] != 1) { return .None }
     let n = path.len
     let actual = Vec.filled<u16>(n, 0)
     let got = ProjectFs.final_path(h, mut actual.slice_mut(0, n), n.to_u32(), 0).to_u64()

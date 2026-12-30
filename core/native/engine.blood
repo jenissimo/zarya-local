@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: Apache-2.0
+// Public requests hold a shared lease through the last SSE byte. Launch,
+// manual stop and the full lifetime of a private job require exclusivity.
+priv const ENGINE_BUSY: str = "QEngine is in use or not ready. Wait for the other window to finish."
+priv const ENGINE_UNKNOWN: str = "Cannot verify the managed QEngine listener. No request was sent."
+priv const ENGINE_PAUSED: str = "Loading QEngine is paused by the installation's PAUSE file."
+priv const ENGINE_FAILED: str = "QEngine did not start. Check the managed installation."
+
+priv struct ModelLink {
+    address: str
+    limit: u64
+    pid: u32 = 0
+    defaults: str = ""
+    extra: str = ""
+    child: WinChild = WinChild {}
+    gate: u64 = 0
+    pid_file: str = ""
+    pins: Vec<u64> = []
+}
+
+priv fn close_link(mut link: ModelLink) needs { WinLaunch, WinJobs, ProjectFs, ProjectWrite, ChildPipe } {
+    if link.gate == 0 && link.pins.len() == 0 && link.child.job == 0 { return }
+    engine_cleanup(mut link.child, link.pid_file)
+    if link.gate != 0 {
+        let _ = ProjectFs.close(link.gate)
+        link.gate = 0
+    }
+    project_release(link.pins)
+    link.pins.clear()
+}
+
+priv fn engine_shared(path: str) -> Option<u64> needs { ProjectFs } {
+    let name = store_name(path) ?? return .None
+    let h = ProjectFs.open(name, 0x80000000, 1, 0, 3, 0x00200080, 0)
+    if !win_owned(h) { return .None }
+    if store_metadata(h, name, false) is .Some(_) { return .Some(h) }
+    let _ = ProjectFs.close(h)
+    .None
+}
+
+// A competing public client can spend minutes loading the model. Wait for
+// its shared lease instead of queuing an exclusive open behind its first
+// request. Only compete for a launch when the listener is absent.
+priv fn engine_join(path: str, address: str, mut info: EngineHealth) -> Option<(u64, bool)>
+    needs { ProjectFs, ChildPipe, std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck }
+{
+    let name = store_name(path) ?? return .None
+    let deadline = std.sys.Clock.now().saturating_add(600_000_000_000)
+    let probe_at = std.sys.Clock.now().saturating_add(500_000_000)
+    while std.sys.Clock.now() < deadline {
+        let h = ProjectFs.open(name, 0x80000000, 1, 0, 3, 0x00200080, 0)
+        if win_owned(h) {
+            if store_metadata(h, name, false) is .None { let _ = ProjectFs.close(h); return .None }
+            let status = engine_probe(address, mut info)
+            if status == .Online { return .Some((h, true)) }
+            let _ = ProjectFs.close(h)
+            if status == .Invalid { return .None }
+        } else {
+            let error = ProjectFs.error()
+            if error == 32 {
+                if std.sys.Clock.now() >= probe_at {
+                    let status = engine_probe(address, mut info)
+                    if status == .Invalid || (status == .Online && info.owner != 0) { return .None }
+                    probe_at = std.sys.Clock.now().saturating_add(2_000_000_000)
+                }
+                ChildPipe.pause(75)
+                continue
+            }
+            if error != 2 { return .None }
+        }
+        let exclusive = ProjectFs.open(name, 0xc0000000, 0, 0, 4, 0x00200080, 0)
+        if win_owned(exclusive) {
+            if store_metadata(exclusive, name, false) is .Some(_) { return .Some((exclusive, false)) }
+            let _ = ProjectFs.close(exclusive)
+            return .None
+        }
+        if ProjectFs.error() != 32 { return .None }
+        ChildPipe.pause(75)
+    }
+    .None
+}
+
+priv fn engine_check(profile: EngineProfile, info: EngineHealth, stop: bool) -> bool
+    needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, std.Unsafe }
+{
+    if !engine_pid(profile.pid_file, info.launcher, false) || (stop && (info.active || info.owner != 0 || !info.ready)) {
+        return false
+    }
+    if !engine_identity(info.launcher, info.engine, profile.program, profile.port, stop) { return false }
+    if stop { let _ = engine_pid(profile.pid_file, info.launcher, true) }
+    true
+}
+
+priv fn engine_wait(profile: EngineProfile, owner: u32, child: WinChild, mut info: EngineHealth) -> str
+    needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, std.Unsafe, ChildPipe,
+            std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck }
+{
+    let deadline = std.sys.Clock.now().saturating_add(600_000_000_000)
+    let launcher = WinJobs.id(child.process)
+    while std.sys.Clock.now() < deadline {
+        if WinJobs.wait(child.process, 150) != 258 { return ENGINE_FAILED }
+        let status = engine_probe(profile.address, mut info)
+        if status == .Absent { continue }
+        if status != .Online || info.launcher != launcher || info.owner != owner
+            || !engine_check(profile, info, false) { return ENGINE_UNKNOWN }
+        if info.ready { return "" }
+    }
+    "QEngine took more than ten minutes to load."
+}
+
+priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop: bool) -> str
+    needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, std.Unsafe, ChildPipe,
+            std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck, std.sys.Env }
+{
+    let state = secret_join(profile.root, "state")
+    let lock = secret_join(state, "server.lock")
+    let info = EngineHealth {}
+    if link.child.job != 0 {
+        // A later turn of the same private session must still point at the
+        // process this client started. Never reconnect by address alone.
+        if owner == 0 || link.gate == 0 || WinJobs.wait(link.child.process, 0) != 258
+            || engine_probe(profile.address, mut info) != .Online || !info.ready
+            || info.owner != owner || info.launcher != WinJobs.id(link.child.process)
+            || !engine_check(profile, info, false) { return ENGINE_UNKNOWN }
+        link.pid = info.engine
+        link.limit = std.num.min(link.limit, info.room)
+        return ""
+    }
+    let cwd = scope_path(".") ?? return ENGINE_CONFIG_ERROR
+    if scope_intersects(profile.root, cwd) || !store_folder(profile.root, false, mut link.pins)
+        || !store_folder(state, true, mut link.pins) { return ENGINE_CONFIG_ERROR }
+    link.pid_file = profile.pid_file.clone()
+    link.address = profile.address.clone()
+    link.defaults = profile.defaults.clone()
+    if owner != 0 { link.extra = ",\"zarya_owner\":$owner" }
+    if owner == 0 && !stop {
+        let (h, shared) = engine_join(lock, profile.address, mut info) ?? return ENGINE_BUSY
+        link.gate = h
+        if shared {
+            if info.owner != 0 || !info.ready { return ENGINE_BUSY }
+            if !engine_check(profile, info, false) { return ENGINE_UNKNOWN }
+            link.pid = info.engine
+            link.limit = std.num.min(link.limit, info.room)
+            return ""
+        }
+    } else { link.gate = store_lock(lock) ?? return ENGINE_BUSY }
+    // Re-probe under the exclusive lock. The listener may have changed.
+    let status = engine_probe(profile.address, mut info)
+    if status == .Invalid { return ENGINE_UNKNOWN }
+    if status == .Online {
+        if !info.ready || info.owner != 0 { return ENGINE_BUSY }
+        if (stop || owner != 0) && info.active { return ENGINE_BUSY }
+        if !engine_check(profile, info, false) { return ENGINE_UNKNOWN }
+    }
+    if stop {
+        if status == .Online && !engine_check(profile, info, true) { return ENGINE_UNKNOWN }
+        return ""
+    }
+    if status == .Absent || owner != 0 {
+        let pause = store_name(profile.pause) ?? return ENGINE_CONFIG_ERROR
+        if !publish_absent(pause) { return ENGINE_PAUSED }
+        let files: Vec<u64> = []
+        defer project_release(files)
+        if !engine_files(profile, mut files) { return ENGINE_CONFIG_ERROR }
+        if status == .Online && !engine_check(profile, info, true) { return ENGINE_UNKNOWN }
+        if !engine_start(profile, owner, mut link.child) { return ENGINE_FAILED }
+        let issue = engine_wait(profile, owner, link.child, mut info)
+        if issue != "" { return issue }
+        if owner == 0 && !engine_detach(mut link.child) { return ENGINE_FAILED }
+    }
+    if owner == 0 {
+        // Changing sharing flags is not atomic. Recheck the identity after
+        // reopening, even when this client originally launched the server.
+        let expected = info.launcher
+        let _ = ProjectFs.close(link.gate)
+        link.gate = 0
+        link.gate = engine_shared(lock) ?? return ENGINE_BUSY
+        if engine_probe(profile.address, mut info) != .Online || !info.ready || info.owner != 0
+            || info.launcher != expected || !engine_check(profile, info, false) { return ENGINE_UNKNOWN }
+    }
+    link.pid = info.engine
+    link.limit = std.num.min(link.limit, info.room)
+    ""
+}
+
+priv fn managed_link(mut link: ModelLink, profile: EngineProfile, private_chat: bool, stop: bool) -> str
+    needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, ChildPipe, JournalClock,
+            std.Unsafe, std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck, std.sys.Env }
+{
+    let owner = if private_chat { JournalClock.pid() } else { 0u32 }
+    if private_chat && owner == 0 { return ENGINE_CONFIG_ERROR }
+    engine_use(mut link, profile, owner, stop)
+}
+
+priv layer ManagedPeer: PeerCheck needs { EngineOS } {
+    fn accepted(server: u32, client: u32, pid: u32) -> bool {
+        engine_peer(server, client, pid)
+    }
+}
+
+priv layer ManagedAccess: ModelAccess
+    needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, ChildPipe, JournalClock,
+            std.Unsafe, std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck, std.sys.Env, ChatLua }
+{
+    fn prepare(mut link: ModelLink, model: str, effort: str, private_chat: bool) -> str {
+        if link.address != "" && link.child.job == 0 { return "" }
+        let profile = engine_profile(model, effort) ?? return ENGINE_CONFIG_ERROR
+        managed_link(mut link, profile, private_chat, false)
+    }
+    fn close(mut link: ModelLink) { close_link(mut link) }
+}
+
+priv fn stop_engine() -> u8
+    needs { EngineOS, WinLaunch, WinJobs, ProjectFs, ProjectWrite, ChildPipe, JournalClock,
+            std.Unsafe, std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck, std.sys.Env, ChatLua, std.sys.Stdio }
+{
+    if std.sys.Env.var("ZARYA_URL") is .Some(_) { return fail_chat("Cannot stop an external server.") }
+    let profile = engine_profile("muse-sm86", "xhigh") ?? return fail_chat(ENGINE_CONFIG_ERROR)
+    let link = ModelLink { address: "", limit: 0 }
+    defer close_link(mut link)
+    let issue = managed_link(mut link, profile, false, true)
+    if issue != "" { return fail_chat(issue) }
+    0
+}
+
+// Inspect only. No lock, state directory, socket or Python process.
+priv fn check_engine() -> u8 needs { ProjectFs, ProjectWrite, std.sys.Env, ChatLua, std.sys.Stdio } {
+    if std.sys.Env.var("ZARYA_URL") is .Some(_) { return fail_chat("Unset ZARYA_URL to check a managed installation.") }
+    let profile = engine_profile("muse-sm86", "xhigh") ?? return fail_chat(ENGINE_CONFIG_ERROR)
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let cwd = scope_path(".") ?? return fail_chat(ENGINE_CONFIG_ERROR)
+    if scope_intersects(profile.root, cwd) || !engine_files(profile, mut pins) { return fail_chat(ENGINE_CONFIG_ERROR) }
+    if !say("Managed QEngine profile and required file paths verified. Model not loaded.", false) { return 1 }
+    0
+}

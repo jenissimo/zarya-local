@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Keep the venv launcher and its children in one kill-on-close Windows job.
+// Only a verified, non-private server may outlive its client.
+priv fn engine_files(profile: EngineProfile, mut pins: Vec<u64>) -> bool needs { ProjectFs, ProjectWrite } {
+    for file in profile.required {
+        let split = file.rfind("\\") ?? return false
+        if !under_scope(file, profile.root) || !store_folder(file[..split].clone(), false, mut pins) { return false }
+        let path = store_name(file) ?? return false
+        let h = ProjectFs.open(path, 0x81, 1, 0, 3, 0x00200000, 0)
+        if !win_owned(h) { return false }
+        pins.push(h)
+        // DFlash weights may share storage with another local installation.
+        // No sharing exception for scripts, DLLs, venv launchers or state.
+        let weight = file.ends_with(".safetensors") && under_scope(file, secret_join(profile.root, "models"))
+        if checked_metadata(h, path, false, weight) is .None { return false }
+    }
+    true
+}
+
+priv fn engine_start(profile: EngineProfile, owner: u32, mut child: WinChild) -> bool
+    needs { WinLaunch, ProjectFs, std.sys.Env, std.Unsafe }
+{
+    let entries: Vec<(str, str)> = []
+    let i = 0u64
+    while i < profile.env.len() {
+        entries.push((profile.env[i].clone(), profile.env[i + 1].clone()))
+        i += 2
+    }
+    // The same allowlist as the command launcher keeps the system and CUDA
+    // directories, dropping inherited Python injection and diagnostic knobs.
+    if std.sys.Env.var("CUDA_PATH_V13_0") is .Some(cuda) { entries.push(("CUDA_PATH_V13_0", cuda.clone())) }
+    let env = win_environment(entries.view_linear(), true, .None) ?? return false
+    let folder = win_wide(profile.folder) ?? return false
+    let exe = win_wide(profile.program) ?? return false
+    let args = profile.args.clone()
+    if owner != 0 {
+        args.push("--private-owner")
+        args.push("$owner")
+    }
+    let command = win_command(profile.program, args.view_linear()) ?? return false
+    let n = command.len()
+    // No conversation data in a startup log or inherited console streams.
+    let sink = ProjectFs.open(std.sys.utf8_to_utf16_nul("NUL"), 0xc0000000, 3, 0, 3, 0x80, 0)
+    if !win_owned(sink) { return false }
+    defer { let _ = ProjectFs.close(sink) }
+    win_start(.Guarded, true, exe.view_linear(), mut command.slice_mut(0, n), env.view_linear(),
+              folder.view_linear(), sink, sink, 0, mut child) == 0
+}
+
+// Read and, when requested, unlink the exact same ordinary file. A stale
+// number in a PID file is never sufficient authority to signal a process.
+priv fn engine_pid(path: str, expected: u32, discard: bool) -> bool needs { ProjectFs, ProjectWrite } {
+    if expected == 0 { return false }
+    let name = store_name(path) ?? return false
+    let access = if discard { 0x10081u32 } else { 0x81u32 }
+    let h = ProjectFs.open(name, access, 1, 0, 3, 0x00200000, 0)
+    if !win_owned(h) { return false }
+    defer { let _ = ProjectFs.close(h) }
+    let before = store_metadata(h, name, false) ?? return false
+    if before.size == 0 || before.size > 64 { return false }
+    let line: [u8; 64] = [0; 64]
+    let got = 0u32
+    if ProjectFs.read(h, mut line, 64, mut got, 0) == 0 || got.to_u64() != before.size { return false }
+    let pid = std.bytes.to_str(std.bytes.trim_ascii(line[..before.size])) ?? return false
+    if pid != "$expected" { return false }
+    if discard { publish_discard(h) }
+    true
+}
+
+priv fn engine_detach(mut child: WinChild) -> bool needs { WinLaunch, std.Unsafe } {
+    if std.mem.size_of<WinJobLimits>() != 144 { return false }
+    let limits = WinJobLimits { flags: 0 }
+    if WinLaunch.limit(child.job, 9, mut limits, 144) == 0 { return false }
+    let _ = WinLaunch.close(child.job)
+    let _ = WinLaunch.close(child.process)
+    child = WinChild {}
+    true
+}
+
+priv fn engine_cleanup(mut child: WinChild, path: str)
+    needs { WinLaunch, WinJobs, ProjectFs, ProjectWrite, ChildPipe }
+{
+    if child.job == 0 { return }
+    let launcher = WinJobs.id(child.process)
+    let _ = job_kill(child.job)
+    let _ = WinJobs.wait(child.process, 5000)
+    for _ in 0..200 {
+        if !job_active(child.job) {
+            let _ = engine_pid(path, launcher, true)
+            break
+        }
+        ChildPipe.pause(10)
+    }
+    let _ = WinLaunch.close(child.process)
+    let _ = WinLaunch.close(child.job)
+    child = WinChild {}
+}

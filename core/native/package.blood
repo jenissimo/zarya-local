@@ -13,6 +13,8 @@ Package {
             "CreateFileW", "GetFinalPathNameByHandleW",
             "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFullPathNameW",
             "GetSystemTimePreciseAsFileTime", "GetLocalTime", "GetCurrentProcessId",
+            "OpenProcess", "QueryFullProcessImageNameW", "GetProcessTimes", "CreateToolhelp32Snapshot",
+            "Process32FirstW", "Process32NextW", "GetExtendedTcpTable",
             "GetLastError", "CloseHandle", "ReadFile", "CompareStringOrdinal", "SetFilePointerEx",
             "DeviceIoControl", "QueryDosDeviceW",
             "CreateDirectoryW", "WriteFile", "FlushFileBuffers", "MoveFileExW",
@@ -32,7 +34,7 @@ Package {
         ]
         windows: Link {
             lib_dirs: ["lib"]
-            libs: ["luajit", "ws2_32", "bcrypt"]
+            libs: ["luajit", "ws2_32", "bcrypt", "iphlpapi"]
         }
     }
 }

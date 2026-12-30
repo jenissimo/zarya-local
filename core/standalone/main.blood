@@ -3,10 +3,27 @@
 // ZARYA_URL is explicit because the external server owns its own cache.
 priv const CHAT_HELP: str = "zarya-chat [--private] [--chat] [-m model] [--effort level] [-p -|text]\nPrivate local chat. Set ZARYA_URL to http://127.0.0.1:18089/v1.\nUse -p - to read stdin. Literal arguments may be saved in shell history.\nWithout -p, enter one message per line. /clear resets the conversation. /exit quits."
 
+priv struct ModelLink {
+    address: str
+    limit: u64
+    pid: u32 = 0
+    defaults: str = ""
+    extra: str = ""
+}
+
+priv layer ExternalAccess: ModelAccess, PeerCheck {
+    fn accepted(server: u32, client: u32, pid: u32) -> bool { false }
+    fn prepare(mut link: ModelLink, model: str, effort: str, private_chat: bool) -> str {
+        if link.address == "" { return "Set ZARYA_URL." }
+        ""
+    }
+    fn close(mut link: ModelLink) {}
+}
+
 pub fn main() -> u8 {
     provide { std.Unsafe } {
         provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live,
-                  std.sys.Clock.Live, ChatLua, SseHost } {
+                  std.sys.Clock.Live, ChatLua, SseHost, ExternalAccess } {
             let settings = options("zarya-chat", CHAT_HELP, true) catch { Exit { code } => return code }
             private_session(settings)
         }

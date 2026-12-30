@@ -1,6 +1,6 @@
 # Native project tools on Windows x64
 
-This development build runs a project conversation or a single task using Blood and static LuaJIT. It needs a running local model server. The [private chat build](../standalone/README.md) excludes the project modules entirely. Both share their argument parser, prompt loader, console, loopback HTTP client and model protocol.
+This development build runs a project conversation or a single task using Blood and static LuaJIT. It can use an external loopback server or launch a trusted managed QEngine installation. The [private chat build](../standalone/README.md) excludes the project modules entirely. Both share their argument parser, prompt loader, console, loopback HTTP client and model protocol.
 
 **Project mode can now change files.** Start with `--read-only -p` to inspect an unfamiliar project. Use an isolated copy or a version-controlled project for edits. Add `--protect` to save recoverable project snapshots.
 
@@ -11,6 +11,7 @@ Use the [same compiler and static LuaJIT library](../standalone/README.md#build-
 ~~~powershell
 python -B tools/blood_chat.py --agent --compiler "$compiler" --luajit C:\path\to\static\lua51.lib --prefix out/native --test
 python -B core/test/native_agent.py out/native/zarya.exe
+python -B core/test/native_engine.py out/native/zarya.exe
 python -B core/test/native_console.py out/native/zarya.exe
 python -B core/test/native_terminal.py out/native/zarya.exe
 python -B core/test/native_changes.py out/native/zarya.exe
@@ -43,6 +44,26 @@ out/native/zarya.exe --private
 ~~~
 
 The default model is muse-sm86 at xhigh effort. Paths must be relative to the working directory on a supported local drive. The client rejects broad system, profile and state roots. No guide, startup script or plug-in is read automatically. By default only the final answer goes to stdout. The server receives the prompt, selected file contents, tool outputs and prior assistant turns, and can retain them. Use only a trusted loopback server.
+
+## Managed QEngine on Windows
+
+Use a separate, operator-controlled installation and a project outside it. The embedded [server profile](../lua/servers.lua) names the venv, engine, model files, vector and sampling settings. No script or release is discovered from the project directory. A source checkout alone does not install the runtime.
+
+~~~powershell
+Remove-Item Env:ZARYA_URL -ErrorAction SilentlyContinue
+$env:ZARYA_INSTALL = 'C:\path\to\trusted-installation'
+$env:ZARYA_RELEASE = 'local'
+out/native/zarya.exe --check-engine
+out/native/zarya.exe --read-only -p 'Summarize the project.'
+out/native/zarya.exe --private
+out/native/zarya.exe --stop
+~~~
+
+* An explicit `ZARYA_URL` always selects an external server. A malformed address fails. This mode cannot check or stop a managed server. The chat-only build always requires an explicit URL.
+* `--check-engine` checks profile settings and required file paths without opening a socket, starting Python, creating state or loading weights. It cannot verify the driver, model contents or CUDA runtime. The release tag defaults to `local`. The default port is 18089. The test override `ZARYA_ENGINE_PORT` selects a loopback port from 1024 through 65535. Keep the same port for all clients of one installation.
+* The first request starts the server if needed. A file named `PAUSE` at the installation root prevents new launches. Public requests share a lease while streaming. The public server stays resident. Use `--stop` or `--unload` to stop an idle server after checking the PID file, launcher path, process relationship, health and socket owner. The context budget also respects the loaded server's reported limit.
+* Sending the first private message replaces an idle shared server with a separate Windows job. Other clients cannot join the private conversation. The job closes with the chat, including on `/back` or process termination. An abrupt exit can leave a stale PID file. A PID file alone never authorizes termination.
+* The client checks the established TCP peer before sending a managed request. These checks limit accidental cross-session access. They do not authenticate a malicious local administrator or make untrusted model installations safe.
 
 ## Interactive console
 
@@ -146,7 +167,7 @@ Assignments limit project writes only. File tools can still read other accessibl
 
 ## Editing and limits
 
-The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for the independent risk judge, commands that write project files, background jobs, network requests, permissions, managed startup, the reader and the terminal UI. Those features still use the Rust session host.
+The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. Use the [full agent](../blood/README.md) for the independent risk judge, commands that write project files, background jobs, network requests, permissions, the reader and the terminal UI. Those features still use the Rust session host.
 
 An existing file needs a complete read in an earlier response before `write`, or a previous successful write in the same task. A partial or clipped result grants no permission to overwrite the entire file. A targeted `edit` can select a unique block directly. After an observation, both tools check the SHA-256 digest of the original bytes. Write refuses to empty a populated file. Each change is limited to 1 MiB of accumulated JSON arguments and 8 MiB of resulting text. Large calls must arrive in fragments within the event limit. Schema errors reject a multi-call response before any writes. File operations then commit individually, so a later filesystem error does not undo an earlier success.
 

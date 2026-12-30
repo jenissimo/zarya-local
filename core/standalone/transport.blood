@@ -190,18 +190,46 @@ priv fn chat_wait(mut poll: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>, d
     }
 }
 
-priv fn chat_exchange(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64, mut stream: ChatStream) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost }
+// A nonzero limit selects a bounded JSON GET instead of the chat SSE POST.
+// Only a refused connection indicates an unused port. Once connected, even
+// an empty or broken response belongs to a listener we must leave alone.
+priv service PeerCheck {
+    fn accepted(server: u32, client: u32, pid: u32) -> bool
+}
+
+priv struct ChatDocument {
+    pid: u32 = 0
+    limit: u64 = 0
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    refused: bool = false
+}
+
+priv fn chat_exchange(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
+    mut stream: ChatStream, mut document: ChatDocument) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck }
 {
     if body.len() > CHAT_BODY_LIMIT || timeout_ns == 0 { return false }
+    let post = document.limit == 0
     let head: [u8; 4096] = [0; 4096]
-    let size = http_request_head(endpoint.host, endpoint.route, true, body.len(), true, mut head)
+    let size = http_request_head(endpoint.host, endpoint.route, post, body.len(), post, mut head)
     if size == 0 || size > head.len() { return false }
     let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
-    let dial = std.num.min(timeout_ns, 3_000_000_000u64)
+    let dial = if post { std.num.min(timeout_ns, 3_000_000_000u64) } else { timeout_ns }
     let timeout = std.os.Timespec { sec: (dial / 1_000_000_000).to_i64(), nsec: (dial % 1_000_000_000).to_i64() }
-    let fd = std.sys.Net.connect(endpoint.socket, .Some(timeout)) catch { std.sys.IoError { .. } => return false }
+    let fd: std.os.Fd = match (try std.sys.Net.connect(endpoint.socket, .Some(timeout))) {
+        .Ok(socket) => move socket,
+        .Err(err) => {
+            document.refused = err.kind is .Other { code } && code == std.os.ECONNREFUSED
+            return false
+        },
+    }
     defer std.sys.Net.close_quiet(move fd)
+    // Check the actual server-side connection before exposing any prompt
+    // bytes. A successful /health request used a different socket.
+    if document.pid != 0 {
+        let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => return false }
+        if !PeerCheck.accepted(endpoint.socket.port().to_u32(), port.to_u32(), document.pid) { return false }
+    }
     std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => return false }
     let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
     defer { let _ = try std.sys.Poll.close(mut poll) }
@@ -234,6 +262,11 @@ priv fn chat_exchange(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64, mut s
                 let at = 0u64
                 while at < n && !frame.complete {
                     let data = chat_part(mut frame, mut line, part.view_of(), mut at) ?? return false
+                    if !post {
+                        if frame.body_bytes > document.limit || frame.wire_bytes > CHAT_HEAD_LIMIT + 2 * document.limit { return false }
+                        document.data.push_bytes(data)
+                        continue
+                    }
                     if data.len() > 0 && !chat_chunk(mut stream, data) { return false }
                     if stream.events && stream.first_delta is .None &&
                        (stream.answer.now.size != 0 || stream.answer.calls.len() != 0) {
@@ -256,11 +289,12 @@ priv fn chat_exchange(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64, mut s
     true
 }
 
-priv fn post_chat(address: str, body: [u8], mut stream: ChatStream) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost }
+priv fn post_chat(link: ModelLink, body: [u8], mut stream: ChatStream) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck }
 {
-    let endpoint = chat_endpoint(address) ?? return false
-    chat_exchange(endpoint, body, CHAT_TIMEOUT_NS, mut stream)
+    let endpoint = chat_endpoint(link.address) ?? return false
+    let document = ChatDocument { pid: link.pid }
+    chat_exchange(endpoint, body, CHAT_TIMEOUT_NS, mut stream, mut document)
 }
 
 test "chat endpoints route only to literal loopback sockets" {

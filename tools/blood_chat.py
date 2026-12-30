@@ -67,11 +67,13 @@ def stage_sources(stage, library, agent=False):
                 raise ValueError(f'Duplicate module {file.name}')
             shutil.copy2(file, stage)
     prompt = (CORE / 'lua/prompt.lua').read_text(encoding='utf-8')
+    servers = (CORE / 'lua/servers.lua').read_text(encoding='utf-8') if agent else ''
     version = tomllib.loads((CORE / 'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
     (stage / 'info.blood').write_text(
         f'priv const VERSION: str = {literal(version)}\n'
         f'priv const PROMPT_SOURCE: str = {literal(prompt)}\n'
-        + (agent_constants(True) + agent_constants(False) + agent_constants(False, True)
+        + (f'priv const SERVERS_SOURCE: str = {literal(servers)}\n'
+           + agent_constants(True) + agent_constants(False) + agent_constants(False, True)
            if agent else ''), encoding='utf-8')
 
 
