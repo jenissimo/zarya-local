@@ -96,6 +96,77 @@ class NativeTui(unittest.TestCase):
         saved = fixture.messages(path)
         self.assertEqual([m["content"] for m in saved], ["Покажи длинный ответ 🐾", answer])
 
+    def test_ctrl_page_jumps_between_questions_and_back_to_tail(self):
+        first, second = self.stream(), self.stream()
+        app = self.start()
+        for stream, marker in ((first, "first-896"), (second, "second-897")):
+            app.key("question-" + marker + "\r")
+            self.completed_answer(stream, ("filler line\n" * 100) + "tail-" + marker)
+            self.expect(app, "tail-" + marker)
+            self.assertNotIn("question-" + marker, app.screen())
+        for key, marker in (("\x1b[5;5~", "question-second-897"),
+                            ("\x1b[5;5~", "question-first-896"),
+                            ("\x1b[6;5~", "question-second-897"),
+                            ("\x1b[6;5~", "tail-second-897")):
+            app.key(key)
+            self.expect(app, marker)
+        self.assertEqual(len(self.live_requests), 2)
+        self.finish(app)
+
+    def test_resume_restores_safe_tool_cards_without_private_data(self):
+        import console
+
+        tool, answer, private = self.stream(), self.stream(), self.stream()
+        name = "resume-argument-8451.txt"
+        payload = "resume-tool-result-secret-8452"
+        call_id = "resume-call-id-secret-8453"
+        question = "public-resume-question-8454"
+        result = "public-resume-answer-8455"
+        (self.work / name).write_text(payload, encoding="utf-8")
+
+        app = self.start()
+        app.key(question + "\r")
+        self.opened(tool)
+        tool.send(agent.call(call_id, "read", {"path": name}))
+        tool.finish()
+        self.completed_answer(answer, result)
+        self.expect(app, result)
+        path, = self.files()
+        rows = fixture.messages(path)
+        self.assertTrue(any(m.get("role") == "tool" and payload in m.get("content", "") for m in rows))
+        self.assertIn(name, path.read_text(encoding="utf-8"))
+        self.assertIn(wire.HIDDEN, path.read_text(encoding="utf-8"))
+
+        app.key("/private\r")
+        self.expect(app, "PRIVATE")
+        app.key(PRIVATE_Q + "\r")
+        self.completed_answer(private, PRIVATE_A)
+        self.expect(app, PRIVATE_A)
+        app.key("/back\r")
+        self.expect(app, lambda screen: "PRIVATE" not in screen and "›" in screen)
+        app.key("/new\r")
+        self.expect(app, lambda screen: question not in screen and "›" in screen)
+        captured = []
+        feed = console.Grid.feed
+
+        def record(grid, data):
+            captured.append(data)
+            return feed(grid, data)
+
+        before = len(self.live_requests)
+        with patch.object(console.Grid, "feed", record):
+            app.key(f"/resume {path.name}\r")
+            self.expect(app, result)
+            self.expect(app, "Tool")
+            self.expect(app, "read")
+            rendered = "".join(captured) + app.screen()
+            for secret in (name, payload, call_id, wire.HIDDEN, PRIVATE_Q, PRIVATE_A):
+                self.assertNotIn(secret, rendered)
+            self.assertEqual(len(self.live_requests), before)
+        self.finish(app)
+        self.assertNotIn(PRIVATE_Q.encode(), path.read_bytes())
+        self.assertNotIn(PRIVATE_A.encode(), path.read_bytes())
+
     def test_private_back_clears_screen_and_never_enters_project_history(self):
         public, private, after = self.stream(), self.stream(), self.stream()
         app = self.start()

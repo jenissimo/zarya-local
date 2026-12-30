@@ -125,10 +125,7 @@ priv fn dialog_banner(settings: Options, theme: ThemeState) -> bool needs { std.
 priv fn dialog_tool(name: str, index: u64, finished: bool, bad: bool, elapsed: u64, running: u32, mut ui: TuiScreen) -> bool
     needs { ApprovalOS, std.sys.Stdio }
 {
-    let label = match name {
-        "ls" | "read" | "grep" | "find" | "edit" | "write" | "bash" | "job" | "fetch" | "ask_user" | "start_intent" | "choose_workflow" | "subagent" => name.clone(),
-        _ => "unknown",
-    }
+    let label = tui_tool_label(name, "unknown")
     if !finished {
         if !ui.enabled { return say("  [$index] $label ...", true) }
         ui.status = "[$index] $label ..."

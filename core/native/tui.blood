@@ -125,8 +125,8 @@ priv fn tui_message(mut ui: TuiScreen, kind: TuiKind, text: str) -> bool needs {
 
 priv fn tui_navigation(event: ChatKey) -> Option<TuiScroll> {
     match event.key {
-        READER_PGUP => .Some(.PageUp),
-        READER_PGDN => .Some(.PageDown),
+        READER_PGUP => if event.ctrl && !event.alt { .Some(.PreviousQuestion) } else { .Some(.PageUp) },
+        READER_PGDN => if event.ctrl && !event.alt { .Some(.NextQuestion) } else { .Some(.PageDown) },
         READER_HOME => if event.ctrl { .Some(.Home) } else { .None },
         READER_END => if event.ctrl { .Some(.End) } else { .None },
         _ => .None,
@@ -152,6 +152,9 @@ priv fn tui_theme(mut ui: TuiScreen, mut theme: ThemeState, name: str) -> bool
 test "fullscreen navigation leaves draft Home and End alone" {
     assert tui_navigation(ChatKey { key: READER_HOME }) is .None
     assert tui_navigation(ChatKey { key: READER_HOME, ctrl: true }) == .Some(.Home)
-    assert tui_navigation(ChatKey { key: READER_PGDN, ctrl: true }) == .Some(.PageDown)
+    assert tui_navigation(ChatKey { key: READER_PGUP, ctrl: true }) == .Some(.PreviousQuestion)
+    assert tui_navigation(ChatKey { key: READER_PGDN, ctrl: true }) == .Some(.NextQuestion)
+    assert tui_navigation(ChatKey { key: READER_PGDN }) == .Some(.PageDown)
+    assert tui_navigation(ChatKey { key: READER_PGUP, ctrl: true, alt: true }) == .Some(.PageUp)
     assert tui_navigation(ChatKey { key: READER_PGUP }) == .Some(.PageUp)
 }

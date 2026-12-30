@@ -227,7 +227,7 @@ test "Replayed attachments are inline only" {
     }
 }
 
-test "UI replay trusts asked and omits tool batches and service messages" {
+test "UI replay trusts asked and retains only the public tool label from a batch" {
     let header = "{\"folder\":\"D:\\\\Work\"}\n"
     let question = "{\"asked\":\"visible question\",\"m\":{\"role\":\"user\",\"content\":\"hidden wrapper\"}}\n"
     let internal = "{\"m\":{\"role\":\"user\",\"content\":\"internal\"}}\n"
@@ -243,6 +243,7 @@ test "UI replay trusts asked and omits tool batches and service messages" {
             assert replay_session_ui(data, "D:\\Work", mut past, mut aborted, mut visible)
         }
     }
-    assert visible.len() == 2 && visible[0].kind == .User && visible[0].text == "visible question"
-    assert visible[1].kind == .Answer && visible[1].text == "final"
+    assert visible.len() == 3 && visible[0].kind == .User && visible[0].text == "visible question"
+    assert visible[1].kind == .Call && visible[1].text == "Tool read"
+    assert visible[2].kind == .Answer && visible[2].text == "final"
 }

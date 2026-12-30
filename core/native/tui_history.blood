@@ -14,7 +14,7 @@ priv const TUI_WIDTH_TABLE_BYTES: u64 = 0x110000 / 4
 @derive(Copy, Eq)
 priv enum TuiKind { User, Answer, Note, Fail, Call }
 @derive(Copy, Eq)
-priv enum TuiScroll { PageUp, PageDown, Home, End }
+priv enum TuiScroll { PageUp, PageDown, PreviousQuestion, NextQuestion, Home, End }
 
 priv struct TuiBlock {
     kind: TuiKind
@@ -166,12 +166,30 @@ priv fn tui_history_resize(mut h: TuiHistory, width: u64, height: u64, widths: [
     true
 }
 
+// Locate prompt starts in the current layout, rather than caching row numbers
+// that become stale after reflow or FIFO eviction.
+priv fn tui_history_question(h: TuiHistory, previous: bool) -> u64 {
+    let bottom = tui_history_bottom(h)
+    let target = if previous { 0u64 } else { bottom }
+    let row = 0u64
+    for block in h.blocks {
+        if block.kind == .User {
+            if previous && row < h.top { target = row }
+            if !previous && row > h.top { return std.num.min(row, bottom) }
+        }
+        row += block.ends.len()
+    }
+    std.num.min(target, bottom)
+}
+
 priv fn tui_history_scroll(mut h: TuiHistory, key: TuiScroll) {
     let bottom = tui_history_bottom(h)
     let step = std.num.max(h.height.saturating_sub(1), 1u64)
     h.top = match key {
         .PageUp => h.top.saturating_sub(step),
         .PageDown => std.num.min(bottom, h.top.saturating_add(step)),
+        .PreviousQuestion => tui_history_question(h, true),
+        .NextQuestion => tui_history_question(h, false),
         .Home => 0u64,
         .End => bottom,
     }
@@ -274,4 +292,68 @@ test "resize that exceeds row budget preserves previous cache" {
     let top = h.top
     assert !tui_history_resize(mut h, 1, 2, widths)
     assert h.width == 200 && h.rows == rows && h.top == top && h.blocks.len() == 7
+}
+
+
+test "question navigation uses current layout and clamps at both ends" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let h = TuiHistory {}
+    assert tui_history_resize(mut h, 12, 2, widths)
+    assert tui_history_add(mut h, .Note, "intro", widths)
+    assert tui_history_add(mut h, .User, "first question wraps", widths)
+    assert tui_history_add(mut h, .Answer, "first answer", widths)
+    assert tui_history_add(mut h, .User, "second question wraps", widths)
+    assert tui_history_add(mut h, .Answer, "second answer", widths)
+    let first = h.blocks[0].ends.len()
+    let second = first + h.blocks[1].ends.len() + h.blocks[2].ends.len()
+    tui_history_scroll(mut h, .PreviousQuestion)
+    assert h.top == second
+    tui_history_scroll(mut h, .PreviousQuestion)
+    assert h.top == first
+    tui_history_scroll(mut h, .PreviousQuestion)
+    assert h.top == 0
+    tui_history_scroll(mut h, .PreviousQuestion)
+    assert h.top == 0
+    tui_history_scroll(mut h, .NextQuestion)
+    assert h.top == first
+    assert tui_history_resize(mut h, 7, 2, widths)
+    let new_first = h.blocks[0].ends.len()
+    let new_second = new_first + h.blocks[1].ends.len() + h.blocks[2].ends.len()
+    h.top = new_first
+    tui_history_scroll(mut h, .NextQuestion)
+    assert h.top == new_second
+    tui_history_scroll(mut h, .NextQuestion)
+    assert h.top == tui_history_bottom(h)
+    tui_history_scroll(mut h, .NextQuestion)
+    assert h.top == tui_history_bottom(h)
+}
+
+test "question navigation handles evicted and absent prompts" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let h = TuiHistory {}
+    assert tui_history_resize(mut h, 32, 2, widths)
+    assert tui_history_add(mut h, .User, "evicted", widths)
+    for _ in 1..TUI_HISTORY_BLOCKS { assert tui_history_add(mut h, .Note, "entry", widths) }
+    assert tui_history_add(mut h, .User, "retained", widths)
+    assert h.blocks[0].kind == .Note
+    let retained = h.rows - h.blocks[h.blocks.len() - 1].ends.len()
+    // A short viewport can start inside the retained question. Moving up
+    // must first expose its beginning, then jump past the evicted prompt.
+    assert tui_history_resize(mut h, 32, 1, widths)
+    assert h.top > retained
+    tui_history_scroll(mut h, .PreviousQuestion)
+    assert h.top == retained
+    tui_history_scroll(mut h, .PreviousQuestion)
+    assert h.top == 0
+    // A larger viewport can show the entire last question at the bottom.
+    assert tui_history_resize(mut h, 32, 10, widths)
+    assert tui_history_bottom(h) < retained
+    tui_history_scroll(mut h, .NextQuestion)
+    assert h.top == tui_history_bottom(h)
+    tui_history_scroll(mut h, .NextQuestion)
+    assert h.top == tui_history_bottom(h)
+    let empty = TuiHistory { width: 32, height: 2 }
+    tui_history_scroll(mut empty, .PreviousQuestion)
+    tui_history_scroll(mut empty, .NextQuestion)
+    assert empty.top == 0
 }

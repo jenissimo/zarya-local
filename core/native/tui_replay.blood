@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Keep the presentation cache separate from the full model transcript.
-// Only validated journal "asked" strings and final assistant content qualify.
+// The caller validates each journal row before collecting presentation data.
 priv struct TuiVisible { kind: TuiKind, text: str }
 
-priv fn tui_collect(row: std.json.DocNode, mut shown: Vec<TuiVisible>, mut bytes: u64) -> bool {
-    let message = row.get("m") ?? return false
-    let role = (message.get("role") ?? return false).as_str() ?? return false
-    let kind = TuiKind.Answer
-    let text = ""
-    if role == "user" && row.get("asked") is .Some(asked) {
-        text = asked.as_str() ?? return false
-        kind = .User
-    } else if role == "assistant" && message.get("tool_calls") is .None {
-        text = (message.get("content") ?? return false).as_str() ?? return false
-    } else { return true }
+// Tool names come from the model or a user profile. An arbitrary name could
+// itself contain private data or terminal controls, so only fixed public
+// built-ins are displayed; everything else gets the same generic label.
+priv fn tui_tool_label(name: str, fallback: str) -> str {
+    match name {
+        "read" | "ls" | "find" | "grep" | "write" | "edit" | "bash" | "job" |
+        "fetch" | "subagent" | "ask_user" | "start_intent" | "choose_workflow" => name.clone(),
+        _ => fallback.clone(),
+    }
+}
+
+priv fn tui_collect_visible(kind: TuiKind, text: str, mut shown: Vec<TuiVisible>, mut bytes: u64) -> bool {
     if text == "" || text.contains("data:image/") { return true }
     let visible = tui_history_bounded(text, TUI_BLOCK_BYTES)
     while shown.len() >= TUI_HISTORY_BLOCKS || visible.len() > TUI_HISTORY_BYTES - bytes {
@@ -23,6 +24,55 @@ priv fn tui_collect(row: std.json.DocNode, mut shown: Vec<TuiVisible>, mut bytes
     bytes += visible.len()
     shown.push(TuiVisible { kind, text: visible })
     true
+}
+
+priv fn tui_collect(row: std.json.DocNode, mut shown: Vec<TuiVisible>, mut bytes: u64) -> bool {
+    let message = row.get("m") ?? return false
+    let role = (message.get("role") ?? return false).as_str() ?? return false
+    let kind = TuiKind.Answer
+    let text = ""
+    if role == "user" && row.get("asked") is .Some(asked) {
+        text = asked.as_str() ?? return false
+        kind = .User
+    } else if role == "assistant" {
+        if message.get("tool_calls") is .Some(calls) {
+            if !calls.is_array() || calls.len() == 0 || calls.len() > 32 { return false }
+            let items = calls.elems()
+            while items.next(calls) is .Some(call) {
+                let fun = call.get("function") ?? return false
+                let name = (fun.get("name") ?? return false).as_str() ?? return false
+                let label = tui_tool_label(name, "custom")
+                if !tui_collect_visible(.Call, "Tool $label", mut shown, mut bytes) { return false }
+            }
+            return true
+        }
+        text = (message.get("content") ?? return false).as_str() ?? return false
+    } else { return true }
+    tui_collect_visible(kind, text, mut shown, mut bytes)
+}
+
+test "replay tool cards omit arguments reasoning results and arbitrary names" {
+    let rows: Vec<TuiVisible> = []
+    let bytes = 0u64
+    let doc = std.json.Doc.parse(r#"{"m":{"role":"assistant","content":null,"reasoning_content":"SECRET THINK","tool_calls":[{"id":"secret-id","type":"function","function":{"name":"read","arguments":"{\"path\":\"SECRET FILE\"}"}},{"id":"b","type":"function","function":{"name":"SECRET\u001b","arguments":"{}"}}]}}"#)?
+    assert tui_collect(doc.root(), mut rows, mut bytes)
+    assert rows.len() == 2 && rows[0].kind == .Call && rows[0].text == "Tool read"
+    assert rows[1].kind == .Call && rows[1].text == "Tool custom" && bytes == 20
+    doc.parse_into(r#"{"m":{"role":"tool","tool_call_id":"secret-id","content":"SECRET RESULT"},"seen":{"name":"read","view":"SECRET VIEW"}}"#)?
+    assert tui_collect(doc.root(), mut rows, mut bytes) && rows.len() == 2
+    doc.parse_into(r#"{"m":{"role":"assistant","content":"visible answer"}}"#)?
+    assert tui_collect(doc.root(), mut rows, mut bytes)
+    assert rows.len() == 3 && rows[2].kind == .Answer && rows[2].text == "visible answer"
+}
+
+test "replay cards obey existing history limits" {
+    let rows: Vec<TuiVisible> = []
+    let bytes = 0u64
+    for _ in 0..(TUI_HISTORY_BLOCKS + 10) {
+        assert tui_collect_visible(.Call, "read", mut rows, mut bytes)
+    }
+    assert rows.len() == TUI_HISTORY_BLOCKS && bytes == 4 * TUI_HISTORY_BLOCKS
+    assert rows[0].text == "read" && rows[rows.len() - 1].text == "read"
 }
 
 priv fn tui_replay(mut h: TuiHistory, rows: [TuiVisible], widths: [u8]) -> bool {

@@ -22,13 +22,13 @@ class ConPTY(unittest.TestCase):
     files = fixture.Console.files
     history = fixture.Console.history
 
-    def terminal(self, *args):
+    def terminal(self, *args, cols=120, rows=44):
         # console.EXE is cached on import. A restart test can switch from
         # a fault-injection build to a regular client in this same process.
         with patch.dict(os.environ, {**self.env, "ZARYA_EXE": str(self.exe)}, clear=True):
             import console
             with patch.object(console, "EXE", Path(self.exe)):
-                app = console.Zarya(cwd=self.work, args=args, cols=120, rows=44)
+                app = console.Zarya(cwd=self.work, args=args, cols=cols, rows=rows)
 
         def close():
             if app.alive():

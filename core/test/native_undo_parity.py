@@ -175,6 +175,39 @@ class UndoParity(unittest.TestCase):
         self.assertEqual(len(self.requests), 3)
         self.finish(app)
 
+    def test_advancing_pages_is_not_consent_to_undo(self):
+        paths = [self.work / f"project-{i:02}.txt" for i in range(11)]
+        for i, path in enumerate(paths):
+            self.responses.append(wire.http(agent.call(f"w-{i}", *changes.write(path.name, "test"))))
+        self.responses.append(wire.http(wire.answer("PAGES-781D")))
+        app = self.terminal("--protect", "--no-session", cols=100, rows=14)
+        self.expect(app, "in memory")
+        app.key("/build create test files\r")
+        self.assertTrue(app.until("PAGES-781D", 12), app.screen())
+        for cancel in (True, False):
+            app.key("/undo\r")
+            self.expect(app, lambda s: "Confirm undo (page 1)" in s and "Undo cancelled" not in s
+                        and "next page" in s.rsplit("(page 1)", 1)[-1])
+            first = app.screen()
+            self.assertFalse(all(p.name in first for p in paths))
+            app.key("1\r")
+            self.expect(app, lambda s: "(page 2)" in s and "to confirm" in s.rsplit("(page 2)", 1)[-1])
+            shown = first + app.screen()
+            for path in paths:
+                self.assertIn(path.name, shown)
+                self.assertEqual(path.read_bytes(), b"test")
+            if cancel:
+                app.key("\x1b")
+                self.expect(app, lambda s: s.rfind("›") > s.rfind("Undo cancelled") >= 0)
+                self.assertTrue(all(p.read_bytes() == b"test" for p in paths))
+                self.assertFalse(list(self.store.glob("undo-*.jsonl")))
+            else:
+                app.key("1\r")
+                self.expect(app, "Undo complete")
+                self.assertTrue(all(not p.exists() for p in paths))
+            self.assertEqual(len(self.requests), len(paths) + 1)
+        self.finish(app)
+
     def test_multiple_files_preflight_rejects_change_after_review(self):
         other = self.work / "other.txt"
         self.responses.extend([
