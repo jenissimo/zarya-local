@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+// A console-only project command. Neither the command nor the proposed
+// paths enter the transcript, the plugin dispatcher or an inference request.
+priv fn undo_lock(dir: str) -> Option<u64> needs { ProjectFs } {
+    let key = store_name("$dir\\lock") ?? return .None
+    let h = ProjectFs.open(key, 0x81, 0, 0, 3, 0x00200080, 0)
+    if h == 0 || h == std.u64.MAX { return .None }
+    if store_metadata(h, key, false) is .Some(_) { return .Some(h) }
+    let _ = ProjectFs.close(h)
+    .None
+}
+
+priv fn undo_preview(project: ProjectRoot, dir: str, redo: bool, writable: [str]) -> Option<UndoPlan> needs { ProjectFs, SseHost } {
+    let lock = undo_lock(dir) ?? return .None
+    defer { let _ = ProjectFs.close(lock) }
+    undo_plan(project, dir, redo, writable)
+}
+
+priv fn undo_same_plan(left: UndoPlan, right: UndoPlan) -> bool {
+    if left.book.file != right.book.file || left.book.head != right.book.head ||
+       left.skipped != right.skipped || left.conflicts != right.conflicts ||
+       left.items.len() != right.items.len() { return false }
+    for i in 0..left.items.len() {
+        let a = left.items[i]
+        let b = right.items[i]
+        if a.path != b.path || a.identity != b.identity || a.action != b.action ||
+           a.pending != b.pending || !same_version(a.expected, b.expected) ||
+           !same_version(a.target, b.target) { return false }
+    }
+    true
+}
+
+priv fn undo_digest(mark: Option<FileMark>) -> str {
+    if mark is .Some(file) { return file.digest.clone() }
+    ""
+}
+
+priv fn undo_step(project: ProjectRoot, dir: str, redo: bool, item: UndoItem, mut book: UndoLedger)
+    -> str needs { ProjectFs, ProjectWrite }
+{
+    let path = item.path
+    let key = journal_hash(path)
+    let original = chat_diff_object(dir, item.expected) ?? return "Saved object unavailable."
+    let replacement = chat_diff_object(dir, item.target) ?? return "Saved object unavailable."
+    // The plan checks all items twice. Publication rechecks the live bytes,
+    // mode and identity on the held object at the actual write boundary.
+    if !item.pending && !undo_append(mut book, key, redo, false, item.identity, undo_digest(item.expected)) {
+        return "Cannot save the pending operation. Inspect the recovery journal."
+    }
+    let result = PublishProof {}
+    if !undo_publish(project, path, item.identity, original.view_of(), item.action == .Delete,
+                     replacement.view_of(), mut result) {
+        if result.conflict && !result.restored { return "Conflict. Inspect the destination and its .zarya-*.tmp backups." }
+        if result.installed { return "File may have changed. Could not verify installation. Inspect before retrying." }
+        return "File changed or locked. Review the conflict before retrying."
+    }
+    if !result.verified || !undo_append(mut book, key, redo, true, result.current, undo_digest(item.target)) {
+        return "File changed but completion could not be saved. Inspect before retrying."
+    }
+    ""
+}
+
+priv fn undo_command(redo: bool, writable: [str], mut refresh: bool) -> str
+    needs { std.sys.Env, std.sys.Stdio, ProjectFs, ProjectWrite, SseHost, ApprovalOS, std.Unsafe }
+{
+    let label = if redo { "Redo" } else { "Undo" }
+    let project = project_root() ?? return "Project unavailable."
+    project.exact = true
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let dir = journal_directory(mut pins, false) ?? return "Recovery unavailable. Use --protect for a future task."
+    let preview = undo_preview(project, dir, redo, writable)
+        ?? return "$label unavailable. Check the latest protected task, saved objects and recovery journal."
+    if preview.items.len() == 0 {
+        if preview.conflicts > 0 { return "$label conflict. Files have changed or are unavailable." }
+        return "$label unavailable. No matching writes in the latest protected task."
+    }
+    // Do not keep the store lock during human review. A later task or a
+    // second operator must invalidate the plan, never expand the selection.
+    if !undo_approve(redo, preview.items.view_linear(), preview.skipped) { return "$label cancelled." }
+    let lock = undo_lock(dir) ?? return "Recovery store busy or unavailable."
+    defer { let _ = ProjectFs.close(lock) }
+    let plan = undo_plan(project, dir, redo, writable) ?? return "$label unavailable. Saved data changed or is damaged."
+    if !undo_same_plan(preview, plan) { return "$label conflict. The files or task changed during review." }
+    let count = 0u64
+    for item in plan.items {
+        // A failed system call can still have changed a file. The next
+        // project turn must inspect the current tree before trusting tools.
+        refresh = true
+        let failure = undo_step(project, dir, redo, item, mut plan.book)
+        if failure != "" {
+            let name = chat_diff_safe(item.path)
+            return "$label stopped at $name. Completed $count. $failure"
+        }
+        count += 1
+    }
+    let skipped = plan.skipped
+    "$label complete. Applied $count. Skipped $skipped."
+}

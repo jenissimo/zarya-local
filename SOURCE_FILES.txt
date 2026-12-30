@@ -206,7 +206,12 @@ core/native/turn.blood
 core/native/ui_dispatch.lua
 core/native/ui_events.blood
 core/native/ui_vm.blood
+core/native/undo_control.blood
 core/native/undo_history.blood
+core/native/undo_ledger.blood
+core/native/undo_plan.blood
+core/native/undo_publish.blood
+core/native/undo_ui.blood
 core/native/versions.blood
 core/native/watch.blood
 core/native/worker.blood
@@ -399,6 +404,8 @@ core/test/native_tui.py
 core/test/native_tui_copy.py
 core/test/native_tui_restore.py
 core/test/native_undo_history.py
+core/test/native_undo_interrupt.py
+core/test/native_undo_parity.py
 core/test/native_worker.py
 core/test/native_workers.py
 core/test/native_workflow.py

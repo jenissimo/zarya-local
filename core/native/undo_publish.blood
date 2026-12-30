@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+// One checked undo operation; a caller owns the plan, confirmation and audit.
+// No path creates missing parent directories. A failed result may still have
+// installed bytes; inspect result.installed/conflict before proceeding.
+priv fn undo_publish(root: ProjectRoot, path: str, expected: Option<PublishId>, old: [u8],
+                     remove: bool, data: [u8], mut result: PublishProof) -> bool
+    needs { ProjectFs, ProjectWrite }
+{
+    result.enabled = true
+    publish_proof_reset(mut result)
+    if old.len > PROJECT_BYTES || data.len > PROJECT_BYTES { return false }
+    if expected is .None && (remove || old.len != 0) { return false }
+    if remove && data.len != 0 { return false }
+    // Undo always requires exact component spelling, not case aliases.
+    let project = root.clone()
+    project.exact = true
+    if !remove {
+        let present = expected is .Some(_)
+        let installed = publish_content_checked(project, path, present, old, expected, data, false, mut result)
+        return installed && result.verified && result.previous == expected && result.current is .Some(_)
+    }
+    let wanted = expected ?? return false
+    let parts = project_parts(path, false) ?? return false
+    if parts.len() == 0 { return false }
+    let relative = path.replace("/", "\\")
+    let clean = std.text.strip_prefix(relative, ".\\") ?? relative.clone()
+    let dest = publish_path(project, secret_join(project.path, clean)) ?? return false
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !publish_parent(project, mut view, parts.view_linear()[..parts.len() - 1], false) { return false }
+    // DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES, share read only:
+    // deny both write and rename/delete sharing through verification and
+    // disposition. Never delete by pathname after checking the descriptor.
+    let mode = 0u32
+    let h = publish_proof_file(dest, wanted, old, mut mode, true) ?? return false
+    let open = true
+    defer { if open { let _ = ProjectFs.close(h) } }
+    if !(project_final(h) ?? return false).ends_with("\\$clean") { return false }
+    let flags: [u16; 2] = [3, 0] // DELETE | POSIX_SEMANTICS
+    let deleted = ProjectWrite.set_info(h, 21, flags, 4) != 0
+    if !deleted {
+        flags[0] = 1 // FILE_DISPOSITION_INFO.DeleteFile (one byte)
+        deleted = ProjectWrite.set_info(h, 4, flags, 1) != 0
+    }
+    if !deleted { return false }
+    result.installed = true
+    result.previous = .Some(wanted)
+    result.current = .None
+    result.old_hash = journal_hash(old)
+    result.old_mode = mode
+    if ProjectFs.close(h) == 0 { open = false; return false }
+    open = false
+    // A competing recreation is never removed. An ambiguous final name is
+    // an unverified outcome even though the checked original was disposed.
+    if !publish_absent(dest) { return false }
+    result.verified = true
+    true
+}
+
+test "undo publication rejects inconsistent operation envelopes" {
+    provide { std.Unsafe } {
+        provide { ProjectFs, ProjectWrite } {
+            let project = ProjectRoot { path: "", closed: [] }
+            let proof = PublishProof {}
+            assert !undo_publish(project, "x", .None, b"", true, b"", mut proof)
+            assert proof.enabled && !proof.installed && !proof.verified
+            assert !undo_publish(project, "../x", .None, b"old", false, b"new", mut proof)
+            assert !undo_publish(project, "../x", .Some(PublishId { volume: 1, high: 0, low: 1 }), b"old", true, b"new", mut proof)
+            assert !proof.installed && !proof.verified
+        }
+    }
+}

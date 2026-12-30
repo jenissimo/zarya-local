@@ -237,6 +237,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     let keyboard = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
     let radio = keyboard && ui_vm_invoke(extensions, "terminal", "open", "") == .Some("ok")
     let automatic_documents = true
+    let refresh = false
     let motion = std.sys.Env.var("ZARYA_MOTION") != .Some("0")
     loop {
         let line: Option<str> = if enter_private { .Some("/private") } else if keyboard {
@@ -261,6 +262,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if control.kind == .Help {
                 control.message.push("/access        review rights, grant DIR to file tools or revoke -N\n")
                 control.message.push("/diff [--task] [path]  compare live files or a saved task\n")
+                control.message.push("/undo  /redo   review confirmed writes from the latest protected task\n")
                 control.message.push("/gloss [PATH]  read a file or folder, auto toggles opening new documents\n")
                 control.message.push("/compact [FOCUS]  ask for shorter context and keep recent turns\n")
                 control.message.push("/plan  /spec-review  /skill:fix-bug  /skill:review-code  use a template\n")
@@ -340,6 +342,19 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             let message = if cmd != "/stats" { "Use /stats without arguments." }
                 else if healthy { ui_vm_invoke(extensions, "command", "stats", "") ?? "Statistics unavailable." }
                 else { "Statistics unavailable." }
+            if !tui_message(mut ui, .Note, message) { return 1 }
+            continue
+        }
+        if task_command(input, "/undo") || task_command(input, "/redo") {
+            let message = if cmd != "/undo" && cmd != "/redo" { "Use /undo or /redo without arguments." }
+                else if settings.read_only { "Undo and redo are disabled in read-only mode." }
+                else if !keyboard { "Undo and redo require an interactive terminal." }
+                else {
+                    if !tui_close(mut ui) { return 1 }
+                    let result = undo_command(cmd == "/redo", settings.writable.view_linear(), mut refresh)
+                    if !review_input_ready(mut reader) || !tui_open(mut ui) { return 1 }
+                    result
+                }
             if !tui_message(mut ui, .Note, message) { return 1 }
             continue
         }
@@ -439,6 +454,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 if !tui_message(mut ui, .Fail, failure) { return 1 }
             } else {
                 active.system = move next_system
+                if name == "" { refresh = false }
                 guide = move next_guide
                 healthy = ui_event(mut extensions, "new", "")
                 // A new conversation must not adopt a previous build tree.
@@ -515,11 +531,16 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         } else if !settings.read_only {
             history[0] = chat_row("system", workflow_system(active.system, review.spec.mode))
         }
+        let typed = question.clone()
+        if refresh {
+            if review.title == "" { review.title = question.clone() }
+            question = "[Local history changed the workspace. Read current files before relying on earlier tool results.]\n\n$question"
+        }
         if !dialog_room(settings, history.view_linear(), question, review) {
             if !tui_message(mut ui, .Fail, "Context full. Use /new or send a shorter message.") { return 1 }
             continue
         }
-        if keyboard && cmd == "" { chat_editor_remember(mut past, question) }
+        if keyboard && cmd == "" { chat_editor_remember(mut past, typed) }
         if ui.enabled {
             let visible = if review.title == "" { question.clone() } else { review.title.clone() }
             ui.status = ""
@@ -546,6 +567,6 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         }
         // A cancelled cold start did not yet journal the aborted IDs of
         // a resumed session. Carry those IDs to the first actual request.
-        if review.started { pending.clear() }
+        if review.started { pending.clear(); refresh = false }
     }
 }

@@ -34,6 +34,7 @@ python -B core/test/native_scenes.py out/native/zarya.exe
 python -B core/test/native_laptop.py out/native/zarya.exe
 python -B core/test/native_diff.py out/native/zarya.exe
 python -B core/test/native_undo_history.py out/native/zarya.exe
+python -B core/test/native_undo_parity.py out/native/zarya.exe
 python -B core/test/native_publication.py out/native/zarya.exe
 python -B core/test/native_terminal.py out/native/zarya.exe
 python -B core/test/native_changes.py out/native/zarya.exe
@@ -77,6 +78,7 @@ python -B core/test/native_fetch_stop.py --compiler "$compiler" --luajit out/lua
 # Inject a failed journal append into a disposable copy and verify recovery
 python -B core/test/native_append.py --compiler "$compiler" --luajit out/lua/lua51.lib
 python -B core/test/native_publish_race.py --compiler "$compiler" --luajit out/lua/lua51.lib
+python -B core/test/native_undo_interrupt.py --compiler "$compiler" --luajit out/lua/lua51.lib --client out/native/zarya.exe
 python -B core/test/native_evidence.py out/native/zarya.exe
 # Omit the second executable to run only the standalone checks.
 python -B core/test/native_recovery.py out/native/zarya.exe out/full/zarya.exe
@@ -199,6 +201,14 @@ The task view marks a path `[Zarya write]` when the host recorded a continuous s
 The client also checks file identities at the initial and final captures. Replacing a file with an identical copy breaks attribution. If another editor replaces the original during installation, the host checks the actual backup and tries to restore that editor's file. It reports a conflict even if restoration succeeds. If a later edit prevents restoration, inspect the destination and any `.zarya-*.tmp` files in the same directory before retrying.
 
 The command needs a complete pair from a client that recorded both task boundaries. It refuses to substitute an earlier task if the latest one failed, was cancelled, had overlapping actions or an incident, or has incomplete or ambiguous records. Use `--iterations` and `--compare` to inspect two specific snapshots. Comparing snapshots never restores files.
+
+### Undo and redo
+
+Use /undo in the Windows project terminal to review changes from the latest completed protected task. The list shows which files will be deleted, replaced or created. Type 1 and press Enter to advance each page and to approve the last page. Esc cancels. Use /redo to reapply the changes. The current write assignment still applies. Private chat, read-only mode and redirected input cannot approve changes. Review happens locally. The next project turn after an attempted change tells the model to check the files again.
+
+Only direct writes with a continuous record from the initial to the final checkpoint qualify. Files edited by other programs, including shell commands, are skipped. Creation records allow undo to remove a new file. Parent directories remain in place. Redo requires the parent directory to exist. The host checks file identity and bytes again after approval. If the list changes during review, start over.
+
+This version tracks one protected task. A new protected task replaces the previous candidate, even if it made no edits. An unprotected task has no checkpoint of its own. The undo log lives beside the recovery journal and survives restart even with --no-session. Each file has a pending and a completed record. If an operation stops, inspect the files and run the same command again to review any unchanged inputs still pending. A file whose installation could not be verified needs manual inspection. No automatic reversal of an entire batch is attempted. Keep the recovery directory private and trusted.
 
 Set ZARYA_TUI=1 to enable the experimental full-screen conversation in a Windows terminal. The same setting works in the project's private chat. Redirected input, single tasks and JSON output keep their existing protocol. The normal prompt remains the default.
 

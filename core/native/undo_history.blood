@@ -13,6 +13,7 @@ priv struct UndoHistoryPair {
     coverage: bool = false
 }
 priv struct UndoHistoryScan {
+    audit: str = ""
     pair: UndoHistoryPair = UndoHistoryPair {}
     initials: Map<str, bool> = Map.new()
     finals: Map<str, bool> = Map.new()
@@ -347,6 +348,7 @@ priv fn diff_history_select(dir: str) -> Option<UndoHistoryScan> needs { Project
     let data = std.bytes.Bytes.new()
     if store_read("$dir\\events.jsonl", UNDO_HISTORY_BYTES, mut data) != .Present { return .None }
     let scan = undo_history_scan(data.view_of()) ?? return .None
+    scan.audit = journal_hash(data.view_of())
     if !point_hex(scan.baseline, 64) { return .None }
     let ids = point_ids(dir) ?? return .None
     let base: Vec<str> = []

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+// Render Russian letters and printable ASCII directly. Escape all other
+// characters as UTF-16 units so controls and bidirectional marks stay visible.
+priv fn undo_quote(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    let i = 0u64
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let c = d.c
+        if (c >= 0x410 && c <= 0x44f) || c == 0x401 || c == 0x451 {
+            out.push_str_range(text, i, d.len)
+        } else if c >= 32 && c <= 126 {
+            if c == 34 || c == 92 { out.push_byte('\\') }
+            out.push_byte(c.to_u8())
+        } else {
+            let units = std.sys.utf8_to_utf16_nul(text[i..(i + d.len)])
+            for j in 0..(units.len() - 1) {
+                out.push_str("\\u")
+                out.push_hex(units[j].to_u64(), 4, .Lower)
+            }
+        }
+        i += d.len
+    }
+    out.push_byte('"')
+}
+
+priv fn undo_show_item(mut line: std.bytes.Bytes, item: UndoItem) {
+    line.push_str(match item.action {
+        .Delete => "  Delete   ",
+        .Replace => "  Replace  ",
+        .Create => "  Create   ",
+    })
+    undo_quote(mut line, item.path)
+}
+
+priv fn undo_approve(redo: bool, items: [UndoItem], skipped: u64) -> bool needs { std.sys.Stdio, ApprovalOS, std.Unsafe } {
+    if items.len == 0 || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return false }
+    let input = ApprovalOS.handle(-10) ?? return false
+    let output = ApprovalOS.handle(-12) ?? return false
+    let mode = 0u32
+    if ApprovalOS.mode(input.address, mut mode) == 0 || ApprovalOS.mode(output.address, mut mode) == 0 ||
+       (mode & 9) != 1 { return false }
+    let size = approval_size(output.address)
+    let width = size & 65535
+    let height = size >> 16
+    // Reserve one row each for a leading newline, heading, skipped count,
+    // instructions and the cursor following say's final newline.
+    if width < 64 || height < 6 {
+        let _ = say("Enlarge the window to review the changes. Nothing was approved.", true)
+        return false
+    }
+    let per_page = height - 5
+    // Validate every path before presenting any pages. The byte length is a
+    // conservative upper bound on cells for undo_quote's output. Never split
+    // a UTF-8 character, escape sequence, or path across pages.
+    for item in items {
+        let line = std.bytes.Bytes.new()
+        undo_show_item(mut line, item)
+        if line.len() >= width {
+            let _ = say("The path is too long to review here. Widen the window and try again.", true)
+            return false
+        }
+    }
+    let start = 0u64
+    let page = 1u64
+    loop {
+        let remaining = items.len - start
+        let count = if remaining < per_page { remaining } else { per_page }
+        let end = start + count
+        let last = end == items.len
+        let prompt = std.bytes.Bytes.new()
+        if redo { prompt.push_str("\nConfirm redo") } else { prompt.push_str("\nConfirm undo") }
+        prompt.push_str(" (page $page)")
+        for i in start..end {
+            prompt.push_byte('\n')
+            undo_show_item(mut prompt, items[i])
+        }
+        prompt.push_str("\nSkipped $skipped files outside this operation.")
+        if last {
+            prompt.push_str("\nType 1 then Enter to confirm. Esc cancels. No echo.")
+        } else {
+            prompt.push_str("\nType 1 then Enter for next page. Esc cancels. No echo.")
+        }
+        let text = prompt.into_str() ?? return false
+        // Clear pending input before each page; answers arriving after the
+        // page is drawn are retained, even if typed immediately.
+        if approval_size(output.address) != size || ApprovalOS.flush(input.address) == 0 ||
+           !say(text, true) || approval_size(output.address) != size { return false }
+        let typed = false
+        let invalid = false
+        let event: [u32; 5] = [0; 5]
+        loop {
+            let got = 0u32
+            if ApprovalOS.read(input.address, mut event, 1, mut got) == 0 || got != 1 { return false }
+            let kind = event[0] & 65535
+            if kind == 4 || approval_size(output.address) != size { return false }
+            if kind != 1 || event[1] == 0 { continue }
+            let vk = event[2] >> 16
+            if vk == 27 || (vk == 67 && (event[4] & 12) != 0) { return false }
+            if vk == 16 { continue }
+            let code = event[3] >> 16
+            let repeats = event[2] & 65535
+            if code == 3 { return false }
+            if repeats != 1 { invalid = true }
+            if code == 13 {
+                if !typed || invalid { return false }
+                break
+            }
+            if code == 49 && !typed { typed = true } else { invalid = true }
+        }
+        if last { return true }
+        start = end
+        page += 1
+    }
+}

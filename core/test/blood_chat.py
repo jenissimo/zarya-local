@@ -93,7 +93,12 @@ class Chat(unittest.TestCase):
             stdin = stdin.encode()
         p = subprocess.run([self.exe, *args], input=stdin, capture_output=True,
                            cwd=self.work, env=self.env, timeout=12)
-        self.assertEqual(p.returncode, code, (args, p.stderr[-300:], p.stdout[-300:]))
+        # Keep evidence of the failed exchange without copying prompts,
+        # source files, tool arguments or model responses into CI logs.
+        if p.returncode != code:
+            self.fail(f"client exit {p.returncode}, expected {code}; connections={self.connections}, "
+                      f"requests={len(self.requests)}, queued={len(self.responses)}, "
+                      f"stderr tail={p.stderr[-300:]!r}, stdout bytes={len(p.stdout)}")
         out, err = p.stdout.decode(), p.stderr.decode()
         self.assertNotIn(HIDDEN, out + err)
         if code:

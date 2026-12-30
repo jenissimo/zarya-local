@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only receipts from the latest eligible task nominate paths. Local records
+// identify them by hash so a journal can never supply a new filesystem path.
+priv struct UndoSlot {
+    undone: bool = false
+    pending: bool = false
+    identity: Option<PublishId> = .None
+    initial: str
+    final_hash: str
+}
+
+priv struct UndoLedger {
+    file: str
+    head: str
+    size: u64 = 0
+    slots: Map<str, UndoSlot> = Map.new()
+}
+
+priv const UNDO_LOG_LIMIT: u64 = 16 * 1024 * 1024
+
+// The previous digest binds each observation to the exact audit and
+// history prefix. This detects damage, it does not authenticate local data.
+priv fn undo_record(head: str, key: str, redo: bool, done: bool,
+                    object: Option<PublishId>, hash: str) -> Option<str> {
+    let mark = "null"
+    if object is .Some(id) {
+        if !point_hex(hash, 64) { return .None }
+        mark = publication_mark(id, hash, 0)
+    } else if hash != "" { return .None }
+    let direction = audit_bool(redo)
+    let applied = audit_bool(done)
+    let body = "{\"prev\":\"$head\",\"file\":\"$key\",\"redo\":$direction,\"done\":$applied,\"object\":$mark"
+    let sum = journal_hash(body)
+    .Some("$body,\"sum\":\"$sum\"}")
+}
+
+priv fn undo_replay(mut book: UndoLedger, data: [u8]) -> bool needs { SseHost } {
+    if data.len == 0 || data.len > UNDO_LOG_LIMIT || data[data.len - 1] != '\n' { return false }
+    let text = std.bytes.to_str(data) ?? return false
+    let doc = std.json.Doc.new()
+    let counted = 0u64
+    for line in std.text.split(text, "\n") {
+        if line == "" { continue }
+        if line.len() > 1024 || decode(mut doc, line, detached_sink()) != .Ok { return false }
+        let row = doc.root()
+        let key = (row.get("file") ?? return false).as_str() ?? return false
+        let redo = (row.get("redo") ?? return false).as_bool() ?? return false
+        let done = (row.get("done") ?? return false).as_bool() ?? return false
+        let slot = book.slots.get_cloned(key) ?? return false
+        if slot.undone != redo || slot.pending != done { return false }
+        let raw = row.get("object") ?? return false
+        let object: Option<PublishId> = .None
+        if !raw.is_null() {
+            let mark = publication_version(raw) ?? return false
+            object = .Some(mark.object)
+        }
+        if !done && object != slot.identity { return false }
+        let hash = if redo == done { slot.final_hash } else { slot.initial }
+        let canonical = undo_record(book.head, key, redo, done, object, hash) ?? return false
+        if canonical != line { return false }
+        if done {
+            if object == slot.identity { return false }
+            slot.undone = !redo
+            slot.identity = object
+        }
+        slot.pending = !done
+        book.slots.insert(key.clone(), move slot)
+        book.head = journal_hash(line)
+        counted += line.len() + 1
+    }
+    book.size = counted
+    counted == data.len
+}
+
+priv fn undo_ledger(dir: str, scan: UndoHistoryScan, first: Snapshot, last: Snapshot)
+    -> Option<UndoLedger> needs { ProjectFs, SseHost }
+{
+    let task = scan.pair.task
+    if !point_hex(task, 32) || !point_hex(scan.audit, 64) { return .None }
+    let file = "$dir\\undo-$task.jsonl"
+    let book = UndoLedger { file: file.clone(), head: scan.audit.clone() }
+    let valid = publication_paths(scan.publications.view_linear(), scan.confirmed.view_linear(), first, last)
+    for record in scan.publications {
+        if !valid.contains(record.path) { continue }
+        let old = first.files.get_cloned(record.path)
+        let latest = last.files.get_cloned(record.path) ?? return .None
+        let initial = ""
+        if old is .Some(mark) { initial = mark.digest.clone() }
+        book.slots.insert(journal_hash(record.path), UndoSlot {
+            identity: .Some(record.current.object), initial, final_hash: latest.digest.clone()
+        })
+    }
+    let bytes = std.bytes.Bytes.new()
+    let status = store_read(file, UNDO_LOG_LIMIT, mut bytes)
+    if status == .Failed || (status == .Present && !undo_replay(mut book, bytes.view_of())) { return .None }
+    .Some(move book)
+}
+
+priv fn undo_append(mut book: UndoLedger, key: str, redo: bool, done: bool,
+                    object: Option<PublishId>, hash: str) -> bool needs { ProjectFs, ProjectWrite } {
+    let row = undo_record(book.head, key, redo, done, object, hash) ?? return false
+    if row.len() > 1024 || book.size + row.len() + 1 > UNDO_LOG_LIMIT { return false }
+    let line = "$row\n"
+    if !store_append(book.file, line) { return false }
+    book.head = journal_hash(row)
+    book.size += line.len()
+    true
+}

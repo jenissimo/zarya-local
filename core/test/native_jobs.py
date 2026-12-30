@@ -134,15 +134,17 @@ class Jobs(unittest.TestCase):
 
     def test_stop_kills_descendant_and_result_cannot_be_collected_twice(self):
         observations = []
-        command = "(/usr/bin/printf TREE_STARTED; /usr/bin/sleep 20) < witness.txt & wait"
+        command = "(printf TREE_STARTED; /usr/bin/sleep 20) < witness.txt & wait"
         steps = [("bash", {"command": command, "timeout": 15}),
+                 ("job", {"action": "wait", "id": 1, "seconds": 1}),
                  ("job", {"action": "stop", "id": 1}),
                  ("job", {"action": "wait", "id": 1, "seconds": 1})]
         def before_stop():
             observations.append(interrupt.exclusive_read(self.witness))
-        first, stopped, again = self.run_steps(steps, callbacks={1: before_stop})
+        first, ready, stopped, again = self.run_steps(steps, callbacks={2: before_stop})
         self.assert_running(first)
-        self.assertIn("TREE_STARTED", first["text"])
+        self.assert_running(ready)
+        self.assertIn("TREE_STARTED", first["text"] + ready["text"])
         self.assertEqual(observations, [False], "descendant did not hold the fixture")
         self.assertIs(stopped["bad"], False, stopped)
         self.assertIsNone(stopped["running"])
@@ -224,12 +226,19 @@ class Jobs(unittest.TestCase):
 
     def test_task_end_closes_active_job_tree(self):
         held = []
-        command = "(/usr/bin/printf END_READY; /usr/bin/sleep 20) < witness.txt & wait"
+        command = "(printf END_READY; /usr/bin/sleep 20) < witness.txt & wait"
         def before_final():
             held.append(interrupt.exclusive_read(self.witness))
-        first, = self.run_steps([("bash", {"command": command, "timeout": 15})], callbacks={1: before_final})
+        # The first progress event can precede the child opening stdin.
+        # Observe a still-running job with its witness handle open before
+        # testing shutdown at the task boundary.
+        first, ready = self.run_steps([
+            ("bash", {"command": command, "timeout": 15}),
+            ("job", {"action": "wait", "id": 1, "seconds": 1}),
+        ], callbacks={2: before_final})
         self.assert_running(first)
-        self.assertIn("END_READY", first["text"])
+        self.assert_running(ready)
+        self.assertIn("END_READY", first["text"] + ready["text"])
         self.assertEqual(held, [False])
         self.assertTrue(interrupt.exclusive_read(self.witness), "a process survived the task")
 

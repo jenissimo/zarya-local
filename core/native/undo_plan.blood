@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0
+// Read-only task undo/redo planning. Snapshots must come from restore_read;
+// no result from this module authorizes publication after a human prompt.
+priv const UNDO_PLAN_LIMIT: u64 = 1024
+priv const UNDO_PLAN_PATH_BYTES: u64 = 256 * 1024
+
+@derive(Copy, Eq)
+priv enum UndoAction { Create, Replace, Delete }
+@derive(Copy, Eq)
+priv enum UndoState { Ready, Already, Conflict, Unavailable }
+
+priv struct UndoItem {
+    path: str
+    action: UndoAction
+    identity: Option<PublishId>
+    pending: bool
+    // Expected preimage and target version. Size in restored manifests is 0;
+    // digest and mode, not size, identify a saved version.
+    expected: Option<FileMark>
+    target: Option<FileMark>
+}
+priv struct UndoPlan {
+    items: Vec<UndoItem> = []
+    skipped: u64 = 0
+    conflicts: u64 = 0
+    book: UndoLedger
+}
+
+// `observed` distinguishes an unopenable file from a checked absence.
+priv fn undo_state(expected: Option<FileMark>, target: Option<FileMark>,
+                  observed: StoreState, live: Option<FileMark>) -> UndoState {
+    if observed == .Failed || (observed == .Present && live is .None) ||
+       (observed == .Missing && live is .Some(_)) { return .Unavailable }
+    if same_version(target, live) { return .Already }
+    if same_version(expected, live) { return .Ready }
+    .Conflict
+}
+
+priv fn undo_action(expected: Option<FileMark>, target: Option<FileMark>) -> UndoAction {
+    if target is .None { .Delete }
+    else if expected is .None { .Create }
+    else { .Replace }
+}
+
+// All paths are compared using the same case-insensitive Windows ordinal
+// relation used by the project filesystem. A bounded O(n²) pass avoids
+// trusting language-level Unicode lowercasing as a filesystem identity.
+priv fn undo_names(before: Snapshot, after: Snapshot) -> Option<Vec<str>> needs { ProjectFs } {
+    if before.skipped.len() != 0 || after.skipped.len() != 0 ||
+       before.generated.len() != 0 || after.generated.len() != 0 ||
+       before.names.len() > INVENTORY_ENTRIES || after.names.len() > INVENTORY_ENTRIES { return .None }
+    let names: Vec<str> = []
+    let wide_names: Vec<Vec<u16>> = []
+    let bytes = 0u64
+    for pass in 0..2 {
+        let saved = if pass == 0 { before } else { after }
+        let previous = ""
+        for path in saved.names {
+            if same_version(before.files.get_cloned(path), after.files.get_cloned(path)) { continue }
+            if path.len() > UNDO_PLAN_PATH_BYTES || bytes > UNDO_PLAN_PATH_BYTES - path.len() { return .None }
+            bytes += path.len()
+            if extract_parts(path) is .None || (previous != "" && std.bytes.cmp(previous, path) != .Less) { return .None }
+            let mark = saved.files.get_cloned(path) ?? return .None
+            if !point_hex(mark.digest, 64) || mark.mode > 1 { return .None }
+            previous = path.clone()
+            let found = false
+            let wide = std.sys.utf8_to_utf16_nul(path)
+            for i in 0..names.len() {
+                let equal = ProjectFs.compare(wide, -1, wide_names[i], -1, 1)
+                if equal == 0 { return .None }
+                if equal == 2 {
+                    if names[i] != path { return .None }
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                if names.len() >= UNDO_PLAN_LIMIT { return .None }
+                names.push(path.clone())
+                wide_names.push(move wide)
+            }
+        }
+    }
+    names.sort()
+    .Some(move names)
+}
+
+// A missing entry in the manifest alone never proves creation. A verified
+// create-only receipt must cover it, including the installed file identity.
+priv fn undo_plan(project: ProjectRoot, dir: str, redo: bool, writable: [str]) -> Option<UndoPlan> needs { ProjectFs, SseHost } {
+    let scan = diff_history_select(dir) ?? return .None
+    let before = restore_read(dir, scan.pair.initial) ?? return .None
+    let after = restore_read(dir, scan.pair.final_id) ?? return .None
+    let names = undo_names(before, after) ?? return .None
+    let book = undo_ledger(dir, scan, before, after) ?? return .None
+    let plan = UndoPlan { book }
+    for path in names {
+        if !may_change(writable, path) { plan.skipped += 1; continue }
+        let slot = plan.book.slots.get_cloned(journal_hash(path))
+        let .Some(entry) = slot else { plan.skipped += 1; continue }
+        if entry.undone != redo { continue }
+        let old = before.files.get_cloned(path)
+        let new = after.files.get_cloned(path)
+        let expected = if redo { old.clone() } else { new.clone() }
+        let target = if redo { new.clone() } else { old.clone() }
+        let action = undo_action(expected, target)
+        let status = extract_source(project, path)
+        let live: Option<FileMark> = .None
+        let identity: Option<PublishId> = .None
+        if status == .Present {
+            let mode = 0u32
+            if inventory_read_object(project, path, PROJECT_BYTES, mut mode, mut identity) is .Some(data) {
+                live = .Some(FileMark { digest: journal_hash(data.view_of()), mode, size: data.len() })
+            } else { status = .Failed }
+        }
+        let state = undo_state(expected, target, status, live)
+        if state != .Ready || identity != entry.identity {
+            plan.conflicts += 1
+            plan.skipped += 1
+            continue
+        }
+        // Validate both copies for the entire set before offering any write.
+        if chat_diff_object(dir, expected) is .None || chat_diff_object(dir, target) is .None { return .None }
+        plan.items.push(UndoItem { path: path.clone(), action, identity, pending: entry.pending, expected, target })
+    }
+    // Ensure room for preparation and completion of every reviewed path.
+    if plan.book.size + plan.items.len() * 2050 > UNDO_LOG_LIMIT { return .None }
+    .Some(move plan)
+}
+
+test "undo chooses action and detects stale, absent and inaccessible paths" {
+    let old = FileMark { digest: "old", size: 0, mode: 0 }
+    let new = FileMark { digest: "new", size: 0, mode: 0 }
+    let human = FileMark { digest: "human", size: 0, mode: 0 }
+    assert undo_action(.Some(new.clone()), .Some(old.clone())) == .Replace
+    assert undo_action(.Some(new.clone()), .None) == .Delete
+    assert undo_action(.None, .Some(old.clone())) == .Create
+    assert undo_state(.Some(new.clone()), .Some(old.clone()), .Present, .Some(new.clone())) == .Ready
+    assert undo_state(.Some(new.clone()), .Some(old.clone()), .Present, .Some(old.clone())) == .Already
+    assert undo_state(.Some(new.clone()), .Some(old.clone()), .Present, .Some(human)) == .Conflict
+    assert undo_state(.Some(new.clone()), .None, .Missing, .None) == .Already
+    assert undo_state(.None, .Some(old.clone()), .Missing, .None) == .Ready
+    assert undo_state(.None, .Some(old.clone()), .Failed, .None) == .Unavailable
+    assert undo_state(.None, .Some(old), .Present, .None) == .Unavailable
+}
+
+test "undo compares both mode and digest, not persisted file size" {
+    let a = FileMark { digest: "same", size: 0, mode: 0 }
+    let b = FileMark { digest: "same", size: 90, mode: 0 }
+    let ro = FileMark { digest: "same", size: 90, mode: 1 }
+    assert undo_state(.Some(a.clone()), .None, .Present, .Some(b)) == .Ready
+    assert undo_state(.Some(a), .None, .Present, .Some(ro)) == .Conflict
+}

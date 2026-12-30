@@ -305,8 +305,21 @@ priv fn project_publish(project: ProjectRoot, path: str, old: Option<str>, conte
 priv fn publish_content(project: ProjectRoot, path: str, old: Option<str>, content: [u8], parents: bool, mut proof: PublishProof) -> bool
     needs { ProjectFs, ProjectWrite }
 {
+    if old is .Some(text) {
+        return publish_content_checked(project, path, true, text, .None, content, parents, mut proof)
+    }
+    publish_content_checked(project, path, false, b"", .None, content, parents, mut proof)
+}
+
+// The optional identity is checked against the very handle whose bytes were
+// read, not a prior open of the name. The original handle stays pinned until
+// the install and the second name/identity check have completed.
+priv fn publish_content_checked(project: ProjectRoot, path: str, present: bool, old: [u8], expected: Option<PublishId>,
+                               content: [u8], parents: bool, mut proof: PublishProof) -> bool
+    needs { ProjectFs, ProjectWrite }
+{
     if proof.enabled { publish_proof_reset(mut proof) }
-    if content.len > FETCH_FILE_LIMIT || (old is .Some(_) && content.len > PROJECT_BYTES) { return false }
+    if (!present && expected is .Some(_)) || content.len > FETCH_FILE_LIMIT || (present && content.len > PROJECT_BYTES) { return false }
     let parts = project_parts(path, false) ?? return false
     if parts.len() == 0 { return false }
     let relative = path.replace("/", "\\")
@@ -314,13 +327,17 @@ priv fn publish_content(project: ProjectRoot, path: str, old: Option<str>, conte
     let dest = publish_path(project, secret_join(project.path, clean)) ?? return false
     let view = ProjectView { path: project.path.clone() }
     defer project_release(view.handles)
-    if !publish_parent(project, mut view, parts.view_linear()[..parts.len() - 1], parents && old is .None) { return false }
+    if !publish_parent(project, mut view, parts.view_linear()[..parts.len() - 1], parents && !present) { return false }
     let original = 0u64
     let previous: Option<PublishId> = .None
-    if old is .Some(text) {
-        if text.len() > PROJECT_BYTES { return false }
-        let (handle, id) = publish_original(dest, text) ?? return false
+    if present {
+        if old.len > PROJECT_BYTES { return false }
+        let (handle, id) = publish_original(dest, old) ?? return false
         original = handle
+        if expected is .Some(wanted) && id != wanted {
+            let _ = ProjectFs.close(handle)
+            return false
+        }
         previous = .Some(id)
     } else if !publish_absent(dest) { return false }
     defer { if original != 0 { let _ = ProjectFs.close(original) } }
@@ -333,9 +350,9 @@ priv fn publish_content(project: ProjectRoot, path: str, old: Option<str>, conte
         let _ = ProjectFs.close(pin)
     }
     if !publish_directory(project, mut view) { return false }
-    if old is .Some(text) && previous is .Some(id) {
+    if present && previous is .Some(id) {
         let backup = publish_sibling(project, view.path) ?? return false
-        let (current, now) = publish_original(dest, text) ?? return false
+        let (current, now) = publish_original(dest, old) ?? return false
         defer { let _ = ProjectFs.close(current) }
         if now != id { return false }
         installed = publish_install_checked(dest, stage, backup, id, fresh, content, mut proof)
@@ -352,7 +369,7 @@ priv fn publish_content(project: ProjectRoot, path: str, old: Option<str>, conte
             defer { let _ = ProjectFs.close(checked) }
             proof.previous = previous
             proof.current = .Some(fresh)
-            if old is .Some(text) { proof.old_hash = journal_hash(text) }
+            if present { proof.old_hash = journal_hash(old) }
             proof.new_hash = journal_hash(content)
             // publish_id rejects read-only originals; its accepted mode is 0.
             proof.old_mode = 0
