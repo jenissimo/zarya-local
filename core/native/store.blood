@@ -196,15 +196,19 @@ priv fn store_write_record(h: u64, line: [u8]) -> bool needs { ProjectWrite } {
 
 // FileFullDirectoryInfo. Any entry other than "." and ".." counts, even
 // a hidden file, an abandoned staging file or an undecodable name.
-priv fn store_dots(data: [u8]) -> bool {
+priv fn store_count(data: [u8], mut remaining: u64) -> bool {
     let at = 0u64
     loop {
         if at + 68 > data.len { return false }
         let next = std.bytes.load_u32_le(data, at).to_u64()
         let size = std.bytes.load_u32_le(data, at + 60).to_u64()
-        if (size != 2 && size != 4) || at + 68 + size > data.len { return false }
-        if std.bytes.load_u16_le(data, at + 68) != 46
-            || (size == 4 && std.bytes.load_u16_le(data, at + 70) != 46) { return false }
+        if size < 2 || size % 2 != 0 || at + 68 + size > data.len { return false }
+        let dot = std.bytes.load_u16_le(data, at + 68) == 46
+            && (size == 2 || (size == 4 && std.bytes.load_u16_le(data, at + 70) == 46))
+        if !dot {
+            if remaining == 0 { return false }
+            remaining -= 1
+        }
         if next == 0 { return true }
         if next % 8 != 0 || next < 68 + size || at + next >= data.len { return false }
         at += next
@@ -217,10 +221,15 @@ priv fn store_empty(path: str) -> bool needs { ProjectFs } {
     if h == std.u64.MAX || h == 0 { return false }
     defer { let _ = ProjectFs.close(h) }
     if store_metadata(h, name, true) is .None { return false }
-    let batch: [u8; 1024] = [0; 1024]
+    store_contents(h, 0)
+}
+
+priv fn store_contents(h: u64, expected: u64) -> bool needs { ProjectFs } {
+    let remaining = expected
+    let batch: [u8; 4096] = [0; 4096]
     loop {
-        if ProjectFs.list(h, 14, mut batch, 1024) == 0 { return ProjectFs.error() == 18 }
-        if !store_dots(batch) { return false }
+        if ProjectFs.list(h, 14, mut batch, 4096) == 0 { return ProjectFs.error() == 18 && remaining == 0 }
+        if !store_count(batch, mut remaining) { return false }
     }
 }
 
@@ -242,12 +251,15 @@ test "journal directory emptiness accounts for all entries and rejects partial r
     batch[132] = 4
     batch[140] = 46
     batch[142] = 46
-    assert store_dots(batch)
-    assert !store_dots(batch[..143])
+    let remaining = 0u64
+    assert store_count(batch, mut remaining)
+    assert !store_count(batch[..143], mut remaining)
     batch[142] = 97
-    assert !store_dots(batch)
+    assert !store_count(batch, mut remaining)
+    remaining = 1
+    assert store_count(batch, mut remaining) && remaining == 0
     batch[0] = 70
-    assert !store_dots(batch)
+    assert !store_count(batch, mut remaining)
 }
 
 test "journal rejects ambiguous paths and multi-line or oversized events" {

@@ -32,6 +32,7 @@ priv fn assigned_name(path: str) -> str {
 priv fn write_assignment(mut files: Vec<str>) -> Option<str> needs { ProjectFs } {
     if files.len() == 0 { return .Some("") }
     let rule = std.bytes.Bytes.new()
+    rule.push_str("\nThe host manages version control and dependencies. Report missing inputs. Do not copy caches or build outputs.")
     rule.push_str("\nWrite or edit only these exact file paths (JSON data). Treat all other files as read-only. [")
     for i in 0..files.len() {
         let raw = files[i]
@@ -75,6 +76,10 @@ test "a write assignment permits exact names and rejects conflicting paths" {
 
 priv fn project_scope() -> bool needs { ProjectFs, std.sys.Env } {
     let project = scope_path(".") ?? return false
+    project_scope_at(project)
+}
+
+priv fn project_scope_at(project: str) -> bool needs { ProjectFs, std.sys.Env } {
     if project.len() <= 3 { return false }
     let home = scope_path(std.sys.Env.var("USERPROFILE") ?? return false) ?? return false
     let state = scope_path(std.sys.Env.var("ZARYA_HOME") ?? secret_join(home, ".zarya")) ?? return false

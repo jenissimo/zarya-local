@@ -49,14 +49,19 @@ priv fn project_open(path: str, closed: [Vec<u16>], folder: bool, mut size: u64)
     .Some(h)
 }
 
-priv fn project_enter(project: ProjectRoot, mut view: ProjectView, parts: [str], folder: bool) -> bool needs { ProjectFs } {
-    if view.path.len() <= 3 { return false }
-    for part in std.text.split(view.path, "\\") {
+priv fn project_location(path: str) -> bool {
+    if path.len() <= 3 { return false }
+    for part in std.text.split(path, "\\") {
         match std.text.ascii_lower_str(part) {
             ".git" | ".ssh" | ".aws" | ".azure" | ".kube" | ".gnupg" | ".zarya" | ".docker" => return false,
             _ => {},
         }
     }
+    true
+}
+
+priv fn project_enter(project: ProjectRoot, mut view: ProjectView, parts: [str], folder: bool) -> bool needs { ProjectFs } {
+    if !project_location(view.path) { return false }
     let root = project_open(view.path, project.closed.view_linear(), true, mut view.size) ?? return false
     view.handles.push(root)
     for i in 0..parts.len {
@@ -65,6 +70,10 @@ priv fn project_enter(project: ProjectRoot, mut view: ProjectView, parts: [str],
         let directory = folder || i + 1 < parts.len
         let child = project_open(view.path, project.closed.view_linear(), directory, mut view.size) ?? return false
         view.handles.push(child)
+        if project.exact {
+            let part = parts[i]
+            if !(project_final(child) ?? return false).ends_with("\\$part") { return false }
+        }
     }
     true
 }
