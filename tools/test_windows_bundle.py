@@ -74,6 +74,7 @@ class Inventory(unittest.TestCase):
 class Portable(unittest.TestCase):
     archive = None
     hardware = False
+    legacy = None
 
     def setUp(self):
         if self.archive is None or os.name != "nt":
@@ -281,12 +282,38 @@ class Portable(unittest.TestCase):
         self.assertFalse((self.base/"profile/.cache/zarya").exists())
         self.assertFalse(list(self.cwd.iterdir()))
 
+    def test_extracted_client_history(self):
+        # Exercise the shipped binary, not a sibling build on the developer's
+        # PATH. The fixtures own temporary projects, homes and loopback models.
+        # Separate interpreters keep the two blood_chat modules independent.
+        client = self.prefix / "zarya.exe"
+        for suite in ("native_sessions", "native_recovery"):
+            with self.subTest(suite=suite):
+                cmd = [sys.executable, "-B", "-X", "utf8", bundle.ROOT / "core/test" / (suite + ".py"), client]
+                if self.legacy is not None:
+                    cmd.append(self.legacy)
+                env = {k: v for k, v in self.env.items()
+                       if not k.upper().startswith(("ZARYA_", "PYTHON"))}
+                result = subprocess.run(cmd, cwd=self.cwd, env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, encoding="utf-8", timeout=180)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertRegex(result.stderr, r"Ran [1-9]\d* tests")
+                if self.legacy is not None:
+                    self.assertNotIn("skipped=", result.stderr)
+                print(f"{suite}: {result.stderr.strip().splitlines()[-1]}", flush=True)
+        self.assertFalse(list(self.cwd.iterdir()))
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle", type=Path, help="Trusted locally built ZIP to extract and run")
     parser.add_argument("--check-hardware", action="store_true")
+    parser.add_argument("--legacy", type=Path, help="Trusted previous Windows client for bidirectional session and recovery checks")
     args = parser.parse_args()
+    if args.legacy is not None:
+        if args.bundle is None or os.name != "nt" or not args.legacy.is_file():
+            parser.error("--legacy requires a Windows --bundle and an existing executable")
+        Portable.legacy = args.legacy.resolve(strict=True)
     Portable.archive = args.bundle
     Portable.hardware = args.check_hardware
     unittest.main(argv=sys.argv[:1], verbosity=2)

@@ -14,7 +14,7 @@ With NVIDIA on Windows x64, try `python zarya.py app` after setup. The [first-ru
 
 ## Try the client in a temporary project
 
-Use Python 3.11+ and Git. Windows x64 requires a compatible Blood compiler, LuaJIT sources, LLVM, MSVC and the Windows SDK. Other platforms require Rust 1.88+ with Cargo and Bash. On Linux install a C compiler and Make.
+Use Python 3.11+ and Git. Windows x64 requires a compatible Blood compiler, LuaJIT sources, LLVM, MSVC and the Windows SDK. On Linux x64 and Apple Silicon, the [POSIX Blood preview](core/posix/README.md) uses precompiled Blood objects and local LuaJIT sources. Follow its separate setup instructions to build without Rust. The reference client on those platforms requires Rust 1.88+, Cargo and Bash. On Linux install a C compiler and Make.
 
 Run from the top of this checkout.
 
@@ -26,7 +26,7 @@ Setup builds a new directory at out/zarya and runs a scripted loopback demo. Use
 
 For a hardware report without compilation, run `python tools/hardware.py`. The [16 GiB profiles](docs/HARDWARE.md) are experimental. No model is downloaded by default. The [optional model cache](docs/CACHE.md) can check existing files or fetch missing files where available. The native engine requires a local build.
 
-The Windows demo checks a private reply from a scripted server. Run `python zarya.py check --offline` for the wider client tests. Add `--wall` for protected shell tests. The Blood client includes the scene gallery and Windows radio. External extensions and parts of the recovery UI still use the Rust host. For the legacy client use `python tools/project.py` directly.
+The Windows demo checks a private reply from a scripted server. Run `python zarya.py check --offline` for the wider client tests. Add `--wall` for protected shell tests. The Blood client includes the scene gallery, Windows radio, trusted Lua tool profiles and interactive undo and redo. For [upgrade and rollback checks](docs/WINDOWS.md#testing-an-upgrade-and-returning-to-the-previous-client) keep the previous client in its own directory.
 
 ## Run Glimmer locally
 

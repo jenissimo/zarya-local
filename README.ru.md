@@ -4,7 +4,7 @@
 
 Для работы с проектом запускайте `zarya --protect`. Автозагрузка инструкций проекта требует `--trust-project` или согласия в мастере. В Blood для Windows команды доступны при явном `--sandbox`. Подтверждение каталога вывода включается через `--ask-output`.
 
-В этой ветке для Windows x64 используется [клиент на Blood со статической LuaJIT](core/native/README.md). Описание расширений, сцен и дополнительных команд ниже относится к прежнему клиенту на Rust.
+В этой ветке для Windows x64 используется [клиент на Blood со статической LuaJIT](core/native/README.md). В нём работают сцены, радио, доверенные профили инструментов Lua, отмена и повтор изменений. Перед обновлением можно [проверить совместимость истории со старой версией](docs/WINDOWS.md#testing-an-upgrade-and-returning-to-the-previous-client) на временном проекте.
 
 ## Единый запуск
 
@@ -14,7 +14,7 @@
 
 ## Первый запуск без видеокарты
 
-Нужны Python 3.11+ и Git. Для Windows x64 [подготовьте Blood и архив LuaJIT](docs/WINDOWS.md#developer-build), LLVM, MSVC и Windows SDK. На остальных платформах потребуются Rust 1.88+, Cargo, Bash и системный компилятор.
+Нужны Python 3.11+ и Git. Для Windows x64 [подготовьте Blood и архив LuaJIT](docs/WINDOWS.md#developer-build), LLVM, MSVC и Windows SDK. Для Linux x64 и Apple Silicon есть [отдельная инструкция по сборке Blood без Rust](core/posix/README.md). В ней используются готовые объектные файлы и локальный архив LuaJIT. Прежний клиент на этих платформах требует Rust 1.88+, Cargo, Bash и системный компилятор.
 
 ~~~powershell
 python zarya.py setup

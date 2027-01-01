@@ -44,3 +44,15 @@ python -B tools/test_windows_bundle.py --bundle out/Zarya-windows-x64.zip --chec
 ~~~
 
 Pick a new output filename with `--output` for another build. Omit `--check-hardware` to test without an NVIDIA GPU. The protocol checks run local simulated answers and never download weights. Before distributing an unsigned build, review the component notices, check the installation and update paths, and verify the intended hardware profiles.
+
+## Testing an upgrade and returning to the previous client
+
+Keep the previous installation intact. Extract the new archive to a separate directory. Run the following from a trusted source checkout with the full path to the previous client executable. The previous client needs its original Lua files alongside it.
+
+~~~powershell
+python -B -X utf8 tools/test_windows_bundle.py --bundle out/Zarya-windows-x64.zip --legacy C:\path\to\previous\bin\zarya.exe
+~~~
+
+The test uses disposable projects, profiles and local scripted answers. It opens a conversation with each client, resumes it with the other and switches back. It also checks compacted history, tool results and recovery snapshots. The test leaves the installed command and user sessions untouched.
+
+To try the application, launch the new folder's `Zarya.exe` directly. Close the application before reopening the previous version. Switching clients preserves edits already made to project files. Keep your own project backup.
