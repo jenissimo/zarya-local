@@ -48,11 +48,17 @@ priv fn inventory_read_object(project: ProjectRoot, name: str, limit: u64, mut m
     defer project_release(view.handles)
     if !project_enter(project, mut view, parts, false) || view.size > limit { return .None }
     let h = view.handles[view.handles.len() - 1]
+    inventory_read_handle(h, view.size, mut mode, mut identity)
+}
+
+priv fn inventory_read_handle(h: u64, size: u64, mut mode: u32, mut identity: Option<PublishId>)
+    -> Option<std.bytes.Bytes> needs { ProjectFs }
+{
     let before: [u32; 13] = [0; 13]
     let after: [u32; 13] = [0; 13]
-    if ProjectFs.info(h, mut before) == 0 || !inventory_stable(before, before, view.size) { return .None }
+    if ProjectFs.info(h, mut before) == 0 || !inventory_stable(before, before, size) { return .None }
     let data = std.bytes.Bytes.new()
-    let capacity = view.size + 1
+    let capacity = size + 1
     data.resize(capacity, 0)
     let at = 0u64
     while at < capacity {
@@ -63,7 +69,7 @@ priv fn inventory_read_object(project: ProjectRoot, name: str, limit: u64, mut m
         if got == 0 { break }
         at += got.to_u64()
     }
-    if at != view.size || ProjectFs.info(h, mut after) == 0 || !inventory_stable(before, after, at) {
+    if at != size || ProjectFs.info(h, mut after) == 0 || !inventory_stable(before, after, at) {
         return .None
     }
     mode = before[0] & 1
@@ -94,11 +100,20 @@ priv fn inventory_cache(project: ProjectRoot, name: str, prior: [str]) -> bool n
 }
 
 priv fn inventory_include(project: ProjectRoot, name: str, mut tree: Inventory) -> bool needs { ProjectFs } {
+    let parts = project_parts(name, false) ?? return false
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, parts, false) { return false }
+    inventory_include_handle(view.handles[view.handles.len() - 1], view.size, name, mut tree)
+}
+
+priv fn inventory_include_handle(h: u64, size: u64, name: str, mut tree: Inventory) -> bool needs { ProjectFs } {
     let remaining = INVENTORY_BYTES - tree.bytes
     let limit = if remaining < PROJECT_BYTES { remaining } else { PROJECT_BYTES }
+    if size > limit { return false }
     let mode = 0u32
     let identity: Option<PublishId> = .None
-    let data = inventory_read_object(project, name, limit, mut mode, mut identity) ?? return false
+    let data = inventory_read_handle(h, size, mut mode, mut identity) ?? return false
     if data.len() >= 4 && std.bytes.eq(data.view_of()[..4], b"\x7fELF") {
         tree.generated.push(name.clone())
         return true
@@ -109,7 +124,7 @@ priv fn inventory_include(project: ProjectRoot, name: str, mut tree: Inventory) 
     true
 }
 
-priv fn inventory_child(project: ProjectRoot, prior: [str], parent: str, leaf: str, attrs: u32,
+priv fn inventory_child(project: ProjectRoot, prior: [str], parent: str, absolute: str, leaf: str, attrs: u32,
                         depth: u64, mut seen: u64, mut tree: Inventory) needs { ProjectFs }
 {
     let name = tool_join(parent, leaf)
@@ -124,27 +139,34 @@ priv fn inventory_child(project: ProjectRoot, prior: [str], parent: str, leaf: s
         if folder && entry_rule(leaf, .SkipDir) { return }
         if !folder && entry_rule(leaf, .SkipFile) { return }
     }
-    if project_attrs(attrs, folder) && project_name(leaf) {
-        if folder {
-            if same_name(leaf, "target") && inventory_cache(project, name, prior) {
-                tree.generated.push(name.clone())
-                return
-            }
-            if inventory_walk(project, prior, name, depth + 1, mut seen, mut tree) { return }
-        } else if inventory_include(project, name, mut tree) { return }
-    }
+    if inventory_visit(project, prior, name, absolute, leaf, attrs, depth, mut seen, mut tree) { return }
     tree.skipped.push(name.clone())
 }
 
-priv fn inventory_walk(project: ProjectRoot, prior: [str], parent: str, depth: u64,
+priv fn inventory_visit(project: ProjectRoot, prior: [str], name: str, parent: str, leaf: str, attrs: u32,
+                        depth: u64, mut seen: u64, mut tree: Inventory) -> bool needs { ProjectFs }
+{
+    let folder = (attrs & 0x10) != 0
+    if name.len() > 32767 || !project_attrs(attrs, folder) || !project_name(leaf) { return false }
+    if folder && same_name(leaf, "target") && inventory_cache(project, name, prior) {
+        tree.generated.push(name.clone())
+        return true
+    }
+    // Every ancestor is still open without write or delete sharing on the
+    // traversal stack. Check the new child with the same handle policy.
+    let absolute = secret_join(parent, leaf)
+    let size = 0u64
+    let h = project_open(absolute, project.closed.view_linear(), folder, mut size) ?? return false
+    defer { let _ = ProjectFs.close(h) }
+    if project.exact && !(project_final(h) ?? return false).ends_with("\\$leaf") { return false }
+    if !folder { return inventory_include_handle(h, size, name, mut tree) }
+    inventory_walk(project, prior, name, absolute, h, depth + 1, mut seen, mut tree)
+}
+
+priv fn inventory_walk(project: ProjectRoot, prior: [str], parent: str, absolute: str, h: u64, depth: u64,
                        mut seen: u64, mut tree: Inventory) -> bool needs { ProjectFs }
 {
     if depth > INVENTORY_DEPTH { return false }
-    let parts = project_parts(parent, true) ?? return false
-    let view = ProjectView { path: project.path.clone() }
-    defer project_release(view.handles)
-    if !project_enter(project, mut view, parts, true) { return false }
-    let h = view.handles[view.handles.len() - 1]
     let storage = std.bytes.Bytes.new()
     storage.resize(65536, 0)
     loop {
@@ -168,7 +190,7 @@ priv fn inventory_walk(project: ProjectRoot, prior: [str], parent: str, depth: u
                     tree.skipped.push(".")
                     return true
                 }
-                inventory_child(project, prior, parent, leaf, attrs, depth, mut seen, mut tree)
+                inventory_child(project, prior, parent, absolute, leaf, attrs, depth, mut seen, mut tree)
                 if seen > INVENTORY_ENTRIES { return true }
             }
             if next == 0 { break }
@@ -194,7 +216,11 @@ priv fn inventory_order(mut tree: Inventory) -> bool {
 priv fn inventory(project: ProjectRoot, prior: [str]) -> Option<Inventory> needs { ProjectFs } {
     let tree = Inventory {}
     let seen = 0u64
-    if !inventory_walk(project, prior, ".", 0, mut seen, mut tree) || !inventory_order(mut tree) { return .None }
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, [], true) { return .None }
+    let h = view.handles[view.handles.len() - 1]
+    if !inventory_walk(project, prior, ".", view.path, h, 0, mut seen, mut tree) || !inventory_order(mut tree) { return .None }
     tree.entries = seen
     .Some(move tree)
 }
