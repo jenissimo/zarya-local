@@ -71,7 +71,10 @@ def guest(work, root, kernel, client=None):
             deadline = time.monotonic() + 90
             while time.monotonic() < deadline and vm.poll() is None:
                 data = log.read_bytes()
-                if any(line in (b"ZARYA_GUEST_OK", b"ZARYA_GUEST_FAILED") for line in data.splitlines()) or len(data) > 1024 * 1024:
+                # Wait for the entire result line before terminating QEMU.
+                # Its shutdown diagnostic shares the serial log.
+                complete = data[:data.rfind(b"\n") + 1].splitlines()
+                if any(line in (b"ZARYA_GUEST_OK", b"ZARYA_GUEST_FAILED") for line in complete) or len(data) > 1024 * 1024:
                     break
                 time.sleep(0.1)
         finally:
