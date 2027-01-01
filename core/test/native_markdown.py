@@ -298,7 +298,9 @@ class Markdown(unittest.TestCase):
             app.key("/approve\r")
             self.expect(app, "SPEC.md changed during review")
             self.expect(app, "Fresh draft")
-            self.expect(app, "# Replacement")
+            # The refreshed review clears queued input before displaying its menu.
+            self.assertTrue(app.until(lambda screen: "(0 notes)" in screen.partition("# Replacement")[2], 4),
+                            app.screen())
             app.key("/cancel\r")
             self.expect(app, "Spec review cancelled")
             self.finish(app)
