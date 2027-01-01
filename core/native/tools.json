@@ -66,10 +66,10 @@
     }
   },
   "bash": {
-    "about": "Run a check with read-only project inputs and closed stdin. Long commands can return a job number. Wait for completion before relying on results. Provide either command for Git Bash or argv for a trusted local executable. Up to 50 KiB of output.",
+    "about": "Run a check with read-only project inputs and closed stdin. Long commands can return a job number. Wait for completion before relying on results. Choose one of argv or command. Prefer argv for local executables. Up to 50 KiB of output.",
     "properties": {
-      "command": {"type": "string", "description": "Git Bash command"},
-      "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 256},
+      "command": {"type": "string", "description": "Git Bash syntax for pipelines and shell builtins. Its restricted PATH cannot locate arbitrary host tools."},
+      "argv": {"type": "array", "description": "Pass the executable name and literal arguments directly, without shell quoting. Trusted host PATH entries are searched automatically. Try the name directly instead of searching the filesystem.", "items": {"type": "string"}, "minItems": 1, "maxItems": 256},
       "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "description": "Seconds, defaults to 30"}
     }
   },

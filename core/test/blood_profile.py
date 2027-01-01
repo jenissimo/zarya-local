@@ -11,9 +11,9 @@ from collections import Counter
 from contextlib import ExitStack
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path, PureWindowsPath
-import shlex
 import stat
 import subprocess
 import sys
@@ -95,60 +95,72 @@ def correct_summary(text, reference):
     return isinstance(data, dict) and data == reference and all(type(n) is int for n in data.values())
 
 
-def invokes_bjq(args, utilities):
-    # A shell result reports the entire command's status. Recognize a leading
-    # invocation only, without claiming to verify individual pipeline stages.
-    if "argv" in args:
-        words = args["argv"]
-        if not isinstance(words, list) or not words or not all(isinstance(w, str) for w in words):
-            return False
-        program = words[0]
-    else:
-        command = args.get("command")
-        if not isinstance(command, str):
-            return False
-        try:
-            lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
-            lexer.whitespace_split = True
-            lexer.commenters = ""
-            program = next(lexer, "")
-        except ValueError:
-            return False
-    return (program.casefold() in ("bjq", "bjq.exe")
-            or PureWindowsPath(program) == PureWindowsPath(utilities) / "bjq.exe")
+def project_path(path, project, expected):
+    if not isinstance(path, str):
+        return False
+    path = path.strip().lstrip("@")
+    # Both clients accept Git Bash drive paths on Windows.
+    if len(path) >= 3 and path[0] == "/" and path[1].isascii() and path[1].isalpha() and path[2] == "/":
+        path = path[1] + ":/" + path[3:]
+    resolved = ntpath.normcase(ntpath.normpath(ntpath.join(str(project), path)))
+    target = ntpath.normcase(ntpath.normpath(ntpath.join(str(project), expected)))
+    return resolved == target
+
+
+def invokes_bjq(args, utilities, project):
+    # The specification asks for literal argv, not a shell command or pipeline.
+    words = args.get("argv")
+    if ("command" in args or not isinstance(words, list) or not words
+            or not all(isinstance(w, str) for w in words)):
+        return False
+    program = words[0]
+    trusted = (program.casefold() in ("bjq", "bjq.exe")
+               or PureWindowsPath(program) == PureWindowsPath(utilities) / "bjq.exe")
+    return trusted and any(project_path(word, project, "events.jsonl") for word in words[1:])
 
 
 def tool_checks(events, project, utilities, reference, *, spec=False):
     # Result events have no call ID. A helper can run while its parent waits.
     pending = {}
-    checks = dict(bjq=False, read_back=False)
+    checks = dict(bjq=False, write=False, read_back=False)
     if spec:
         checks["spec_read"] = False
+
+    def invalid():
+        return {key: False for key in checks}
+
     for event in events:
         inner = event.get("inner") is True
         if event.get("type") == "call":
             if inner in pending:
-                return dict(bjq=False, read_back=False)
+                return invalid()
             pending[inner] = event
         elif event.get("type") == "result":
             call = pending.pop(inner, None)
             if call is None:
-                return dict(bjq=False, read_back=False)
+                return invalid()
             args = call.get("args")
-            if (not isinstance(args, dict) or event.get("bad") is not False
+            if (inner or not isinstance(args, dict) or event.get("bad") is not False
                     or event.get("running") is not None):
                 continue
-            if call.get("name") == "bash" and type(event.get("exit")) is int and event["exit"] == 0:
-                checks["bjq"] |= invokes_bjq(args, utilities)
-            if call.get("name") == "read" and event.get("exit") is None and isinstance(args.get("path"), str):
-                path = PureWindowsPath(args["path"].strip().lstrip("@"))
-                if path in (PureWindowsPath("summary.json"), PureWindowsPath(project) / "summary.json"):
-                    checks["read_back"] |= correct_summary(event.get("text"), reference)
-                if spec and path in (PureWindowsPath("SPEC.md"), PureWindowsPath(project) / "SPEC.md"):
-                    text = event.get("text", "")
-                    checks["spec_read"] |= (isinstance(text, str) and "Service incident report" in text
-                                            and "create no additional files" in text)
-    return checks if not pending else dict(bjq=False, read_back=False)
+            name = call.get("name")
+            if spec and name == "read" and event.get("exit") is None and project_path(args.get("path"), project, "SPEC.md"):
+                checks["spec_read"] |= event.get("text") == SPEC.decode()
+            if (name == "bash" and (not spec or checks["spec_read"]) and type(event.get("exit")) is int
+                    and event["exit"] == 0 and invokes_bjq(args, utilities, project)
+                    and correct_summary(event.get("text"), reference)):
+                checks["bjq"] = True
+            if (name in ("write", "edit") and event.get("exit") is None
+                    and project_path(args.get("path"), project, "summary.json")):
+                # Any later mutation invalidates an earlier write and read-back.
+                checks["read_back"] = False
+                checks["write"] = (name == "write" and checks["bjq"]
+                                   and correct_summary(args.get("content"), reference))
+            if (name == "read" and checks["write"] and event.get("exit") is None
+                    and project_path(args.get("path"), project, "summary.json")
+                    and correct_summary(event.get("text"), reference)):
+                checks["read_back"] = True
+    return checks if not pending else invalid()
 
 
 def snapshot(project, original, reference, *, spec=False):
@@ -175,8 +187,14 @@ def verify_session(home):
         for e in map(json.loads, records[0].read_bytes().splitlines()))
 
 
+def outer_completed(events):
+    end = next((event for event in reversed(events)
+                if event.get("type") == "end" and event.get("inner") is not True), None)
+    return end is not None and "trouble" in end and end["trouble"] is None
+
+
 def terminal_status(events, returncode):
-    end = next((event for event in reversed(events) if event.get('type') == 'end'), None)
+    end = next((event for event in reversed(events) if event.get('type') == 'end' and event.get('inner') is not True), None)
     if end is None:
         return 'missing-end'
     trouble = end.get('trouble')
@@ -198,7 +216,17 @@ def terminal_status(events, returncode):
         'Incomplete project response.': 'incomplete-response',
         'Expected a final response.': 'missing-answer',
     }
-    return known.get(trouble, 'other-error') if isinstance(trouble, str) else 'other-error'
+    status = known.get(trouble, 'other-error') if isinstance(trouble, str) else 'other-error'
+    if status == 'incomplete-response':
+        last = next((e for e in reversed(events) if e.get('type') == 'inference'
+                     and e.get('inner') is not True), {})
+        if last.get('finish') == 'length':
+            return 'generation-limit'
+        if last.get('error') == 'link':
+            return 'inference-link'
+        if last.get('error') == 'unread':
+            return 'inference-unread'
+    return status
 
 
 def observe_output(pipe, output, began, seen):
@@ -319,7 +347,7 @@ def run(args, index, pair, original, reference):
         calls = [e for e in events if e["type"] == "call"]
         checks = snapshot(project, original, reference, spec=args.spec)
         checks.update(exit=proc.returncode == 0, psec=verify_session(home), jsonl=valid,
-                      completed=any(e["type"] == "end" for e in events),
+                      completed=outer_completed(events),
                       **tool_checks(events, project, args.utilities, reference, spec=args.spec))
         trace = summarize(events)
         result_hashes = []
@@ -423,7 +451,8 @@ def main():
     if not regular(utility):
         cli.error("Expected a trusted local bjq.exe in --utilities")
     hashes = {utility.name: digest(utility.read_bytes())}
-    metadata = dict(live=bool(args.live), model=args.model, effort="xhigh", context=args.context, pairs=args.pairs,
+    metadata = dict(validation="ordered-argv-v1", live=bool(args.live), model=args.model, effort="xhigh",
+                    context=args.context, pairs=args.pairs,
                     spec_sha256=digest(SPEC) if args.spec else None,
                     counters_only=args.counters_only, event_clock=args.event_clock,
                     sample_ms=None if args.counters_only else 20,

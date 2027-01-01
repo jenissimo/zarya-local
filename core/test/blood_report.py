@@ -38,7 +38,8 @@ def load(path):
 
 def build(inputs, output):
     data = [load(p) for p in inputs]
-    for key in ("model", "effort", "sha256", "utilities", "bash", "input_sha256", "task_sha256", "spec_sha256", "context", "counts"):
+    for key in ("validation", "model", "effort", "sha256", "utilities", "bash", "input_sha256",
+                "task_sha256", "spec_sha256", "context", "counts"):
         if any(item["header"].get(key) != data[0]["header"].get(key) for item in data):
             raise ValueError("Different workloads or clients: " + key)
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf8")

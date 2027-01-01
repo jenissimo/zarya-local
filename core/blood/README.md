@@ -23,6 +23,12 @@ with a scripted local responder. Both clients run the same trusted `bjq.exe`
 with a literal argument list and write the result through the file tool.
 With `--live URL --spec`, both clients receive the same read-only specification
 fixture and write the same report under an already running loopback model.
+The profiler requires a successful direct `bjq` invocation on the input with
+correct counts on stdout, a matching `write`, then a successful `read` of the
+saved report. In spec mode the complete specification must be read before
+the count. Only outer calls and a successful outer end qualify. The report
+keeps profiles with different validation rules separate. Timings cover pairs
+where both clients passed, so check the failure counts alongside them.
 The model chooses the exact sequence of calls and token counts. Retain failed attempts, alternate run order, exclude
 the first pair as warm-up and check the input bytes and independently counted
 output. Keep the tool directory and model settings common to both clients.
