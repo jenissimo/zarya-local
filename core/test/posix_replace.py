@@ -959,7 +959,7 @@ zarya.tool {{
                 self.assertEqual(self.snapshot(), before)
 
     def test_incompatible_modes_rejected_before_model_contact(self):
-        modes = [("--read-only",), ("--private",), ("--save-session", "saved"),
+        modes = [("--read-only",), ("--private",), ("--no-session", "--save-session", "saved"),
                  ("--resume", "saved")]
         before = self.snapshot()
         for mode in modes:

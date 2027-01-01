@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | (--allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [--protect]) [-p TEXT [--json] | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. --trust-project includes root AGENTS.md or CLAUDE.md as trusted instructions. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. With file grants, --protect saves confirmed creations and replacements for undo and redo across restarts. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
+priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only | (--allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [--protect]) [--save-session NAME | --resume NAME] [-p TEXT [--json] | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. --trust-project includes root AGENTS.md or CLAUDE.md as trusted instructions. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. With file grants, --protect saves confirmed creations and replacements for undo and redo across restarts. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
 
 priv struct ProjectCall {
     id: str
@@ -425,10 +425,10 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
         base_system = config.system.clone()
     }
     let memory = chat_memory(config.system)
-    let binding = if handle != 0 && settings.read_only && settings.save &&
+    let binding = if settings.save &&
                      (settings.task is .None || settings.flags.pick || settings.record_as != "") {
-        posix_log_profile(sources.view_linear(), profile) ?? return fail_chat(PLUGIN_LOAD_ERROR)
-    } else { PosixLogProfile {} }
+        posix_log_binding(settings, sources.view_linear(), profile) ?? return fail_chat("Cannot bind the session to the current tools and file grants.")
+    } else { PosixLogBinding {} }
     let file = PosixLog { name: settings.record_as.clone(), binding: binding.clone() }
     defer posix_log_close(mut file)
     if file.name != "" && !posix_log_name(file.name) { return fail_chat("Invalid session name.") }
@@ -624,7 +624,9 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
                 continue
             }
-            if (cmd == "/resume" || cmd.starts_with("/resume ")) && settings.save && settings.read_only {
+            if (cmd == "/resume" || cmd.starts_with("/resume ")) && settings.save && (settings.read_only || settings.writable.len() + settings.editable.len() != 0) {
+                let binding = posix_log_binding(settings, sources.view_linear(), profile)
+                    ?? return fail_chat("Cannot bind the session to the current tools and file grants.")
                 let name = if cmd == "/resume" {
                     let names = posix_log_list(project, config.system, binding)
                     if names is .None {
@@ -765,7 +767,7 @@ pub fn main() -> u8 {
             }
             let settings = options("zarya-posix", POSIX_HELP, false) catch { Exit { code } => return code }
             if settings.address == "" ||
-               settings.flags.last || (settings.flags.pick && (!settings.read_only || settings.resume == "")) { return fail_chat(POSIX_HELP) }
+               settings.flags.last || (settings.flags.pick && settings.resume == "") { return fail_chat(POSIX_HELP) }
             if settings.flags.private_chat || settings.flags.chat {
                 if settings.read_only || settings.flags.events { return fail_chat(POSIX_HELP) }
                 return private_session(settings)

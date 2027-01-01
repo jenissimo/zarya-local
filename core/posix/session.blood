@@ -191,7 +191,7 @@ priv fn posix_undo_restore(slot: PosixUndoSlot, project: ProjectRoot, settings: 
 
 // Candidates are untrusted until the entire journal has passed the same
 // project binding, lock, schema and turn validation used by /resume NAME.
-priv fn posix_log_list(project: ProjectRoot, system: str, binding: PosixLogProfile) -> Option<Vec<str>> needs { PosixStore, ProjectFs, SseHost } {
+priv fn posix_log_list(project: ProjectRoot, system: str, binding: PosixLogBinding) -> Option<Vec<str>> needs { PosixStore, ProjectFs, SseHost } {
     let cwd = Vec.filled<u8>(4096, 0)
     let dir = PosixStore.directory(project.fd, 0, mut cwd.slice_mut(0, 4096), 4096)
     if dir == -2 { return .Some([]) }
@@ -221,13 +221,16 @@ priv const POSIX_LOG_BYTES: u64 = 32 * 1024 * 1024
 priv const POSIX_LOG_LINES: u64 = 65536
 // For a profile journal, trust only the currently loaded sources and
 // schema. The header stores a digest, never Lua source or the system prompt.
-priv struct PosixLogProfile {
+priv struct PosixLogBinding {
     fingerprint: str = ""
+    assignment: str = ""
+    create: bool = false
+    replace: bool = false
     tools: Vec<str> = []
     schema_bytes: u64 = 0
 }
 
-priv fn posix_log_profile(sources: [str], profile: ToolProfile) -> Option<PosixLogProfile> needs { SseHost } {
+priv fn posix_log_profile(sources: [str], profile: ToolProfile) -> Option<PosixLogBinding> needs { SseHost } {
     let doc = std.json.Doc.new()
     if decode(mut doc, profile.schema, detached_sink()) != .Ok || !doc.root().is_array() { return .None }
     let tools: Vec<str> = []
@@ -246,17 +249,47 @@ priv fn posix_log_profile(sources: [str], profile: ToolProfile) -> Option<PosixL
     plugin_bytes(mut framed, profile.prompt)
     for source in sources { plugin_bytes(mut framed, source) }
     let fingerprint = std.enc.hex_str_in(std.crypto.sha256(framed.view_of()), .Lower)
-    .Some(PosixLogProfile { fingerprint, tools, schema_bytes: profile.schema.len() })
+    .Some(PosixLogBinding { fingerprint, tools, schema_bytes: profile.schema.len() })
 }
 
-priv fn posix_log_tool(binding: PosixLogProfile, name: str) -> bool {
+priv fn posix_log_grants(paths: [str], mut frame: std.bytes.Bytes) -> bool {
+    let names: Vec<str> = []
+    for path in paths { names.push(posix_create_name(path) ?? return false) }
+    names.sort()
+    frame.push_u64(names.len())
+    frame.push_byte(':')
+    for name in names { plugin_bytes(mut frame, name) }
+    true
+}
+
+// Bind the history to the operator's current flags. The record never
+// supplies grants or restores a tool's proof that a file was read.
+priv fn posix_log_binding(settings: Options, sources: [str], profile: ToolProfile) -> Option<PosixLogBinding> needs { SseHost } {
+    let binding = if profile.handle != 0 {
+        posix_log_profile(sources, profile) ?? return .None
+    } else { PosixLogBinding {} }
+    if settings.writable.len() == 0 && settings.editable.len() == 0 { return .Some(move binding) }
+    let frame = std.bytes.Bytes.new()
+    frame.push_str("zarya-posix-assignment-v1")
+    plugin_bytes(mut frame, if settings.protect { "protected" } else { "ordinary" })
+    if !posix_log_grants(settings.writable.view_linear(), mut frame) ||
+       !posix_log_grants(settings.editable.view_linear(), mut frame) { return .None }
+    binding.assignment = std.enc.hex_str_in(std.crypto.sha256(frame.view_of()), .Lower)
+    binding.create = settings.writable.len() != 0
+    binding.replace = settings.editable.len() != 0
+    binding.schema_bytes = std.num.max(binding.schema_bytes, posix_schema(settings).len())
+    .Some(move binding)
+}
+
+priv fn posix_log_tool(binding: PosixLogBinding, name: str) -> bool {
     if binding.fingerprint != "" { return binding.tools.contains(name) }
-    name == "read" || name == "ls" || name == "find" || name == "grep" || name == "filter"
+    name == "read" || name == "ls" || name == "find" || name == "grep" || (name == "filter" && binding.assignment == "") || name == "ask_user" ||
+       (name == "write" && (binding.create || binding.replace)) || (name == "edit" && binding.replace)
 }
 
 priv struct PosixLog {
     name: str = ""
-    binding: PosixLogProfile = PosixLogProfile {}
+    binding: PosixLogBinding = PosixLogBinding {}
     dir: i32 = -1
     fd: i32 = -1
     size: u64 = 0
@@ -298,12 +331,15 @@ priv fn posix_log_replay(data: [u8], mut file: PosixLog, mut memory: ChatMemory)
         if !std.bytes.is_valid_utf8(line) || decode(mut doc, line, detached_sink()) != .Ok { return false }
         let row = doc.root()
         if lines == 0 {
-            if !replay_keys(row, ["folder", "profile"]) || (row.get("folder") ?? return false).as_str() != .Some(file.folder.clone()) {
+            if !replay_keys(row, ["folder", "profile", "assignment"]) || (row.get("folder") ?? return false).as_str() != .Some(file.folder.clone()) {
                 return false
             }
             if file.binding.fingerprint == "" {
                 if row.get("profile") is .Some(_) { return false }
             } else if (row.get("profile") ?? return false).as_str() != .Some(file.binding.fingerprint.clone()) { return false }
+            if file.binding.assignment == "" {
+                if row.get("assignment") is .Some(_) { return false }
+            } else if (row.get("assignment") ?? return false).as_str() != .Some(file.binding.assignment.clone()) { return false }
         } else {
             if !replay_keys(row, ["m", "asked"]) || !replay_message(row, mut log) { return false }
             let msg = row.get("m") ?? return false
@@ -370,6 +406,10 @@ priv fn posix_log_open(project: ProjectRoot, mut file: PosixLog, create: bool, m
         if file.binding.fingerprint != "" {
             header.push_str(",\"profile\":")
             std.json.push_str_bytes(mut header, file.binding.fingerprint)
+        }
+        if file.binding.assignment != "" {
+            header.push_str(",\"assignment\":")
+            std.json.push_str_bytes(mut header, file.binding.assignment)
         }
         header.push_str("}\n")
         if PosixStore.append(file.dir, file.fd, file.name, file.name.len(), 0, header.view_of(), header.len()) != 0 {

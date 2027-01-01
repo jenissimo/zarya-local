@@ -345,8 +345,11 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
                       !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2)) {
         fail Exit { code: fail_chat("--ask-output requires an interactive project terminal and --sandbox.") }
     }
-    let save = !ephemeral && !flags.private_chat && !flags.chat && writable.len() == 0 && editable.len() == 0
-    if record_as != "" && (!save || !read_only || picked || flags.last) { fail Exit { code: fail_chat(help) } }
+    let named_assignment = program == "zarya-posix" && !sandbox && filters.len() == 0 &&
+                           (writable.len() > 0 || editable.len() > 0) && (record_as != "" || flags.pick)
+    let save = !ephemeral && !flags.private_chat && !flags.chat &&
+               ((writable.len() == 0 && editable.len() == 0) || named_assignment)
+    if record_as != "" && (!save || (!read_only && !named_assignment) || picked || flags.last) { fail Exit { code: fail_chat(help) } }
     if (flags.pick && flags.last) || (!save && (flags.last || flags.pick)) {
         fail Exit { code: fail_chat(help) }
     }

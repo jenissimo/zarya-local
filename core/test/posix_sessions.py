@@ -175,6 +175,66 @@ zarya.tool {{
         self.assertFalse(requests)
         self.assertEqual(saved.read_bytes(), saved_before)
 
+    def test_assigned_session_requires_same_grants_and_a_fresh_read(self):
+        grants = ["--allow-edit", self.doc, "--allow-write", "one.txt", "--allow-write", "two.txt", "--protect"]
+        def update(key, text):
+            return agent.call(key, "write", {"path": self.doc, "content": text})
+        first = [agent.call("read", "read", {"path": self.doc}), update("write", "first"), wire.answer("SAVED")]
+        self.run_client([*grants, "--save-session", "assigned", "-p", "EDIT"], first)
+        path = self.journal("assigned")
+        before = path.read_bytes()
+        self.assertRegex(json.loads(before.splitlines()[0])["assignment"], r"^[a-f0-9]{64}$")
+        self.assertEqual((self.work / self.doc).read_text(), "first")
+        resume = ["--resume", "assigned", "-p", "NEXT"]
+        for wrong in (["--read-only"], grants[:-1], ["--allow-write", self.doc, "--protect"],
+                      [*grants, "--allow-write", "three.txt"], grants[:-3] + ["--protect"]):
+            with self.subTest(wrong=wrong):
+                self.reject_without_model([*wrong, *resume], unchanged=(path, before))
+        reordered = ["--allow-write", "./two.txt", "--allow-edit", self.doc, "--protect", "--allow-write", "one.txt"]
+        replies = [update("stale", "must not write"), agent.call("fresh", "read", {"path": self.doc}),
+                   update("new", "second"), wire.answer("UPDATED")]
+        _, _, requests = self.run_client([*reordered, *resume], replies)
+        self.assertIn("separate earlier request", project.results(requests[1])["stale"])
+        self.assertEqual(project.results(requests[2])["fresh"], "first")
+        self.assertEqual((self.work / self.doc).read_text(), "second")
+        self.assertTrue(path.read_bytes().startswith(before))
+        updated = path.read_bytes()
+        _, err, requests = self.run_client([*grants, "--resume", "assigned", "--interactive"],
+            [wire.answer("DETACHED")],
+            "/access create three.txt\n/resume assigned\nFRESH-TURN\n/exit\n")
+        self.assertIn("File access changed", err)
+        self.assertIn("Cannot resume", err)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual([row["role"] for row in requests[0]["messages"]], ["system", "user"])
+        self.assertEqual(path.read_bytes(), updated)
+        failed = [agent.call("read-again", "read", {"path": self.doc}),
+                  update("partial-write", "changed in failed turn"),
+                  wire.event({"content": "INCOMPLETE-ANSWER"})]
+        self.run_client([*grants, *resume], failed, success=False)
+        self.assertEqual((self.work / self.doc).read_text(), "changed in failed turn")
+        self.assertEqual(path.read_bytes(), updated)
+
+    def test_assigned_profile_session_preserves_history_without_read_proof(self):
+        profile = self.root / "assigned-profile"
+        profile.mkdir(mode=0o700)
+        target = json.dumps(self.doc, ensure_ascii=False)
+        (profile / "fixture.lua").write_text(f"""
+zarya.tool {{ name="peek", description="Read the note",
+  run=function() return zarya.read{{path={target}}} end }}
+zarya.tool {{ name="replace_note", description="Replace the note",
+  run=function() return zarya.write{{path={target},content="updated"}} end }}
+""", encoding="utf-8")
+        env = dict(self.env, ZARYA_LUA=str(profile))
+        grants = ["--allow-edit", self.doc, "--protect"]
+        self.run_client([*grants, "--save-session", "lua-assigned", "-p", "FIRST"],
+                        [agent.call("peek", "peek", {}), wire.answer("READ")], env=env)
+        replies = [agent.call("stale", "replace_note", {}), agent.call("fresh", "peek", {}),
+                   agent.call("replace", "replace_note", {}), wire.answer("UPDATED")]
+        _, _, requests = self.run_client([*grants, "--resume", "lua-assigned", "-p", "NEXT"], replies, env=env)
+        self.assertIn("needle Жук", project.results(requests[0])["peek"])
+        self.assertIn("separate earlier request", project.results(requests[1])["stale"])
+        self.assertEqual((self.work / self.doc).read_text(), "updated")
+
     def test_opt_in_create_and_resume_both_forms_without_replaying_tools(self):
         # Without an explicit opt-in there is no session store at all.
         self.run_client(["--read-only", "-p", "UNSAVED-82"], [wire.answer("UNSAVED-ANSWER-82")])
