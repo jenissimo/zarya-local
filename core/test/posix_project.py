@@ -8,6 +8,7 @@ All inputs are disposable and the only model endpoint is a local SSE fixture.
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import stat
 import sys
@@ -205,6 +206,15 @@ class PosixProject(unittest.TestCase):
         self.assertEqual(reset[-1]["content"], "THIRD-QUESTION-28")
         self.assertNotIn("FIRST-ANSWER-28", str(reset))
         self.assertNotIn("needle Жук", str(reset))
+
+    def test_doubled_slash_is_a_literal_project_task(self):
+        _, err, requests = self.run_interactive(
+            ["//help", "//spec a document", "/exit"],
+            [wire.answer("first"), wire.answer("second")])
+        self.assertEqual([r["messages"][-1]["content"] for r in requests],
+                         ["/help", "/spec a document"])
+        self.assertNotIn("Unknown command", err)
+        self.assertNotIn("> ", err)  # Redirected input remains free of terminal prompts.
 
     def test_interactive_private_is_separate_resettable_and_never_restored(self):
         out, _, requests = self.run_interactive(
@@ -483,6 +493,84 @@ class PosixProfiles(unittest.TestCase):
         if not set(flags).intersection({"--read-only", "--private", "--allow-write", "--allow-edit"}):
             flags = ("--read-only", *flags)
         return profiles.Plugins.run_client(self, replies, *flags, timeout=timeout)
+
+    def interactive(self, replies, lines, *flags):
+        start = len(self.requests)
+        self.responses.extend(wire.http(reply) for reply in replies)
+        try:
+            proc = subprocess.run([str(self.exe), "--no-session", "--interactive", *flags],
+                                  cwd=self.work, env=self.env, input=lines.encode(),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        finally:
+            self.responses.clear()
+        return (proc.returncode, proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8"),
+                [item[2] for item in self.requests[start:]])
+
+    def test_interactive_profile_vm_is_fresh_for_each_task(self):
+        self.install("local count = 0\n" + profiles.profile(
+            "counter", "count=count+1; return tostring(count)", args="{}"))
+        replies = [agent.call("one", "counter", {}), wire.answer("FIRST"),
+                   agent.call("two", "counter", {}), wire.answer("SECOND")]
+        code, out, err, bodies = self.interactive(replies, "first\nsecond\n/exit\n", "--read-only")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(bodies), 4)
+        self.assertEqual(profiles.tool_result(bodies[1], "one"), "1")
+        self.assertEqual(profiles.tool_result(bodies[3], "two"), "1")
+
+    def test_interactive_profile_pins_source_even_if_same_schema_changes(self):
+        self.install(profiles.profile("counter", "return 'original'", args="{}"))
+        replies = [agent.call("one", "counter", {}), wire.answer("FIRST"),
+                   agent.call("two", "counter", {}), wire.answer("SECOND")]
+        self.responses.extend(wire.http(reply) for reply in replies)
+        start = len(self.requests)
+        proc = subprocess.Popen([str(self.exe), "--no-session", "--interactive", "--read-only"],
+                                cwd=self.work, env=self.env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            proc.stdin.write(b"first\n")
+            proc.stdin.flush()
+            self.assertTrue(select.select([proc.stdout], [], [], 15)[0], "first task timed out")
+            self.assertEqual(proc.stdout.readline(), b"FIRST\n")
+            # Same tool metadata, different executable implementation.
+            self.install(profiles.profile("counter", "return 'changed'", args="{}"))
+            out, err = proc.communicate(b"second\n/exit\n", timeout=15)
+            self.assertEqual(proc.returncode, 0, (out, err))
+            bodies = [item[2] for item in self.requests[start:]]
+            self.assertEqual(len(bodies), 4)
+            self.assertEqual(profiles.tool_result(bodies[1], "one"), "original")
+            self.assertEqual(profiles.tool_result(bodies[3], "two"), "original")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            self.responses.clear()
+
+    def test_interactive_profile_cannot_write_outside_startup_assignment(self):
+        self.install(profiles.profile("save_note", "return zarya.write{path='other.txt',content=a.content}"))
+        call = agent.call("write-id", "save_note", {"content": "no"})
+        code, out, err, bodies = self.interactive([call], "try\n/exit\n", "--allow-write", "ok.txt")
+        self.assertNotEqual(code, 0, (out, err))
+        self.assertEqual(len(bodies), 1)
+        self.assertFalse((self.work / "other.txt").exists())
+
+    def test_interactive_revoked_assignment_cannot_be_used_by_profile(self):
+        self.install(profiles.profile("save_note", "return zarya.write{path='ok.txt',content=a.content}"))
+        call = agent.call("write-id", "save_note", {"content": "no"})
+        code, out, err, bodies = self.interactive([call], "/access\n/access -1\ntry\n/exit\n",
+                                                  "--allow-write", "ok.txt")
+        self.assertNotEqual(code, 0, (out, err))
+        self.assertIn("ok.txt", out + err)
+        self.assertEqual(len(bodies), 1)
+        self.assertFalse((self.work / "ok.txt").exists())
+
+    def test_interactive_access_cannot_add_rights(self):
+        self.install(profiles.profile("counter", "return 'ok'", args="{}"))
+        code, out, err, bodies = self.interactive([], "/access new.txt\n/access -0\n/access\n/exit\n",
+                                                  "--allow-write", "ok.txt")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(bodies, [])
+        self.assertIn("ok.txt", out + err)
+        self.assertNotIn("Create \"new.txt\"", out + err)
 
     def test_profile_paths_and_permissions(self):
         script = profiles.profile("custom", "return 'safe'", args="{}")

@@ -77,6 +77,14 @@ class PosixProgress(unittest.TestCase):
         self.assertEqual(body["messages"][-1]["content"], question)
         return conn, body
 
+    def test_project_prompt_is_visible_in_a_terminal(self):
+        self.terminal("--read-only", "--interactive")
+        self.read_until(rb"> ")
+        os.write(self.master, b"/stats\n")
+        self.read_until(rb"History: \d+ messages, \d+ bytes\. This is not a token count\.")
+        os.write(self.master, b"/exit\n")
+        self.assertEqual(self.client.wait(timeout=5), 0)
+
     def test_project_silent_timer_token_rate_and_interrupt_during_tool_call(self):
         self.terminal("--read-only", "--interactive")
         os.write(self.master, b"cancel-49\n")

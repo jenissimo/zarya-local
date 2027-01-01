@@ -8,7 +8,7 @@ For a single project task, use `--read-only --json -p "Inspect this project"` to
 
 ## External tool profiles
 
-For one project request, set ZARYA_LUA to an absolute directory outside the project. Separate multiple directories with a colon. The profile replaces the default tool list. A minimal example in a file named inspect.lua follows.
+For a project request or interactive project conversation, set ZARYA_LUA to an absolute directory outside the project. Separate multiple directories with a colon. The profile replaces the default tool list. A minimal example in a file named inspect.lua follows.
 
 ~~~lua
 zarya.tool {
@@ -23,7 +23,7 @@ ZARYA_LUA="$HOME/zarya-tools" zarya-posix --read-only --json -p "Summarize my no
 
 Use trusted directories owned by your account. Symlinks, hard-linked scripts and group- or world-writable profiles are rejected. The client loads up to 32 text files ending in .lua in bytewise name order within each directory, with a limit of 128 KiB per file and 512 KiB in total. The shared LuaJIT adapter limits memory and instruction count. Operations use the same read, ls, find, grep, write and edit checks as direct calls. Grant creation or replacement explicitly. Only a full read returned directly to the model in a previous request can authorize replacement.
 
-Private chat ignores ZARYA_LUA. Unset it before using interactive project mode, journals, filters or builds. A plugin error can occur after a successful file operation. Inspect the project and recovery copies before retrying.
+Each interactive task starts a fresh profile VM. The client stops if the loaded profile's prompt or schema changes during the conversation. Private chat ignores ZARYA_LUA. Journals, filters, builds, `/spec`, `/interview` and `/intent` are unavailable with a profile. A plugin error can occur after a successful file operation. Inspect the project and recovery copies before retrying.
 
 ## Build
 
@@ -187,13 +187,15 @@ Choose an explicit name to record a new conversation or resume an existing one i
 "$PROJECT_CLIENT" --read-only --resume parser --interactive
 ~~~
 
-`/resume NAME` switches to a validated project session. A failed switch keeps the current conversation. `/new` and `/clear` close the project journal and start an in-memory conversation. Inside `/private` these commands affect only private memory. The client never records private messages. `--no-session` or `ZARYA_NO_SESSION=1` disables all project history on disk, including resume.
+`/resume` lists up to 32 recent candidates for this project after validating each journal; enter its number, or 0 to cancel. Busy, damaged or inaccessible journals are omitted, and the currently open journal is busy. `/resume NAME` switches directly to a validated project session. A failed switch keeps the current conversation. `/new` and `/clear` close the project journal and start an in-memory conversation. Inside `/private` these commands affect only private memory. The client never records private messages. `--no-session` or `ZARYA_NO_SESSION=1` disables all project history on disk, including resume.
 
 Sessions are plaintext under `$ZARYA_HOME/sessions` or `$HOME/.zarya/sessions`, grouped by project device and inode. The recorded project path must still match. Use a private local directory outside the project with an absolute path and no symlinks. Directories use 0700 and files use 0600. Tool inputs and results can contain sensitive material. The host locks each journal for one writer and appends a turn after the model completes it. A failed first turn can leave a header with the project path. No historical tool calls execute during replay.
 
 File locks are advisory. Keep the state directory away from other writers. An interrupted filesystem write can leave an incomplete journal. The client refuses to resume damaged or incomplete turns and leaves the file available for inspection.
 
 ## File access
+
+In an interactive project conversation, `/access` lists startup file grants and `/access -N` revokes the numbered grant for this process. Revocation starts a new in-memory conversation so earlier tool calls and instructions cannot carry a stale assignment. It does not revoke filter or isolated-build permissions. Restart with different startup flags to change those permissions or grant another file.
 
 * Start in an ordinary, visible project directory. The filesystem root, home directories and their parents, hidden directories and configured credential locations are unsuitable. Relative or unresolvable credential overrides can deny access.
 * Use portable relative paths. Both platforms share conservative Windows filename restrictions, including reserved device names and backslash separators. Symbolic links, multiply linked files, special files and mount crossings are refused. File size is limited to 8 MiB.

@@ -288,7 +288,7 @@ priv fn reader_project_at(project: ProjectRoot, file: str, mut fatal: bool) -> b
 {
     let text = reader_project_text(project, file) ?? return false
     let notes = ReaderReview {}
-    reader_show_project(file, text, false, mut notes, mut fatal, .Some(project))
+    reader_show_project(file, text, false, mut notes, mut fatal, .Some(project.clone()))
 }
 
 priv const READER_ISSUE: str = "Cannot display document. Choose a readable project-relative UTF-8 text file up to 1 MiB within the layout limits."

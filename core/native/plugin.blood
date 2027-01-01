@@ -40,6 +40,14 @@ priv fn plugin_start() -> Option<ToolProfile>
 {
     let .Some(dirs) = std.sys.Env.var("ZARYA_LUA") else { return .Some(ToolProfile {}) }
     let sources = plugin_sources(dirs) ?? return .None
+    plugin_start_sources(sources.view_linear())
+}
+
+// Callers that keep a session may pin these validated source bytes and
+// construct a separate VM for each task without reopening profile files.
+priv fn plugin_start_sources(sources: [str]) -> Option<ToolProfile>
+    needs { PluginApi, SseHost }
+{
     let vm = PluginApi.open(PLUGIN_ADAPTER, PLUGIN_ADAPTER.len())
     if vm == 0 { return .None }
     let keep = false

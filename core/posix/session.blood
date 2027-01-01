@@ -4,9 +4,38 @@
 priv extern service PosixStore {
     fn directory(root: i32, create: u32, @ptr mut cwd: [u8], cap: u64) -> i32 = "zarya_session_dir"
     fn open(dir: i32, @ptr name: [u8], len: u64, create: u32) -> i32 = "zarya_session_open"
+    fn list(dir: i32, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_session_list"
     fn read(dir: i32, fd: i32, @ptr name: [u8], len: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_session_read"
     fn append(dir: i32, fd: i32, @ptr name: [u8], len: u64, offset: u64,
               @ptr data: [u8], count: u64) -> i32 = "zarya_session_append"
+}
+
+// Candidates are untrusted until the entire journal has passed the same
+// project binding, lock, schema and turn validation used by /resume NAME.
+priv fn posix_log_list(project: ProjectRoot) -> Option<Vec<str>> needs { PosixStore, ProjectFs, SseHost } {
+    let cwd = Vec.filled<u8>(4096, 0)
+    let dir = PosixStore.directory(project.fd, 0, mut cwd.slice_mut(0, 4096), 4096)
+    if dir == -2 { return .Some([]) }
+    if dir < 0 { return .None }
+    defer { let _ = ProjectFs.release(dir) }
+    let buf = Vec.filled<u8>(32 * 65, 0)
+    let n = PosixStore.list(dir, mut buf.slice_mut(0, 32 * 65), 32 * 65)
+    if n < 0 || n.to_u64() > 32 * 65 { return .None }
+    let names: Vec<str> = []
+    let at = 0u64
+    while at < n.to_u64() {
+        let end = std.bytes.find_byte(buf.view_linear(), at, n.to_u64(), 0)
+        if end == n.to_u64() || end == at { return .None }
+        let name = std.bytes.to_str(buf.view_linear()[at..end]) ?? return .None
+        if !posix_log_name(name) { return .None }
+        let file = PosixLog { name: name.clone() }
+        let memory = chat_memory("")
+        let valid = posix_log_open(project, mut file, false, mut memory)
+        posix_log_close(mut file)
+        if valid { names.push(name) }
+        at = end + 1
+    }
+    .Some(move names)
 }
 
 priv const POSIX_LOG_BYTES: u64 = 32 * 1024 * 1024

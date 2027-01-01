@@ -337,12 +337,12 @@ priv fn inspect_banner(file: PosixLog, read_only: bool, can_edit: bool, sandbox:
     say("ZARYA   read-only project   /new   /resume NAME   /private   /effort   /exit\n$mode The local server controls its cache and logs.", true)
 }
 
-priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
+priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
     needs { ModelAccess, std.sys.Env, std.sys.Stdio, std.sys.Clock, PluginApi, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ReaderOS, ApprovalOS, std.Unsafe }
 {
     if std.sys.Env.var("ZARYA_LUA") is .Some(_) &&
-       (settings.task is .None || settings.flags.pick || settings.record_as != "" || settings.sandbox || settings.filters.len() != 0) {
-        return fail_chat("ZARYA_LUA needs a one-shot project task without journals, filters or builds.")
+       (settings.flags.pick || settings.record_as != "" || settings.sandbox || settings.filters.len() != 0) {
+        return fail_chat("ZARYA_LUA needs a project without journals, filters or builds.")
     }
     let schema = posix_schema(settings)
     let prompt = if settings.read_only || (settings.writable.len() == 0 && settings.editable.len() == 0) { INSPECT_PROMPT } else if settings.editable.len() != 0 { REPLACE_PROMPT } else { CREATE_PROMPT }
@@ -362,12 +362,21 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                                               "You have no external network or permission prompts.")
         config.system.push(build_rule)
     }
+    let base_system = config.system.clone()
     if settings.writable.len() != 0 || settings.editable.len() != 0 {
         let rule = posix_assignment(settings.writable.view_linear(), settings.editable.view_linear()) ?? return fail_chat("Invalid file assignment.")
         config.system.push("\n")
         config.system.push(rule)
     }
-    let profile = plugin_start() ?? return fail_chat(PLUGIN_LOAD_ERROR)
+    // Validate and retain the actual source bytes for this session. Metadata
+    // alone cannot detect a changed implementation with the same schema.
+    let profile_dirs = std.sys.Env.var("ZARYA_LUA")
+    let sources: Vec<str> = if profile_dirs is .Some(dirs) {
+        plugin_sources(dirs) ?? return fail_chat(PLUGIN_LOAD_ERROR)
+    } else { [] }
+    let profile = if profile_dirs is .Some(_) {
+        plugin_start_sources(sources.view_linear()) ?? return fail_chat(PLUGIN_LOAD_ERROR)
+    } else { ToolProfile {} }
     let handle = profile.handle
     defer plugin_close(handle)
     if handle != 0 {
@@ -400,6 +409,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
     if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
     loop {
         let line: Option<str> = if enter_private { .Some("/private") } else {
+            if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) && !posix_status("> ") { return 1 }
             read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
         }
         enter_private = false
@@ -407,7 +417,15 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
         let trimmed = dialog_trim(task)
         if trimmed == "" { continue }
         let review = TaskReview { thoughts_open: controls.thoughts_open }
-        if task_command(trimmed, "/spec") || task_command(trimmed, "/interview") {
+        if handle != 0 && (task_command(trimmed, "/spec") || task_command(trimmed, "/interview") ||
+                           task_command(trimmed, "/intent")) {
+            if !say("This review mode is unavailable with ZARYA_LUA.", true) { return 1 }
+            continue
+        }
+        if trimmed.starts_with("//") {
+            // Match the project console: a doubled slash starts a literal task.
+            task = trimmed[1..].clone()
+        } else if task_command(trimmed, "/spec") || task_command(trimmed, "/interview") {
             let interview = task_command(trimmed, "/interview")
             let offset = if interview { 10u64 } else { 5u64 }
             task = dialog_trim(trimmed[offset..].clone())
@@ -437,6 +455,41 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
         } else if trimmed.starts_with("/") {
             let cmd = std.text.ascii_lower_str(trimmed)
             if cmd == "/exit" || cmd == "/quit" { return 0 }
+            if task_command(trimmed, "/stats") {
+                if cmd != "/stats" {
+                    if !say("Use /stats without arguments.", true) { return 1 }
+                } else {
+                    let rows = memory.history.len()
+                    let bytes = memory.bytes
+                    let message = if controls.language == .Russian { "История: $rows сообщений, $bytes байт. Это не число токенов." }
+                                  else { "History: $rows messages, $bytes bytes. This is not a token count." }
+                    if !say(message, true) { return 1 }
+                }
+                continue
+            }
+            if task_command(trimmed, "/access") {
+                let revoked = false
+                let message = posix_access(mut settings, trimmed[7..].clone(), mut revoked)
+                if revoked {
+                    // Do not carry a stale assignment, schema or earlier tool
+                    // calls into a conversation after rights have changed.
+                    schema = posix_schema(settings)
+                    if handle == 0 {
+                        config.system = base_system.clone()
+                        if settings.writable.len() + settings.editable.len() != 0 {
+                            let rule = posix_assignment(settings.writable.view_linear(), settings.editable.view_linear())
+                                ?? return fail_chat("Invalid remaining file assignment.")
+                            config.system.push("\n")
+                            config.system.push(rule)
+                        } else { config.system.push("\nProject file writes are disabled.") }
+                    }
+                    posix_log_close(mut file)
+                    memory = chat_memory(config.system)
+                    if !say("Access revoked. Started a new in-memory conversation.", true) { return 1 }
+                }
+                if !say(message, true) { return 1 }
+                continue
+            }
             if cmd == "/reader" || cmd.starts_with("/reader ") {
                 let path = dialog_trim(trimmed[7..].clone())
                 let fatal = false
@@ -452,8 +505,37 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                 if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
                 continue
             }
-            if cmd.starts_with("/resume ") && settings.save {
-                let next = PosixLog { name: dialog_trim(trimmed[8..].clone()) }
+            if (cmd == "/resume" || cmd.starts_with("/resume ")) && settings.save {
+                let name = if cmd == "/resume" {
+                    let names = posix_log_list(project)
+                    if names is .None {
+                        if !say(if controls.language == .Russian { "Не удалось получить список сессий. Текущий диалог сохранён." }
+                                else { "Cannot list sessions. Current conversation unchanged." }, true) { return 1 }
+                        continue
+                    }
+                    let .Some(items) = names else { continue }
+                    if items.len() == 0 {
+                        if !say(if controls.language == .Russian { "Нет доступных сессий. Текущий диалог сохранён." }
+                                else { "No available sessions. Current conversation unchanged." }, true) { return 1 }
+                        continue
+                    }
+                    for i in 0..items.len() {
+                        let number = i + 1
+                        let label = items[i]
+                        if !say("$number. $label", true) { return 1 }
+                    }
+                    if !say(if controls.language == .Russian { "Введите номер сессии или 0 для отмены:" }
+                            else { "Select a session number, or 0 to cancel:" }, true) { return 1 }
+                    let selection = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
+                    let choice = std.num.parse_u64(dialog_trim(selection ?? "")) ?? 0
+                    if choice == 0 || choice > items.len() {
+                        if !say(if controls.language == .Russian { "Выбор отменён. Текущий диалог сохранён." }
+                                else { "Session selection cancelled. Current conversation unchanged." }, true) { return 1 }
+                        continue
+                    }
+                    items[choice - 1].clone()
+                } else { dialog_trim(trimmed[8..].clone()) }
+                let next = PosixLog { name }
                 let restored = chat_memory(config.system)
                 if !posix_log_open(project, mut next, false, mut restored) {
                     posix_log_close(mut next)
@@ -478,6 +560,10 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                 continue
             }
             if cmd == "/help" {
+                if !say(if controls.language == .Russian { "/stats   размер истории" } else { "/stats   history size" }, true) { return 1 }
+                if !say("/access   list file rights   /access -N   revoke a listed file right", true) { return 1 }
+                if !say(if controls.language == .Russian { "//ТЕКСТ   отправить задачу, начинающуюся с /" }
+                       else { "//TEXT   send a task beginning with /" }, true) { return 1 }
                 if !say(if controls.language == .Russian { "/interview ЗАДАЧА   сначала задать вопросы" }
                        else { "/interview TASK   ask questions before drafting" }, true) { return 1 }
                 if !say(if controls.language == .Russian { "/spec ЗАДАЧА   обсудить документ до реализации" }
@@ -501,10 +587,19 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
             continue
         }
         if review.spec.mode == .Open { let _ = spec_step(mut review.spec, .Ordinary, "", false) }
+        // Each task gets a fresh VM and budget from the pinned session bytes.
+        let active = if handle != 0 {
+            plugin_start_sources(sources.view_linear()) ?? return fail_chat(PLUGIN_LOAD_ERROR)
+        } else { ToolProfile {} }
+        let active_handle = active.handle
+        defer plugin_close(active_handle)
+        if active.handle != 0 && plugin_step(active.handle, "task", "", task, 1) != .Some("") { return fail_chat(PROFILE_ERROR) }
+        review.profile = move active
         let user = chat_row("user", task)
         let budget = Budget {}
         let edits: Vec<ContextReplacement> = []
-        if !context_budget(memory.history.view_linear(), schema, memory.bytes + schema.len(),
+        let task_schema = if review.profile.handle != 0 { review.profile.schema.clone() } else { schema.clone() }
+        if !context_budget(memory.history.view_linear(), task_schema, memory.bytes + task_schema.len(),
                            user.len(), 1, settings.limit, mut budget, mut edits) {
             if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
             continue
@@ -543,7 +638,7 @@ pub fn main() -> u8 {
             provide { ProjectFs, PosixStore, PluginApi } {
                 let project = project_root() ?? return fail_chat("Cannot open this project.")
                 defer { let _ = project_close(project) }
-                inspect_session(settings, project)
+                inspect_session(mut settings, project)
             }
         }
     }

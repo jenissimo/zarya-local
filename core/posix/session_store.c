@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 
 #define SESSION_PATH 4096u
 #define SESSION_LIMIT (32u * 1024u * 1024u)
@@ -216,6 +217,55 @@ int32_t zarya_session_open(int32_t dir, const uint8_t *name, uint64_t len, uint3
         close(fd); return -1;
     }
     return fd;
+}
+
+// Return at most 32 candidate names, newest first. This is only a directory
+// listing: the caller must open and validate each complete journal before it
+// can be offered. Never follow links or create anything while listing.
+int64_t zarya_session_list(int32_t dir, uint8_t *out, uint64_t cap) {
+    struct candidate { char name[65]; int64_t sec, nsec; } rows[32];
+    size_t count=0, seen=0, used=0;
+    if (!out || !dir_identity(dir)) return -1;
+    int fd=openat(dir,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) return -1;
+    DIR *stream=fdopendir(fd);
+    if (!stream) { close(fd); return -1; }
+    int ok=1;
+    struct dirent *entry;
+    for (;;) {
+        errno=0;
+        entry=readdir(stream);
+        if (!entry) { if (errno) ok=0; break; }
+        if (++seen>4096) { ok=0; break; }
+        size_t len=strlen(entry->d_name);
+        if (len<7 || len>70 || strcmp(entry->d_name+len-6,".jsonl")) continue;
+        size_t n=len-6; char file[71];
+        if (entry->d_name[0]=='-' || !session_name((const uint8_t *)entry->d_name,n,file)) continue;
+        struct stat st;
+        if (fstatat(dir,file,&st,AT_SYMLINK_NOFOLLOW) || !safe_file(&st)) continue;
+        struct candidate row;
+        memcpy(row.name,entry->d_name,n); row.name[n]=0;
+#ifdef __APPLE__
+        row.sec=st.st_mtimespec.tv_sec; row.nsec=st.st_mtimespec.tv_nsec;
+#else
+        row.sec=st.st_mtim.tv_sec; row.nsec=st.st_mtim.tv_nsec;
+#endif
+        size_t at=0;
+        while (at<count && (rows[at].sec>row.sec || (rows[at].sec==row.sec &&
+               (rows[at].nsec>row.nsec || (rows[at].nsec==row.nsec && strcmp(rows[at].name,row.name)<0))))) at++;
+        if (at>=32) continue;
+        if (count<32) count++;
+        for (size_t j=count-1;j>at;j--) rows[j]=rows[j-1];
+        rows[at]=row;
+    }
+    if (closedir(stream)) ok=0;
+    if (!ok || !dir_identity(dir)) return -1;
+    for (size_t i=0;i<count;i++) {
+        size_t len=strlen(rows[i].name)+1;
+        if (len>cap-used) return -1;
+        memcpy(out+used,rows[i].name,len); used+=len;
+    }
+    return (int64_t)used;
 }
 int64_t zarya_session_read(int32_t dir, int32_t fd, const uint8_t *name, uint64_t len,
                            uint8_t *out, uint64_t cap) {

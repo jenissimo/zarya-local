@@ -6,6 +6,40 @@ priv const POSIX_CREATE_PATHS: u64 = 128
 
 priv struct PosixCreate { path: str, content: str }
 
+// Only remove capabilities already granted at startup. Numbering is rebuilt
+// after every change, so it always describes the currently active grants.
+priv fn posix_access(mut settings: Options, arg: str, mut revoked: bool) -> str {
+    let text = dialog_trim(arg)
+    if text != "" {
+        if !text.starts_with("-") || text.len() < 2 { return "Use /access to list rights or /access -N to revoke one." }
+        let digits = text[1..].clone()
+        for i in 0..digits.len() {
+            if digits.byte(i) < '0' || digits.byte(i) > '9' { return "Use /access -N with a listed number." }
+        }
+        let n = std.num.parse_u64(digits) ?? 0
+        if n == 0 || n > settings.writable.len() + settings.editable.len() { return "No such file right." }
+        if n <= settings.writable.len() { let _ = settings.writable.remove(n - 1) ?? return "Cannot revoke access." }
+        else { let _ = settings.editable.remove(n - settings.writable.len() - 1) ?? return "Cannot revoke access." }
+        revoked = true
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Project reads: enabled within the existing project scope.\n")
+    if settings.writable.len() + settings.editable.len() == 0 { out.push_str("Project file writes: disabled.\n") }
+    for i in 0..settings.writable.len() {
+        let n = i + 1
+        out.push_str("$n  Create ")
+        std.json.push_str_bytes(mut out, settings.writable[i])
+        out.push_byte('\n')
+    }
+    for i in 0..settings.editable.len() {
+        let n = settings.writable.len() + i + 1
+        out.push_str("$n  Replace ")
+        std.json.push_str_bytes(mut out, settings.editable[i])
+        out.push_byte('\n')
+    }
+    out.into_str() ?? "Cannot display access."
+}
+
 // Accept one leading ./ but never reinterpret a backslash on POSIX. All
 // comparisons below use exactly this normalized UTF-8 spelling.
 priv fn posix_create_name(raw: str) -> Option<str> {

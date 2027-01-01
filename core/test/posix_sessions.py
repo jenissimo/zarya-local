@@ -188,6 +188,17 @@ class PosixSessions(unittest.TestCase):
                                           env=env, unchanged=(path, original))
                 self.assertEqual(self.snapshot(), before)
 
+    def test_state_root_symlink_is_rejected_even_when_target_is_private(self):
+        path = self.seed()
+        original = path.read_bytes()
+        alias = self.root / "home-alias"
+        alias.symlink_to(self.home, target_is_directory=True)
+        env = dict(self.env, ZARYA_HOME=str(alias))
+        before = self.snapshot()
+        self.reject_without_model(["--read-only", "--resume", "fixture", "-p", "bad"],
+                                  env=env, unchanged=(path, original))
+        self.assertEqual(self.snapshot(), before)
+
     def test_torn_tail_wrong_permissions_and_busy_flock(self):
         path = self.seed()
         original = path.read_bytes()
@@ -350,6 +361,33 @@ class PosixSessions(unittest.TestCase):
             [wire.answer("unchanged")], "/resume Case_82\nsecond\n/exit\n")
         self.assertEqual([r["role"] for r in requests[0]["messages"]], ["system", "user"])
         self.assertEqual(path.read_bytes(), saved)
+
+    def test_resume_chooser_lists_valid_recent_project_sessions_and_switches(self):
+        first = self.seed("older")
+        second = self.seed("newer")
+        os.utime(first, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(second, ns=(2_000_000_000, 2_000_000_000))
+        damaged = first.parent / "damaged.jsonl"
+        damaged.write_text("not json\n", encoding="utf-8")
+        damaged.chmod(0o600)
+        (first.parent / "alias.jsonl").symlink_to(second)
+        out, err, requests = self.run_client(["--read-only", "--interactive"],
+                                             [wire.answer("AFTER-CHOICE")],
+                                             "/resume\n1\nnext\n/exit\n")
+        self.assertIn("newer", out + err)
+        self.assertIn("older", out + err)
+        self.assertLess((out + err).find("newer"), (out + err).find("older"))
+        self.assertNotIn("damaged", out + err)
+        self.assertNotIn("alias", out + err)
+        self.assertIn("SAVED-ANSWER-82", str(requests[0]["messages"]))
+
+    def test_resume_chooser_cancel_preserves_conversation(self):
+        self.seed("saved")
+        _, _, requests = self.run_client(["--read-only", "--interactive"],
+                                         [wire.answer("LOCAL"), wire.answer("NEXT")],
+                                         "before\n/resume\n0\nafter\n/exit\n")
+        self.assertIn("LOCAL", str(requests[1]["messages"]))
+        self.assertNotIn("SAVED-ANSWER-82", str(requests[1]["messages"]))
 
 
 if __name__ == "__main__":
