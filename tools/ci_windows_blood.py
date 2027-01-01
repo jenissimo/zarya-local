@@ -63,6 +63,8 @@ def environment(bash):
 def psec_version_supported():
     try:
         library = ctypes.WinDLL('processmodel.dll', winmode=0x800)  # System32 only
+    except FileNotFoundError:
+        return False
     except OSError as error:
         if error.winerror == 126:
             return False
