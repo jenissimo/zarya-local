@@ -318,10 +318,29 @@ priv fn reader_md_definition(line: str) -> Option<(str, str)> {
     let at = close + 2
     while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
     if at >= line.len() { return .None }
-    let to = line.len()
-    if line.byte(at) == '<' && line.byte(to - 1) == '>' { at += 1; to -= 1 }
-    if at >= to || to - at > READER_INLINE_LINK_LIMIT { return .None }
-    for j in at..to { if line.byte(j) == ' ' || line.byte(j) == '\t' { return .None } }
+    let end = line.len()
+    let angle = line.byte(at) == '<'
+    if angle { at += 1 }
+    let to = at
+    while to < end && to - at <= READER_INLINE_LINK_LIMIT {
+        let c = line.byte(to)
+        if c == ' ' || c == 9 || (angle && c == '>') { break }
+        if angle && c == '<' { return .None }
+        if c == '\\' && to + 1 < end && reader_inline_punct(line.byte(to + 1)) { to += 2 }
+        else { to += 1 }
+    }
+    if at == to || to - at > READER_INLINE_LINK_LIMIT { return .None }
+    if angle && (to >= end || line.byte(to) != '>') { return .None }
+    let after = if angle { to + 1 } else { to }
+    if after < end {
+        if line.byte(after) != ' ' && line.byte(after) != 9 { return .None }
+        let budget = READER_INLINE_LINK_LIMIT + 1
+        let title = reader_link_space(line, after, end, mut budget)
+        if title < end {
+            let tail = reader_link_title_end(line, title, end, mut budget) ?? return .None
+            if reader_link_space(line, tail, end, mut budget) != end { return .None }
+        }
+    }
     let target = reader_inline_unescape(line[at..to])
     if target == "" { return .None }
     .Some((move key, move target))
@@ -645,4 +664,14 @@ test "reader caps spoiler and footnote prefixes on UTF-8 boundaries" {
     let details = "<details>\n<summary>"; details.push(name); details.push("</summary>\n\nbody\n\n</details>\n")
     let .Some(spoiler) = reader_markdown(details) else { assert false; return }
     assert spoiler.len() == 1 && spoiler[0].prefix.len() <= 256 && spoiler[0].body.text == "body"
+}
+
+test "reader definitions separate complete titles and reject malformed ones" {
+    assert reader_md_definition("[a]: docs/a#intro \"Details\")") is .None
+    assert reader_md_definition("[a]: docs/a#intro \"Details )\"") == .Some(("a", "docs/a#intro"))
+    assert reader_md_definition("[a]: <docs/a%20b> 'Details'") == .Some(("a", "docs/a%20b"))
+    assert reader_md_definition("[a]: a\\(b\\) (Details)") == .Some(("a", "a(b)"))
+    assert reader_md_definition("[a]: <target 'Details'") is .None
+    assert reader_md_definition("[a]: <target>\"Details\"") is .None
+    assert reader_md_definition("[a]: target \"Details") is .None
 }

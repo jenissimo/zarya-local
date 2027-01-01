@@ -83,7 +83,7 @@ class Markdown(unittest.TestCase):
         self.doc.write_text(
             "[**Раздел**][ГЛАВА] [глава][] [глава] [missing]\n\n"
             "`[code][глава]`\n\n"
-            "[глава]: chapters/guide.md#start\n", encoding="utf8")
+            "[глава]: chapters/guide.md#start \"Installation\"\n", encoding="utf8")
         text = self.run_reader(self.name).stdout.decode("utf8")
         self.assertIn("Раздел глава глава [missing]", text)
         self.assertIn("[code][глава]", text)

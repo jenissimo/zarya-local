@@ -220,8 +220,8 @@ class PosixReader(unittest.TestCase):
         self.open_reader()
         self.path.write_text(
             "# Start\n\n[go][local] [external][remote]\n\n"
-            "[local]: ./next.md#finish\n"
-            "[remote]: https://example.org/private\n", encoding="utf-8")
+            "[local]: <./next.md#finish> \"Details )\"\n"
+            "[remote]: https://example.org/private 'Remote'\n", encoding="utf-8")
         self.expect("Document reloaded", "r")
         self.expect("› go external", "j")
         self.expect("Link 1/2", "l")

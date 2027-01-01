@@ -26,12 +26,12 @@ You can put the destination of a Markdown link on a separate line. For example, 
 ~~~markdown
 [Read the guide][setup] · [setup][] · [setup]
 
-[setup]: guide.md#installation
+[setup]: guide.md#installation "Install the tools"
 ~~~
 
 Use `l` on the row with the links. The reader resolves the path relative to the current document and applies the same project access checks as for inline links. Use `v` to see the original definitions. A missing definition leaves the reference visible. Reference images display the description or filename, without fetching the image.
 
-Start the definitions in a new block. Keep each definition on one line without a title and encode spaces in paths as `%20`. The first definition wins. Labels match after Unicode lowercasing and collapsing ASCII whitespace. Labels and targets are limited to 256 UTF-8 bytes each, with up to 8,192 distinct labels. A limit on the total size of copied destinations can leave repeated references as plain text.
+Start the definitions in a new block. Keep each definition on one line and encode spaces in paths as `%20`. The reader accepts optional titles in single quotes, double quotes or parentheses and opens the destination without the title. Title parsing has a separate scan limit, so an overlong title can leave the definition visible. The first definition wins. Labels match after Unicode lowercasing and collapsing ASCII whitespace. Labels and targets are limited to 256 UTF-8 bytes each, with up to 8,192 distinct labels. A limit on the total size of copied destinations can leave repeated references as plain text.
 
 In [Spec review](../../core/native/README.md#spec-and-interview), open `/reader` without a filename. It shows the verified snapshot even if another program subsequently changes the file. Use `/send` or write general feedback after closing the reader. Pending notes prevent approval. `/clear` discards them. `/view` and `/note` also work at the line prompt.
 
