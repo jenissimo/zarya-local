@@ -224,10 +224,8 @@ def setup_preview(objects, prefix, *, luajit=None, luajit_source=None):
     if not objects.is_dir():
         raise ValueError('Expected a project object directory')
     posix_chat.objects_for(objects, target, project=True)
-    # Current object metadata records architecture and profile but no source
-    # digest. A successful smoke check cannot establish provenance or freshness.
-    print('Use trusted project objects from the intended source revision; '
-          'architecture and smoke checks cannot establish their freshness.', file=sys.stderr)
+    # Local digests catch stale or mixed inputs, not malicious replacements.
+    print('Project sources and object digests match. Use only trusted compiler output.', file=sys.stderr)
     path = Path(luajit if luajit is not None else luajit_source).expanduser()
     if path.is_symlink() or not path.is_file():
         raise ValueError('LuaJIT input must be a local regular file')

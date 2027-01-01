@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import macos_chat as mac
+from test_posix_chat import fixture_inputs
 
 
 def obj(cpu=0x100000c):
@@ -25,16 +26,21 @@ def archive(cpu=0x100000c):
 
 class MacBuilder(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(mac.posix_chat, "current_inputs", fixture_inputs))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.objects = self.root / 'objects'
         self.objects.mkdir()
-        (self.objects / 'metadata.json').write_text(json.dumps({'target': 'macos-arm64', 'count': 1}))
         (self.objects / '0000.o').write_bytes(obj())
+        self.metadata(False)
         self.output = self.root / 'chat'
         self.source = self.root / 'source.crate'
         self.source.write_bytes(b'fixture')
+
+    def metadata(self, project):
+        digest = mac.posix_chat.current_inputs('macos-arm64', project)
+        mac.posix_chat.write_metadata(self.objects, 'macos-arm64', project, digest)
 
     def test_objects_reject_wrong_target_count_extra_and_bad_architecture(self):
         self.assertEqual(len(mac.objects_for(self.objects)), 1)
@@ -43,7 +49,7 @@ class MacBuilder(unittest.TestCase):
                      {'target': 'macos-arm64', 'count': 2}):
             meta.write_text(json.dumps(info))
             with self.assertRaises(ValueError): mac.objects_for(self.objects)
-        meta.write_text(json.dumps({'target': 'macos-arm64', 'count': 1}))
+        self.metadata(False)
         (self.objects / 'extra').write_bytes(b'x')
         with self.assertRaises(ValueError): mac.objects_for(self.objects)
         (self.objects / 'extra').unlink()
@@ -57,10 +63,10 @@ class MacBuilder(unittest.TestCase):
             with self.subTest(marker=marker):
                 with self.assertRaises(ValueError): mac.objects_for(self.objects)
                 with self.assertRaises(ValueError): mac.objects_for(self.objects, project=True)
-        meta.write_text(json.dumps({'target': 'macos-arm64', 'count': 1, 'project': True}))
+        self.metadata(True)
         self.assertEqual(len(mac.objects_for(self.objects, project=True)), 1)
         with self.assertRaises(ValueError): mac.objects_for(self.objects)
-        meta.write_text(json.dumps({'target': 'macos-arm64', 'count': 1}))
+        self.metadata(False)
         with self.assertRaises(ValueError): mac.objects_for(self.objects, project=True)
         meta.write_text('{"target":"macos-arm64","count":1,"project":true,"project":false}')
         with self.assertRaises(ValueError): mac.objects_for(self.objects, project=True)
@@ -130,8 +136,7 @@ class MacBuilder(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b'signed executable')
 
     def test_project_profile_compiles_and_links_checked_native_source(self):
-        meta = self.objects / 'metadata.json'
-        meta.write_text(json.dumps({'target': 'macos-arm64', 'count': 1, 'project': True}))
+        self.metadata(True)
         calls = self.mock_build()
         mac.build(self.source, self.objects, self.output, project=True)
         by_name = {name: args for args, _, name in calls}
@@ -157,8 +162,7 @@ class MacBuilder(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b'signed executable')
 
     def test_bad_project_object_never_links_or_publishes(self):
-        meta = self.objects / 'metadata.json'
-        meta.write_text(json.dumps({'target': 'macos-arm64', 'count': 1, 'project': True}))
+        self.metadata(True)
         calls = self.mock_build()
         with patch.object(mac.posix_chat, 'validate_object', side_effect=[None, ValueError('bad project object')]):
             with self.assertRaises(ValueError): mac.build(self.source, self.objects, self.output, project=True)
@@ -166,7 +170,7 @@ class MacBuilder(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_project_compile_failure_does_not_link(self):
-        (self.objects / 'metadata.json').write_text(json.dumps({'target': 'macos-arm64', 'count': 1, 'project': True}))
+        self.metadata(True)
         calls = self.mock_build(failing='Project source compile')
         with self.assertRaises(ValueError): mac.build(self.source, self.objects, self.output, project=True)
         self.assertNotIn('Chat link', [name for _, _, name in calls])

@@ -6,6 +6,7 @@ The inputs to the linker must come from a trusted local build.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -46,6 +47,57 @@ def new_path(output):
         raise ValueError('Choose a fresh output path.')
 
 
+def stage_inputs(root, project):
+    stage = root
+    if project:
+        blood_chat.stage_regex(root)
+        stage = root / 'project'
+        stage.mkdir()
+    blood_chat.stage_sources(stage, None, inspect=project)
+    return stage
+
+
+def inputs_digest(root, target, project):
+    # Hash the actual compiler inputs including generated prompts, schemas,
+    # language tables and local dependencies. Git checkout EOLs can differ.
+    digest = hashlib.sha256(json.dumps([target, TARGETS[target], project]).encode('ascii'))
+    sources = {p.relative_to(root).as_posix(): p for p in root.rglob('*.blood')}
+    if project:
+        native = blood_chat.CORE / 'posix'
+        sources.update(('native/' + p.name, p) for p in project_sources(linux=target == 'linux-x64'))
+        sources['native/project_publish.c'] = native / 'project_publish.c'
+        if target == 'linux-x64':
+            sources.update(('native/' + name, native / name) for name in LINUX_HEADERS)
+    for name, path in sorted(sources.items()):
+        data = path.read_bytes().replace(b'\r\n', b'\n')
+        digest.update(name.encode('utf-8') + b'\0' + hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
+def current_inputs(target, project):
+    with tempfile.TemporaryDirectory(prefix='zarya-source-check-') as folder:
+        root = Path(folder)
+        stage_inputs(root, project)
+        return inputs_digest(root, target, project)
+
+
+def object_digest(parts):
+    digest = hashlib.sha256()
+    for path in parts:
+        with path.open('rb') as stream:
+            digest.update(path.name.encode('ascii') + b'\0' + hashlib.file_digest(stream, 'sha256').digest())
+    return digest.hexdigest()
+
+
+def write_metadata(directory, target, project, source_digest):
+    parts = sorted(directory.glob('*.o'))
+    metadata = {'target': target, 'count': len(parts), 'source_sha256': source_digest,
+                'objects_sha256': object_digest(parts)}
+    if project:
+        metadata['project'] = True
+    (directory / 'metadata.json').write_text(json.dumps(metadata), encoding='ascii')
+
+
 def emit(compiler, clang, target, output, project=False):
     new_path(output)
     if target not in TARGETS:
@@ -54,12 +106,8 @@ def emit(compiler, clang, target, output, project=False):
     triple, cpu = TARGETS[target]
     with tempfile.TemporaryDirectory(prefix='zarya-objects-') as temp:
         root = Path(temp)
-        stage = root
-        if project:
-            blood_chat.stage_regex(root)
-            stage = root / 'project'
-            stage.mkdir()
-        blood_chat.stage_sources(stage, None, inspect=project)
+        stage = stage_inputs(root, project)
+        source_digest = inputs_digest(root, target, project)
         env = dict(os.environ, BLOOD_TOOLCHAIN='local', BLOOD_CC=str(clang))
         ir = root / 'ir'
         subprocess.run([compiler, 'build', 'main', '--offline', '--release', '--target', target,
@@ -80,10 +128,7 @@ def emit(compiler, clang, target, output, project=False):
 
         with ThreadPoolExecutor(max_workers=4) as workers:
             list(workers.map(compile_shard, enumerate(shards)))
-        metadata = {'target': target, 'count': len(shards)}
-        if project:
-            metadata['project'] = True
-        (dest / 'metadata.json').write_text(json.dumps(metadata), encoding='ascii')
+        write_metadata(dest, target, project, source_digest)
         shutil.copytree(dest, output)
     print(f'Built {len(shards)} {target} objects. Linking is a separate step.')
 
@@ -114,7 +159,14 @@ def objects_for(directory, target, project=False):
         if part.is_symlink() or not part.is_file():
             raise ValueError('Expected regular object files.')
         validate_object(part, target)
+    if info.get('objects_sha256') != object_digest(parts):
+        raise ValueError('Missing or mismatched object digest. Rebuild the Blood objects.')
+    if info.get('source_sha256') != current_inputs(target, project):
+        raise ValueError('Blood objects do not match the current sources. Rebuild the Blood objects.')
     return parts
+
+
+LINUX_HEADERS = ('supervise_linux.h', 'sandbox_linux.h', 'build_seccomp.h', 'build_cgroup.h')
 
 
 def project_sources(*, linux=False):
@@ -123,7 +175,7 @@ def project_sources(*, linux=False):
         raise ValueError('Missing checked project publication source.')
     sources = ['files.c', 'session_store.c', 'filter.c', 'build.c', 'interrupt.c', 'reader_tty.c']
     if linux:
-        for header in ('supervise_linux.h', 'sandbox_linux.h', 'build_seccomp.h', 'build_cgroup.h'):
+        for header in LINUX_HEADERS:
             path = included.parent / header
             if not path.is_file() or path.is_symlink():
                 raise ValueError('Missing checked Linux sandbox header.')

@@ -5,6 +5,7 @@
 
 No Blood compiler, clang, linker, cross toolchain or POSIX host is needed.
 """
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,11 @@ import unittest
 from unittest.mock import patch
 
 import posix_chat
+
+
+# Synthetic link tests use the same immutable checkout. Avoid staging the
+# compiler tree dozens of times. The real linker always restages its inputs.
+fixture_inputs = cache(posix_chat.current_inputs)
 
 
 def elf_object():
@@ -59,6 +65,9 @@ class ObjectValidation(unittest.TestCase):
                     list(posix_chat.project_sources(linux=True))
                 (root / name).touch()
             self.assertEqual([p.name for p in posix_chat.project_sources(linux=True)][-2:], linux[-2:])
+            first = posix_chat.inputs_digest(self.root, "linux-x64", True)
+            (root / "sandbox_linux.h").write_bytes(b"changed ABI")
+            self.assertNotEqual(first, posix_chat.inputs_digest(self.root, "linux-x64", True))
 
     def test_assigned_creation_is_disjoint_from_broader_profiles(self):
         build = posix_chat.blood_chat.agent_constants
@@ -146,6 +155,7 @@ class ObjectValidation(unittest.TestCase):
 
 class EarlyRejection(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(posix_chat, "current_inputs", fixture_inputs))
         self.tmp = tempfile.TemporaryDirectory(prefix="zarya-posix-test-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -158,9 +168,9 @@ class EarlyRejection(unittest.TestCase):
         self.compiler.write_bytes(b"fake compiler")
         self.clang.write_bytes(b"fake clang")
         self.output = self.root / "output"
-        self.manifest(2)
         (self.objects / "0000.o").write_bytes(elf_object())
         (self.objects / "0001.o").write_bytes(elf_object())
+        self.manifest()
         # Any subprocess, including a version probe, is a test failure. The
         # required validation must happen before the first process launch.
         for target in ("subprocess.run", "subprocess.Popen", "subprocess.check_call",
@@ -169,8 +179,30 @@ class EarlyRejection(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def manifest(self, count, target="linux-x64"):
-        (self.objects / "metadata.json").write_text(json.dumps({"target": target, "count": count}), encoding="utf-8")
+    def manifest(self, target="linux-x64", project=False):
+        posix_chat.write_metadata(self.objects, target, project, posix_chat.current_inputs(target, project))
+
+    def test_valid_headers_cannot_mask_mixed_or_stale_objects(self):
+        self.linux()
+        second = self.objects / "0001.o"
+        second.write_bytes(elf_object() + b"changed")
+        with self.assertRaisesRegex(ValueError, "object digest"):
+            posix_chat.objects_for(self.objects, "linux-x64")
+        self.manifest()
+        with patch.object(posix_chat, "current_inputs", return_value="0" * 64):
+            with self.assertRaisesRegex(ValueError, "current sources"):
+                posix_chat.link_linux(self.objects, self.luajit, self.output)
+        (self.objects / "metadata.json").write_text('{"target":"linux-x64","count":2}')
+        self.assert_link_rejected()
+
+    def test_source_digest_is_relocatable_and_includes_generated_code(self):
+        generated = self.root / "info.blood"
+        generated.write_bytes(b"one\r\n")
+        first = posix_chat.inputs_digest(self.root, "linux-x64", False)
+        generated.write_bytes(b"one\n")
+        self.assertEqual(first, posix_chat.inputs_digest(self.root, "linux-x64", False))
+        generated.write_bytes(b"two\n")
+        self.assertNotEqual(first, posix_chat.inputs_digest(self.root, "linux-x64", False))
 
     def linux(self, machine="x86_64"):
         # Support either standard way of detecting the native platform.
@@ -195,7 +227,7 @@ class EarlyRejection(unittest.TestCase):
             meta.write_text('{"target":"linux-x64","count":2,"project":' + value + '}', encoding="ascii")
             with self.subTest(value=value), self.assertRaises(ValueError):
                 posix_chat.link_linux(self.objects, self.luajit, self.output, project=True)
-        meta.write_text('{"target":"linux-x64","count":2,"project":true}', encoding="ascii")
+        self.manifest(project=True)
         self.assert_link_rejected()
         parts = posix_chat.objects_for(self.objects, "linux-x64", True)
         self.assertEqual([p.name for p in parts], ["0000.o", "0001.o"])
@@ -227,7 +259,7 @@ class EarlyRejection(unittest.TestCase):
 
     def test_wrong_metadata_target_rejected_before_link(self):
         self.linux()
-        self.manifest(2, "macos-arm64")
+        self.manifest("macos-arm64")
         self.assert_link_rejected()
 
     def test_emit_rejects_unknown_target_before_process(self):
@@ -238,6 +270,7 @@ class EarlyRejection(unittest.TestCase):
 
 class MacLink(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(posix_chat, "current_inputs", fixture_inputs))
         import macos_chat
         self.mac = macos_chat
         self.tmp = tempfile.TemporaryDirectory(prefix="zarya-mac-link-test-")
@@ -245,8 +278,8 @@ class MacLink(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.objects = self.root / "objects"
         self.objects.mkdir()
-        self.meta(False)
         (self.objects / "0000.o").write_bytes(macho_object())
+        self.meta(False)
         self.output = self.root / "result"
         self.archive = self.root / "luajit.a"
         payload = macho_object() + bytes(1024)
@@ -254,10 +287,8 @@ class MacLink(unittest.TestCase):
         self.archive.write_bytes(b'!<arch>\n' + head + payload + (b'\n' if len(payload) % 2 else b''))
 
     def meta(self, project):
-        info = {"target": "macos-arm64", "count": 1}
-        if project:
-            info["project"] = True
-        (self.objects / "metadata.json").write_text(json.dumps(info), encoding="ascii")
+        posix_chat.write_metadata(self.objects, "macos-arm64", project,
+                                  posix_chat.current_inputs("macos-arm64", project))
 
     def platform(self, machine="arm64", version="15.2"):
         for fixture in (patch.object(sys, "platform", "darwin"),

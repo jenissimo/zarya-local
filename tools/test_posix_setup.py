@@ -13,11 +13,12 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import posix_setup as setup
-from test_posix_chat import elf_object, macho_object
+from test_posix_chat import elf_object, fixture_inputs, macho_object
 
 
 class PreviewSetup(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(setup.posix_chat, "current_inputs", fixture_inputs))
         self.temp = tempfile.TemporaryDirectory(prefix='posix-preview-test-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
@@ -36,11 +37,8 @@ class PreviewSetup(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def manifest(self, target='linux-x64', project=True):
-        info = {'target': target, 'count': 1}
-        if project:
-            info['project'] = True
-        (self.objects / 'metadata.json').write_text(json.dumps(info), encoding='ascii')
         (self.objects / '0000.o').write_bytes(elf_object() if target == 'linux-x64' else macho_object())
+        setup.posix_chat.write_metadata(self.objects, target, project, setup.posix_chat.current_inputs(target, project))
 
     @staticmethod
     def fake_executable(_objects, _archive, output, project=False):

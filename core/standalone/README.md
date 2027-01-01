@@ -34,7 +34,7 @@ python -B tools/posix_chat.py objects --compiler "$compiler" --clang "$clang" --
 python -B tools/posix_chat.py objects --compiler "$compiler" --clang "$clang" --target macos-arm64 --output out/posix/macos-arm64
 ~~~
 
-For Linux, open the same checkout in Ubuntu x64 or Ubuntu under WSL. The Linux build targets x86-64-v3 and glibc. It uses Python 3.11 or newer, GCC, GNU Make and binutils. The linker consumes executable code, so use only your own trusted build outputs. The object checks verify format and architecture. They cannot authenticate a build from another party.
+For Linux, open the same checkout in Ubuntu x64 or Ubuntu under WSL. The Linux build targets x86-64-v3 and glibc. It uses Python 3.11 or newer, GCC, GNU Make and binutils. The linker consumes executable code, so use only your own trusted build outputs. The linker checks the object format, architecture and SHA-256 digests of the staged sources and object set. Keep metadata.json with the objects. Regenerate older sets without these digests. The checks cannot authenticate a build from another party.
 
 ~~~sh
 python3 -B tools/posix_luajit.py --source luajit-src.crate --output out/posix/libluajit.a
