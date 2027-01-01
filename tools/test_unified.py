@@ -854,7 +854,7 @@ class Unified(unittest.TestCase):
             yield {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
         session=SimpleNamespace(plan=SimpleNamespace(context=8192),run=chunks,reset=lambda:None)
         with tempfile.TemporaryDirectory() as tmp:
-            base=Path(tmp)
+            base=Path(tmp).resolve()
             (base/"work").mkdir()
             (base/"home").mkdir()
             with patch.dict(os.environ,{"ZARYA_HOME":str(base/"home")}),contextlib.chdir(base/"work"):

@@ -43,9 +43,31 @@ jobs:
           mv out/zarya 'out/moved client'
           python3 -B zarya.py check --offline --full --prefix 'out/moved client'
           python3 -B tools/trial.py --self-test --prefix 'out/moved client'
+      - name: Exercise Linux sandbox builds and the offline guest when available
+        if: runner.os == 'Linux'
+        working-directory: out/blood
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap qemu-system-x86 cpio
+          bwrap=/usr/bin/bwrap
+          "$bwrap" --version
+          if "$bwrap" --unshare-all --unshare-user --disable-userns --die-with-parent \
+              --new-session --cap-drop ALL --ro-bind /usr /usr --symlink usr/bin /bin \
+              --symlink usr/lib /lib --symlink usr/lib64 /lib64 --tmpfs /tmp -- /usr/bin/true; then
+            python3 -B core/test/posix_build.py "$PWD/out/moved client/zarya-posix" --bwrap "$bwrap"
+          else
+            echo '::warning::Host Bubblewrap namespace probe failed; isolated build integration was not exercised.'
+          fi
+          kernel="/boot/vmlinuz-$(uname -r)"
+          if [ -r "$kernel" ] && command -v qemu-system-x86_64 >/dev/null && command -v cpio >/dev/null; then
+            python3 -B core/test/posix_sandbox.py --kernel "$kernel" --client "$PWD/out/moved client/zarya-posix"
+          else
+            echo '::warning::No readable host kernel or QEMU tools; offline guest integration was not exercised.'
+          fi
   windows:
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -64,26 +86,34 @@ jobs:
           Expand-Archive -LiteralPath $archive -DestinationPath $sdk
           curl.exe --fail --silent --show-error --location --retry 3 --output "$lua" 'https://static.crates.io/crates/luajit-src/luajit-src-210.5.12%2Ba4f56a4.crate'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # This project pins and verifies the PSEC-compatible PortableGit archive.
+          $git = Join-Path $env:RUNNER_TEMP 'git-psec'
+          if (Test-Path -LiteralPath $git) { throw 'Expected an unused Git Bash directory' }
+          & ./core/get-git.ps1 -To $git
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $git 'bin\bash.exe') -PathType Leaf)) {
+            throw 'Pinned PSEC-compatible Git Bash is unavailable'
+          }
       - name: Build and verify the Rust-free client
         shell: pwsh
         run: |
-          python -B tools/check_sources.py --index --export-blood out/blood
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$visualStudio) { throw 'Native Tools installation missing' }
           $sdk = Join-Path $env:RUNNER_TEMP 'blood\bin\blood.exe'
           $lua = Join-Path $env:RUNNER_TEMP 'luajit-src.crate'
+          $bash = Join-Path $env:RUNNER_TEMP 'git-psec\bin\bash.exe'
           $env:Path = (Join-Path $env:ProgramFiles 'LLVM\bin') + ';' + $env:Path
+          # Do not forward an explicitly configured GitHub credential to fixtures.
+          $env:GH_TOKEN = ''
+          $env:GITHUB_TOKEN = ''
           $run = Join-Path $env:RUNNER_TEMP 'zarya-native-ci.cmd'
           @"
           @echo off
           call "$visualStudio\VC\Auxiliary\Build\vcvars64.bat"
           if errorlevel 1 exit /b %errorlevel%
-          python -B -X utf8 zarya.py setup --compiler "$sdk" --luajit-source "$lua" --offline --test
-          if errorlevel 1 exit /b %errorlevel%
-          python -B -X utf8 zarya.py check --offline
+          python -B -X utf8 tools\ci_windows_blood.py --compiler "$sdk" --luajit-source "$lua" --bash "$bash"
           "@ | Set-Content -LiteralPath $run -Encoding Ascii
-          Set-Location out/blood
           & cmd.exe /d /c $run
           exit $LASTEXITCODE

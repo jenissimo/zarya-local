@@ -413,6 +413,29 @@ def check_imports(exe):
         raise ValueError(f'Expected a standalone executable, got {names!r}')
 
 
+def adapt_scheduler(stage, compiler, env):
+    # The pinned SDK predates the stdlib's Tasks.Live rename. Probe the stdlib
+    # paired with the compiler because development builds share release versions.
+    probe = stage.parent / 'scheduler_probe'
+    probe.mkdir()
+    (probe / 'package.blood').write_text(
+        'Package { name: "scheduler_probe", entry: "main", caps: [.Scheduler] }\n', encoding='ascii')
+    (probe / 'main.blood').write_text(
+        'pub fn main() -> u8 { provide { std.tasks.Tasks.Live } { 0 } }\n', encoding='ascii')
+    probe_env = {**env, 'BLOOD_DB': str(stage.parent / 'scheduler_probe_db')}
+    result = subprocess.run([compiler, 'check', '--offline'], cwd=probe, env=probe_env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode == 0:
+        return
+    if b'unbound_name' not in result.stdout or b'unknown layer `std.tasks.Tasks.Live`' not in result.stdout:
+        raise ValueError(f'Cannot check the Blood scheduler API:\n{result.stdout.decode(errors="replace")}')
+    main = stage / 'main.blood'
+    src = main.read_text(encoding='utf-8')
+    if src.count('std.tasks.Tasks.Live') != 1:
+        raise ValueError('Unexpected Windows scheduler provider')
+    main.write_text(src.replace('std.tasks.Tasks.Live', 'std.tasks.PoolTasks'), encoding='utf-8')
+
+
 def build(args):
     compiler = args.compiler.resolve(strict=True)
     library = args.luajit.resolve(strict=True)
@@ -427,6 +450,8 @@ def build(args):
             stage.mkdir()
         stage_sources(stage, library, args.agent)
         env = {**os.environ, 'BLOOD_TOOLCHAIN': 'local'}
+        if args.agent:
+            adapt_scheduler(stage, compiler, env)
         exe = stage / ('zarya.exe' if args.agent else 'zarya-chat.exe')
         mode = '--dev' if args.dev else '--release'
         def blood(*options):

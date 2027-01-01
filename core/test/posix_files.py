@@ -8,6 +8,7 @@ support openat2; a missing backend is a test failure, never an insecure skip.
 No network, elevated permissions, project build or user files are used.
 """
 import ctypes
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -153,7 +154,12 @@ class PosixFiles(unittest.TestCase):
 
     def test_invalid_utf8_child_is_not_exposed(self):
         raw = os.fsencode(self.project) + b"/bad-\xff"
-        fd = os.open(raw, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            fd = os.open(raw, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.EILSEQ:
+                self.skipTest("filesystem rejects non-UTF-8 filenames")
+            raise
         os.close(fd)
         (self.project / "good").write_bytes(b"x")
         self.assertEqual(self.inspect(1, ".")[1], b"good\0")

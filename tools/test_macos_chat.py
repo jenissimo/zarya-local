@@ -145,8 +145,9 @@ class MacBuilder(unittest.TestCase):
                          ['files.c', 'session_store.c', 'filter.c', 'build.c', 'interrupt.c', 'reader_tty.c', 'plugin_vm.c'])
         self.assertFalse(any(Path(arg).name in ('supervise_linux.o', 'sandbox_linux.o')
                              for arg in by_name['Chat link']))
+        linked_paths = [Path(arg).resolve() for arg in by_name['Chat link']]
         for args in commands:
-            self.assertIn(Path(args[args.index('-o') + 1]), [Path(arg) for arg in by_name['Chat link']])
+            self.assertIn(Path(args[args.index('-o') + 1]).resolve(), linked_paths)
         compile_args = by_name['Project source compile']
         self.assertEqual(compile_args[1:4], ['--sdk', 'macosx', 'clang'])
         self.assertIn('-arch', compile_args)
@@ -154,8 +155,6 @@ class MacBuilder(unittest.TestCase):
         self.assertIn('-mmacosx-version-min=15.0', compile_args)
         self.assertIn('-std=c11', compile_args)
         self.assertIn('-c', compile_args)
-        project_obj = compile_args[compile_args.index('-o') + 1]
-        self.assertIn(project_obj.casefold(), [arg.casefold() for arg in by_name['Chat link']])
         self.assertIn('Dependency check', by_name)
         self.assertIn('Code signature check', by_name)
         self.assertIn('Local version check', by_name)

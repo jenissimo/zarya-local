@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import unittest
 
@@ -140,6 +141,55 @@ class PosixProgress(unittest.TestCase):
         self.read_until(rb"AFTER-CANCEL")
         os.write(self.master, b"/exit\n")
         self.assertEqual(self.client.wait(timeout=5), 0)
+
+    def test_editor_discards_overflow_without_polluting_history(self):
+        self.terminal("--read-only", "--interactive")
+        self.read_until(rb"> ")
+
+        def send_long(data):
+            # Drain redraws on the main thread while the PTY accepts the paste.
+            writer = threading.Thread(target=os.write, args=(self.master, data), daemon=True)
+            writer.start()
+            return writer
+
+        def drain_to_request():
+            deadline = time.monotonic() + 15
+            while True:
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, "editor did not finish processing input")
+                ready, _, _ = select.select([self.master, self.server], [], [], remaining)
+                if self.server in ready:
+                    return
+                if self.master in ready:
+                    self.output += os.read(self.master, 65536)
+
+        # Editing at capacity is fine if no character was lost.
+        exact = "x" * 4095 + "y"
+        writer = send_long(b"x" * 4096 + b"\x7fy\n")
+        drain_to_request()
+        conn, _ = self.request(exact)
+        with conn:
+            conn.sendall(wire.http(wire.answer("EXACT-LIMIT-OK")))
+        self.read_until(rb"EXACT-LIMIT-OK")
+        writer.join(timeout=5)
+        self.assertFalse(writer.is_alive())
+
+        # Removing a character after loss cannot reconstruct the original.
+        writer = send_long(b"z" * 4097 + b"\x7f\n")
+        self.read_until(rb"Input too long; line discarded\.")
+        writer.join(timeout=5)
+        self.assertFalse(writer.is_alive())
+        self.assertFalse(select.select([self.server], [], [], 0.1)[0], "truncated input reached the model")
+
+        # Up recalls the previous complete input, not the discarded paste.
+        os.write(self.master, b"\x1b[A\n")
+        conn, _ = self.request(exact)
+        with conn:
+            conn.sendall(wire.http(wire.answer("HISTORY-OK")))
+        self.read_until(rb"HISTORY-OK")
+        os.write(self.master, b"/exit\n")
+        self.assertEqual(self.client.wait(timeout=5), 0)
+        self.assertEqual(termios.tcgetattr(self.master), self.original_mode)
 
     def test_project_silent_timer_token_rate_and_interrupt_during_tool_call(self):
         self.terminal("--read-only", "--interactive")

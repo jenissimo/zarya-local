@@ -293,6 +293,7 @@ int64_t zarya_editor_read(uint8_t *out, uint64_t cap) {
     struct edit_history *history = edit_private_mode ? &edit_private : &edit_project;
     uint32_t text[EDIT_LIMIT], draft[EDIT_LIMIT];
     size_t len = 0, cursor = 0, draft_len = 0, index = history->count;
+    int overflow = 0;
     int64_t result = -1;
     if (edit_draw(text, len, cursor)) goto done;
     for (;;) {
@@ -306,6 +307,15 @@ int64_t zarya_editor_read(uint8_t *out, uint64_t cap) {
         if (c == 3) { (void)tcflush(0, TCIFLUSH); (void)edit_write("^C\r\n", 4); result = 0; break; }
         if (c == 26) { edit_signal = SIGTSTP; break; }
         if (c == '\r' || c == '\n') {
+            // Once an inserted character was lost, later edits cannot recover
+            // the original request. Discard it rather than submitting or
+            // recording a silently truncated line.
+            if (overflow) {
+                static const char notice[] = "\r\nInput too long; line discarded.\r\n";
+                if (edit_write(notice, sizeof notice - 1)) goto done;
+                result = 0;
+                break;
+            }
             uint64_t bytes = 0;
             for (size_t i = 0; i < len; i++) { char b[4]; size_t n = edit_utf8(text[i], b); if (bytes + n >= cap) goto done; memcpy(out + bytes, b, n); bytes += n; }
             if (len && (history->count == 0 || history->len[history->count - 1] != len || memcmp(history->text[history->count - 1], text, len * sizeof *text))) {
@@ -325,7 +335,7 @@ int64_t zarya_editor_read(uint8_t *out, uint64_t cap) {
         else if (c == UP && index) { if (index == history->count) { memcpy(draft, text, len * sizeof *text); draft_len = len; } --index; len = history->len[index]; memcpy(text, history->text[index], len * sizeof *text); cursor = len; }
         else if (c == DOWN && index < history->count) { ++index; len = index == history->count ? draft_len : history->len[index]; memcpy(text, index == history->count ? draft : history->text[index], len * sizeof *text); cursor = len; }
         else if (c >= 0 && c <= 0x10ffff && edit_safe((uint32_t)c) && len < EDIT_LIMIT) { memmove(text + cursor + 1, text + cursor, (len - cursor) * sizeof *text); text[cursor++] = (uint32_t)c; ++len; }
-        else if (c >= 0 && c <= 0x10ffff && edit_safe((uint32_t)c) && len == EDIT_LIMIT) { if (edit_write("\a", 1)) break; }
+        else if (c >= 0 && c <= 0x10ffff && edit_safe((uint32_t)c) && len == EDIT_LIMIT) { overflow = 1; if (edit_write("\a", 1)) break; }
         if (edit_draw(text, len, cursor)) break;
     }
 done:

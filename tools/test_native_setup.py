@@ -38,7 +38,7 @@ class NativeSetup(unittest.TestCase):
             self.assertEqual(first[:3], [native.sys.executable, "-B", "-S"])
             self.assertTrue(first[3].endswith("tools\\build_luajit.py") or first[3].endswith("tools/build_luajit.py"))
             self.assertIn("--source", first)
-            self.assertEqual(Path(first[first.index("--source") + 1]), source)
+            self.assertEqual(Path(first[first.index("--source") + 1]), source.resolve())
             self.assertTrue(second[3].endswith("tools\\blood_chat.py") or second[3].endswith("tools/blood_chat.py"))
             for flag in ("--agent", "--compiler", "--luajit", "--prefix", "--test"):
                 self.assertIn(flag, second)
@@ -101,5 +101,5 @@ class NativeSetup(unittest.TestCase):
             first.touch()
             second.touch()
             with patch.dict(os.environ, {"ZARYA_BLOOD_COMPILER": str(first)}):
-                self.assertEqual(native.compiler_path(), first)
-                self.assertEqual(native.compiler_path(second), second)
+                self.assertEqual(native.compiler_path(), first.resolve())
+                self.assertEqual(native.compiler_path(second), second.resolve())

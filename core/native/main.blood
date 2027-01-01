@@ -79,7 +79,7 @@ pub fn main() -> u8 {
                 let config = project_config(settings) ?? return fail_chat("Invalid Lua prompt or model settings.")
                 config.system.push(rule)
                 config.system.push(grants)
-                provide { ManagedAccess, std.tasks.PoolTasks } { run_project(mut settings, config) }
+                provide { ManagedAccess, std.tasks.Tasks.Live } { run_project(mut settings, config) }
             }
         }
     }

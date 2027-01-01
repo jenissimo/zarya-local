@@ -82,7 +82,7 @@ class Profiles(unittest.TestCase):
                 l.prepare_client(args, prefix, windows())
                 self.assertEqual((prefix/'start.py').read_bytes(), (l.ROOT/'tools/start.py').read_bytes())
                 native.assert_called_once()
-                smoke.assert_called_once_with(prefix)
+                smoke.assert_called_once_with(prefix.resolve())
                 l.prepare_client(args, prefix, windows())
                 self.assertEqual(native.call_count, 1)
                 self.assertEqual(smoke.call_count, 2)
