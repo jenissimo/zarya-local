@@ -619,7 +619,7 @@ Assignments limit project writes only. File tools can still read other accessibl
 
 ## Read a document
 
-Run `zarya --reader README.md` offline, or type `/reader README.md` at the project prompt. Use a path relative to the current project. The [Blood reader](../../reader/blood/README.md) renders Markdown, searches text and can switch to numbered source. In Spec review, `/reader` always reuses the displayed revision. Press l on a block to list links, use the arrows to select one, then Enter to jump or Esc to dismiss. Press b to return. Only headings within the current document are available. Links cannot open files, browsers or network connections. Exit the reader with q or Esc. Only the decision prompt can send your notes or approve the draft.
+Run `zarya --reader README.md` offline, or type `/reader README.md` at the project prompt. Use a path relative to the current project. The [Blood reader](../../reader/blood/README.md) renders Markdown, searches text and can switch to numbered source. In Spec review, `/reader` always reuses the displayed revision. Press l on a block to list links, use the arrows to select one, then Enter to jump or Esc to dismiss. Press b to return. The project reader follows headings and permitted relative document links. Press o to open a project file or r to reload it. Spec review keeps the displayed revision and permits only links within that document. External URLs stay in the link list without opening a browser. Exit the reader with q or Esc. Only the decision prompt can send your notes or approve the draft.
 
 ## Editing and limits
 

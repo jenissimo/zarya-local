@@ -10,6 +10,7 @@ Build the [Windows project client](../../core/native/README.md) with `--agent`. 
 | PgUp, PgDn, Home, End | Move by page or jump to an edge. |
 | Left, Right, `[`, `]` | Jump between headings in Markdown. |
 | `/`, Enter, `n`, `N` | Search text and cycle through matching rows. |
+| `l`, arrows, Enter | Follow a heading or a project-relative document link. External URLs and parent paths are unavailable. |
 | `b` | Return to the position before a search, heading jump or followed link. |
 | `o`, path, Enter | Open another project-relative file; `b` returns to the previous document after its local navigation history. Up to eight prior documents are kept in memory. |
 | `r` | Reload a project file, retaining its source-line position. Review snapshots cannot be reloaded. |

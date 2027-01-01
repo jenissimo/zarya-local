@@ -11,6 +11,38 @@ priv fn reader_find_page(mut page: ReaderPage, sheet: ReaderSheet, back: bool) {
 priv const READER_VISITS: u64 = 64
 priv const READER_DOCUMENTS: u64 = 8
 priv struct ReaderPrevious { file: str, text: str, visit: ReaderVisit }
+priv struct ReaderLocalLink { path: str, anchor: str }
+
+// Only relative project paths are supported. Reject URL syntax, query strings,
+// backslashes and parent components even after percent decoding.
+priv fn reader_local_link(file: str, target: str) -> Option<ReaderLocalLink> {
+    let split = 0u64
+    while split < target.len() && target.byte(split) != '#' { split += 1 }
+    if split == 0 { return .None }
+    let path = reader_jump_decode(target[..split].clone())
+    if path == "" || path.starts_with("/") || path.contains(":") || path.contains("?") || path.contains("\\") { return .None }
+    let parts = project_parts(path, false) ?? return .None
+    let source = file.replace("\\", "/")
+    let slash = 0u64
+    for i in 0..source.len() { if source.byte(i) == '/' { slash = i + 1 } }
+    let resolved = source[..slash].clone()
+    for part in parts {
+        if !resolved.ends_with("/") && resolved != "" { resolved.push("/") }
+        resolved.push(part)
+    }
+    let anchor = if split < target.len() { target[split..].clone() } else { "" }
+    .Some(ReaderLocalLink { path: move resolved, anchor: move anchor })
+}
+
+test "local document links remain within ordinary project paths" {
+    let link = reader_local_link("docs/start.md", "./other%20file.md#part") ?? { assert false; return }
+    assert link.path == "docs/other file.md" && link.anchor == "#part"
+    let win = reader_local_link("docs\\start.md", "next.md") ?? { assert false; return }
+    assert win.path == "docs/next.md"
+    for target in ["https://example.org", "//host/file", "../outside", "%2e%2e/outside", "/absolute", "x?query", "x\\y", ".env"] {
+        assert reader_local_link("docs/start.md", target) is .None
+    }
+}
 
 priv fn reader_project_text(project: ProjectRoot, file: str) -> Option<str> needs { ProjectFs } {
     let maybe = project_read(project, file) catch { ProjectLimit {} => return .None }
@@ -160,26 +192,46 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
         if key == 3 { return true }
         if key == READER_RESIZE { continue }
         page.message = ""
+        let open_path = ""
+        let open_anchor = ""
         if page.mode == 3 {
-            reader_links_key(mut page, sheet, key)
-            continue
+            if key == 13 && page.link_at < page.links.len() && !page.links[page.link_at].target.starts_with("#") {
+                let target = page.links[page.link_at].target.clone()
+                page.mode = 0
+                page.links = []
+                if project is .Some(_) {
+                    if reader_local_link(file, target) is .Some(local) {
+                        open_path = local.path.clone()
+                        open_anchor = local.anchor.clone()
+                    }
+                }
+                if open_path == "" { page.message = "Link is not an available project document"; continue }
+            } else { reader_links_key(mut page, sheet, key); continue }
         }
         if page.mode == 5 && key == 13 {
-            let path = reader_field_text(page.edit)
+            open_path = reader_field_text(page.edit)
             page.mode = 0
             page.edit = ReaderField {}
+            if open_path == "" { page.message = "Cannot open document"; continue }
+        }
+        if open_path != "" {
             if project is .Some(root) {
-                if reader_project_text(root, path) is .Some(candidate) {
+                if reader_project_text(root, open_path) is .Some(candidate) {
                     if reader_sheet(candidate, width, false) is .Some(next) {
-                        if reader_visit(sheet, page) is .Some(visit) {
-                            if documents.len() >= READER_DOCUMENTS { let _ = documents.try_remove(0) }
-                            documents.push(ReaderPrevious { file: file.clone(), text: text.clone(), visit })
-                            file = move path
-                            text = move candidate
-                            sheet = move next
-                            source = false
-                            page = ReaderPage {}
-                            continue
+                        let row: Option<u64> = if open_anchor == "" { .Some(0u64) } else { reader_jump_heading(next, open_anchor) }
+                        if row is .Some(destination) {
+                            if reader_visit(sheet, page) is .Some(visit) {
+                                if documents.len() >= READER_DOCUMENTS { let _ = documents.try_remove(0) }
+                                documents.push(ReaderPrevious { file: file.clone(), text: text.clone(), visit })
+                                file = move open_path
+                                text = move candidate
+                                sheet = move next
+                                source = false
+                                page = ReaderPage {}
+                                page.focus = destination
+                                page.top = destination
+                                continue
+                            }
                         }
                     }
                 }

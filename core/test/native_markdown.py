@@ -200,6 +200,22 @@ class Markdown(unittest.TestCase):
             app.key("q")
             self.assertTrue(app.ended(4000), app.screen())
 
+    def test_real_conpty_follow_project_link_and_reject_url(self):
+        import console
+        self.doc.write_text("# First\n\n[go](second.md#finish) [web](https://example.org)\n", encoding="utf8")
+        (self.work / "second.md").write_text("# Other\n\n# Finish\n", encoding="utf8")
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "First")
+            app.key("jl\r")
+            self.expect(app, "› Finish")
+            app.key("b")
+            self.expect(app, "› go")
+            app.key("lj\r")
+            self.expect(app, "Link is not an available project document")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+
     def test_project_reader_command_returns_without_starting_a_task(self):
         import console
         with patch.object(console, "EXE", self.exe):
