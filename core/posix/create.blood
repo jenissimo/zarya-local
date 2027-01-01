@@ -130,7 +130,7 @@ priv fn posix_create_tracked(project: ProjectRoot, call: PosixCreate, mut uncert
     let path = posix_create_name(call.path) ?? return "error: invalid create path"
     if call.content.len() > PROJECT_BYTES || call.content.contains("\x00") { return "error: invalid create content" }
     // A later reopen by pathname cannot prove which inode we published.
-    // Profiles and reviewed drafts use the untracked entry point above.
+    // Unprotected profiles and reviewed drafts use the untracked entry point above.
     let track = undo.attempts == undo.confirmed + 1 && undo.items.len() < POSIX_UNDO_FILES &&
                 posix_undo_index(undo, path) is .None && call.content.len() <= POSIX_CREATE_ARGS
     let version: [u8; 48] = [0; 48]

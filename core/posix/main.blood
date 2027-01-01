@@ -100,7 +100,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
     }
     let head = Head { events: settings.flags.events }
     let vm = review.profile.handle
-    let undo_eligible = vm == 0 && !settings.sandbox &&
+    let undo_eligible = (vm == 0 || settings.protect) && !settings.sandbox &&
                         (review.spec.mode == .Auto || review.spec.mode == .Direct ||
                          (settings.task is .Some(_) && review.spec.mode == .Open))
     let revisions = 0u64
@@ -109,6 +109,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
     let start = memory.history.len()
     let original_bytes = memory.bytes
     let attempted_write = false
+    let profile_failed = false
     let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
     memory.bytes += user.len()
     memory.history.push(user.clone())
@@ -219,7 +220,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             if !posix_log_commit(mut file, memory, start) {
                 return project_end(mut head, "Cannot save the completed turn. Check the session before continuing.")
             }
-            posix_finish_undo(mut undo, undo_eligible)
+            posix_finish_undo(mut undo, undo_eligible && !profile_failed)
             if head.events {
                 if !event_line(mut head, .Answer, fields, reply, stream.answer.finish, "") { return 1 }
                 return project_end(mut head, "")
@@ -256,7 +257,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             let custom_bad = false
             let result = if vm != 0 {
                 profile_run(vm, c.name, settings, project, batch_start, memory.history.len(), mut held,
-                            mut attempted_write, mut review.profile.actions, mut custom_bad) ?? return project_end(mut head, PROFILE_ERROR)
+                            mut attempted_write, mut review.profile.actions, mut custom_bad, mut undo) ?? return project_end(mut head, PROFILE_ERROR)
             } else if c.question is .Some(question) {
                 let answer = interview_ask(question, mut review, mut reader, language) ?? return project_end(mut head, "Unable to collect the interview answer.")
                 if review.cancelled {
@@ -298,6 +299,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
                 }
             }
             if vm != 0 {
+                if custom_bad { profile_failed = true }
                 let elapsed = event_seconds(began, std.sys.Clock.now())
                 let flag = if custom_bad { "1" } else { "0" }
                 let note = plugin_step(vm, "outcome", elapsed, "$flag$result", 4096) ?? return project_end(mut head, PROFILE_ERROR)
@@ -373,8 +375,8 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
 {
     let can_grant_files = !settings.read_only && (settings.writable.len() + settings.editable.len() != 0)
     if std.sys.Env.var("ZARYA_LUA") is .Some(_) &&
-       (settings.flags.pick || settings.record_as != "" || settings.sandbox || settings.protect || settings.filters.len() != 0) {
-        return fail_chat("ZARYA_LUA needs a project without journals, filters or builds.")
+       (settings.flags.pick || settings.record_as != "" || settings.sandbox || settings.filters.len() != 0) {
+        return fail_chat("ZARYA_LUA needs a project without conversation journals, filters or builds.")
     }
     let schema = posix_schema(settings)
     let prompt = if settings.read_only || (settings.writable.len() == 0 && settings.editable.len() == 0) { INSPECT_PROMPT } else if settings.editable.len() != 0 { REPLACE_PROMPT } else { CREATE_PROMPT }

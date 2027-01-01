@@ -97,6 +97,81 @@ class PosixReplace(unittest.TestCase):
             os.close(master)
             os.close(slave)
 
+    def install_recovery_profile(self, after_write="return result"):
+        profile = self.root / "lua"
+        profile.mkdir(mode=0o700)
+        path = json.dumps(self.doc, ensure_ascii=False)
+        (profile / "tools.lua").write_text(f"""
+zarya.prompt(function() return "Use the tools to update the project." end)
+zarya.tool {{
+  name = "open_note", description = "Read the note",
+  run = function() return zarya.read{{path={path}}} end,
+}}
+zarya.tool {{
+  name = "update", description = "Update the note and create a report",
+  run = function()
+    local result = zarya.write{{path={path}, content="replacement"}}
+    if result.bad then return result end
+    result = zarya.write{{path="report.txt", content="created"}}
+    {after_write}
+  end,
+}}
+""", encoding="utf-8")
+        self.env["ZARYA_LUA"] = str(profile)
+        return [
+            call("read", "open_note", {}),
+            call("write", "update", {}),
+            wire.answer(FINAL),
+        ]
+
+    def test_protected_profile_creation_and_replacement_survive_restart(self):
+        original = self.path.read_bytes()
+        replies = self.install_recovery_profile()
+        code, out, err, requests = self.run_calls(replies, "--protect", "--allow-write", "report.txt")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(requests), 3)
+        report = self.work / "report.txt"
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+        self.assertEqual(report.read_bytes(), b"created")
+        self.protected_command(b"/undo", b"Undo completed.", confirm=True, writes=["report.txt"])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse(report.exists())
+        self.protected_command(b"/redo", b"Redo completed.", confirm=True, writes=["report.txt"])
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+        self.assertEqual(report.read_bytes(), b"created")
+
+    def test_protected_profile_failed_outcome_disables_replay(self):
+        replies = self.install_recovery_profile('return {bad=true, text="error: callback rejected result"}')
+        code, out, err, requests = self.run_calls(replies, "--protect", "--allow-write", "report.txt")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(requests), 3)
+        self.assertIn("callback rejected result", str(requests[-1]))
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+        self.assertEqual((self.work / "report.txt").read_bytes(), b"created")
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.", writes=["report.txt"])
+
+    def test_protected_profile_failed_second_write_disables_replay(self):
+        report = self.work / "report.txt"
+        report.write_bytes(b"existing")
+        replies = self.install_recovery_profile()
+        code, out, err, requests = self.run_calls(replies, "--protect", "--allow-write", "report.txt")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(requests), 3)
+        self.assertIn("cannot create file", str(requests[-1]))
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+        self.assertEqual(report.read_bytes(), b"existing")
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.", writes=["report.txt"])
+
+    def test_protected_profile_exception_leaves_no_replay_record(self):
+        replies = self.install_recovery_profile('error("profile failed after writes")')
+        code, out, err, requests = self.run_calls(replies[:-1], "--protect", "--allow-write", "report.txt")
+        self.assertEqual(code, 1, (out, err))
+        self.assertEqual(len(requests), 2)
+        self.assertIn("Lua tool failed", err)
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+        self.assertEqual((self.work / "report.txt").read_bytes(), b"created")
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.", writes=["report.txt"])
+
     def test_diff_compares_saved_and_live_bytes_without_changing_recovery(self):
         self.path.write_text("common\nbefore\nlast\n", encoding="utf8")
         replies = [call("r", "read", {"path": self.doc}),

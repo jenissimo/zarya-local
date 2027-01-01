@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Only a one-shot project request can enter this host. No executable,
+// A project conversation can enter this host. No executable,
 // directory or extra file capability can be supplied by the profile.
 priv fn plugin_sources(raw: str) -> Option<Vec<str>> needs { ProjectFs } {
     if raw == "" || raw.len() > 32767 || raw.starts_with(":") || raw.ends_with(":") || raw.contains("::") { return .None }
@@ -39,7 +39,7 @@ priv const PROFILE_ERROR: str = "Lua tool failed or exceeded a limit. Check any 
 
 priv fn profile_run(vm: u64, name: str, settings: Options, project: ProjectRoot,
                     batch_start: u64, proof: u64, mut held: Vec<PosixVersion>,
-                    mut attempted: bool, mut actions: u64, mut bad: bool) -> Option<str>
+                    mut attempted: bool, mut actions: u64, mut bad: bool, mut undo: PosixUndo) -> Option<str>
     needs { PluginApi, SseHost, ProjectFs, std.sys.Stdio }
 {
     let veto = plugin_step(vm, "before", name, "", 4096) ?? return .None
@@ -76,11 +76,16 @@ priv fn profile_run(vm: u64, name: str, settings: Options, project: ProjectRoot,
             "error: a previous operation failed"
         } else if c.creation is .Some(file) {
             attempted = true
-            posix_create(project, file, mut uncertain)
+            if settings.protect {
+                undo.attempts += 1
+                posix_create_tracked(project, file, mut uncertain, mut undo)
+            } else { posix_create(project, file, mut uncertain) }
         } else if c.change is .Some(edit) {
             attempted = true
-            let unused = PosixUndo {}
-            posix_replace(project, edit, batch_start, mut held, mut uncertain, mut unused)
+            // Without protection, attempts stays zero and the replacement
+            // keeps the existing untracked behavior.
+            if settings.protect { undo.attempts += 1 }
+            posix_replace(project, edit, batch_start, mut held, mut uncertain, mut undo)
         } else if op == "read" && settings.editable.len() != 0 {
             posix_observe(project, c.input, settings.editable.view_linear(), proof, mut held, mut ok) catch {
                 ProjectLimit {} => "error: project file exceeds the inspection limit"
