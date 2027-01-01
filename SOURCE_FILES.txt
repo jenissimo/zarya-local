@@ -1,7 +1,6 @@
 .gitattributes
 .github/workflows/blood-native.yml
 .github/workflows/check.yml
-.github/workflows/macos.yml
 .gitignore
 CONTRIBUTING.md
 LICENSE

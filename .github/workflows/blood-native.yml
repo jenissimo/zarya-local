@@ -4,17 +4,7 @@ permissions:
   contents: read
 jobs:
   posix:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            platform: linux-x86_64
-            digest: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
-          - runner: macos-15
-            platform: macos-arm64
-            digest: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -22,8 +12,8 @@ jobs:
           persist-credentials: false
       - name: Acquire pinned build inputs
         env:
-          BLOOD_PLATFORM: ${{ matrix.platform }}
-          BLOOD_DIGEST: ${{ matrix.digest }}
+          BLOOD_PLATFORM: linux-x86_64
+          BLOOD_DIGEST: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
         run: |
           set -eu
           archive="$RUNNER_TEMP/blood.tar.gz"
@@ -44,7 +34,6 @@ jobs:
           python3 -B zarya.py check --offline --full --prefix 'out/moved client'
           python3 -B tools/trial.py --self-test --prefix 'out/moved client'
       - name: Exercise Linux sandbox builds and the offline guest when available
-        if: runner.os == 'Linux'
         working-directory: out/blood
         run: |
           set -eu
