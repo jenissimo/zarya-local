@@ -73,6 +73,12 @@ priv fn reader_type(mut page: ReaderPage, sheet: ReaderSheet, key: u32, text: st
         if value != "" && page.mode == 1 {
             page.query = value.clone()
             reader_find_page(mut page, sheet, false)
+        } else if value != "" && page.mode == 4 {
+            if !reader_review_whole(mut notes, value) {
+                page.message = "Note limit or empty comment. Esc to cancel."
+                return
+            }
+            page.message = "Note saved locally"
         } else if value != "" && page.mode == 2 {
             let block = sheet.rows[page.focus].block
             let a = sheet.parts[block].line
@@ -160,6 +166,7 @@ priv fn reader_loop(mut term: ReaderTerminal, file: str, text: str, review: bool
             'b' => reader_go_back(mut page, sheet),
             'v' => source = !source,
             'c' => if review { page.mode = 2 },
+            'w' => if review { page.mode = 4 },
             _ => {},
         }
         page.focus = std.num.min(page.focus, sheet.rows.len() - 1)
@@ -254,4 +261,14 @@ test "reader validation keeps a failed note in the editor and never treats comma
     assert page.mode == 2 && reader_field_text(page.edit) == "retain" && notes.notes.len() == 1
     reader_type(mut page, sheet, 27, text, mut notes)
     assert page.mode == 0 && notes.notes.len() == 1
+}
+
+test "whole document comment remains a note and does not approve" {
+    let text = "# Plan"
+    let sheet = reader_sheet(text, 60, false) ?? { assert false; return }
+    let page = ReaderPage { mode: 4, edit: reader_field_new("/approve") }
+    let notes = ReaderReview {}
+    reader_type(mut page, sheet, 13, text, mut notes)
+    assert page.mode == 0 && notes.notes.len() == 1 && notes.notes[0].whole
+    assert notes.notes[0].comment == "/approve"
 }

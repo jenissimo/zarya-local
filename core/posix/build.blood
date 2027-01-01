@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+// Optional Linux build commands receive only an immutable snapshot of the
+// operator's explicitly assigned project inputs, in a disposable /work.
+priv const BUILD_BUNDLE_LIMIT: u64 = 16 * 1024 * 1024
+priv const BUILD_OUTPUT_LIMIT: u64 = 131200
+priv const BUILD_TOOL: str = "{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Run one shell command in an isolated disposable /work with only the operator's selected input snapshots. No host writes or network. Call alone.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":120}},\"required\":[\"command\"],\"additionalProperties\":false}}}"
+
+priv struct PosixBuild { command: str = "", timeout: u32 = 30 }
+
+priv fn posix_build_path(raw: str) -> Option<str> {
+    if raw == "" || raw.len() > 4096 || raw.contains("\\") || raw.contains("\x00") { return .None }
+    let path = project_posix_path(raw, false) ?? return .None
+    if path == "." || path.len() > 4096 { return .None }
+    for part in std.text.split(path, "/") { if part.len() > 255 { return .None } }
+    .Some(move path)
+}
+
+priv fn posix_bwrap_name(path: str) -> bool {
+    if !path.starts_with("/") || path.len() > 4096 || path.contains("\\") { return false }
+    for i in 0..path.len() { if path.byte(i) < 32 || path.byte(i) == 127 { return false } }
+    for part in std.text.split(path[1..].clone(), "/") {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn posix_build_validate(paths: [str], bwrap: str) -> bool {
+    if paths.len > 128 || !posix_bwrap_name(bwrap) { return false }
+    let names: Vec<str> = []
+    for raw in paths {
+        let path = posix_build_path(raw) ?? return false
+        for previous in names { if previous == path { return false } }
+        names.push(move path)
+    }
+    true
+}
+
+priv fn posix_build_prompt(paths: [str]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\nBash runs alone in a disposable /work with no network or host writes. Changes in /work are discarded. Only these operator-selected project file snapshots are present (JSON): [")
+    for i in 0..paths.len {
+        let path = posix_build_path(paths[i]) ?? return .None
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str_bytes(mut out, path)
+    }
+    out.push_str("]. Never assume other project files are present. Use the separate file tools for explicitly assigned host writes.")
+    .Some(out.into_str() ?? return .None)
+}
+
+priv fn posix_build_args(root: std.json.DocNode) -> Option<PosixBuild> {
+    if !replay_keys(root, ["command", "timeout"]) { return .None }
+    let command = (root.get("command") ?? return .None).as_str() ?? return .None
+    if command.len() == 0 || command.len() > 32768 || command.contains("\x00") || blank(command) { return .None }
+    let timeout = 30u64
+    if root.get("timeout") is .Some(value) { timeout = value.as_u64() ?? return .None }
+    if timeout == 0 || timeout > 120 { return .None }
+    .Some(PosixBuild { command, timeout: timeout.to_u32() })
+}
+
+// Preflight is a real sandbox command, before contacting the model. A missing
+// backend or any unexpected output is a refusal, never a host fallback.
+priv fn posix_build_probe(project: ProjectRoot, settings: Options) -> bool needs { ProjectFs } {
+    if !posix_build_validate(settings.build_inputs.view_linear(), settings.bwrap) { return false }
+    let out = Vec.filled<u8>(BUILD_OUTPUT_LIMIT, 0)
+    let size = ProjectFs.build_run(project.fd, settings.bwrap, settings.bwrap.len(), b":", 1, 5,
+                                   b"", 0, mut out.slice_mut(0, BUILD_OUTPUT_LIMIT), BUILD_OUTPUT_LIMIT)
+    if size < 0 || size.to_u64() > BUILD_OUTPUT_LIMIT { return false }
+    std.bytes.eq(out.slice(0, size.to_u64()), b"exit=0\nstdout:\n\nstderr:\n")
+}
+
+priv fn posix_build_run(project: ProjectRoot, settings: Options, call: PosixBuild) -> str needs { ProjectFs } {
+    let bundle = std.bytes.Bytes.new()
+    for raw in settings.build_inputs.view_linear() {
+        let path = posix_build_path(raw) ?? return "error: invalid build input"
+        let data = project_posix_bytes(project, 0, path, PROJECT_BYTES) catch {
+            ProjectLimit {} => return "error: build input exceeds 8 MiB"
+        } ?? return "error: build input missing or inaccessible"
+        let length = data.len()
+        let header = "$path\n$length\n"
+        if header.len() > BUILD_BUNDLE_LIMIT - bundle.len() || length > BUILD_BUNDLE_LIMIT - bundle.len() - header.len() {
+            return "error: build inputs exceed 16 MiB"
+        }
+        bundle.push_str(header)
+        bundle.push_bytes(data.view_of())
+    }
+    let out = Vec.filled<u8>(BUILD_OUTPUT_LIMIT, 0)
+    let n = ProjectFs.build_run(project.fd, settings.bwrap, settings.bwrap.len(), call.command, call.command.len(),
+                                call.timeout, bundle.view_of(), bundle.len(), mut out.slice_mut(0, BUILD_OUTPUT_LIMIT), BUILD_OUTPUT_LIMIT)
+    if n == -2 { return "error: sandbox isolation unavailable, no fallback" }
+    if n == -3 { return "error: sandbox command timed out" }
+    if n == -4 { return "error: sandbox command output limit exceeded" }
+    if n < 1 || n > BUILD_OUTPUT_LIMIT.to_i64() { return "error: sandbox command failed" }
+    posix_filter_text(out.slice(0, n.to_u64())) ?? "error: unsafe or non-text sandbox output"
+}
+
+test "build input paths and bwrap spelling are bounded" {
+    assert posix_build_path("./src/код.txt") == .Some("src/код.txt")
+    for bad in ["../x", "a//b", ".env", "a\\b", "a\nx"] { assert posix_build_path(bad) is .None }
+    assert posix_build_validate(["a", "b/c"], "/usr/bin/bwrap")
+    assert !posix_build_validate(["a", "./a"], "/usr/bin/bwrap")
+    assert !posix_build_validate([], "/usr/../bin/bwrap")
+    assert !posix_build_validate([], "bwrap")
+}
+
+test "build requests reject extra fields and noninteger timeouts" {
+    provide { SseHost } {
+        let d = std.json.Doc.new()
+        assert decode(mut d, r#"{"command":"echo hi","timeout":5}"#, detached_sink()) == .Ok
+        let .Some(valid) = posix_build_args(d.root()) else { assert false; return }
+        assert valid.command == "echo hi" && valid.timeout == 5
+        for bad in [r#"{"command":" "}"#, r#"{"command":"x","timeout":0}"#,
+                    r#"{"command":"x","timeout":121}"#, r#"{"command":"x","timeout":1.5}"#,
+                    r#"{"command":"x","argv":[]}"#, r#"{"command":"x","command":"y"}"#] {
+            assert decode(mut d, bad, detached_sink()) == .Ok
+            assert posix_build_args(d.root()) is .None
+        }
+    }
+}

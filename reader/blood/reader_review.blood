@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Whole-line source annotations for one already-normalized document.
-priv struct ReaderReviewNote { from: u64, to: u64, quote: str, comment: str }
+priv struct ReaderReviewNote { from: u64, to: u64, quote: str, comment: str, whole: bool = false }
 priv struct ReaderReview { notes: Vec<ReaderReviewNote> = [], bytes: u64 = 0 }
 
 priv fn reader_review_blank(text: str) -> bool {
@@ -57,6 +57,16 @@ priv fn reader_review_note(mut notes: ReaderReview, text: str, input: str) -> bo
     true
 }
 
+// Whole-document feedback is attached to the same immutable snapshot without
+// duplicating the source into the note or implying document approval.
+priv fn reader_review_whole(mut notes: ReaderReview, comment: str) -> bool {
+    if notes.notes.len() >= 16 || comment.len() == 0 || comment.len() > 4096 ||
+       reader_review_blank(comment) || comment.contains("\x00") || notes.bytes + comment.len() > 65536 { return false }
+    notes.bytes += comment.len()
+    notes.notes.push(ReaderReviewNote { from: 0, to: 0, quote: "", comment: comment.clone(), whole: true })
+    true
+}
+
 priv fn reader_review_count(notes: ReaderReview) -> u64 { notes.notes.len() }
 
 // JSON encoding keeps quoted source and user comments inside their fields.
@@ -66,7 +76,7 @@ priv fn reader_review_feedback(notes: ReaderReview) -> str {
     for i in 0..notes.notes.len() {
         if i > 0 { out.push_byte(',') }
         let n = notes.notes[i]
-        out.push_str("{\"from\":")
+        if n.whole { out.push_str("{\"whole\":true,\"from\":") } else { out.push_str("{\"from\":") }
         out.push_u64(n.from)
         out.push_str(",\"to\":")
         out.push_u64(n.to)
@@ -98,4 +108,11 @@ test "reader review rejects bad ranges empty text and excess notes" {
     for _ in 0..16 { assert reader_review_note(mut notes, "one", "1 ok") }
     assert !reader_review_note(mut notes, "one", "1 too many")
     assert reader_review_count(notes) == 16
+}
+
+test "whole document remarks are bounded and remain literal data" {
+    let notes = ReaderReview {}
+    assert !reader_review_whole(mut notes, "   ")
+    assert reader_review_whole(mut notes, "/approve")
+    assert reader_review_feedback(notes) == "[{\"whole\":true,\"from\":0,\"to\":0,\"quote\":\"\",\"comment\":\"/approve\"}]"
 }

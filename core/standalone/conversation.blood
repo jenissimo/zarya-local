@@ -143,6 +143,8 @@ priv struct Options {
     writable: Vec<str> = []
     editable: Vec<str> = []
     filters: Vec<str> = []
+    build_inputs: Vec<str> = []
+    bwrap: str = ""
     allowed: Vec<str> = []
     outputs: Vec<str> = []
     ask_output: bool = false
@@ -166,6 +168,9 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     let writable: Vec<str> = []
     let editable: Vec<str> = []
     let filters: Vec<str> = []
+    let build_inputs: Vec<str> = []
+    let bwrap = ""
+    let bwrap_explicit = false
     let allowed: Vec<str> = []
     let outputs: Vec<str> = []
     let ask_output = false
@@ -214,6 +219,21 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
                 fail Exit { code: fail_chat(help) }
             }
             writable.push(move path)
+            i += 1
+            continue
+        }
+        if !chat_only && program == "zarya-posix" && arg == "--build-input" {
+            let path = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
+            if path == "" || path.starts_with("-") || build_inputs.len() >= 128 { fail Exit { code: fail_chat(help) } }
+            build_inputs.push(move path)
+            i += 1
+            continue
+        }
+        if !chat_only && program == "zarya-posix" && arg == "--bwrap" {
+            if bwrap_explicit { fail Exit { code: fail_chat(help) } }
+            bwrap = args.get_cloned(i) ?? fail Exit { code: fail_chat(help) }
+            if bwrap == "" || !bwrap.starts_with("/") || bwrap.len() > 4096 { fail Exit { code: fail_chat(help) } }
+            bwrap_explicit = true
             i += 1
             continue
         }
@@ -274,6 +294,11 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
             _ => fail Exit { code: fail_chat(help) },
         }
     }
+    if program == "zarya-posix" {
+        if !sandbox && (build_inputs.len() > 0 || bwrap_explicit) { fail Exit { code: fail_chat(help) } }
+        if sandbox && (protect || ask_output || outputs.len() > 0) { fail Exit { code: fail_chat(help) } }
+        if sandbox && bwrap == "" { bwrap = "/usr/bin/bwrap" }
+    }
     if filters.len() > 0 && (flags.private_chat || flags.chat) { fail Exit { code: fail_chat(help) } }
     if (sandbox || protect || writable.len() > 0 || editable.len() > 0) && (flags.private_chat || flags.chat || read_only) {
         fail Exit { code: fail_chat(help) }
@@ -299,6 +324,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
     if !read_only && !flags.private_chat && !flags.chat && (std.sys.Env.var("ZARYA_PROTECT") ?? "") == "1" {
         protect = true
     }
+    if program == "zarya-posix" && sandbox && protect { fail Exit { code: fail_chat(help) } }
     if (flags.events && task is .None) || (flags.pick && resume == "" && task is .Some(_)) {
         fail Exit { code: fail_chat(help) }
     }
@@ -322,7 +348,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
         if task is .None { fail Exit { code: fail_chat("Unable to read UTF-8 input.") } }
     }
     let language = ui_language(std.sys.Env.var("ZARYA_LANG") ?? "en") ?? .English
-    Options { language, address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, editable, filters, allowed, outputs, ask_output, save, resume, record_as }
+    Options { language, address, model, effort, limit, task, flags, read_only, sandbox, protect, writable, editable, filters, build_inputs, bwrap, allowed, outputs, ask_output, save, resume, record_as }
 }
 
 priv fn private_session(settings: Options) -> u8

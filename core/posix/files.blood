@@ -5,6 +5,8 @@ priv shareable extern service ProjectFs {
     fn release(fd: i32) -> i32 = "zarya_release"
     fn filter_run(fd: i32, mode: u32, @ptr argv: [u8], argv_len: u64,
                   @ptr input: [u8], size: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_filter_run"
+    fn build_run(fd: i32, @ptr bwrap: [u8], bwrap_len: u64, @ptr cmd: [u8], cmd_len: u64,
+                 timeout: u32, @ptr bundle: [u8], size: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_build_run"
     fn publish(fd: i32, @ptr path: [u8], path_len: u64, @ptr data: [u8], size: u64) -> i32 = "zarya_publish_new"
     fn hold(fd: i32, @ptr path: [u8], path_len: u64, @ptr expected: [u8], size: u64) -> i32 = "zarya_hold_version"
     fn swap_file(fd: i32, @ptr path: [u8], path_len: u64, held: i32, @ptr expected: [u8], old_size: u64,

@@ -6,8 +6,13 @@ priv const IMAGE_LIMIT: u64 = 8 * 1024 * 1024
 // Glimmer's local vision adapter rejects more than 1024 patch tokens
 // (engine/ze/vision.py:expand), with an image start and end token. Reserve
 // the upper bound in context_budget's byte units. The HTTP cap is independent.
+priv fn image_count(images: str) -> u64 {
+    if images == "" { return 0 }
+    1 + std.bytes.count_byte(images, 10)
+}
+
 priv fn image_budget(image: str) -> u64 {
-    if image == "" { 0 } else { 3 * (1024 + 2) }
+    image_count(image) * 3 * (1024 + 2)
 }
 
 priv fn image_history_row(task: str, image: str) -> str {
@@ -72,15 +77,94 @@ priv fn image_read(path: str) -> Option<str> needs { ProjectFs, std.sys.Env } {
     image_inline(file.view_of())
 }
 
-priv fn image_user_row(question: str, url: str) -> str {
-    if url == "" { return chat_row("user", question) }
+// Images are ephemeral, newline-separated data URIs; the alphabet and MIME
+// prefix cannot contain a newline. Keep the wire order chosen by the user.
+priv fn image_user_row(question: str, images: str) -> str {
+    if images == "" { return chat_row("user", question) }
     let data = std.bytes.Bytes.new()
     data.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
     std.json.push_str_bytes(mut data, question)
-    data.push_str("},{\"type\":\"image_url\",\"image_url\":{\"url\":")
-    std.json.push_str_bytes(mut data, url)
-    data.push_str("}}]}")
+    data.push_byte('}')
+    for url in std.text.split(images, "\n") {
+        data.push_str(",{\"type\":\"image_url\",\"image_url\":{\"url\":")
+        std.json.push_str_bytes(mut data, url)
+        data.push_str("}}")
+    }
+    data.push_str("]}")
     data.into_str() ?? ""
+}
+
+priv fn image_extension(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") ||
+        name.ends_with(".gif") || name.ends_with(".webp") || name.ends_with(".bmp")
+}
+
+// Scan only the original operator text, never a template expansion or model
+// row. Backtick spans/fences, email-like tokens and escaped @ are inert.
+priv fn image_mentions(text: str) -> Option<Vec<str>> {
+    let found: Vec<str> = []
+    let at = 0u64
+    let code = 0u64
+    while at < text.len() {
+        if text.byte(at) == '`' {
+            let begin = at
+            while at < text.len() && text.byte(at) == '`' { at += 1 }
+            let ticks = at - begin
+            if code == 0 { code = ticks }
+            else if ticks == code || (code >= 3 && ticks >= code) { code = 0 }
+            continue
+        }
+        let d = std.text.decode_char(text, at)
+        if code != 0 || d.c != '@' {
+            at += d.len
+            continue
+        }
+        let before = if at == 0 { true } else {
+            let previous = text.floor_char_boundary(at - 1)
+            std.text.is_whitespace(std.text.decode_char(text, previous).c)
+        }
+        at += 1
+        if !before || at == text.len() { continue }
+        let begin = at
+        let end = at
+        if text.byte(at) == '"' {
+            begin += 1
+            end = begin
+            while end < text.len() && text.byte(end) != '"' { end += 1 }
+            if end == text.len() { return .None }
+            at = end + 1
+        } else {
+            while end < text.len() {
+                let c = std.text.decode_char(text, end)
+                if std.text.is_whitespace(c.c) { break }
+                end += c.len
+            }
+            at = end
+        }
+        let path = text[begin..end].clone()
+        if image_extension(path) {
+            if found.len() >= 8 { return .None }
+            found.push(move path)
+        }
+    }
+    .Some(move found)
+}
+
+priv fn image_add_mentions(text: str, mut images: str) -> bool needs { ProjectFs, std.sys.Env } {
+    let paths = image_mentions(text) ?? return false
+    if image_count(images) + paths.len() > 8 { return false }
+    // Work on a copy: a failed path or an excessive body never silently
+    // turns a multi-image request into a partially attached request.
+    let next = images.clone()
+    for path in paths {
+        let url = image_read(path) ?? return false
+        if url.len() > CHAT_BODY_LIMIT - 4096 || next.len() > CHAT_BODY_LIMIT - 4096 - url.len() { return false }
+        if next != "" { next.push("\n") }
+        next.push(url)
+    }
+    images = move next
+    true
 }
 
 test "inline images use checked magic and RFC 4648 base64" {
@@ -90,4 +174,13 @@ test "inline images use checked magic and RFC 4648 base64" {
     assert image_inline(b"GIF89b") is .None
     assert image_inline(b"<svg>") is .None
     assert image_user_row("cat", "data:image/png;base64,QQ==").contains("\"image_url\"")
+}
+
+test "operator mentions exclude mail and code and accept quoted paths" {
+    let found = image_mentions("look @one.PNG and @\"dir/two 猫.jpg\" x@y.png `@hidden.png` ```\n@code.gif\n``` \\@escaped.webp") ?? { assert false; return }
+    assert found.len() == 2 && found[0] == "one.PNG" && found[1] == "dir/two 猫.jpg"
+    assert image_mentions("see @\"missing.png") is .None
+    assert image_count("one\ntwo") == 2 && image_budget("one\ntwo") == 6 * (1024 + 2)
+    let row = image_user_row("x", "data:image/png;base64,AA==\ndata:image/png;base64,AQ==")
+    assert std.bytes.count_byte(row, 10) == 0 && row.contains("AA==") && row.contains("AQ==")
 }

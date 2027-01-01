@@ -90,7 +90,7 @@ Use `-p` for one task. For an ongoing read-only conversation, start at a termina
 
 Use `/private` or `/incognito` for a separate conversation without tools or project messages. Inside it, `/new` and `/clear` clear only private history. Use `/back` to discard that conversation and return to the previous project and effort setting. Use `/exit` to leave the client. Lines starting with a slash are treated as local commands in both parts of this interactive project session.
 
-The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid or interrupted model response ends the session. The client has no shell, downloads, managed inference or project plug-ins.
+The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid or interrupted model response ends the session. Linux can optionally run fixed filters or isolated build commands as described below. The client has no downloads, managed inference or project plug-ins.
 
 ## Creating and editing assigned files
 
@@ -130,7 +130,37 @@ File locks are advisory. Keep the state directory away from other writers. An in
 * Start in an ordinary, visible project directory. The filesystem root, home directories and their parents, hidden directories and configured credential locations are unsuitable. Relative or unresolvable credential overrides can deny access.
 * Use portable relative paths. Both platforms share conservative Windows filename restrictions, including reserved device names and backslash separators. Symbolic links, multiply linked files, special files and mount crossings are refused. File size is limited to 8 MiB.
 * Find and grep use case-sensitive ignore rules on these targets. Ignore rules guide discovery. They do not protect a file from an explicit read. Keep secrets outside the project even when ignored.
-* Descriptor checks and metadata comparisons can reject concurrent changes. They cannot prevent another local process from rewriting a file. Inspect a stable tree. File grants alone provide no program execution. Only the Linux filter below can launch a child.
+* Descriptor checks and metadata comparisons can reject concurrent changes. They cannot prevent another local process from rewriting a file. Inspect a stable tree. File grants alone provide no program execution. Linux filters and isolated builds each require their own explicit option.
+
+## Running an isolated Linux build
+
+This preview assumes a trusted distribution toolchain. It exposes read-only directories under /usr including bin, lib64, available include and libexec, and individual library directories excluding modules and wsl. Keep private data out of those trees. The launcher rejects nested mounts and overlap with the project, home or configured credential paths. Use ext4, XFS or tmpfs for these paths. On WSL use a project in the Linux filesystem.
+
+Each call takes up to 128 assigned inputs of up to 8 MiB each, with 16 MiB total including framing. The default timeout is 30 seconds and the maximum is 120. Output is limited to 64 KiB per stream. Temporary filesystems allow 128 MiB in /tmp and 256 MiB in /work. File size is capped at 64 MiB. The process limits cover 128 MiB of address space per process and 64 threads per real user ID. Busy accounts may fail the startup check. These limits do not impose an aggregate memory budget across the entire build. Use a separately resource-limited VM or cgroup for untrusted workloads.
+
+On Linux x86-64, `--sandbox` enables a `bash` tool for commands in a disposable Bubblewrap workspace. It is an explicit operator choice: without this flag the project client does not offer a shell. The client checks that the sandbox can start before contacting the model and refuses to fall back to an unisolated command if the check fails. The macOS client does not provide this profile.
+
+Select each file the build needs with a separate `--build-input` option. Paths are project-relative filenames, not directories or glob patterns. The client reads the current bytes through the checked project adapter for each command and places snapshots at the corresponding paths under `/work`. Unlisted project files are not made available to the command. Each invocation gets a fresh workspace; generated files and other changes in it are discarded, so a later command must rebuild them.
+
+For example, after setting `PROJECT_CLIENT` and changing into the project as above:
+
+~~~sh
+"$PROJECT_CLIENT" --sandbox \
+  --build-input src/main.c --build-input src/common.h \
+  -p 'Compile src/main.c in the isolated workspace and report the result.'
+~~~
+
+No `--build-input` is needed for a command that does not need project files. `--bwrap /absolute/path/to/bwrap` selects a different trusted Bubblewrap executable; the default is `/usr/bin/bwrap`. It and its path must pass the client's trust checks. Availability of Bubblewrap, Linux namespaces and the required host toolchain affects which commands can run. The build environment exposes selected system toolchain directories, not a copy of the operator's home or the project tree, and has no network access. It does not install missing tools or dependencies.
+
+The model supplies a command and optional timeout to `bash`; the call must be alone in its batch. Its exit code and bounded stdout and stderr go back to the model, and unsafe or non-text output is rejected. A failed command or a failed sandbox check is reported as an error or nonzero exit; neither is evidence that a build passed.
+
+`--build-input` and `--bwrap` require `--sandbox`. The sandbox cannot be combined with `--read-only`, the `--private` or `--chat` launch modes, `--protect`, `--allow-output` or `--ask-output`. A project conversation can still enter `/private`; that separate chat has no project tools. `--allow-filter` can be used alongside the build profile. `--allow-write` and `--allow-edit` are separate permissions for the project file tools: granting a build input does not grant a host write, and granting a host write does not automatically add the file to `/work`.
+
+To check the profile with disposable fixtures and a scripted local model, supply the project executable and the trusted Bubblewrap path:
+
+~~~sh
+python3 -B core/test/posix_build.py "$PWD/out/preview/zarya-posix" --bwrap /usr/bin/bwrap
+~~~
 
 ## Running a fixed Linux filter
 
@@ -148,7 +178,7 @@ Use an unprivileged account on a system with Landlock ABI 3 or later. Only root-
 
 The stand-alone supervisor in supervise_linux.c runs one program with the sandbox_linux.c adapter. It limits elapsed time, virtual address space and each output stream. The caller can signal cancellation through a file descriptor. The supervisor waits for the child on all normal and forced stops. It requires exclusive ownership of child reaping, stable descriptors and a single-threaded launch context.
 
-The project client uses the supervisor for a single fixed filter. General shell and build toolchains need a separate execution policy. The address space limit does not measure resident memory.
+The filter profile uses the supervisor for a single fixed filter. The separate build profile below has its own execution policy. The address space limit does not measure resident memory.
 
 The child requires Landlock ABI 3 or later, seccomp and `close_range`. It drops inherited descriptors, uses a fixed environment and accepts only pipes as standard streams. Its working directory grants no access. The caller grants specific regular files by open descriptor, up to 128 single-link inputs and 64 trusted program or library files. The filter denies network sockets, file writes and process creation. Programs needing subprocesses or threads cannot run in this profile. Metadata operations such as `stat` can still report file attributes outside the selected set. An open handle alone does not freeze the file contents.
 

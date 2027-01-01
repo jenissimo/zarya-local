@@ -80,13 +80,11 @@ static int reap(pid_t pid, int *status) {
     }
 }
 
-int zarya_supervise_stdin_linux(int project, const int *inputs, size_t ninputs,
-    const int *trusted, size_t ntrusted, const char *program, char *const argv[],
+int zarya_supervise_isolated_linux(void (*launch)(const void *, int), const void *context,
     uint64_t timeout_ms, uint64_t memory_bytes, int cancel_fd,
     unsigned char *out, size_t out_cap, unsigned char *err, size_t err_cap,
     struct zarya_supervise_result *result, const unsigned char *data, size_t len) {
-    if ((!data && len) || len>OUT_MAX || !result || project<3 || !program || program[0]!='/' || !argv || !argv[0] ||
-        ninputs>128 || (ninputs && !inputs) || !trusted || !ntrusted || ntrusted>64 ||
+    if ((!data && len) || len>OUT_MAX || !result || !launch || !context ||
         timeout_ms<1 || timeout_ms>3600000 || memory_bytes<16u*1024u*1024u ||
         memory_bytes>UINT64_C(8)*1024*1024*1024 || cancel_fd < -1 ||
         out_cap>OUT_MAX || err_cap>OUT_MAX || (!out && out_cap) || (!err && err_cap)) return -1;
@@ -116,7 +114,7 @@ int zarya_supervise_stdin_linux(int project, const int *inputs, size_t ninputs,
         if (dup2(p[0][0],0)<0 || dup2(p[1][1],1)<0 || dup2(p[2][1],2)<0) goto child_error;
         struct rlimit memory={ (rlim_t)memory_bytes, (rlim_t)memory_bytes }, core={0,0};
         if (setrlimit(RLIMIT_AS,&memory) || setrlimit(RLIMIT_CORE,&core)) goto child_error;
-        zarya_linux_sandbox_exec(project,inputs,ninputs,trusted,ntrusted,p[3][1],program,argv);
+        launch(context, p[3][1]);
 child_error:
         ;
         ssize_t sent;
@@ -202,6 +200,31 @@ cleanup:
     return 0;
 }
 
+
+struct filter_command {
+    int project;
+    const int *inputs, *trusted;
+    size_t ninputs, ntrusted;
+    const char *program;
+    char *const *argv;
+};
+static void launch_filter(const void *context, int status) {
+    const struct filter_command *cmd = context;
+    zarya_linux_sandbox_exec(cmd->project,cmd->inputs,cmd->ninputs,cmd->trusted,
+                            cmd->ntrusted,status,cmd->program,cmd->argv);
+}
+
+int zarya_supervise_stdin_linux(int project, const int *inputs, size_t ninputs,
+    const int *trusted, size_t ntrusted, const char *program, char *const argv[],
+    uint64_t timeout_ms, uint64_t memory_bytes, int cancel_fd,
+    unsigned char *out, size_t out_cap, unsigned char *err, size_t err_cap,
+    struct zarya_supervise_result *result, const unsigned char *data, size_t len) {
+    if (project<3 || !program || program[0]!='/' || !argv || !argv[0] ||
+        ninputs>128 || (ninputs && !inputs) || !trusted || !ntrusted || ntrusted>64) return -1;
+    const struct filter_command cmd = {project,inputs,trusted,ninputs,ntrusted,program,argv};
+    return zarya_supervise_isolated_linux(launch_filter,&cmd,timeout_ms,memory_bytes,cancel_fd,
+                                          out,out_cap,err,err_cap,result,data,len);
+}
 
 int zarya_supervise_linux(int project, const int *inputs, size_t ninputs,
     const int *trusted, size_t ntrusted, const char *program, char *const argv[],

@@ -259,6 +259,9 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         let question = line ?? return 0
         if blank(question) { continue }
         let input = dialog_trim(question)
+        // Only this unexpanded line may name implicit image attachments.
+        let image_operator_input = input.clone()
+        let from_reader = false
         let cmd = if input.starts_with("/") { std.text.ascii_lower_str(input) } else { "" }
         if cmd == "/exit" || cmd == "/quit" { return 0 }
         let features = ChatControlFeatures { read_only: settings.read_only, sessions: settings.save,
@@ -408,12 +411,19 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !review_input_ready(mut reader) || !tui_close(mut ui) { return 1 }
             if healthy { let _ = activity_sample(extensions, .Hold, std.sys.Clock.now(), 0, 0) }
             let fatal = false
-            let message = gloss_run(arg, mut reader, mut fatal)
+            let feedback = GlossFeedback {}
+            let message = gloss_run_notes(arg, mut reader, mut fatal, mut feedback)
             if fatal { return fail_chat("Cannot restore document terminal.") }
             if healthy { let _ = activity_sample(extensions, .Idle, std.sys.Clock.now(), 0, 0) }
             if !review_input_ready(mut reader) || (!ui.enabled && !dialog_banner(settings, theme)) { return 1 }
             if message != "" && !tui_message(mut ui, .Note, message) { return 1 }
-            continue
+            if feedback.text == "" { continue }
+            // A reviewed document is data. Do not redispatch its contents,
+            // add implicit pictures or record it as a typed command.
+            question = move feedback.text
+            cmd = ""
+            input = ""
+            from_reader = true
         }
         if task_command(input, "/reader") {
             if !review_input_ready(mut reader) { return 1 }
@@ -629,14 +639,21 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if review.title == "" { review.title = question.clone() }
             question = "[Local history changed the workspace. Read current files before relying on earlier tool results.]\n\n$question"
         }
-        review.image = std.mem.replace(mut image, "")
+        if !from_reader { review.image = image.clone() }
+        let image_explicit = keyboard && !from_reader && (cmd == "" || cmd.starts_with("//") ||
+            task_command(cmd, "/build") || task_command(cmd, "/intent") || task_command(cmd, "/goal") ||
+            task_command(cmd, "/spec") || task_command(cmd, "/interview"))
+        if image_explicit && !image_add_mentions(image_operator_input, mut review.image) {
+            if !tui_message(mut ui, .Fail, "Cannot attach mentioned images. Check paths, format and size (maximum eight).") { return 1 }
+            continue
+        }
         if !dialog_room(settings, history.view_linear(), question, review) {
-            image = std.mem.replace(mut review.image, "")
             if !tui_message(mut ui, .Fail, ui_word(settings.language, "Context full. Use /new or send a shorter message.")) { return 1 }
             continue
         }
         if starting_goal { goal = move next_goal }
-        if keyboard && cmd == "" { chat_editor_remember(mut past, typed) }
+        if !from_reader { image = "" }
+        if keyboard && !from_reader && cmd == "" { chat_editor_remember(mut past, typed) }
         if ui.enabled {
             let visible = if review.title == "" { question.clone() } else { review.title.clone() }
             ui.status = ""

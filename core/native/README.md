@@ -70,6 +70,7 @@ python -B core/test/native_workflow.py out/native/zarya.exe
 python -B core/test/native_workers.py out/native/zarya.exe
 python -B core/test/native_markdown.py out/native/zarya.exe
 python -B core/test/native_reader_jump.py out/native/zarya.exe
+python -B core/test/native_reader_notes.py out/native/zarya.exe
 # Compare 467 saved cases without a second client or compiler.
 # For an optional live reference check set ZARYA_RUST_ORACLE=1 and supply rustc.
 python -B core/test/native_reader.py out/native/zarya.exe
@@ -183,7 +184,9 @@ Enter `/help` to see the commands for the current mode. Use /effort to choose a 
 
 In a project terminal, use `/image FILE` to select one project image for the next task. Use `/image` to check the selection or `/image off` to clear it. The client takes a snapshot when selected. PNG, JPEG, GIF, WebP and BMP signatures are recognized up to 8 MiB. The local server must accept vision input. It handles decoding and can reject the request. For Glimmer, the client reserves up to 1,024 image positions plus the start and end markers. The serialized request must also fit the separate HTTP limit.
 
-The primary agent and the independent judge for an active `/goal` can see the image during this task. An unconfirmed visual goal ends when the task ends. Attach the image again to start a new attempt. The journal contains a note that an image was omitted. Model replies may still describe the picture. Starting a new conversation, resuming one or entering private chat clears the selection.
+In a typed project request, attach project images with `@diagram.png` or `@"folder/two words.jpg"`. Up to eight images can accompany a task, including the selection from `/image`. The context reservation applies per image. A rejected attachment stops the request. Clipboard paste and image input through the read tool are still pending.
+
+The primary agent and the independent judge for an active `/goal` can see the images during this task. An unconfirmed visual goal ends when the task ends. Attach the images again to start a new attempt. The journal records an omission notice. Typed filenames and descriptions in model replies may remain visible. Starting a new conversation, resuming one or entering private chat clears the selection.
 
 Use `/lang` to choose a language, or enter `/lang ru` or `/lang en`. The choice applies to the interface, including help and live progress. Some diagnostics and specialized controls still use English. The client sends neither the command nor a language instruction to the model.
 
@@ -274,7 +277,7 @@ Input recall keeps up to 64 ordinary project questions and 128 KiB in memory. Lo
 | `/new` or `/clear` | Start fresh. Previously saved conversations stay on disk. |
 | `/theme` or `/theme NAME` | Preview colors with the arrow keys, press Enter to select or Esc to cancel. A name applies directly. |
 | `/reader FILE` | Read a local document without sending it to the model. |
-| `/gloss [PATH]` | Read a project file, open a folder's README or index, or pick from up to nine recent Markdown documents. |
+| `/gloss [PATH]` | Read a project file, open a folder's README or index, or pick from up to nine recent Markdown documents. Use c to annotate the current block or w for the whole document. On exit with q, choose 1 to send feedback or 0 to discard it. Sending comments does not approve a specification. |
 | `/gloss auto` | Toggle automatic document viewing for this project window. |
 | `/compact [FOCUS]` | Ask the local server to summarize older turns without tools. Keep the recent conversation. |
 | `/radio` or `/vibe` | Control the built-in radio from an interactive project terminal. |

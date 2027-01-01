@@ -30,6 +30,14 @@ struct zarya_supervise_result {
     size_t stderr_len;
     int exec_confirmed;      // normal exit with clean close-on-exec handshake
 };
+// Internal subprocess pump shared by the two isolation adapters. The callback
+// runs only in the forked child with stdio pipes ready. It must isolate the
+// child and exec, closing all unrelated fds. Any return means setup failed.
+// This function is never an FFI entry point or a choice of the model.
+int zarya_supervise_isolated_linux(void (*launch)(const void *, int), const void *context,
+    uint64_t timeout_ms, uint64_t memory_bytes, int cancel_fd,
+    unsigned char *out, size_t out_cap, unsigned char *err, size_t err_cap,
+    struct zarya_supervise_result *result, const unsigned char *data, size_t len);
 int zarya_supervise_linux(int project, const int *inputs, size_t ninputs,
     const int *trusted, size_t ntrusted, const char *program, char *const argv[],
     uint64_t timeout_ms, uint64_t memory_bytes, int cancel_fd,

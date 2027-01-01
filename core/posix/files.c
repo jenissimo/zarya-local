@@ -219,6 +219,194 @@ static int policy_root(int fd, struct policy *p) {
 #endif
     return !blocked(p,p->root);
 }
+#ifdef __linux__
+// A mountinfo entry identifies a mounted subtree by filesystem device and
+// filesystem-relative root. This catches bind aliases even when their visible
+// pathnames do not overlap. Unknown backing filesystems are refused: overlay,
+// network and FUSE layers can alias an inode across different device numbers.
+#define BUILD_MOUNT_MAX 8192u
+#define BUILD_MOUNT_BYTES (4u * 1024u * 1024u)
+#define BUILD_ROOT_MAX 256u
+struct build_mount { char *point, *root, *type; unsigned major, minor; };
+struct build_mounts { struct build_mount *v; size_t n; };
+
+static void build_mounts_free(struct build_mounts *table) {
+    for (size_t i=0; i<table->n; i++) {
+        free(table->v[i].point); free(table->v[i].root); free(table->v[i].type);
+    }
+    free(table->v); table->v=NULL; table->n=0;
+}
+
+// mountinfo escapes whitespace and backslash as three octal digits.
+static int build_unescape(const char *source, char *out, size_t cap) {
+    size_t at=0;
+    while (*source) {
+        unsigned char c=(unsigned char)*source++;
+        if (c=='\\') {
+            if (!source[0] || !source[1] || !source[2]) return 0;
+            if (!strncmp(source,"040",3)) c=' ';
+            else if (!strncmp(source,"011",3)) c='\t';
+            else if (!strncmp(source,"012",3)) c='\n';
+            else if (!strncmp(source,"134",3)) c='\\';
+            else return 0;
+            source+=3;
+        }
+        if (!c || at+1>=cap) return 0;
+        out[at++]=(char)c;
+    }
+    out[at]=0;
+    return at && out[0]=='/' && (at==1 || out[at-1]!='/');
+}
+
+static int build_mounts_read(struct build_mounts *table) {
+    FILE *f=fopen("/proc/self/mountinfo","re");
+    if (!f) return 0;
+    char line[16385]; size_t total=0; int ok=0;
+    table->v=calloc(BUILD_MOUNT_MAX,sizeof *table->v);
+    if (!table->v) goto done;
+    while (fgets(line,sizeof line,f)) {
+        size_t len=strlen(line);
+        if (!len || line[len-1]!='\n' || len>BUILD_MOUNT_BYTES-total || table->n>=BUILD_MOUNT_MAX) goto done;
+        total+=len; line[len-1]=0;
+        char *save=NULL, *field[6];
+        for (size_t i=0; i<6; i++) if (!(field[i]=strtok_r(i ? NULL : line," ",&save))) goto done;
+        unsigned major,minor; char extra;
+        if (sscanf(field[2],"%u:%u%c",&major,&minor,&extra)!=2) goto done;
+        char root[Z_PATH_MAX+1], point[Z_PATH_MAX+1];
+        if (!build_unescape(field[3],root,sizeof root) || !build_unescape(field[4],point,sizeof point)) goto done;
+        char *token;
+        while ((token=strtok_r(NULL," ",&save)) && strcmp(token,"-")) {}
+        if (!token || !(token=strtok_r(NULL," ",&save))) goto done;
+        struct build_mount *m=&table->v[table->n++];
+        m->major=major; m->minor=minor;
+        m->root=strdup(root); m->point=strdup(point); m->type=strdup(token);
+        if (!m->root || !m->point || !m->type) goto done;
+    }
+    if (ferror(f) || !table->n) goto done;
+    ok=1;
+done:
+    if (fclose(f)) ok=0;
+    if (!ok) build_mounts_free(table);
+    return ok;
+}
+
+// Resolve symlinks in the longest existing prefix; append the lexical tail.
+// Normalize '.' and '..' first so a missing intermediate path cannot hide an
+// overlap. Reject relative, overlong and otherwise ambiguous input.
+static int build_resolve(const char *path, char *normal, char *resolved) {
+    if (!path || path[0]!='/' || strlen(path)>Z_PATH_MAX) return 0;
+    size_t offsets[Z_DEPTH_MAX+1], depth=0, used=1;
+    normal[0]='/'; normal[1]=0;
+    const char *p=path+1;
+    while (*p) {
+        while (*p=='/') p++;
+        if (!*p) break;
+        const char *end=strchr(p,'/');
+        size_t n=end ? (size_t)(end-p) : strlen(p);
+        for (size_t i=0; i<n; i++) if ((unsigned char)p[i]<32 || p[i]==127 || p[i]=='\\') return 0;
+        if (n==1 && p[0]=='.') { p+=n; continue; }
+        if (n==2 && p[0]=='.' && p[1]=='.') {
+            if (!depth) return 0;
+            used=offsets[--depth]; normal[used]=0; p+=n; continue;
+        }
+        if (!n || n>255 || depth>=Z_DEPTH_MAX) return 0;
+        offsets[depth++]=used;
+        if (used>1) normal[used++]='/';
+        if (n>Z_PATH_MAX-used) return 0;
+        memcpy(normal+used,p,n); used+=n; normal[used]=0; p+=n;
+    }
+    char prefix[Z_PATH_MAX+1]; memcpy(prefix,normal,used+1);
+    size_t cut=used;
+    for (;;) {
+        if (realpath(prefix,resolved)) {
+            size_t base=strlen(resolved), tail=used-cut;
+            if (base==1 && resolved[0]=='/' && tail && normal[cut]=='/') { base=0; resolved[0]=0; }
+            if (tail>Z_PATH_MAX-base) return 0;
+            memcpy(resolved+base,normal+cut,tail+1);
+            return 1;
+        }
+        if (errno!=ENOENT || cut<=1) return 0;
+        char *slash=strrchr(prefix,'/');
+        if (!slash) return 0;
+        cut=(size_t)(slash-prefix);
+        if (!cut) { cut=1; prefix[1]=0; }
+        else prefix[cut]=0;
+    }
+}
+
+struct build_location { unsigned major, minor; char path[Z_PATH_MAX+1]; };
+static int build_location(const struct build_mounts *table, const char *path, struct build_location *out) {
+    const struct build_mount *best=NULL; size_t length=0;
+    for (size_t i=0; i<table->n; i++) {
+        const struct build_mount *m=&table->v[i];
+        size_t n=strlen(m->point);
+        if (!within(path,m->point)) continue;
+        if (n>length) { best=m; length=n; }
+        else if (n==length) return 0; // stacked or case-ambiguous mounts
+    }
+    if (!best || (strcmp(best->type,"ext4") && strcmp(best->type,"xfs") && strcmp(best->type,"tmpfs"))) return 0;
+    const char *tail=path+length;
+    if (length==1 && best->point[0]=='/' && *tail) tail--;
+    size_t base=strlen(best->root), n=strlen(tail);
+    if (base==1 && best->root[0]=='/' && *tail=='/') base=0;
+    if (base+n>Z_PATH_MAX) return 0;
+    memcpy(out->path,best->root,base);
+    memcpy(out->path+base,tail,n+1);
+    if (!out->path[0]) strcpy(out->path,"/");
+    out->major=best->major; out->minor=best->minor;
+    return 1;
+}
+
+static int build_overlap(const struct build_location *a, const struct build_location *b) {
+    return a->major==b->major && a->minor==b->minor &&
+           (within(a->path,b->path) || within(b->path,a->path));
+}
+
+// The caller must pass exactly every recursive read-only mount source it will
+// give to bwrap, and must not add another source after this check. Recheck on
+// each invocation. This reports 1 only when the current mount snapshot proves
+// separation; any parsing, resolution, alias or nesting ambiguity returns 0.
+int zarya_build_mounts_ok(int project, const char *const roots[], size_t nroots) {
+    if (project<3 || !roots || !nroots || nroots>BUILD_ROOT_MAX) return 0;
+    struct stat st; char project_path[Z_PATH_MAX+1];
+    if (fstat(project,&st) || !S_ISDIR(st.st_mode) || !fd_path(project,project_path)) return 0;
+    struct build_mounts table={0};
+    if (!build_mounts_read(&table)) return 0;
+    int ok=0;
+    struct build_location *mount_roots=calloc(nroots,sizeof *mount_roots);
+    if (!mount_roots) goto done;
+    for (size_t i=0; i<nroots; i++) {
+        char raw[Z_PATH_MAX+1], resolved[Z_PATH_MAX+1];
+        if (!build_resolve(roots[i],raw,resolved) || stat(resolved,&st) || !S_ISDIR(st.st_mode)) goto done;
+        for (size_t j=0; j<table.n; j++) {
+            const char *mp=table.v[j].point;
+            if ((within(mp,raw) && strlen(mp)>strlen(raw)) ||
+                (within(mp,resolved) && strlen(mp)>strlen(resolved))) goto done;
+        }
+        if (!build_location(&table,resolved,&mount_roots[i])) goto done;
+    }
+    char scratch[16384]; struct passwd rec,*pw=NULL;
+    if (getpwuid_r(getuid(),&rec,scratch,sizeof scratch,&pw) || !pw || !pw->pw_dir) goto done;
+    const char *paths[]={project_path,pw->pw_dir,getenv("HOME"),getenv("XDG_CONFIG_HOME"),
+        getenv("GH_CONFIG_DIR"),getenv("GOOGLE_APPLICATION_CREDENTIALS"),getenv("AWS_SHARED_CREDENTIALS_FILE"),
+        getenv("CLOUDSDK_CONFIG"),getenv("DOCKER_CONFIG"),getenv("NETRC"),getenv("NPM_CONFIG_USERCONFIG"),getenv("ZARYA_HOME")};
+    for (size_t i=0; i<sizeof paths/sizeof paths[0]; i++) {
+        if (!paths[i] || !*paths[i]) continue;
+        char raw[Z_PATH_MAX+1], resolved[Z_PATH_MAX+1];
+        if (!build_resolve(paths[i],raw,resolved)) goto done;
+        for (int pass=0; pass<2; pass++) {
+            struct build_location protected_path;
+            if (!build_location(&table,pass ? resolved : raw,&protected_path)) goto done;
+            for (size_t j=0; j<nroots; j++) if (build_overlap(&protected_path,&mount_roots[j])) goto done;
+        }
+    }
+    ok=1;
+done:
+    free(mount_roots); build_mounts_free(&table);
+    return ok;
+}
+#endif
+
 static int policy_fd(const struct policy *p, int fd) {
     char path[Z_PATH_MAX+1];
     return fd_path(fd,path) && within(path,p->root) && !blocked(p,path);

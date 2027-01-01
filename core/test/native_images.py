@@ -124,7 +124,10 @@ class NativeImages(unittest.TestCase):
         lead, judge, judge_report, lead_done = [self.stream() for _ in range(4)]
         app = self.start()
         self.select(app)
-        app.key("/goal Verify the fixture against the picture\r")
+        second = self.work / "second-view.png"
+        second.write_bytes(PNG + b"second")
+        second_uri = "data:image/png;base64," + base64.b64encode(second.read_bytes()).decode("ascii")
+        app.key("/goal Verify the fixture against the picture @second-view.png\r")
         self.opened(lead)
         lead.send(agent.call("judge-visual", "subagent", {"agent": "judge", "task": "forged-visual-task"}))
         lead.finish()
@@ -133,6 +136,8 @@ class NativeImages(unittest.TestCase):
         self.assertEqual({item["function"]["name"] for item in view["tools"]}, {"read", "ls", "find", "grep"})
         parts = view["messages"][-1]["content"]
         self.assertEqual(parts[1]["image_url"]["url"], URI)
+        self.assertEqual(parts[2]["image_url"]["url"], second_uri)
+        self.assertEqual(len(parts), 3)
         self.assertIn("Verify the fixture against the picture", parts[0]["text"])
         self.assertNotIn("forged-visual-task", str(view))
         judge.send(agent.call("judge-read", "read", {"path": self.file}))
@@ -194,6 +199,102 @@ class NativeImages(unittest.TestCase):
         app.key("/image\r")
         self.expect(app, "No image selected")
         self.assertFalse(self.live_requests)
+        self.finish(app)
+        self.assert_no_saved_uri()
+
+    def test_multiple_operator_mentions_and_explicit_selection_are_one_shot(self):
+        second = self.work / "second cat.png"
+        second.write_bytes(PNG + b"different-second-image")
+        second_uri = "data:image/png;base64," + base64.b64encode(second.read_bytes()).decode("ascii")
+        initial, follow, after = self.stream(), self.stream(), self.stream()
+        app = self.start()
+        self.select(app)
+        question = '/build Inspect @"second cat.png" and @"пример 🐈.png"'
+        app.key(question + "\r")
+        self.opened(initial)
+        content = self.live_requests[0]["messages"][-1]["content"]
+        self.assertEqual(content[0]["text"], 'Inspect @"second cat.png" and @"пример 🐈.png"')
+        self.assertEqual([part["image_url"]["url"] for part in content[1:]], [URI, second_uri, URI])
+        second.write_bytes(b"changed after submission")
+        initial.send(agent.call("read", "read", {"path": self.file}))
+        initial.finish()
+        self.opened(follow)
+        self.assertEqual(self.live_requests[1]["messages"][-3]["content"], content)
+        self.completed_answer(follow, "MENTIONS-COMPLETE-625")
+        self.expect(app, "MENTIONS-COMPLETE-625")
+        app.key("Next task\r")
+        self.completed_answer(after, "NEXT-COMPLETE-626")
+        self.expect(app, "NEXT-COMPLETE-626")
+        self.assertNotIn(URI, str(self.live_requests[2]))
+        self.assertNotIn(second_uri, str(self.live_requests[2]))
+        self.finish(app)
+        self.assert_no_saved_uri()
+        for path in self.files():
+            self.assertNotIn(second_uri.encode(), path.read_bytes())
+
+    def test_mentions_in_email_code_and_private_are_not_loaded(self):
+        project, private = self.stream(), self.stream()
+        app = self.start()
+        question = 'email alice@example.png, code `@"пример 🐈.png"` and \\@missing.png'
+        app.key(question + "\r")
+        self.completed_answer(project, "NO-AUTO-627")
+        self.expect(app, "NO-AUTO-627")
+        self.assertEqual(self.live_requests[0]["messages"][-1]["content"], question)
+        app.key("/private\r")
+        self.expect(app, "PRIVATE")
+        app.key('Private @"пример 🐈.png"\r')
+        self.completed_answer(private, "PRIVATE-NO-AUTO-628")
+        self.expect(app, "PRIVATE-NO-AUTO-628")
+        self.assertNotIn(URI, str(self.live_requests[1]))
+        app.key("/back\r")
+        self.expect(app, lambda screen: "PRIVATE" not in screen and "›" in screen)
+        self.finish(app)
+        self.assert_no_saved_uri()
+
+    def test_template_and_model_text_cannot_attach_project_files(self):
+        prompts = self.home / "prompts"
+        prompts.mkdir(exist_ok=True)
+        (prompts / "imagecase.md").write_text('Template @"пример 🐈.png"', encoding="utf-8")
+        initial, follow = self.stream(), self.stream()
+        app = self.start()
+        app.key("/imagecase\r")
+        self.completed_answer(initial, 'Assistant says @"пример 🐈.png"')
+        self.expect(app, "Assistant says")
+        content = self.live_requests[0]["messages"][-1]["content"]
+        self.assertIsInstance(content, str)
+        self.assertIn("пример 🐈.png", content)
+        self.assertNotIn(URI, str(self.live_requests[0]))
+        app.key("Plain follow-up\r")
+        self.completed_answer(follow, "NO-TEMPLATE-IMAGE-631")
+        self.expect(app, "NO-TEMPLATE-IMAGE-631")
+        self.assertNotIn(URI, str(self.live_requests[1]))
+        self.finish(app)
+        self.assert_no_saved_uri()
+
+    def test_unreadable_mention_and_excess_mentions_refuse_before_model(self):
+        app = self.start()
+        app.key("Inspect @../outside.png\r")
+        self.expect(app, "Cannot attach mentioned images")
+        self.assertFalse(self.live_requests)
+        app.key(" ".join(['@"пример 🐈.png"'] * 9) + "\r")
+        self.expect(app, lambda screen: screen.count("Cannot attach mentioned images") >= 2)
+        self.assertFalse(self.live_requests)
+        self.finish(app)
+
+    def test_scout_does_not_receive_parent_images(self):
+        lead, scout, finish = self.stream(), self.stream(), self.stream()
+        app = self.start()
+        app.key('/build Inspect @"пример 🐈.png"\r')
+        self.opened(lead)
+        lead.send(agent.call("scout-image", "subagent", {"agent": "scout", "task": "Inspect files."}))
+        lead.finish()
+        self.opened(scout)
+        self.assertNotIn(URI, str(self.live_requests[1]))
+        self.completed_answer(scout, "SCOUT-FINISHED-629")
+        self.opened(finish)
+        self.assertIn(URI, str(self.live_requests[2]))
+        self.completed_answer(finish, "LEAD-FINISHED-630")
+        self.expect(app, "LEAD-FINISHED-630")
         self.finish(app)
         self.assert_no_saved_uri()
 

@@ -4,11 +4,12 @@
 priv const FILTER_TOOL: str = "{\"type\":\"function\",\"function\":{\"name\":\"filter\",\"description\":\"Pass the current bytes of one project file to an operator-approved stdin filter. Returns exit status and bounded text. No shell or extra arguments.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"program\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"program\",\"path\"],\"additionalProperties\":false}}}"
 
 priv fn posix_schema(settings: Options) -> str {
-    let base = if settings.read_only { INSPECT_SCHEMA } else if settings.editable.len() != 0 { REPLACE_SCHEMA } else { CREATE_SCHEMA }
-    if settings.filters.len() == 0 { return base }
+    let base = if settings.read_only || (settings.writable.len() == 0 && settings.editable.len() == 0) { INSPECT_SCHEMA }
+               else if settings.editable.len() != 0 { REPLACE_SCHEMA } else { CREATE_SCHEMA }
+    if settings.filters.len() == 0 && !settings.sandbox { return base }
     let more = base[..base.len() - 1].clone()
-    more.push(",")
-    more.push(FILTER_TOOL)
+    if settings.filters.len() != 0 { more.push(","); more.push(FILTER_TOOL) }
+    if settings.sandbox { more.push(","); more.push(BUILD_TOOL) }
     more.push("]")
     more
 }
