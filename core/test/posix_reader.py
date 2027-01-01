@@ -215,6 +215,24 @@ class PosixReader(unittest.TestCase):
         self.expect("Link is not an available project document", "\r")
         self.close_reader("q")
 
+    def test_pty_follow_reference_link_and_reject_external_reference(self):
+        (self.path.parent / "next.md").write_text("# Other\n\ntext\n\n# Finish\n", encoding="utf-8")
+        self.open_reader()
+        self.path.write_text(
+            "# Start\n\n[go][local] [external][remote]\n\n"
+            "[local]: ./next.md#finish\n"
+            "[remote]: https://example.org/private\n", encoding="utf-8")
+        self.expect("Document reloaded", "r")
+        self.expect("› go external", "j")
+        self.expect("Link 1/2", "l")
+        self.expect("› Finish", "\r")
+        self.expect("› go external", "b")
+        self.expect("Link 1/2", "l")
+        self.expect("Link 2/2", "j")
+        frame = self.expect("Link is not an available project document", "\r")
+        self.assertIn("› go external".encode(), CSI.sub(b"", frame))
+        self.close_reader("q")
+
     def test_pty_explicit_reload_keeps_position_and_rejects_invalid_file(self):
         self.open_reader()
         self.expect("› Уникальный поиск ЖУК", "/ЖУК\r")

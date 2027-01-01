@@ -2,7 +2,7 @@
 // Bounded inline Markdown subset. All span offsets count output UTF-8 bytes.
 priv struct ReaderSpan { from: u64, to: u64, style: u8, link: str = "" }
 priv struct ReaderInline { text: str = "", spans: Vec<ReaderSpan> = [] }
-priv struct ReaderInlineState { text: std.bytes.Bytes = std.bytes.Bytes.new(), spans: Vec<ReaderSpan> = [], budget: u64 = 0 }
+priv struct ReaderInlineState { text: std.bytes.Bytes = std.bytes.Bytes.new(), spans: Vec<ReaderSpan> = [], budget: u64 = 0, ref_budget: u64 = 0, ref_active: bool = false }
 
 priv fn reader_inline_emit(mut state: ReaderInlineState, text: str, style: u8, link: str) {
     if text == "" { return }
@@ -13,11 +13,36 @@ priv fn reader_inline_emit(mut state: ReaderInlineState, text: str, style: u8, l
     let n = state.spans.len()
     if n > 0 && state.spans[n - 1].to == start && state.spans[n - 1].style == style && state.spans[n - 1].link == link {
         state.spans[n - 1].to = end
-    } else { state.spans.push(ReaderSpan { from: start, to: end, style, link: link.clone() }) }
+    } else {
+        let target = link
+        if state.ref_active && target != "" {
+            if target.len() > state.ref_budget { target = "" }
+            else { state.ref_budget -= target.len() }
+        }
+        if style != 0 || target != "" { state.spans.push(ReaderSpan { from: start, to: end, style, link: target.clone() }) }
+    }
 }
 
 // Bound per-span link copying and equality work, even across many fragments.
 priv const READER_INLINE_LINK_LIMIT: u64 = 256
+
+// Collapse ASCII whitespace and apply Unicode lowercase. Full Unicode case
+// folding and multi-line definition labels are outside this bounded subset.
+priv fn reader_inline_label(raw: str) -> Option<str> {
+    if raw.len() == 0 || raw.len() > READER_INLINE_LINK_LIMIT { return .None }
+    let unescaped = reader_inline_unescape(raw)
+    let out = std.bytes.Bytes.new()
+    let space = false
+    for i in 0..unescaped.len() {
+        let c = unescaped.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { if out.len() > 0 { space = true }; continue }
+        if c == '[' || c == ']' { return .None }
+        if space { out.push_byte(' '); space = false }
+        out.push_byte(c)
+    }
+    if out.len() == 0 { return .None }
+    .Some(std.text.lower(out.into_str() ?? return .None))
+}
 
 priv fn reader_inline_in_word(s: str, at: u64, width: u64, from: u64, end: u64) -> bool {
     if at <= from || at + width >= end { return false }
@@ -136,7 +161,18 @@ priv fn reader_inline_entity(name: str) -> Option<str> {
     .Some(std.text.from_scalar(value))
 }
 
-priv fn reader_inline_parse(s: str, from: u64, end: u64, depth: u32, style: u8, link: str, mut state: ReaderInlineState) {
+priv fn reader_inline_link(s: str, from: u64, to: u64, depth: u32, style: u8, image: bool,
+                           target: str, refs: std.BTreeMap<str, str>, mut state: ReaderInlineState) {
+    if image && from == to {
+        let slash = target.rfind("/") ?? target.len()
+        let alt = if slash < target.len() { target[slash + 1..].clone() } else { target.clone() }
+        reader_inline_emit(mut state, alt, style | 16, target)
+    } else {
+        reader_inline_parse(s, from, to, depth + 1, if image { style | 16 } else { style }, target, refs, mut state)
+    }
+}
+
+priv fn reader_inline_parse(s: str, from: u64, end: u64, depth: u32, style: u8, link: str, refs: std.BTreeMap<str, str>, mut state: ReaderInlineState) {
     let at = from
     while at < end {
         if state.budget == 0 { reader_inline_emit(mut state, s[at..end], style, link); return }
@@ -212,7 +248,7 @@ priv fn reader_inline_parse(s: str, from: u64, end: u64, depth: u32, style: u8, 
                     if count == 2 && c != '~' && close + 2 < end && s.byte(close + 2) == c { close += 1 }
                     if close > at + count && s.byte(close - 1) != ' ' && s.byte(close - 1) != '\n' {
                         let add = if c == '~' { 8u8 } else if count == 2 { 1u8 } else { 2u8 }
-                        reader_inline_parse(s, at + count, close, depth + 1, style | add, link, mut state)
+                        reader_inline_parse(s, at + count, close, depth + 1, style | add, link, refs, mut state)
                         at = close + count; continue
                     }
                 }
@@ -237,15 +273,37 @@ priv fn reader_inline_parse(s: str, from: u64, end: u64, depth: u32, style: u8, 
                     if last - (close + 2) <= READER_INLINE_LINK_LIMIT {
                       let target = reader_inline_unescape(s[close + 2..last])
                       if !target.contains(" ") && !target.contains("\n") {
-                        if image && close == open + 1 {
-                            let slash = target.rfind("/") ?? target.len()
-                            let alt = if slash < target.len() { target[slash + 1..].clone() } else { target.clone() }
-                            reader_inline_emit(mut state, alt, style | 16, target)
-                        } else { reader_inline_parse(s, open + 1, close, depth + 1, if image { style | 16 } else { style }, target, mut state) }
+                        reader_inline_link(s, open + 1, close, depth, style, image, target, refs, mut state)
                         at = last + 1; continue
                       }
                     }
                   }
+                }
+                // An explicit second label takes precedence over the shortcut.
+                // Unresolved references remain visible as literal Markdown.
+                if refs.len() > 0 && link == "" && (image || close > open + 1) &&
+                   !(close + 1 < end && s.byte(close + 1) == '(') {
+                    let last = close + 1
+                    let label = s[open + 1..close]
+                    let explicit = false
+                    if last < end && s.byte(last) == '[' {
+                        if reader_inline_find(s, last + 1, end, "]", mut state.budget) is .Some(label_end) {
+                            label = if label_end == last + 1 { s[open + 1..close] } else { s[last + 1..label_end] }
+                            last = label_end + 1
+                            explicit = true
+                        } else { last = end + 1 }
+                    }
+                    if last <= end && reader_inline_label(label) is .Some(key) {
+                        if refs.get_cloned(key) is .Some(target) {
+                            if target.len() <= state.ref_budget {
+                                state.ref_active = true
+                                reader_inline_link(s, open + 1, close, depth, style, image, target, refs, mut state)
+                                state.ref_active = false
+                                at = last; continue
+                            }
+                        }
+                    }
+                    if explicit { reader_inline_emit(mut state, s[at..last], style, link); at = last; continue }
                 }
             }
         }
@@ -305,10 +363,15 @@ priv fn reader_inline_spaces(text: str) -> bool {
 }
 
 priv fn reader_inline(source: str) -> ReaderInline {
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    reader_inline_refs(source, refs)
+}
+
+priv fn reader_inline_refs(source: str, refs: std.BTreeMap<str, str>) -> ReaderInline {
     // Oversized input stays visible without interpreting partial markup.
     if source.len() > 1048576 { return ReaderInline { text: source.clone() } }
-    let state = ReaderInlineState { budget: source.len() * 32 + 32 }
-    reader_inline_parse(source, 0, source.len(), 0, 0, "", mut state)
+    let state = ReaderInlineState { budget: source.len() * 32 + 32, ref_budget: 1024 + source.len() * 8 }
+    reader_inline_parse(source, 0, source.len(), 0, 0, "", refs, mut state)
     ReaderInline { text: state.text.into_str() ?? "", spans: move state.spans }
 }
 
@@ -373,4 +436,22 @@ test "reader inline keeps unknown HTML visible and strips visual tags" {
     assert reader_inline("a <!-- unclosed").text == "a <!-- unclosed"
     assert reader_inline("a <!-- backslash \\--> b").text == "a  b"
     assert reader_inline("a <🐈> b").text == "a <🐈> b"
+}
+
+test "reference labels stay bounded and unknown references remain literal" {
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    refs.insert("guide", "chapters/guide.md#start")
+    let x = reader_inline_refs("[**Раздел**][Guide] [guide][] [guide] [missing][guide-no] ` [guide] ` ![guide]", refs)
+    assert x.text == "Раздел guide guide [missing][guide-no] [guide] guide"
+    assert x.spans.len() == 5 && x.spans[0].style == 1
+    assert x.spans[0].link == "chapters/guide.md#start" && x.spans[1].link == x.spans[0].link
+    assert x.spans[2].link == x.spans[0].link && x.spans[3].style == 4 && x.spans[3].link == ""
+    assert x.spans[4].style == 16 && x.spans[4].link == x.spans[0].link
+    refs.insert("photo", "images/flower.png")
+    let images = reader_inline_refs("![caption][photo] ![][photo] ![alt][none]", refs)
+    assert images.text == "caption flower.png ![alt][none]" && images.spans.len() == 2
+    assert images.spans[0].style == 16 && images.spans[1].link == "images/flower.png"
+    let long = ""
+    for _ in 0..257 { long.push("x") }
+    assert reader_inline_label(long) is .None
 }

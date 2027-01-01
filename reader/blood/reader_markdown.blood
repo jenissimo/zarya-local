@@ -162,8 +162,8 @@ priv fn reader_md_summary(text: str) -> str {
     reader_md_trim(result)
 }
 
-priv fn reader_md_append_inline(mut body: ReaderInline, line: str) {
-    let parsed = reader_inline(line)
+priv fn reader_md_append_inline(mut body: ReaderInline, line: str, refs: std.BTreeMap<str, str>) {
+    let parsed = reader_inline_refs(line, refs)
     let from = body.text.len()
     body.text.push(parsed.text)
     for span in parsed.spans {
@@ -280,13 +280,13 @@ priv fn reader_md_alignment(line: str) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-priv fn reader_md_table_row(line: str, n: u64, mut part: ReaderPart) -> bool {
+priv fn reader_md_table_row(line: str, n: u64, mut part: ReaderPart, refs: std.BTreeMap<str, str>) -> bool {
     let line = reader_md_trim(line)
     let slices = reader_md_split(line)
     if part.cells.len() + n > READER_MD_CELLS { return false }
     for i in 0..n {
         let raw = if i < slices.len() { reader_md_trim(line[slices[i].from..slices[i].to].clone()) } else { "" }
-        let parsed = reader_inline(raw)
+        let parsed = reader_inline_refs(raw, refs)
         let from = part.body.text.len()
         part.body.text.push(parsed.text)
         let to = part.body.text.len()
@@ -303,7 +303,42 @@ priv fn reader_md_special(line: str) -> bool {
     reader_md_fence(line) is .Some(_) || reader_md_heading(line) is .Some(_) || reader_md_rule(line)
 }
 
+// Single-line definitions only; footnotes remain separate. Limit both keys
+// and destinations before allocating. First definition of a label wins.
+priv fn reader_md_definition(line: str) -> Option<(str, str)> {
+    if line.len() < 5 || line.byte(0) != '[' || line.byte(1) == '^' { return .None }
+    let close = 1u64
+    while close < line.len() && close <= READER_INLINE_LINK_LIMIT + 1 {
+        if line.byte(close) == '\\' && close + 1 < line.len() { close += 2; continue }
+        if line.byte(close) == ']' { break }
+        close += 1
+    }
+    if close >= line.len() || close + 1 >= line.len() || line.byte(close) != ']' || line.byte(close + 1) != ':' { return .None }
+    let key = reader_inline_label(line[1..close]) ?? return .None
+    let at = close + 2
+    while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+    if at >= line.len() { return .None }
+    let to = line.len()
+    if line.byte(at) == '<' && line.byte(to - 1) == '>' { at += 1; to -= 1 }
+    if at >= to || to - at > READER_INLINE_LINK_LIMIT { return .None }
+    for j in at..to { if line.byte(j) == ' ' || line.byte(j) == '\t' { return .None } }
+    let target = reader_inline_unescape(line[at..to])
+    if target == "" { return .None }
+    .Some((move key, move target))
+}
+
 priv fn reader_markdown(source: str) -> Option<Vec<ReaderPart>> {
+    if source.len() > READER_MD_BYTES { return .None }
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    // The common case (including streaming model text) parses just once.
+    if !source.contains("]:") { return reader_markdown_pass(source, mut refs, false) }
+    let first = reader_markdown_pass(source, mut refs, true) ?? return .None
+    if refs.len() == 0 { return .Some(move first) }
+    first.clear()
+    reader_markdown_pass(source, mut refs, false)
+}
+
+priv fn reader_markdown_pass(source: str, mut refs: std.BTreeMap<str, str>, collect: bool) -> Option<Vec<ReaderPart>> {
     if source.len() > READER_MD_BYTES { return .None }
     let lines: Vec<ReaderMdLine> = []
     let at = 0u64
@@ -355,6 +390,14 @@ priv fn reader_markdown(source: str) -> Option<Vec<ReaderPart>> {
             parts.push(ReaderPart { line: first + 1, end: i, kind: 2, body: ReaderInline { text: text.into_str() ?? return .None } })
             continue
         }
+        if reader_md_definition(line) is .Some((key, target)) {
+            if collect && !refs.contains(key) {
+                if refs.len() >= READER_MD_PARTS { return .None }
+                refs.insert(move key, move target)
+            }
+            i += 1
+            continue
+        }
         if line.starts_with("<!--") {
             let end = i
             let close = 0u64
@@ -369,7 +412,7 @@ priv fn reader_markdown(source: str) -> Option<Vec<ReaderPart>> {
                 let value = reader_md_line(source, lines.view_linear(), end)
                 let rest = reader_md_trim(value[close + 3..].clone())
                 if rest != "" {
-                    parts.push(ReaderPart { line: end + 1, end: end + 1, kind: 1, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body: reader_inline(rest) })
+                    parts.push(ReaderPart { line: end + 1, end: end + 1, kind: 1, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body: reader_inline_refs(rest, refs) })
                 }
                 i = end + 1
                 continue
@@ -386,7 +429,7 @@ priv fn reader_markdown(source: str) -> Option<Vec<ReaderPart>> {
                 let trimmed = reader_md_trim(value)
                 if trimmed == "" { break }
                 if i > first { body.text.push("\n") }
-                reader_md_append_inline(mut body, trimmed)
+                reader_md_append_inline(mut body, trimmed, refs)
                 i += 1
             }
             parts.push(ReaderPart { line: first + 1, end: i, kind: 1, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body })
@@ -444,7 +487,7 @@ priv fn reader_markdown(source: str) -> Option<Vec<ReaderPart>> {
             continue
         }
         if reader_md_heading(line) is .Some((level, title)) {
-            parts.push(ReaderPart { line: i + 1, end: i + 1, kind: 0, level, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body: reader_inline(title) })
+            parts.push(ReaderPart { line: i + 1, end: i + 1, kind: 0, level, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body: reader_inline_refs(title, refs) })
             i += 1
             continue
         }
@@ -457,7 +500,7 @@ priv fn reader_markdown(source: str) -> Option<Vec<ReaderPart>> {
             let next = reader_md_scope(reader_md_line(source, lines.view_linear(), i + 1), list_indent, list_prefix)
             let underline = reader_md_setext(next.body)
             if underline != 0 && next.prefix == lead.prefix && !next.item {
-                parts.push(ReaderPart { line: i + 1, end: i + 2, kind: 0, level: underline, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body: reader_inline(line) })
+                parts.push(ReaderPart { line: i + 1, end: i + 2, kind: 0, level: underline, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body: reader_inline_refs(line, refs) })
                 i += 2
                 continue
             }
@@ -466,12 +509,12 @@ priv fn reader_markdown(source: str) -> Option<Vec<ReaderPart>> {
                     let head = reader_md_split(line)
                     if head.len() == columns.len() {
                         let part = ReaderPart { line: i + 1, end: i + 2, kind: 5, prefix: reader_md_decorate(lead.prefix, alert, spoiler), columns: move columns }
-                        if !reader_md_table_row(line, part.columns.len(), mut part) { return .None }
+                        if !reader_md_table_row(line, part.columns.len(), mut part, refs) { return .None }
                         i += 2
                         while i < lines.len() {
                             let row = reader_md_scope(reader_md_line(source, lines.view_linear(), i), list_indent, list_prefix)
                             if row.item || row.prefix != lead.prefix || !row.body.contains("|") || reader_md_trim(row.body) == "" { break }
-                            if !reader_md_table_row(row.body, part.columns.len(), mut part) { return .None }
+                            if !reader_md_table_row(row.body, part.columns.len(), mut part, refs) { return .None }
                             part.end = i + 1
                             i += 1
                         }
@@ -493,7 +536,7 @@ priv fn reader_markdown(source: str) -> Option<Vec<ReaderPart>> {
             i += 1
         }
         let content = text.into_str() ?? return .None
-        parts.push(ReaderPart { line: first + 1, end: i, kind: 1, prefix: reader_md_decorate(lead.prefix, alert, spoiler), foot: lead.foot, body: reader_inline(content) })
+        parts.push(ReaderPart { line: first + 1, end: i, kind: 1, prefix: reader_md_decorate(lead.prefix, alert, spoiler), foot: lead.foot, body: reader_inline_refs(content, refs) })
     }
     .Some(move parts)
 }
@@ -504,6 +547,29 @@ test "reader markdown parses headings paragraphs and unclosed fences" {
     assert parts[0].body.text == "Привет" && parts[1].body.text == "hello\nworld"
     assert parts[1].line == 3 && parts[1].end == 4
     assert parts[2].kind == 2 && parts[2].lang == "rust" && parts[2].body.text == "let x = 1;" && parts[2].end == 7
+}
+
+test "reader markdown resolves forward references and retains line numbers" {
+    let source = "[**Раздел**][Guide] [guide][] [guide] [missing] [ГЛАВА]\n\n[guide]: chapters/guide.md#start\n[глава]: #начало\n\nAfter\n"
+    let .Some(parts) = reader_markdown(source) else { assert false; return }
+    assert parts.len() == 2 && parts[0].line == 1 && parts[0].end == 1 && parts[1].line == 6
+    assert parts[0].body.text == "Раздел guide guide [missing] ГЛАВА"
+    assert parts[0].body.spans.len() == 4
+    assert parts[0].body.spans[0].style == 1 && parts[0].body.spans[0].link == "chapters/guide.md#start"
+    assert parts[0].body.spans[1].link == "chapters/guide.md#start"
+    assert parts[0].body.spans[2].link == "chapters/guide.md#start"
+    assert parts[0].body.spans[3].link == "#начало"
+}
+
+test "reader definitions ignore code and footnotes and first label wins" {
+    let source = "[x] `\u{5b}x]` [^x]\n\n```\n[x]: wrong.md\n```\n\n    [x]: indented.md\n\n[x]: one.md\n[X]: two.md\n[^x]: note\n"
+    let .Some(parts) = reader_markdown(source) else { assert false; return }
+    assert parts.len() == 4 && parts[0].body.text == "x [x] [x]"
+    assert parts[0].body.spans.len() == 3 && parts[0].body.spans[0].link == "one.md"
+    assert parts[0].body.spans[1].style == 4 && parts[0].body.spans[1].link == ""
+    assert parts[0].body.spans[2].link == "#fn-x"
+    assert parts[1].kind == 2 && parts[1].body.text == "[x]: wrong.md"
+    assert parts[2].kind == 2 && parts[3].foot == "x" && parts[3].line == 11
 }
 
 test "reader markdown table ranges and visible list prefixes" {

@@ -21,6 +21,18 @@ Build the [Windows project client](../../core/native/README.md) with `--agent`. 
 | Esc | Cancel the active input field or leave the reader. |
 | `q` | Leave the reader when outside an input field. |
 
+You can put the destination of a Markdown link on a separate line. For example, all three links below lead to the same heading in a neighboring document.
+
+~~~markdown
+[Read the guide][setup] · [setup][] · [setup]
+
+[setup]: guide.md#installation
+~~~
+
+Use `l` on the row with the links. The reader resolves the path relative to the current document and applies the same project access checks as for inline links. Use `v` to see the original definitions. A missing definition leaves the reference visible. Reference images display the description or filename, without fetching the image.
+
+Start the definitions in a new block. Keep each definition on one line without a title and encode spaces in paths as `%20`. The first definition wins. Labels match after Unicode lowercasing and collapsing ASCII whitespace. Labels and targets are limited to 256 UTF-8 bytes each, with up to 8,192 distinct labels. A limit on the total size of copied destinations can leave repeated references as plain text.
+
 In [Spec review](../../core/native/README.md#spec-and-interview), open `/reader` without a filename. It shows the verified snapshot even if another program subsequently changes the file. Use `/send` or write general feedback after closing the reader. Pending notes prevent approval. `/clear` discards them. `/view` and `/note` also work at the line prompt.
 
 ### Local notes and reading positions
@@ -35,7 +47,7 @@ On Windows, when there is no Blood shelf yet, the ordinary interactive reader tr
 
 Import preserves the source line and flattens discussion and unsent drafts into local text. Detached quotes become document notes. Rendered selection offsets, workflow status, choices and unread flags do not transfer. A changed or partial quote may no longer support jumping to the source. Import skips malformed or oversized collections as a unit (512 KiB file, 64 documents, 16 notes, 4 KiB per comment including labels, 8 KiB per quote, 64 KiB total text). Once a Blood shelf exists, later edits to the Rust file are ignored.
 
-The viewer accepts project-relative UTF-8 text up to 1 MiB under the project read policy. It limits Markdown to 8,192 blocks, source mode to 65,536 lines and layout to 131,072 rows. Bytes per row are bounded to prevent pathological runs of combining marks. It supports a subset of Markdown, with styled inline text, lists, code blocks, front matter and tables. It displays diagrams and wireframes as code. Reference links, complex nested containers, HTML and delimiter rules may differ from the Rust reader. Use source mode to inspect the original syntax. [Windows integration tests](../../core/test/native_markdown.py) exercise redirected output, path restrictions, terminal navigation, comment submission and changed files.
+The viewer accepts project-relative UTF-8 text up to 1 MiB under the project read policy. It limits Markdown to 8,192 blocks, source mode to 65,536 lines and layout to 131,072 rows. Bytes per row are bounded to prevent pathological runs of combining marks. It supports a subset of Markdown, with styled inline text, lists, code blocks, front matter and tables. It displays diagrams and wireframes as code. Multiline link definitions, complex nested containers, HTML and delimiter rules may differ from the Rust reader. Use source mode to inspect the original syntax. [Windows integration tests](../../core/test/native_markdown.py) exercise redirected output, path restrictions, terminal navigation, comment submission and changed files.
 
 The following offline comparison commands accept UTF-8 JSON on stdin and return JSON on stdout.
 

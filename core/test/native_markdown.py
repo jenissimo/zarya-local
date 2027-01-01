@@ -79,6 +79,16 @@ class Markdown(unittest.TestCase):
         self.assertGreaterEqual(len(text.splitlines()), 4)
         self.assertTrue(all(len(line) <= 88 for line in text.splitlines()), text)
 
+    def test_reference_labels_render_offline_without_rewriting_code(self):
+        self.doc.write_text(
+            "[**Раздел**][ГЛАВА] [глава][] [глава] [missing]\n\n"
+            "`[code][глава]`\n\n"
+            "[глава]: chapters/guide.md#start\n", encoding="utf8")
+        text = self.run_reader(self.name).stdout.decode("utf8")
+        self.assertIn("Раздел глава глава [missing]", text)
+        self.assertIn("[code][глава]", text)
+        self.assertNotIn("chapters/guide.md", text)
+
     def test_reader_rejects_unavailable_unsafe_or_nonlocal_paths(self):
         (self.work / ".env").write_text(agent.SECRET, encoding="utf8")
         (self.work.parent / "private-reader.txt").write_text(agent.SECRET, encoding="utf8")
@@ -97,7 +107,8 @@ class Markdown(unittest.TestCase):
         self.assertNotIn(agent.SECRET.encode(), result.stdout + result.stderr)
 
     def test_invalid_or_oversized_input_never_emits_a_partial_document(self):
-        for content in [b"valid\n\xff", b"# good\x00hidden", b"x" * (1024 * 1024 + 1),
+        definitions = b"".join(f"[ref{i}]: x.md\n".encode() for i in range(8193))
+        for content in [definitions, b"valid\n\xff", b"# good\x00hidden", b"x" * (1024 * 1024 + 1),
                         ("# x\n\nz" + "\u0301" * 48000).encode()]:
             with self.subTest(size=len(content)):
                 self.doc.write_bytes(content)
@@ -277,6 +288,31 @@ class Markdown(unittest.TestCase):
             app.key("q")
             self.assertTrue(app.ended(4000), app.screen())
         self.assertEqual(old.read_bytes(), before)
+        self.assertEqual(self.requests, [])
+
+    def test_reader_note_keeps_source_after_a_reference_definition(self):
+        import console
+        self.doc.write_text(
+            "# Start\n\n[guide]: chapter.md\n\nSee [the guide][guide].\n", encoding="utf8")
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Start")
+            app.key("/the guide\r")
+            self.expect(app, "› See the guide.")
+            app.key("cREFERENCE-NOTE\r")
+            self.expect(app, "Note will be saved on close")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            path, = (self.home / "reader-blood").glob("*/state.json")
+            _, _, notes = json.loads(path.read_bytes())
+            note, = notes
+            self.assertEqual(note[1:], [5, 5, "See [the guide][guide].", "REFERENCE-NOTE"])
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "› See the guide.")
+            app.key("v")
+            self.expect(app, "See [the guide][guide].")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
         self.assertEqual(self.requests, [])
 
     def test_reader_restores_position_and_note_then_persists_deletion(self):
@@ -474,6 +510,31 @@ class Markdown(unittest.TestCase):
             self.expect(app, "Link is not an available project document")
             app.key("q")
             self.assertTrue(app.ended(4000), app.screen())
+
+    def test_real_conpty_reference_link_uses_project_policy_and_preserves_history(self):
+        import console
+        self.doc.write_text(
+            "# Start\n\n[open][guide] [escape][outside]\n\n"
+            "[guide]: second%20file.md#finish\n"
+            "[outside]: %2e%2e/private.md\n", encoding="utf8")
+        (self.work / "second file.md").write_text("# Other\n\n# Finish\n", encoding="utf8")
+        (self.work.parent / "private.md").write_text("Outside project", encoding="utf8")
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Start")
+            app.key("jl\r")
+            self.expect(app, "› Finish")
+            app.key("b")
+            self.expect(app, "› open")
+            app.key("lj\r")
+            self.expect(app, "Link is not an available project document")
+            self.assertNotIn("Outside project", app.screen())
+            app.key("v")
+            self.expect(app, "[open][guide]")
+            self.expect(app, "[guide]: second%20file.md#finish")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            self.assertEqual(self.requests, [])
 
     def test_project_reader_command_returns_without_starting_a_task(self):
         import console
