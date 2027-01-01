@@ -87,6 +87,30 @@ class PosixProject(unittest.TestCase):
     def call(self, ident, name, args):
         return agent.call(ident, name, args)
 
+    def test_context_recovery_keeps_spec_and_call_results(self):
+        self.env["ZARYA_CONTEXT"] = "8192"
+        reasoning = 'sample "quoted" \\ path 🐈\n' * 170
+        paths = ["first.txt", "second.txt", "SPEC.md"]
+        contents = ["result one", "result two", "specification " * 1000]
+        replies = []
+        for index, (path, content) in enumerate(zip(paths, contents, strict=True)):
+            (self.work / path).write_bytes(content.encode("utf8"))
+            reply = self.call(f"read-{index}", "read", {"path": path})
+            replies.append(reply.replace(wire.event({"reasoning_content": wire.HIDDEN}),
+                                         wire.event({"reasoning_content": reasoning if index < 2 else wire.HIDDEN})))
+        code, out, err, requests = self.run_task([*replies, wire.answer(FINAL)])
+        self.assertEqual(code, 0, (out, err, len(requests)))
+        self.assertEqual(len(requests), 4)
+        messages = requests[-1]["messages"]
+        self.assertEqual(messages[1], {"role": "user", "content": QUESTION})
+        self.assertEqual(len(messages), 8)
+        self.assertFalse(messages[2].get("reasoning_content"))
+        self.assertEqual(messages[6]["reasoning_content"], wire.HIDDEN)
+        for index, content in enumerate(contents):
+            action, answer = messages[2 + 2 * index:4 + 2 * index]
+            self.assertEqual(action["tool_calls"][0]["id"], f"read-{index}")
+            self.assertEqual(answer, {"role": "tool", "tool_call_id": f"read-{index}", "content": content})
+
     def test_task_events_use_shared_protocol(self):
         for path, bad in [(self.doc, False), (".env", True)]:
             args = {"path": path}

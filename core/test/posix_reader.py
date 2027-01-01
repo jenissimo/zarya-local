@@ -204,7 +204,7 @@ class PosixReader(unittest.TestCase):
     def test_pty_follow_local_link_and_reject_cross_project(self):
         (self.path.parent / "next.md").write_text("# Other\n\ntext\n\n# Finish\n", encoding="utf-8")
         self.open_reader()
-        self.path.write_text("# Start\n\n[go](./next.md#finish) [escape](../../outside.txt)\n", encoding="utf-8")
+        self.path.write_text("# Start\n\n[go](./next.md#finish \"Details )\") [escape](../../outside.txt \"Outside\")\n", encoding="utf-8")
         self.expect("Document reloaded", "r")
         self.expect("go", "j")
         self.expect("Link 1/2", "l")

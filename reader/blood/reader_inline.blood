@@ -82,7 +82,38 @@ priv fn reader_inline_comment_end(s: str, from: u64, end: u64, mut budget: u64) 
 
 // Find the final ')' while allowing balanced inner parentheses and escaped
 // punctuation. This scan shares the global budget with all other searches.
-priv fn reader_inline_destination_end(s: str, from: u64, end: u64, mut budget: u64) -> Option<u64> {
+// A title is presentation metadata. It must be complete before the
+// destination is accepted, and it never participates in path resolution.
+priv fn reader_inline_title(s: str, from: u64, end: u64, mut budget: u64) -> Option<u64> {
+    let at = from
+    while at < end && budget > 0 && (s.byte(at) == ' ' || s.byte(at) == 9) {
+        at += 1
+        budget -= 1
+    }
+    if at >= end || budget == 0 { return .None }
+    let quote = s.byte(at)
+    if quote == ')' { return .Some(at) }
+    if quote != '"' && quote != 39 && quote != '(' { return .None }
+    let closing = if quote == '(' { ')' } else { quote }
+    at += 1
+    while at < end && budget > 0 {
+        budget -= 1
+        let c = s.byte(at)
+        if c == '\n' || (quote == '(' && c == '(') { return .None }
+        if c == '\\' && at + 1 < end && reader_inline_punct(s.byte(at + 1)) { at += 2; continue }
+        at += 1
+        if c != closing { continue }
+        while at < end && budget > 0 && (s.byte(at) == ' ' || s.byte(at) == 9) {
+            at += 1
+            budget -= 1
+        }
+        if at < end && budget > 0 && s.byte(at) == ')' { return .Some(at) }
+        return .None
+    }
+    .None
+}
+
+priv fn reader_inline_destination_end(s: str, from: u64, end: u64, mut budget: u64) -> Option<(u64, u64)> {
     let at = from
     let nesting = 0u32
     while at < end && budget > 0 {
@@ -90,8 +121,12 @@ priv fn reader_inline_destination_end(s: str, from: u64, end: u64, mut budget: u
         let c = s.byte(at)
         if c == '\\' && at + 1 < end && reader_inline_punct(s.byte(at + 1)) { at += 2; continue }
         if c == '(' { if nesting >= 32 { return .None }; nesting += 1 }
-        else if c == ')' { if nesting == 0 { return .Some(at) }; nesting -= 1 }
+        else if c == ')' { if nesting == 0 { return .Some((at, at)) }; nesting -= 1 }
         else if c == '\n' { return .None }
+        else if nesting == 0 && at > from && (c == ' ' || c == 9) {
+            let last = reader_inline_title(s, at, end, mut budget) ?? return .None
+            return .Some((at, last))
+        }
         at += 1
     }
     .None
@@ -269,9 +304,9 @@ priv fn reader_inline_parse(s: str, from: u64, end: u64, depth: u32, style: u8, 
             }
             if reader_inline_find(s, open + 1, end, "]", mut state.budget) is .Some(close) {
                 if close + 1 < end && s.byte(close + 1) == '(' {
-                  if reader_inline_destination_end(s, close + 2, end, mut state.budget) is .Some(last) {
+                  if reader_inline_destination_end(s, close + 2, end, mut state.budget) is .Some((destination, last)) {
                     if last - (close + 2) <= READER_INLINE_LINK_LIMIT {
-                      let target = reader_inline_unescape(s[close + 2..last])
+                      let target = reader_inline_unescape(s[close + 2..destination])
                       if !target.contains(" ") && !target.contains("\n") {
                         reader_inline_link(s, open + 1, close, depth, style, image, target, refs, mut state)
                         at = last + 1; continue
@@ -454,4 +489,13 @@ test "reference labels stay bounded and unknown references remain literal" {
     let long = ""
     for _ in 0..257 { long.push("x") }
     assert reader_inline_label(long) is .None
+}
+
+test "reader inline separates titles from destinations" {
+    let x = reader_inline("[a](./next.md#part \"Details ) and \\\"quoted\\\"\") [b](b 'title') [c](a(b) (title))")
+    assert x.text == "a b c" && x.spans.len() == 3
+    assert x.spans[0].link == "./next.md#part" && x.spans[1].link == "b" && x.spans[2].link == "a(b)"
+    let malformed = "[x](a \"unclosed) [y](b 'title' extra)"
+    assert reader_inline(malformed).text == malformed
+    assert reader_inline("[x](a(b c) 'title')").spans.len() == 0
 }
