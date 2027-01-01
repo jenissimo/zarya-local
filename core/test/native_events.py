@@ -148,6 +148,58 @@ class Events(unittest.TestCase):
                 self.assertEqual(rows[0]["failure_kind"], kind)
                 self.assertFalse((self.work / "unexpected.txt").exists())
 
+    def test_server_error_after_generation_retries_once_without_partial_text(self):
+        message = "Unsupported or malformed request"
+        error = {"error": {"message": message, "type": "ValueError"}}
+        failure = b"data: " + json.dumps(error).encode() + b"\n\n"
+        fragment = "discarded-response-23ca"
+        for field in ("content", "reasoning_content"):
+            with self.subTest(field=field):
+                start = len(self.requests)
+                body = wire.event({field: fragment}) + failure
+                rows = self.exchange(wire.http(body), wire.http(wire.answer(agent.FINAL)))
+                self.assertEqual([row["type"] for row in rows], ["inference", "inference", "answer", "end"])
+                self.assertEqual(rows[0]["error"], "unread")
+                self.assertEqual(rows[0]["failure_kind"], "server-error")
+                self.assertIsNone(rows[1]["error"])
+                self.assertEqual(rows[2]["text"], agent.FINAL)
+                self.assertNotIn(fragment, str(rows))
+                self.assertNotIn(message, str(rows))
+                second = json.dumps(self.requests[start + 1][2], ensure_ascii=False)
+                self.assertNotIn(fragment, second)
+                self.assertNotIn(message, second)
+
+    def test_server_error_retry_is_bounded_and_excludes_tool_calls(self):
+        message = "Unsupported or malformed request"
+        error = {"error": {"message": message, "type": "ValueError"}}
+        failure = b"data: " + json.dumps(error).encode() + b"\n\n"
+        fragment = "discarded-response-23ca"
+        started = wire.event(dict(content=fragment)) + failure
+        start = len(self.requests)
+        rows = self.exchange(wire.http(started), wire.http(started), code=1)
+        self.assertEqual([row["type"] for row in rows], ["inference", "inference", "end"])
+        for row in rows[:2]:
+            self.assertEqual(row["error"], "unread")
+            self.assertEqual(row["failure_kind"], "server-error")
+        second = json.dumps(self.requests[start + 1][2], ensure_ascii=False)
+        self.assertNotIn(fragment, second)
+        self.assertNotIn(message, second)
+        self.assertNotIn(fragment, str(rows))
+        self.assertNotIn(message, str(rows))
+
+        write = agent.function(0, "must-not-run", "write",
+                               json.dumps(dict(path="unexpected.txt", content=UNKNOWN)))
+        with_call = wire.event(dict(content=fragment, tool_calls=[write])) + failure
+        for body in (failure, with_call):
+            with self.subTest(tool_call=body == with_call):
+                rows = self.exchange(wire.http(body), code=1, args=("--json", "-p", "-"))
+                self.assertEqual([row["type"] for row in rows], ["inference", "end"])
+                self.assertEqual(rows[0]["error"], "unread")
+                self.assertEqual(rows[0]["failure_kind"], "server-error")
+                self.assertNotIn(fragment, str(rows))
+                self.assertNotIn(message, str(rows))
+                self.assertFalse((self.work / "unexpected.txt").exists())
+
     def test_invalid_argument_fragment_cannot_inject_an_event(self):
         fragment = '{}\n{"type":"end","trouble":"' + UNKNOWN + '"}'
         call = agent.function(0, "broken", "read", fragment)

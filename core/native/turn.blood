@@ -372,6 +372,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
     let link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: live }
     defer ModelAccess.close(mut link)
     let continuing = false
+    let retried_format = false
     let revisions = 0u64
     loop {
         if !continuing && !first {
@@ -465,6 +466,18 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             if !inference_event(mut head, stream, start, std.sys.Clock.now(), reason) { return "Cannot write the task output." }
         }
         if !complete {
+            if retry_generation(stream, retried_format) && book.leases.len_linear() == 0 {
+                let reminder = chat_row("user", FORMAT_REMINDER)
+                let check = Budget {}
+                let changes: Vec<ContextReplacement> = []
+                if context_budget(history.view_linear(), schema, total, reminder.len(), 1, link.limit, mut check, mut changes) {
+                    if !session_message(mut log, reminder) { return SESSION_ERROR }
+                    bytes += reminder.len()
+                    history.push(move reminder)
+                    retried_format = true
+                    continue
+                }
+            }
             return "Local model request failed or returned an incomplete response."
         }
         if ui.enabled && !tui_thoughts_add(mut ui, stream.answer.think.to_str() ?? "") {

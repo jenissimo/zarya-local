@@ -122,6 +122,18 @@ priv fn chat_chunk(mut stream: ChatStream, part: [u8]) -> bool needs { SseHost }
     true
 }
 
+// At most once per project task, ask for a new generation after a local
+// format rejection. A partial call, cancellation or transport failure is
+// terminal. No content from the failed turn enters the next request.
+priv const FORMAT_REMINDER: str = "The previous response could not be decoded. No action from it ran. Continue from the last confirmed result. Do not repeat completed actions. Use the available tool schemas or plain text."
+
+priv fn retry_generation(stream: ChatStream, retried: bool) -> bool {
+    !retried && stream.status == .Unread && stream.answer.rejected_generation &&
+    stream.answer.finish == "" && stream.answer.calls.len() == 0 &&
+    stream.answer.draft.len() == 0 && !stream.pulse.cancelled &&
+    (stream.answer.text.len() > 0 || stream.answer.think.len() > 0)
+}
+
 priv fn finish_stream(mut stream: ChatStream) -> bool needs { SseHost } {
     if stream.line.len() != 0 {
         let last = std.mem.replace(mut stream.line, std.bytes.Bytes.new())

@@ -534,6 +534,18 @@ class PosixProject(unittest.TestCase):
                 self.assertEqual(rows[0]["error"], "unread")
                 self.assertEqual(rows[0]["failure_kind"], reason)
 
+    def test_retry_rejected_generation_once_without_echoing_partial_text(self):
+        error = {"error": {"type": "ValueError", "message": "Unsupported or malformed request"}}
+        bad = wire.event({"content": SECRET}) + b"data: " + json.dumps(error).encode() + b"\n\n"
+        for reply, expected in [(wire.answer(FINAL), 0), (bad, 1)]:
+            with self.subTest(expected=expected):
+                code, out, err, bodies = self.run_task([bad, reply], "--read-only", "--json")
+                self.assertEqual((code, len(bodies)), (expected, 2), err)
+                self.assertNotIn(error["error"]["message"], str(bodies) + out + err)
+                rows = [json.loads(line) for line in out.splitlines()]
+                self.assertEqual(rows[0]["failure_kind"], "server-error")
+                self.assertEqual([r["type"] for r in rows[:2]], ["inference", "inference"])
+
     def test_malformed_sse_batch_fails_closed(self):
         first = agent.function(0, "read-id", "read", json.dumps({"path": self.doc}))
         bad_cases = [

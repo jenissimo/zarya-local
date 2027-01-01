@@ -64,6 +64,7 @@ priv enum StreamFailure {
 
 priv struct Answer {
     failure: StreamFailure = .None
+    rejected_generation: bool = false
     think: std.bytes.Bytes
     text: std.bytes.Bytes
     draft: std.bytes.Bytes
@@ -323,6 +324,12 @@ priv fn consume(mut a: Answer, t: Transport, event: std.json.DocNode, missing: s
                 return .Interrupted
             }
             if (number(err.get("code")) ?? 0) >= 500 { return .Link }
+            // The local engine can reject generated ATEM while streaming.
+            // Do not treat arbitrary server messages or HTTP errors as this signal.
+            if t.detached && a.why == "Unsupported or malformed request" &&
+               err.get("code") is .None && err.get("type") is .Some(kind) {
+                a.rejected_generation = kind.as_str() == .Some("ValueError")
+            }
             return .Unread
         }
     }
