@@ -11,6 +11,7 @@ Build the [Windows project client](../../core/native/README.md) with `--agent`. 
 | Left, Right, `[`, `]` | Jump between headings in Markdown. |
 | `/`, Enter, `n`, `N` | Search text and cycle through matching rows. |
 | `b` | Return to the position before a search, heading jump or followed link. |
+| `o`, path, Enter | Open another project-relative file; `b` returns to the previous document after its local navigation history. Up to eight prior documents are kept in memory. |
 | `r` | Reload a project file, retaining its source-line position. Review snapshots cannot be reloaded. |
 | `v` | Toggle numbered source at the current block. |
 | `c`, Enter | In Spec review, keep a local comment on this block or source line. |

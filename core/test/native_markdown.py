@@ -182,6 +182,24 @@ class Markdown(unittest.TestCase):
             app.key("q")
             self.assertTrue(app.ended(4000), app.screen())
 
+    def test_real_conpty_open_project_file_and_go_back(self):
+        import console
+        self.doc.write_text("# First\n\nOriginal target\n", encoding="utf8")
+        (self.work / "second.md").write_text("# Second document\n", encoding="utf8")
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Original target")
+            app.key("/target\r")
+            self.expect(app, "› Original target")
+            app.key("osecond.md\r")
+            self.expect(app, "Second document")
+            app.key("o../outside.txt\r")
+            self.expect(app, "Cannot open document")
+            app.key("b")
+            self.expect(app, "› Original target")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+
     def test_project_reader_command_returns_without_starting_a_task(self):
         import console
         with patch.object(console, "EXE", self.exe):
@@ -254,6 +272,8 @@ class Markdown(unittest.TestCase):
             app.key("r")
             self.expect(app, "Reload unavailable for this snapshot")
             self.assertNotIn("Replacement", app.screen())
+            app.key("o")
+            self.expect(app, "Open unavailable for this snapshot")
             app.key("q/approve\r")
             self.expect(app, "(0 notes)")
             app.key("/view 1\r")

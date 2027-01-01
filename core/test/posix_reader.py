@@ -145,6 +145,18 @@ class PosixReader(unittest.TestCase):
         self.expect("Find", "/")
         self.close_reader("\x03")
 
+    def test_pty_open_project_file_and_return_to_previous_position(self):
+        (self.work / "second.md").write_text("# Second document\n\nLocal content\n", encoding="utf-8")
+        self.open_reader()
+        self.expect("› Уникальный поиск ЖУК", "/ЖУК\r")
+        self.expect("Open", "o")
+        self.expect("Second document", "second.md\r")
+        self.expect("Open", "o")
+        frame = self.expect("Cannot open document", "../outside.txt\r")
+        self.assertIn(b"Second document", CSI.sub(b"", frame))
+        self.expect("› Уникальный поиск ЖУК", "b")
+        self.close_reader("q")
+
     def test_pty_explicit_reload_keeps_position_and_rejects_invalid_file(self):
         self.open_reader()
         self.expect("› Уникальный поиск ЖУК", "/ЖУК\r")

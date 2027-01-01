@@ -9,6 +9,8 @@ priv fn reader_find_page(mut page: ReaderPage, sheet: ReaderSheet, back: bool) {
 }
 
 priv const READER_VISITS: u64 = 64
+priv const READER_DOCUMENTS: u64 = 8
+priv struct ReaderPrevious { file: str, text: str, visit: ReaderVisit }
 
 priv fn reader_project_text(project: ProjectRoot, file: str) -> Option<str> needs { ProjectFs } {
     let maybe = project_read(project, file) catch { ProjectLimit {} => return .None }
@@ -118,11 +120,13 @@ priv fn reader_type(mut page: ReaderPage, sheet: ReaderSheet, key: u32, text: st
     let _ = reader_field_key(mut page.edit, ReaderFieldKey { code, char: key }, sheet.room - padding)
 }
 
-priv fn reader_loop(mut term: ReaderTerminal, file: str, initial: str, review: bool, mut notes: ReaderReview,
+priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, review: bool, mut notes: ReaderReview,
                     project: Option<ProjectRoot>) -> bool
     needs { ProjectFs, std.sys.Stdio, ApprovalOS, std.Unsafe }
 {
     let text = initial.clone()
+    let file = initial_file.clone()
+    let documents: Vec<ReaderPrevious> = []
     let page = ReaderPage {}
     let sheet = ReaderSheet {}
     let source = false
@@ -160,6 +164,29 @@ priv fn reader_loop(mut term: ReaderTerminal, file: str, initial: str, review: b
             reader_links_key(mut page, sheet, key)
             continue
         }
+        if page.mode == 5 && key == 13 {
+            let path = reader_field_text(page.edit)
+            page.mode = 0
+            page.edit = ReaderField {}
+            if project is .Some(root) {
+                if reader_project_text(root, path) is .Some(candidate) {
+                    if reader_sheet(candidate, width, false) is .Some(next) {
+                        if reader_visit(sheet, page) is .Some(visit) {
+                            if documents.len() >= READER_DOCUMENTS { let _ = documents.try_remove(0) }
+                            documents.push(ReaderPrevious { file: file.clone(), text: text.clone(), visit })
+                            file = move path
+                            text = move candidate
+                            sheet = move next
+                            source = false
+                            page = ReaderPage {}
+                            continue
+                        }
+                    }
+                }
+            }
+            page.message = "Cannot open document"
+            continue
+        }
         if page.mode != 0 {
             reader_type(mut page, sheet, key, text, mut notes)
             continue
@@ -180,7 +207,21 @@ priv fn reader_loop(mut term: ReaderTerminal, file: str, initial: str, review: b
             '/' => page.mode = 1,
             'n' | 'N' => reader_find_page(mut page, sheet, key == 'N'),
             'l' => reader_links_begin(mut page, sheet),
-            'b' => reader_go_back(mut page, sheet),
+            'b' => {
+                if page.back.len() > 0 || documents.len() == 0 { reader_go_back(mut page, sheet) }
+                else if documents.try_remove(documents.len() - 1) is .Some(previous) {
+                    if reader_sheet(previous.text, width, false) is .Some(next) {
+                        file = previous.file.clone()
+                        text = previous.text.clone()
+                        sheet = move next
+                        source = false
+                        page = ReaderPage {}
+                        page.back.push(previous.visit)
+                        reader_go_back(mut page, sheet)
+                    }
+                }
+            },
+            'o' => if project is .Some(_) { page.mode = 5 } else { page.message = "Open unavailable for this snapshot" },
             'r' => {
                 if project is .Some(root) {
                     if reader_project_text(root, file) is .Some(candidate) {
