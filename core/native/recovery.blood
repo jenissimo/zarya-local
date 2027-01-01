@@ -120,7 +120,7 @@ priv fn recovery_written(saved: Snapshot, path: str, versions: Versions) -> bool
     if at >= versions.files.len() || versions.files[at].turn != versions.turn { return false }
     let key = recovery_name(saved, path)
     let file = saved.files.get_cloned(key) ?? return false
-    file.mode == 0 && file.digest == std.enc.hex_str_in(versions.files[at].digest, .Lower)
+    versions.files[at].has_digest && file.mode == 0 && file.digest == std.enc.hex_str_in(versions.files[at].digest, .Lower)
 }
 
 priv fn recovery_risk(c: ProjectCall) -> RiskClass needs { LocalMode } {

@@ -51,7 +51,7 @@ priv fn draft_complete(mut review: TaskReview, c: ProjectCall, versions: Version
     let at = seen_index(versions, seen_name(c.input.path)) ?? return
     if at >= versions.files.len() { return }
     let seen = versions.files[at]
-    if !seen.whole || seen.turn != versions.turn { return }
+    if !seen.has_digest || !seen.whole || seen.turn != versions.turn { return }
     let snapshot = DraftFile {}
     if draft_observe(mut snapshot, result) && draft_matches(snapshot, seen.digest) {
         review.draft = move snapshot
