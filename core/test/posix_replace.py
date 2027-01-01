@@ -3,6 +3,7 @@
 
     python3 -B core/test/posix_replace.py /absolute/path/to/zarya-posix
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import unittest
 
 import blood_chat as wire
 import native_agent as agent
+from native_changes import Replies
 import posix_create as create
 import posix_project as fixture
 
@@ -171,6 +173,73 @@ zarya.tool {{
         self.assertEqual(self.path.read_bytes(), b"replacement")
         self.assertEqual((self.work / "report.txt").read_bytes(), b"created")
         self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.", writes=["report.txt"])
+
+    def test_failed_conversation_append_preserves_completed_edit_for_undo(self):
+        before = self.path.read_bytes()
+        self.responses = Replies()
+        journals = []
+
+        def replace_journal_after_write():
+            self.assertEqual(self.path.read_bytes(), b"replacement")
+            journal, = (self.home / "sessions").glob("*/interrupted.jsonl")
+            with (journal.parent / "recovery.slot").open("r+b") as competing:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            preserved = journal.with_suffix(".preserved")
+            journal.rename(preserved)
+            journal.write_bytes(b"concurrent journal")
+            journal.chmod(0o600)
+            journals.extend([journal, preserved, preserved.read_bytes()])
+            return wire.http(wire.answer(FINAL))
+
+        self.responses.extend([
+            wire.http(call("read", "read", {"path": self.doc})),
+            wire.http(call("write", "write", {"path": self.doc, "content": "replacement"})),
+            replace_journal_after_write,
+        ])
+        out, err = wire.Chat.client(
+            self, "--allow-edit", self.doc, "--protect", "--save-session", "interrupted",
+            "-p", "Change the note", code=1)
+        self.assertEqual(len(self.requests), 3)
+        self.assertIn("Cannot save the completed turn", err)
+        self.assertNotIn(FINAL, out)
+        journal, preserved, header = journals
+        self.assertEqual(journal.read_bytes(), b"concurrent journal")
+        self.assertEqual(preserved.read_bytes(), header)
+        self.assertEqual(len(header.splitlines()), 1)
+        self.protected_command(b"/undo", b"Undo completed.", confirm=True)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.protected_command(b"/redo", b"Redo completed.", confirm=True)
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+
+    def test_failed_undo_save_does_not_commit_conversation(self):
+        self.responses = Replies()
+        journals = []
+
+        def replace_slot_after_write():
+            self.assertEqual(self.path.read_bytes(), b"replacement")
+            journal, = (self.home / "sessions").glob("*/interrupted.jsonl")
+            slot = journal.parent / "recovery.slot"
+            slot.rename(slot.with_suffix(".preserved"))
+            slot.write_bytes(b"other recovery state")
+            slot.chmod(0o600)
+            journals.extend([journal, journal.read_bytes(), slot])
+            return wire.http(wire.answer(FINAL))
+
+        self.responses.extend([
+            wire.http(call("read", "read", {"path": self.doc})),
+            wire.http(call("write", "write", {"path": self.doc, "content": "replacement"})),
+            replace_slot_after_write,
+        ])
+        out, err = wire.Chat.client(
+            self, "--allow-edit", self.doc, "--protect", "--save-session", "interrupted",
+            "-p", "Change the note", code=1)
+        self.assertEqual(len(self.requests), 3)
+        self.assertIn("Cannot save private recovery state", err)
+        self.assertNotIn(FINAL, out)
+        journal, header, slot = journals
+        self.assertEqual(journal.read_bytes(), header)
+        self.assertEqual(slot.read_bytes(), b"other recovery state")
 
     def test_diff_compares_saved_and_live_bytes_without_changing_recovery(self):
         self.path.write_text("common\nbefore\nlast\n", encoding="utf8")

@@ -92,7 +92,7 @@ priv fn posix_result_fields(name: str, result: str, ok: bool) -> Fields {
 
 priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot,
                      mut memory: ChatMemory, user: str, mut file: PosixLog, language: UiLanguage,
-                     mut reader: std.io.StdinLineReader, mut review: TaskReview, mut undo: PosixUndo) -> u8
+                     mut reader: std.io.StdinLineReader, mut review: TaskReview, mut undo: PosixUndo, slot: PosixUndoSlot) -> u8
     needs { std.sys.Stdio, std.sys.Clock, PluginApi, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ApprovalOS, ReaderOS, std.Unsafe }
 {
     if file.name != "" && file.fd < 0 && !posix_log_open(project, mut file, true, mut memory) {
@@ -217,10 +217,15 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
                 continue
             }
             if vm != 0 && plugin_step(vm, "settled", "", "done", 1) != .Some("") { return project_end(mut head, PROFILE_ERROR) }
+            // Preserve confirmed file changes even if the independent
+            // conversation journal cannot append this completed turn.
+            posix_finish_undo(mut undo, undo_eligible && !profile_failed)
+            if !posix_undo_save(slot, undo) {
+                return project_end(mut head, "Cannot save private recovery state.")
+            }
             if !posix_log_commit(mut file, memory, start) {
                 return project_end(mut head, "Cannot save the completed turn. Check the session before continuing.")
             }
-            posix_finish_undo(mut undo, undo_eligible && !profile_failed)
             if head.events {
                 if !event_line(mut head, .Answer, fields, reply, stream.answer.finish, "") { return 1 }
                 return project_end(mut head, "")
@@ -448,9 +453,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
         let slot = posix_undo_slot(project, settings.protect) ?? return fail_chat("Cannot lock private recovery state.")
         defer posix_undo_close(slot)
         if !posix_undo_invalidate(slot) { return fail_chat("Cannot invalidate previous recovery state.") }
-        let result = inspect_turn(settings, config, project, mut memory, chat_row("user", task), mut file, settings.language, mut reader, mut direct, mut undo)
-        if result == 0 && !posix_undo_save(slot, undo) { return fail_chat("Cannot save private recovery state.") }
-        return result
+        return inspect_turn(settings, config, project, mut memory, chat_row("user", task), mut file, settings.language, mut reader, mut direct, mut undo, slot)
     }
     let enter_private = false
     let undo = PosixUndo {}
@@ -741,9 +744,8 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
         let slot = posix_undo_slot(project, settings.protect) ?? return fail_chat("Cannot lock private recovery state.")
         defer posix_undo_close(slot)
         if !posix_undo_invalidate(slot) { return fail_chat("Cannot invalidate previous recovery state.") }
-        let result = inspect_turn(settings, config, project, mut memory, user, mut file, controls.language, mut reader, mut review, mut undo)
+        let result = inspect_turn(settings, config, project, mut memory, user, mut file, controls.language, mut reader, mut review, mut undo, slot)
         if result != 0 || review.leave { return result }
-        if !posix_undo_save(slot, undo) { return fail_chat("Cannot save private recovery state.") }
         enter_private = review.private_chat
     }
 }
