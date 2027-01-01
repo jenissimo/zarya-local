@@ -77,7 +77,7 @@ class ReaderJump(unittest.TestCase):
     def test_external_link_is_refused_without_leaving_the_reader(self):
         app = self.open_offline()
         app.key("ljj\r")
-        self.expect(app, "Link is not an available heading")
+        self.expect(app, "Link is not an available project document")
         self.assertTrue(app.alive())
         self.assertIn("› Первый Второй Внешний", app.screen())
         app.key("b")
