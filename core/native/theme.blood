@@ -36,6 +36,7 @@ priv struct ThemeState {
     selected: u64 = 0
     preview: u64 = 0
     choosing: bool = false
+    accepted: bool = false
 }
 
 priv fn theme_count(private_chat: bool) -> u64 {
@@ -113,6 +114,7 @@ priv fn theme_current(state: ThemeState) -> Option<ThemePalette> {
 priv fn theme_choose(mut state: ThemeState, name: str) -> bool {
     let selected = theme_find(name, state.private_chat) ?? return false
     state.selected = selected
+    state.accepted = true
     state.preview = selected
     state.choosing = false
     true
@@ -133,6 +135,7 @@ priv fn theme_accept(mut state: ThemeState) -> Option<str> {
     if !state.choosing { return .None }
     let selected = theme_get(state.preview, state.private_chat) ?? return .None
     state.selected = state.preview
+    state.accepted = true
     state.choosing = false
     .Some(selected.name.clone())
 }

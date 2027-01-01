@@ -132,7 +132,8 @@ priv fn store_publish(path: str, data: [u8], replace: bool) -> bool needs { Proj
     let clean = path.replace("/", "\\")
     let dest = store_name(clean) ?? return false
     let at = clean.rfind("\\") ?? return false
-    if replace && !clean.ends_with("\\usage.json") && !clean.ends_with("\\interface.lang") { return false }
+    if replace && !clean.ends_with("\\usage.json") && !clean.ends_with("\\interface.lang") &&
+       !clean.ends_with("\\interface.theme") { return false }
     let random = Vec.filled<u8>(16, 0)
     if ProjectWrite.random(0, mut random.slice_mut(0, 16), 16, 2) != 0 { return false }
     let nonce = std.text.to_hex(random)

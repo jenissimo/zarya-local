@@ -22,6 +22,7 @@
  "project edits": "правка проекта",
  "  /  recovery on": "  /  восстановление включено",
  "Could not save the interface language. It applies only to this session.": "Не удалось сохранить язык интерфейса. Выбор действует только в этом сеансе.",
+ "Could not save the theme. It applies only to this session.": "Не удалось сохранить тему. Выбор действует только в этом сеансе.",
  "/intent   /build   /spec   /private   /theme   F8 scenes   /exit": "/intent   /build   /spec   /private   /theme   F8 сцены   /exit",
  "/help          commands and keys": "/help          команды и клавиши",
  "/lang          interface language": "/lang          язык интерфейса",

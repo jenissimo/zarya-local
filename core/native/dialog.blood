@@ -166,7 +166,7 @@ priv fn run_project(mut settings: Options, config: ChatConfig) -> u8
     needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, UiLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
-    if settings.task is .None && std.sys.Env.var("ZARYA_LANG") is .None { settings.language = language_saved() }
+    if settings.task is .None && std.sys.Env.var("ZARYA_LANG") is .None { settings.language = ui_language(interface_saved(false)) ?? .English }
     let ui = TuiScreen { enabled: settings.task is .None && tui_requested() }
     language_screen(mut ui, settings, std.sys.Env.var("ZARYA_MOTION") != .Some("0"))
     let inbox = std.sync.Mutex.new(SteerInput {})
@@ -233,7 +233,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     let .Some(extensions) = ui_vm_open(UI_DISPATCH, UI_RHYTHM) else { return fail_chat("Cannot load built-in UI modules.") }
     defer ui_vm_close(move extensions)
     let healthy = ui_event(mut extensions, "new", "")
-    let theme = theme_initial(false, std.sys.Env.var("ZARYA_THEME"), "")
+    let override_theme = std.sys.Env.var("ZARYA_THEME")
+    let remember_theme = settings.save && override_theme is .None && !ui.plain && watch_console()
+    let saved_theme = if remember_theme { interface_saved(true) } else { "" }
+    let theme = theme_initial(false, override_theme, saved_theme)
     if !ui.enabled && (!dialog_banner(settings, theme) || !dialog_preview(history.view_linear())) { return 1 }
     let enter_private = false
     let past = ChatPast {}
@@ -296,7 +299,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 settings.language = controls.language
                 language_screen(mut ui, settings, motion)
                 if !ui.enabled && !dialog_banner(settings, theme) { return 1 }
-                if settings.save && !language_save(settings.language) &&
+                if settings.save && !interface_save(false, if settings.language == .Russian { "ru" } else { "en" }) &&
                    !tui_message(mut ui, .Fail, ui_word(controls.language, "Could not save the interface language. It applies only to this session.")) { return 1 }
             }
             active.effort = controls.effort.clone()
@@ -396,7 +399,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         }
         if task_command(input, "/theme") {
             if keyboard {
+                theme.accepted = false
                 if !tui_theme(mut ui, mut theme, dialog_trim(input[6..].clone())) { return 1 }
+                if remember_theme && theme.accepted && !interface_save(true, theme_current_name(theme)) &&
+                   !tui_message(mut ui, .Fail, ui_word(settings.language, "Could not save the theme. It applies only to this session.")) { return 1 }
             } else if !say("Themes require an interactive terminal.", true) { return 1 }
             continue
         }

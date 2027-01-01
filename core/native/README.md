@@ -251,6 +251,8 @@ The Windows client opens a full-screen conversation when input, output and diagn
 
 The session picker, workflow choices, interview questions and proposal reviews temporarily return to the normal terminal so you can scroll through long text. Text displayed there can remain in terminal scrollback.
 
+An interactive project with local history reads `interface.theme` from the user store. If absent, it imports the previous client's `theme` from `settings.json`. Enter in the picker or a valid `/theme NAME` saves only the canonical palette name to `interface.theme`. Esc cancels the preview. A malformed preference is never overwritten. When `ZARYA_THEME` is set, or history is disabled, theme changes last only for that process. Private chat starts with polar and keeps its own palette in memory.
+
 When you select a different theme, a color wave crosses the chat over 520 ms. The first input ends the effect and goes to the editor. Set ZARYA_MOTION=0 to switch instantly.
 
 Completed answers with Markdown headings, code, lists, links or tables can use the document reader's formatting and the active theme. If the bounded parser cannot format a message, the screen shows plain text instead. Selection copies visible text. The session journal keeps the original Markdown. Reflow and theme changes do not contact the model.

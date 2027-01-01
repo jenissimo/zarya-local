@@ -57,13 +57,17 @@ class Themes(unittest.TestCase):
         self.expect(app, "›")
         return app
 
-    def assert_local_only(self):
+    def assert_local_only(self, saved=None):
         self.assertEqual(self.requests, [])
         self.assertFalse(self.files(), "theme commands created a session")
         self.assertEqual(agent.files(self.work), self.before)
         home_after = {path: content for path, content in agent.files(self.home).items()
                       if isinstance(content, bytes)}
-        self.assertEqual(home_after, self.home_before, "theme commands wrote settings to disk")
+        expected = self.home_before.copy()
+        if saved:
+            expected[Path("interface.lock")] = b""
+            expected[Path("interface.theme")] = (saved + "\n").encode()
+        self.assertEqual(home_after, expected)
 
     def mark(self, app):
         # The terminal reader appends under this same condition. Capturing a
@@ -130,7 +134,7 @@ class Themes(unittest.TestCase):
         codes = {"#%02x%02x%02x" % tuple(map(int, match)) for match in TRUECOLOR.findall("".join(self.raw))}
         self.assertIn(green, codes)
         self.assertIn(amber, codes)
-        self.assert_local_only()
+        self.assert_local_only("dawn")
 
     def test_preview_wraps_arrows_escape_rolls_back_and_enter_applies(self):
         app = self.start()
@@ -159,7 +163,7 @@ class Themes(unittest.TestCase):
         self.prompt_after(app, "Theme phosphor", start)
         self.assertNotEqual(self.prompt_color(app), dawn)
         self.finish(app)
-        self.assert_local_only()
+        self.assert_local_only("phosphor")
 
     def test_private_defaults_to_polar_and_back_restores_project_theme(self):
         app = self.start()
@@ -187,7 +191,47 @@ class Themes(unittest.TestCase):
         self.prompt_after(app, "Theme green", start)
         self.assertEqual(self.prompt_color(app), project)
         self.finish(app)
+        self.assert_local_only("green")
+
+    def test_import_legacy_and_keep_the_new_selection_across_restarts(self):
+        legacy = b'{"theme":"green","private_theme":"amber","other":[1,2]}'
+        (self.home / "settings.json").write_bytes(legacy)
+        self.home_before[Path("settings.json")] = legacy
+        app = self.start()
+        self.assertIn("Theme green", app.screen())
+        previous = self.prompt_color(app)
+        start = self.mark(app)
+        app.key("/theme\r")
+        self.wait_preview(app, "green", start)
+        app.key("\x1b")
+        self.prompt_after(app, "Theme green", start)
         self.assert_local_only()
+        self.theme(app, "amber")
+        chosen = self.prompt_color(app)
+        self.assertNotEqual(chosen, previous)
+        self.finish(app)
+        self.assert_local_only("amber")
+        again = self.start()
+        self.assertEqual(self.prompt_color(again), chosen)
+        self.finish(again)
+        self.assert_local_only("amber")
+
+    def test_no_session_does_not_persist_a_selection(self):
+        app = self.terminal("--no-session")
+        self.expect(app, "in memory")
+        self.theme(app, "amber")
+        self.finish(app)
+        self.assert_local_only()
+
+    def test_malformed_preference_is_never_replaced(self):
+        invalid = b"polar\n"
+        (self.home / "interface.theme").write_bytes(invalid)
+        app = self.start()
+        self.assertIn("Theme dawn", app.screen())
+        app.key("/theme amber\r")
+        self.expect(app, "Could not save the theme")
+        self.finish(app)
+        self.assertEqual((self.home / "interface.theme").read_bytes(), invalid)
 
     def test_environment_applies_at_start_but_changes_do_not_persist(self):
         self.env["ZARYA_THEME"] = "ice"

@@ -112,6 +112,15 @@ class Sessions(unittest.TestCase):
         self.assertTrue(path.read_bytes().startswith(prefix))
         self.assertEqual([r["asked"] for r in rows(path) if "asked" in r], [agent.QUESTION, question])
         self.assertEqual(rows(path)[-1]["m"]["content"], agent.FINAL)
+        # Return to the originating executable, preserving the complete
+        # transcript including tool IDs and the other client's new turn.
+        prefix = path.read_bytes()
+        expected = [r["m"] for r in rows(path) if "m" in r]
+        third = "Вернись к первому клиенту"
+        self.assertEqual(self.ask(third, "-c", hybrid=hybrid_first), expected)
+        self.assertEqual(self.one_file(), path)
+        self.assertTrue(path.read_bytes().startswith(prefix))
+        self.assertEqual([r["asked"] for r in rows(path) if "asked" in r], [agent.QUESTION, question, third])
 
     def test_native_to_hybrid_with_tool_history(self):
         if self.hybrid is None:

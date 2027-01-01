@@ -1,27 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 // Operator configuration is outside the project. Never rewrite a legacy
 // settings object or read it when opening an isolated private session.
-priv fn language_saved() -> UiLanguage
+priv fn interface_value(data: [u8], palette: bool) -> Option<str> {
+    let text = std.bytes.to_str(data) ?? return .None
+    if !text.ends_with("\n") { return .None }
+    let value = text[..text.len() - 1].clone()
+    if palette {
+        if value == "default" || theme_find(value, false) is .None { return .None }
+    } else if value != "ru" && value != "en" { return .None }
+    .Some(value)
+}
+
+priv fn interface_saved(palette: bool) -> str
     needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
 {
     let pins: Vec<u64> = []
     defer project_release(pins)
-    let (_, root) = store_roots(mut pins) ?? return .English
-    if open_store_folder(root, false, mut pins) != .Present { return .English }
+    let (_, root) = store_roots(mut pins) ?? return ""
+    if open_store_folder(root, false, mut pins) != .Present { return "" }
+    let file = if palette { "interface.theme" } else { "interface.lang" }
     let data = std.bytes.Bytes.new()
-    match store_read(secret_join(root, "interface.lang"), 3, mut data) {
-        .Present => return if std.bytes.eq(data.view_of(), b"ru\n") { .Russian } else { .English },
-        .Failed => return .English,
+    match store_read(secret_join(root, file), 64, mut data) {
+        .Present => return interface_value(data.view_of(), palette) ?? "",
+        .Failed => return "",
         .Missing => {},
     }
-    if store_read(secret_join(root, "settings.json"), 65536, mut data) != .Present { return .English }
+    if store_read(secret_join(root, "settings.json"), 65536, mut data) != .Present { return "" }
     let doc = std.json.Doc.new()
-    if decode(mut doc, data.view_of(), detached_sink()) != .Ok || !doc.root().is_object() { return .English }
-    let code = (doc.root().get("lang") ?? return .English).as_str() ?? return .English
-    ui_language(code) ?? .English
+    if decode(mut doc, data.view_of(), detached_sink()) != .Ok || !doc.root().is_object() { return "" }
+    let key = if palette { "theme" } else { "lang" }
+    (doc.root().get(key) ?? return "").as_str() ?? ""
 }
 
-priv fn language_save(language: UiLanguage) -> bool
+priv fn interface_save(palette: bool, value: str) -> bool
     needs { ProjectFs, ProjectWrite, std.sys.Env, ChildPipe, std.sys.Clock }
 {
     let pins: Vec<u64> = []
@@ -30,14 +41,15 @@ priv fn language_save(language: UiLanguage) -> bool
     if !store_folder(root, true, mut pins) { return false }
     let lock = store_lock(secret_join(root, "interface.lock")) ?? return false
     defer { let _ = ProjectFs.close(lock) }
-    let path = secret_join(root, "interface.lang")
-    let code = if language == .Russian { "ru\n" } else { "en\n" }
+    let path = secret_join(root, if palette { "interface.theme" } else { "interface.lang" })
+    let code = "$value\n"
+    if interface_value(code, palette) is .None { return false }
     let old = std.bytes.Bytes.new()
-    let exists = store_read(path, 3, mut old)
+    let exists = store_read(path, 64, mut old)
     if exists == .Failed { return false }
     if exists == .Present {
         if std.bytes.eq(old.view_of(), code) { return true }
-        if !std.bytes.eq(old.view_of(), b"ru\n") && !std.bytes.eq(old.view_of(), b"en\n") { return false }
+        if interface_value(old.view_of(), palette) is .None { return false }
     }
     store_publish(path, code, exists == .Present)
 }
