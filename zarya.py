@@ -26,7 +26,9 @@ USAGE = """Zarya — local source preview
   python zarya.py setup [--offline]          Build the client and test without weights
   python zarya.py setup --preview --help     Install a Blood project client on Linux or macOS
   python zarya.py setup --download           Build the client and provision the selected model
-  python zarya.py app [--check]              Windows first run for an installed client
+  python zarya.py app [--prefix DIR] [--check]   Windows first run for an installed client
+  python zarya.py check --preview --prefix DIR --offline   Check a POSIX Blood client
+  python zarya.py run --preview --prefix DIR -- --read-only   Start a POSIX Blood client
   python zarya.py check --offline            Check an installed client
   python zarya.py plan                       Inspect hardware, no download
   python zarya.py prepare --download         Verify or install selected engine assets
@@ -52,15 +54,26 @@ def client_env(port, context):
     return env
 
 
-def run_client(session, prefix, args, port=0, *, cwd=None, bash=None):
-    """HTTP handlers, model initialization and inference stay on one thread."""
+def client_executable(prefix, *, preview=False, legacy=False):
+    if preview:
+        from posix_setup import preview_executable
+        return preview_executable(prefix)
     exe = prefix.resolve() / PROGRAM
     if not exe.is_file():
         raise ValueError("Build the client first: python zarya.py setup")
+    if not legacy and windows_native():
+        from onboard import require_native
+        require_native(exe.parent)
+    return exe
+
+
+def run_client(session, prefix, args, port=0, *, cwd=None, bash=None, preview=False, legacy=False):
+    """HTTP handlers, model initialization and inference stay on one thread."""
     if any(s in ("-m","--model") or s.startswith("--model=") for s in args):
         raise ValueError("This launcher controls the local model")
+    exe = client_executable(prefix, preview=preview, legacy=legacy)
     from onboard import native_blood
-    blood = native_blood(prefix)
+    blood = not preview and native_blood(prefix)
     with Server(session, port) as server:
         server.timeout = .15
         env = client_env(server.server_port, session.plan.context)
@@ -68,7 +81,7 @@ def run_client(session, prefix, args, port=0, *, cwd=None, bash=None):
             # The native client itself enters the TUI only for a real console.
             value = os.environ.get("ZARYA_TUI", "1")
             env["ZARYA_TUI"] = value if value in ("0", "1") else "1"
-        if "--chat" in args:
+        if preview or "--chat" in args:
             env.pop("ZARYA_PROTECT",None)
         if bash is not None:
             env["ZARYA_BASH"]=str(bash)
@@ -136,8 +149,10 @@ def prepare_selected(args, profile):
 
 
 def run(a, args):
-    if not (a.prefix/PROGRAM).is_file():
-        raise ValueError("Run python zarya.py setup before starting the local client")
+    # Resolve the selected installation before downloads or model loading.
+    client_executable(a.prefix, preview=a.preview)
+    if a.preview and not args:
+        args = ["--read-only"]
     if a.draft_path and a.draft in ("auto","off") or a.target_path and a.target=="auto":
         raise ValueError("Set an explicit profile for a supplied GGUF path")
     p = select(a)
@@ -148,7 +163,7 @@ def run(a, args):
                portable.serve(cfg,download=a.download,before_start=lambda:cli.guard(p)))
     with runtime as backend:
         session = Session(backend,p,reuse=not a.no_reuse)
-        return run_client(session,a.prefix,args,a.port)
+        return run_client(session,a.prefix,args,a.port,preview=a.preview)
 
 
 def windows_native():
@@ -195,9 +210,16 @@ def main(argv):
     if action == "setup" and "--preview" in options:
         import posix_setup
         return posix_setup.main(options)
+    if action in ("check", "demo", "doctor") and "--preview" in options:
+        import posix_setup
+        return posix_setup.check(action, options)
     if action=="app":
         import onboard
-        return onboard.start(CLIENT,run_client,options)
+        parser = argparse.ArgumentParser(prog="zarya.py app", allow_abbrev=False)
+        parser.add_argument("--prefix", type=Path, default=CLIENT)
+        parser.add_argument("--check", action="store_true")
+        args = parser.parse_args(options)
+        return onboard.start(args.prefix.expanduser().resolve(),run_client,["--check"] if args.check else [])
     if action in ("doctor", "demo", "check") and windows_native():
         import native_check
         return native_check.main(action, options)
@@ -225,8 +247,13 @@ def main(argv):
     parser.prog=f"zarya.py {action}"
     parser.set_defaults(prefix=CLIENT)
     if action=="run":
-        parser.set_defaults(port=0)
+        parser.add_argument("--preview", action="store_true", help="Use the POSIX Blood client at --prefix")
+        parser.set_defaults(port=0, prefix=None)
     a=parser.parse_args(["serve" if action=="run" else action,*options])
+    if action == "run":
+        if a.preview and a.prefix is None:
+            parser.error("--preview requires --prefix pointing to a trusted installation")
+        a.prefix = (a.prefix or CLIENT).expanduser().resolve()
     paths(a)
     if action=="run":
         return run(a,client)

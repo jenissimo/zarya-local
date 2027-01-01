@@ -52,6 +52,9 @@ To install the project preview in a new directory, use the source tree correspon
 
 ~~~sh
 python3 -B zarya.py setup --preview --objects out/inspect/linux-x64 --luajit /trusted/path/libluajit.a --prefix out/preview
+python3 -B zarya.py doctor --preview --prefix out/preview
+python3 -B zarya.py check --preview --offline --prefix out/preview
+python3 -B zarya.py run --preview --prefix out/preview -- --read-only
 out/preview/zarya-posix --version
 ~~~
 

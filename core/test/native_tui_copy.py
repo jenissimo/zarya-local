@@ -31,7 +31,7 @@ def make_test_source(destination):
     path = destination / "core" / "native" / "tui_clipboard.blood"
     text = path.read_text(encoding="utf-8-sig")
     pattern = (r"(?ms)^priv fn tui_copy\(text: str\) -> bool needs "
-               r"\{ ClipboardOS, std\.Unsafe \} \{\s*\n.*?^\}")
+               r"\{ ClipboardOS, ApprovalOS, std\.Unsafe \} \{\s*\n.*?^\}")
     matches = list(re.finditer(pattern, text))
     if len(matches) != 1:
         raise RuntimeError("Cannot isolate exactly one tui_copy function; refusing test build")
@@ -39,7 +39,7 @@ def make_test_source(destination):
     original = match.group()
     if not all(name in original for name in ("ClipboardOS.open", "ClipboardOS.empty", "ClipboardOS.set")):
         raise RuntimeError("Unexpected clipboard implementation; refusing test build")
-    replacement = ('priv fn tui_copy(text: str) -> bool needs { ClipboardOS, std.Unsafe } {\n'
+    replacement = (original.splitlines()[0] + '\n'
                    f'    text == "{MARKER}"\n'
                    '}')
     changed = text[:match.start()] + replacement + text[match.end():]

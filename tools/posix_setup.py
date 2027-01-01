@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import struct
 import subprocess
 import sys
 import tempfile
@@ -124,6 +125,56 @@ def sync_file(path):
         os.fsync(checked.fileno())
 
 
+def preview_target():
+    machine = platform.machine().lower()
+    if sys.platform == 'linux' and machine == 'x86_64':
+        return 'linux-x64'
+    if sys.platform == 'darwin' and machine == 'arm64':
+        posix_chat.macos_platform()
+        return 'macos-arm64'
+    raise ValueError('Preview requires native Linux x64 or macOS arm64')
+
+
+def preview_executable(prefix):
+    """Check the installed file's native format. The prefix must still be trusted."""
+    target = preview_target()
+    exe = Path(prefix).expanduser().resolve() / 'zarya-posix'
+    if exe.is_symlink() or not exe.is_file() or not os.access(exe, os.X_OK):
+        raise ValueError(f'Expected an executable installed by setup --preview at {exe}')
+    with exe.open('rb') as stream:
+        head = stream.read(64)
+    if target == 'linux-x64':
+        # GCC can produce either a conventional executable or a PIE.
+        valid = (len(head) == 64 and head[:6] == b'\x7fELF\x02\x01'
+                 and struct.unpack_from('<HH', head, 16) in ((2, 62), (3, 62)))
+    else:
+        valid = (len(head) >= 32 and struct.unpack_from('<II4xI', head)
+                 == (0xfeedfacf, 0x100000c, 2))
+    if not valid:
+        raise ValueError(f'Expected a {target} preview executable at {exe}')
+    return exe
+
+
+def check(action, options):
+    parser = argparse.ArgumentParser(prog=f'zarya.py {action}', allow_abbrev=False)
+    parser.add_argument('--preview', required=True, action='store_true')
+    parser.add_argument('--prefix', required=True, type=Path, help='Trusted POSIX preview installation')
+    if action == 'check':
+        parser.add_argument('--offline', action='store_true', help='Preview checks are always offline')
+    args = parser.parse_args(options)
+    exe = preview_executable(args.prefix)
+    print(f'POSIX Blood preview at {exe}', flush=True)
+    if action == 'doctor':
+        subprocess.run([str(exe), '--version'], check=True, timeout=15, stdin=subprocess.DEVNULL)
+    else:
+        smoke(exe)
+        if action == 'demo':
+            print(f'Scripted local model asked the client to read probe.txt and replied {ANSWER}.')
+        else:
+            print('Offline project read and loopback checks passed.')
+    return 0
+
+
 def setup_preview(objects, prefix, *, luajit=None, luajit_source=None):
     """Link, smoke-test and publish a new prefix; return its executable path.
 
@@ -132,14 +183,7 @@ def setup_preview(objects, prefix, *, luajit=None, luajit_source=None):
     """
     if (luajit is None) == (luajit_source is None):
         raise ValueError('Provide exactly one of luajit or luajit_source')
-    machine = platform.machine().lower()
-    if sys.platform == 'linux' and machine == 'x86_64':
-        target = 'linux-x64'
-    elif sys.platform == 'darwin' and machine == 'arm64':
-        posix_chat.macos_platform()
-        target = 'macos-arm64'
-    else:
-        raise ValueError('Preview requires native Linux x64 or macOS arm64')
+    target = preview_target()
     objects = Path(objects).expanduser().resolve(strict=True)
     if not objects.is_dir():
         raise ValueError('Expected a project object directory')

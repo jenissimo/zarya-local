@@ -65,6 +65,8 @@ def pipeline(compiler, luajit_source, bash):
         env = environment(bash)
         python = [sys.executable, '-B', '-X', 'utf8']
         def run(args, cwd, extra=None, timeout=1800):
+            print('Windows Blood CI:', Path(args[0]).name, *([args[1]] if args[0] == '-m' or
+                  Path(args[0]).name == 'zarya.py' else []), flush=True)
             subprocess.run([*python, *map(str, args)], cwd=cwd, env={**env, **(extra or {})},
                            stdin=subprocess.DEVNULL, check=True, timeout=timeout)
 
@@ -80,12 +82,21 @@ def pipeline(compiler, luajit_source, bash):
         # native_check covers the tools suite, scripted bench, reader frozen
         # corpus and the full native + PSEC groups; setup already runs smoke.
         run([src / 'zarya.py', 'check', '--prefix', prefix, '--offline', '--wall'], src, timeout=3600)
+        # The optional Terminal fragment is tested outside the user's profile.
+        # shader.py uses D3D11 WARP and needs no physical GPU.
+        for script in ('shader_install.py', 'shader.py'):
+            run([src / 'core/test' / script], src, timeout=120)
         # These fault-injection tests build modified disposable clients and
         # are not included in native_check's ordinary executable suites.
         library = root / 'test-luajit.lib'
         run([src / 'tools/build_luajit.py', '--source', luajit_source, '--output', library], src)
         if library.is_symlink() or not library.is_file():
             raise ValueError('Fault tests require the freshly built LuaJIT library')
+        # The small chat build shares the HTTP/SSE code but no project UI.
+        minimal = root / 'minimal'
+        run([src / 'tools/blood_chat.py', '--compiler', compiler, '--luajit', library,
+             '--prefix', minimal, '--test'], src)
+        run([src / 'core/test/blood_chat.py', minimal / 'zarya-chat.exe'], src, timeout=180)
         for name in ('native_tui_copy', 'native_paste', 'native_fetch_stop', 'native_append',
                      'native_publish_race', 'native_undo_interrupt'):
             args = [src / 'core/test' / (name + '.py'), '--compiler', compiler, '--luajit', library]

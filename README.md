@@ -141,7 +141,7 @@ Private chats start in the blue and teal `polar` theme. A **PRIVATE** badge stay
 
 Start a trusted local server that supports the [streaming tool protocol](docs/MODELS.md). Set its address and model ID explicitly. Use a throwaway project first. The examples below assume a running server at `127.0.0.1:18089`. Substitute your settings.
 
-For a loopback server with `/v1/models` use `python tools/project.py setup --connect 18089`. From a disposable project run the installed `start.py` with Python and your task. The script rechecks the server and applies the saved model ID and context cap to the client process. The following manual examples also work without a saved profile.
+Windows Blood reads the endpoint and model from the environment. If you installed in a custom directory, use that path below or pass it to `python zarya.py app --prefix DIR` for the Windows wizard. For Linux x64 and Apple Silicon, see the [POSIX Blood preview](core/posix/README.md) for installation and offline checks.
 
 **PowerShell**
 
@@ -150,7 +150,7 @@ $client = (Resolve-Path .\out\zarya\zarya.exe).Path
 $env:ZARYA_URL = 'http://127.0.0.1:18089/v1'
 $env:ZARYA_MODEL = 'muse-sm86'
 Set-Location C:\path\to\disposable-project
-& $client --protect --effort xhigh -p 'Find a boundary case, add a regression test, fix the bug and run the tests.'
+& $client --protect --sandbox --effort xhigh -p 'Find a boundary case, add a regression test, fix the bug and run the tests.'
 ~~~
 
 **Linux inside an isolated workspace**
@@ -169,12 +169,12 @@ If the demo reports missing Windows process isolation, see [Security](SECURITY.m
 
 ## Where the boundaries are
 
-* A model can execute shell commands. Use trusted tools and an isolated account or container for unfamiliar code. On Windows a compatible Git Bash and OS are required for process isolation. If unavailable, commands may still run. Linux relies on the surrounding environment.
+* Use trusted tools and an isolated account or container for unfamiliar code. On Windows Blood, shell commands require `--sandbox`, compatible Git Bash and Windows PSEC. If isolation fails, the task stops. Shell access to the project starts read-only. The agent can still edit files through its file tools. See [command checks](core/native/README.md#windows-command-checks) for output permissions. Use a separate container for the legacy Linux example.
 * The client uses plaintext HTTP. The endpoint receives the conversation and tool content. Keep it local and see [security guidance](SECURITY.md) before working with sensitive files.
 * `--protect` is opt-in and stores copies of eligible project files outside the project. A check is tied to a particular version. An unrecognized test report may require manual review. Keep an independent backup.
 
 ## Develop
 
-Run `python tools/project.py check` after building. Use `--lua lua` to include the standalone Lua rule tests. On a Windows machine with compatible Git Bash, add `--wall` to require the native isolation test. See [Contributing](CONTRIBUTING.md) for the release checklist.
+Run `python zarya.py check --offline` after building. On Windows add `--wall` to exercise native isolation with compatible Git Bash. For a clean Windows rebuild see [Contributing](CONTRIBUTING.md).
 
 Original Zarya code is licensed under [Apache-2.0](LICENSE). The [third-party inventory](THIRD_PARTY.md) describes included components and their separate terms.

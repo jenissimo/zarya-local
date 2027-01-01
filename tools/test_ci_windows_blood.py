@@ -27,7 +27,7 @@ class WindowsBloodCI(unittest.TestCase):
         with patch.object(ci.sys, 'platform', 'win32'), \
              patch.object(ci.platform, 'machine', return_value='AMD64'), \
              patch.object(ci.check_sources, 'reviewed_sources', return_value=self.reviewed) as review, \
-             patch.object(ci.subprocess, 'run', side_effect=side_effect):
+             patch.object(ci.subprocess, 'run', side_effect=side_effect), patch('builtins.print'):
             ci.pipeline(self.compiler, self.lua, self.bash)
         review.assert_called_once_with(index=True)
 
@@ -81,7 +81,13 @@ class WindowsBloodCI(unittest.TestCase):
         with patch.dict(os.environ, {'ZARYA_URL': 'http://foreign', 'ZARYA_TEST_BUN': 'foreign',
                                      'ZE_BENCH_PREFIX': 'foreign', 'HTTP_PROXY': 'foreign'}):
             self.run_pipeline(run)
-        self.assertEqual(len(calls), 12)
+        self.assertEqual(len(calls), 16)
+        self.assertEqual([Path(cmd[4]).name for cmd, _ in calls[4:9]],
+                         ['shader_install.py', 'shader.py', 'build_luajit.py', 'blood_chat.py', 'blood_chat.py'])
+        minimal = calls[7][0]
+        self.assertIn('--test', minimal)
+        self.assertNotIn('--agent', minimal)
+        self.assertEqual(Path(calls[8][0][-1]), Path(minimal[minimal.index('--prefix') + 1]) / 'zarya-chat.exe')
         self.assertTrue(str(calls[0][0][4]).endswith('check_sources.py'))
         self.assertTrue(str(calls[1][0][4]).endswith('release.py'))
         self.assertIn('setup', calls[2][0])

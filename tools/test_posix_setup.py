@@ -136,6 +136,61 @@ class PreviewSetup(unittest.TestCase):
                 setup.setup_preview(self.objects, self.prefix, luajit=self.archive)
         self.assertEqual((self.prefix / 'zarya-posix').read_bytes(), b'other writer')
 
+    def test_installed_preview_requires_native_executable(self):
+        self.prefix.mkdir()
+        exe = self.prefix / 'zarya-posix'
+        (self.prefix / 'zarya').write_bytes(b'legacy')
+        with patch.object(setup, 'preview_target', return_value='linux-x64') as target:
+            with self.assertRaisesRegex(ValueError, 'setup --preview'):
+                setup.preview_executable(self.prefix)
+            for obj, offset, kind, host in ((elf_object(), 16, 2, 'linux-x64'),
+                                             (elf_object(), 16, 3, 'linux-x64'),
+                                             (macho_object(), 12, 2, 'macos-arm64')):
+                target.return_value = host
+                exe.write_bytes(obj)
+                exe.chmod(0o755)
+                with self.assertRaisesRegex(ValueError, host):
+                    setup.preview_executable(self.prefix)
+                exe.write_bytes(obj[:offset] + bytes([kind]) + obj[offset + 1:])
+                self.assertEqual(setup.preview_executable(self.prefix), exe)
+            target.return_value = 'linux-x64'
+            with self.assertRaisesRegex(ValueError, 'linux-x64'):
+                setup.preview_executable(self.prefix)
+            with patch.object(setup.os, 'access', return_value=False), self.assertRaisesRegex(
+                    ValueError, 'setup --preview'):
+                setup.preview_executable(self.prefix)
+            with patch.object(Path, 'is_symlink', return_value=True), self.assertRaisesRegex(
+                    ValueError, 'setup --preview'):
+                setup.preview_executable(self.prefix)
+
+    def test_preview_rejects_unsupported_hosts(self):
+        for system, machine in [('win32', 'AMD64'), ('darwin', 'x86_64'), ('linux', 'aarch64')]:
+            with patch.object(setup.sys, 'platform', system), \
+                 patch.object(setup.platform, 'machine', return_value=machine), \
+                 self.assertRaisesRegex(ValueError, 'native Linux'):
+                setup.preview_executable(self.prefix)
+
+    def test_preview_actions_require_explicit_installation(self):
+        args = ['--preview', '--prefix', str(self.prefix)]
+        exe = self.prefix / 'zarya-posix'
+        for action in ('check', 'demo', 'doctor'):
+            with self.subTest(action=action), patch.object(setup, 'preview_executable', return_value=exe) as get, \
+                 patch.object(setup, 'smoke') as smoke, patch.object(setup.subprocess, 'run') as run, \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                for invalid in (args[1:], args[:1], [*args, '--download']):
+                    with self.assertRaises(SystemExit):
+                        setup.check(action, invalid)
+                get.assert_not_called()
+                self.assertEqual(setup.check(action, args + (['--offline'] if action == 'check' else [])), 0)
+                get.assert_called_once_with(self.prefix)
+                if action == 'doctor':
+                    smoke.assert_not_called()
+                    run.assert_called_once_with([str(exe), '--version'], check=True, timeout=15,
+                                                stdin=subprocess.DEVNULL)
+                else:
+                    run.assert_not_called()
+                    smoke.assert_called_once_with(exe)
+
     def test_smoke_exercises_read_tool_through_loopback(self):
         def run(command, **kwargs):
             self.assertEqual(command[1:], ['--read-only', '-p', '-'])

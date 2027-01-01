@@ -33,6 +33,12 @@ def native_blood(prefix):
     return True
 
 
+def require_native(prefix):
+    exe = prefix / "zarya.exe"
+    if not native_blood(prefix) or not exe.is_file() or exe.is_symlink():
+        raise ValueError("Extract the complete Zarya archive or build the Blood client with python zarya.py setup.")
+
+
 def text(en, ru):
     return ru if os.getenv("ZARYA_LANG", "").lower().startswith("ru") else en
 
@@ -187,7 +193,6 @@ def check_native_bash(path, project):
 
 
 def launch(prefix, client, cfg, profile, check):
-    blood = native_blood(prefix)
     missing = inventory(cfg, check_space=False)
     device = profile.device
     print(f"\n  ZARYA     /     Muse Glimmer 1.5\n\n  {device.name}")
@@ -220,7 +225,7 @@ def launch(prefix, client, cfg, profile, check):
                 return 0
         bash = None
         args = ["--protect"] if folder is not None else ["--chat"]
-        if blood and folder is not None:
+        if folder is not None:
             print(text("Project files can be edited. Sandboxed commands have read-only project access. "
                        "Output directories need separate approval.",
                        "Файлы проекта можно изменять. Команды в песочнице читают проект без записи. "
@@ -232,8 +237,6 @@ def launch(prefix, client, cfg, profile, check):
                 if agree(text("Allow individual output-directory approvals when needed?",
                               "Разрешить отдельное подтверждение папки вывода при необходимости?")):
                     args.append("--ask-output")
-        elif not blood:
-            bash = ask_git() if folder is not None else git_bash()
         if folder is not None and any((folder / name).is_file() for name in ("AGENTS.md", "CLAUDE.md")):
             if agree(text("Trust this folder's AGENTS.md or CLAUDE.md for this session?",
                           "Доверять инструкциям AGENTS.md или CLAUDE.md в этой папке на время сеанса?")):
@@ -251,9 +254,7 @@ def start(prefix, client, options):
     if sys.platform != "win32" or platform.machine().lower() not in ("amd64","x86_64"):
         raise ValueError("Windows x64 only. For macOS see docs/UNIFIED.md.")
     choose_language()
-    blood = native_blood(prefix)
-    if not (prefix/"zarya.exe").is_file() or (not blood and not (prefix/"lua/look.lua").is_file()):
-        raise ValueError("Extract the complete Zarya archive or build the client first.")
+    require_native(prefix)
     try:
         device = plan.detect()
     except (OSError,subprocess.SubprocessError) as exc:

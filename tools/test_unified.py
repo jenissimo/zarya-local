@@ -15,6 +15,58 @@ import zarya as z
 
 
 class Unified(unittest.TestCase):
+    def test_app_uses_explicit_install_and_keeps_check_mode(self):
+        import onboard
+        with patch.object(onboard, "start", return_value=0) as start:
+            self.assertEqual(z.main(["app", "--check", "--prefix", "alternate install"]), 0)
+            start.assert_called_once_with(Path("alternate install").resolve(), z.run_client, ["--check"])
+            self.assertEqual(z.main(["app"]), 0)
+            self.assertEqual(start.call_args.args, (z.CLIENT.resolve(), z.run_client, []))
+
+    def test_windows_unmarked_binary_cannot_select_or_download(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(z, "windows_native", return_value=True), \
+             patch.object(z, "PROGRAM", "zarya.exe"), patch.object(z, "select") as select:
+            base = Path(tmp)
+            (base / "zarya.exe").touch()
+            (base / "lua").mkdir()
+            (base / "lua/look.lua").touch()
+            with self.assertRaisesRegex(ValueError, "Blood client"):
+                z.main(["run", "--download", "--prefix", tmp])
+            select.assert_not_called()
+
+    def test_explicit_preview_dispatch_and_no_implicit_prefix(self):
+        import posix_setup
+        with patch.object(posix_setup, "check", return_value=0) as check, \
+             patch.object(z.subprocess, "call") as legacy, patch.object(z, "select") as select:
+            for action in ("check", "demo", "doctor"):
+                options = ["--preview", "--prefix", "chosen"]
+                self.assertEqual(z.main([action, *options]), 0)
+                check.assert_called_with(action, options)
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                z.main(["run", "--preview"])
+            legacy.assert_not_called()
+            select.assert_not_called()
+
+    def test_preview_uses_correct_program_and_read_only_default(self):
+        import posix_setup
+        base = Path("chosen preview").resolve()
+        exe = base / "zarya-posix"
+        profile = SimpleNamespace(backend="metal", target="IQ2_XS", draft=None, context=8192)
+        with patch.object(posix_setup, "preview_executable", return_value=exe) as resolve, \
+             patch.object(z, "select", return_value=profile), patch.object(z.cli, "config"), \
+             patch.object(z.portable, "serve"), patch.object(z, "Session", return_value=SimpleNamespace(plan=profile)), \
+             patch.object(z, "Server") as server, patch.object(z.subprocess, "Popen") as popen, \
+             patch.dict(os.environ, {"ZARYA_PROTECT":"1"}), contextlib.redirect_stdout(io.StringIO()):
+            server.return_value.__enter__.return_value.server_port = 31415
+            popen.return_value.poll.return_value = popen.return_value.returncode = 0
+            for flags in ([], ["--chat"], ["--read-only", "-p", "--preview"]):
+                self.assertEqual(z.main(["run", "--preview", "--prefix", str(base), "--", *flags]), 0)
+                resolve.assert_called_with(base)
+                self.assertEqual(popen.call_args.args[0], [str(exe), *(flags or ["--read-only"])])
+                env = popen.call_args.kwargs["env"]
+                self.assertNotIn("ZARYA_PROTECT", env)
+                self.assertEqual(env["ZARYA_URL"], "http://127.0.0.1:31415/v1")
+
     def test_one_command_setup(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(z, "windows_native", return_value=False), patch.object(z, "select") as choose, \
              patch.object(z.subprocess, "call", return_value=0) as build, \
@@ -135,6 +187,7 @@ class Unified(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"Build"):
                 z.run_client(s,base,[])
             (base/z.PROGRAM).touch()
+            (base/"native-blood.txt").write_bytes(b"zarya-blood-v1\n")
             with self.assertRaisesRegex(ValueError,"controls"):
                 z.run_client(s,base,["--model=foreign"])
             with patch.object(z,"Server") as server,patch.object(z.subprocess,"Popen",side_effect=OSError):
@@ -143,9 +196,10 @@ class Unified(unittest.TestCase):
                 server.return_value.__exit__.assert_called_once()
 
     def test_ctrl_c_reaps_client(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(z, "windows_native", return_value=os.name == "nt"):
             base=Path(tmp)
             (base/z.PROGRAM).touch()
+            (base/"native-blood.txt").write_bytes(b"zarya-blood-v1\n")
             child=Mock()
             child.poll.return_value=None
             with patch.object(z,"Server") as server,patch.object(z.subprocess,"Popen",return_value=child):
@@ -169,7 +223,8 @@ class Unified(unittest.TestCase):
             (base/"work").mkdir()
             (base/"home").mkdir()
             with patch.dict(os.environ,{"ZARYA_HOME":str(base/"home")}),contextlib.chdir(base/"work"):
-                self.assertEqual(z.run_client(session,prefix,["--json","-p","Reply Ready."]),0)
+                legacy = not (prefix / "native-blood.txt").exists()
+                self.assertEqual(z.run_client(session,prefix,["--json","-p","Reply Ready."],legacy=legacy),0)
                 self.assertFalse(list(Path.cwd().iterdir()))
         self.assertEqual(len(got),1)
         self.assertEqual(got[0]["model"],z.MODEL)

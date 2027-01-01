@@ -73,20 +73,20 @@ class FirstRun(unittest.TestCase):
     def test_project_requires_explicit_selection(self):
         project = self.home/"my project"
         project.mkdir()
-        self.assertEqual(self.launch("relative",str(ROOT),f'"{project}"',"да"),0)
+        self.assertEqual(self.launch("relative",str(ROOT),f'"{project}"',"да","n"),0)
         self.assertTrue(self.serve.call_args.kwargs["download"])
         self.assertEqual(self.client.call_args.args[2],["--protect"])
-        self.assertEqual(self.client.call_args.kwargs,dict(cwd=project.resolve(),bash="git-bash"))
-        self.git.assert_called_once()
+        self.assertEqual(self.client.call_args.kwargs,dict(cwd=project.resolve(),bash=None))
+        self.git.assert_not_called()
 
     def test_project_rules_need_consent(self):
         project = self.home/"repo"
         project.mkdir()
         (project/"AGENTS.md").write_text("rules")
         with patch.object(ui, "inventory", return_value=0):
-            self.assertEqual(self.launch(str(project), ""), 0)
+            self.assertEqual(self.launch(str(project), "n", ""), 0)
             self.assertEqual(self.client.call_args.args[2], ["--protect"])
-            self.assertEqual(self.launch(str(project), "yes"), 0)
+            self.assertEqual(self.launch(str(project), "n", "yes"), 0)
             self.assertEqual(self.client.call_args.args[2], ["--protect", "--trust-project"])
 
     def test_no_space_fails_before_any_fetch(self):
@@ -194,7 +194,7 @@ class FirstRun(unittest.TestCase):
         self.blood_marker()
         self.assertTrue(ui.native_blood(self.home))
 
-    def test_native_start_does_not_require_lua_but_legacy_still_does(self):
+    def test_native_start_requires_marker_even_if_legacy_lua_exists(self):
         (self.home / "zarya.exe").touch()
         with patch.object(ui.sys, "platform", "win32"), patch.object(ui.platform, "machine", return_value="AMD64"), \
              patch.object(ui, "choose_language"), patch.object(ui.plan, "detect", return_value=self.profile.device), \
@@ -207,7 +207,9 @@ class FirstRun(unittest.TestCase):
             (self.home / "native-blood.txt").unlink()
             (self.home / "lua").mkdir()
             (self.home / "lua" / "look.lua").touch()
-            self.assertEqual(ui.start(self.home, self.client, []), 17)
+            with self.assertRaisesRegex(ValueError, "Blood client"):
+                ui.start(self.home, self.client, [])
+            launch.assert_called_once()
 
     def test_client_environment_keeps_loopback_and_enables_only_native_tui(self):
         spec = importlib.util.spec_from_file_location("zarya_launcher_test", ROOT / "zarya.py")
@@ -221,7 +223,9 @@ class FirstRun(unittest.TestCase):
         process = Mock()
         process.poll.return_value = 0
         process.returncode = 0
-        with patch.object(launcher, "Server") as serve, patch.object(launcher.subprocess, "Popen", return_value=process) as popen:
+        # platform.machine() may start its own Windows subprocess on a cold cache.
+        with patch.object(launcher, "windows_native", return_value=os.name == "nt"), \
+             patch.object(launcher, "Server") as serve, patch.object(launcher.subprocess, "Popen", return_value=process) as popen:
             serve.return_value.__enter__.return_value = server
             self.blood_marker()
             for value, expected in ((None, "1"), ("0", "0"), ("1", "1"), ("2", "1"), ("00", "1")):
@@ -237,7 +241,7 @@ class FirstRun(unittest.TestCase):
                     self.assertNotIn("ZARYA_LUA", env)
             (self.home / "native-blood.txt").unlink()
             with patch.dict(os.environ, {"ZARYA_TUI": "0", "ZARYA_LUA": "untrusted"}, clear=True):
-                self.assertEqual(launcher.run_client(session, self.home, ["--protect"]), 0)
+                self.assertEqual(launcher.run_client(session, self.home, ["--protect"], legacy=True), 0)
                 env = popen.call_args.kwargs["env"]
                 self.assertNotIn("ZARYA_TUI", env)
                 self.assertNotIn("ZARYA_LUA", env)
