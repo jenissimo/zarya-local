@@ -25,6 +25,25 @@ def regular(path, label):
     return path
 
 
+def usable_directory(path):
+    if not path.is_absolute():
+        return False
+    try:
+        if not path.is_dir():
+            return False
+        for name in ('cargo.exe', 'rustc.exe'):
+            try:
+                (path / name).stat()
+            except FileNotFoundError:
+                continue
+            return False
+    except OSError:
+        # Inherited PATH may include another account's WindowsApps directory.
+        # Keep only directories whose toolchain can actually be checked.
+        return False
+    return True
+
+
 def environment(bash):
     # Do not let an existing install, model endpoint, plugin, opt-in test,
     # Python import hook or proxy redirect the isolated checks.
@@ -35,8 +54,7 @@ def environment(bash):
     # Do not let optional Rust comparisons discover a toolchain installed on
     # the developer machine. Ignore empty and relative search directories too.
     paths = (Path(p.strip('"')) for p in os.environ.get('PATH', '').split(os.pathsep) if p)
-    env['PATH'] = os.pathsep.join(str(p) for p in paths if p.is_absolute() and
-                                 not any((p / exe).is_file() for exe in ('cargo.exe', 'rustc.exe')))
+    env['PATH'] = os.pathsep.join(str(p) for p in paths if usable_directory(p))
     env.update(PYTHONNOUSERSITE='1', ZARYA_BASH=str(bash), ZARYA_VIBE_OFFLINE='1')
     return env
 

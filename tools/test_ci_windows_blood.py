@@ -118,6 +118,17 @@ class WindowsBloodCI(unittest.TestCase):
         self.assertNotIn('GIT_DIR', env)
         self.assertNotIn('CARGO', env)
 
+    def test_inaccessible_toolchain_is_excluded_from_path(self):
+        original = Path.stat
+        def restricted(path, *args, **kwargs):
+            if path == self.root / 'rustc.exe':
+                raise PermissionError('inherited but inaccessible')
+            return original(path, *args, **kwargs)
+        with patch.object(Path, 'stat', restricted):
+            self.assertFalse(ci.usable_directory(self.root))
+        self.assertTrue(ci.usable_directory(self.root))
+        self.assertFalse(ci.usable_directory(self.root / 'missing'))
+
     def test_missing_or_wrong_fresh_marker_stops_before_checks(self):
         calls = []
         def run(command, **options):

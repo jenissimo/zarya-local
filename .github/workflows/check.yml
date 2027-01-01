@@ -28,25 +28,33 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Show toolchain
+      - name: Verify and test the Blood source distribution
+        run: |
+          python -B tools/check_sources.py --index --export-blood out/blood
+          python -B out/blood/tools/check_sources.py
+          python -B out/blood/engine/tools/release.py
+      - name: Test installation and launch without Rust sources
+        working-directory: out/blood
+        run: python -B -X utf8 -m unittest discover -s tools
+      - name: Show reference toolchain
+        if: hashFiles('core/Cargo.toml') != ''
         run: |
           rustc --version
           cargo --version
           python --version
-      - name: Check source inventory and engine notices
-        run: |
-          python -B tools/check_sources.py --index
-          python -B engine/tools/release.py
-      - name: Build locked client
+      - name: Build locked reference client
+        if: hashFiles('core/Cargo.toml') != ''
         run: python tools/project.py build --prefix "out/test install"
       - name: Test launcher, client and recovery without a GPU
+        if: hashFiles('core/Cargo.toml') != ''
         run: python tools/project.py check --offline --prefix "out/test install"
-      - name: Test engine and run the Rust client against a scripted model
+      - name: Test engine and optionally exercise the reference client
         working-directory: engine
         env:
-          ZE_BENCH_PREFIX: ../out/test install
+          ZE_BENCH_PREFIX: ${{ hashFiles('core/Cargo.toml') != '' && '../out/test install' || '' }}
         run: python -B -m unittest discover -s tests
       - name: Test document reader
+        if: hashFiles('reader/Cargo.toml') != ''
         run: cargo test --locked --manifest-path reader/Cargo.toml -- --test-threads=2
       - name: Test standalone Lua hooks
         if: runner.os == 'Linux'
