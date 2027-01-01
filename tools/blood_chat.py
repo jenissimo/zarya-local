@@ -47,8 +47,10 @@ def agent_constants(read_only, sandbox=False, outputs=False, network=False, *, c
     if not read_only and not create_only and not replace_only:
         groups['DIRECT_'] = [*allowed, 'ask_user']
         groups['AUTO_'] = [*groups['DIRECT_'], 'start_intent', 'choose_workflow']
+    if read_only:
+        groups['INTERVIEW_'] = [*allowed, 'ask_user']
     schema, descriptions = {}, []
-    for name in groups.get('AUTO_', allowed):
+    for name in groups.get('AUTO_', groups.get('INTERVIEW_', allowed)):
         tool = specs[name]
         if name == 'bash' and outputs:
             tool['properties']['output'] = dict(type='string', description='One project-relative build directory for this command.')
@@ -324,7 +326,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
             shutil.copy2(file, stage)
     stage_language(stage)
     if inspect:
-        for name in 'message replay_rows path_parts inspect grep glob ignore_rules context_fold changes reader_cli reader_view intent_rules'.split():
+        for name in 'message replay_rows path_parts inspect grep glob ignore_rules context_fold changes reader_cli reader_view intent_rules draft_review interview index_lower'.split():
             shutil.copy2(CORE / 'native' / (name + '.blood'), stage)
     if agent:
         from blood_themes import stage_themes

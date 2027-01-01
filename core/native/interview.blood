@@ -86,7 +86,7 @@ priv fn interview_answer(prompt: InterviewQuestion, input: str) -> str {
     "The user answered in their own words: $input"
 }
 
-priv fn interview_ask(prompt: InterviewQuestion, mut review: TaskReview, mut reader: std.io.StdinLineReader) -> Option<str>
+priv fn interview_ask(prompt: InterviewQuestion, mut review: TaskReview, mut reader: std.io.StdinLineReader, language: UiLanguage) -> Option<str>
     needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
 {
     if !review_input_ready(mut reader) { return .None }
@@ -95,21 +95,23 @@ priv fn interview_ask(prompt: InterviewQuestion, mut review: TaskReview, mut rea
         let n = i + 1
         let option = prompt.options[i]
         let label = option.label
-        let marker = if i == 0 { " (recommended)" } else { "" }
+        let marker = if i != 0 { "" } else if language == .Russian { " (рекомендуется)" } else { " (recommended)" }
         if !say("  $n. $label$marker", true) { return .None }
         if option.about != "" {
             let about = option.about
             if !say("     $about", true) { return .None }
         }
     }
-    if !say("Choose a number or answer in your own words. Enter /cancel to stop.", true) { return .None }
+    if !say(if language == .Russian { "Выберите номер или напишите свой ответ. Для отмены введите /cancel." }
+                else { "Choose a number or answer in your own words. Enter /cancel to stop." }, true) { return .None }
     loop {
         let line = read_prompt(mut reader) catch { ChatInputError { .. } => return .None }
         let input = dialog_trim(line ?? "")
         if review_cancelled(mut review, input, line is .None) { return .Some("error: No answer was given. Do not assume a choice.") }
         if input.starts_with("//") { return .Some(interview_answer(prompt, input[1..].clone())) }
         if !input.starts_with("/") { return .Some(interview_answer(prompt, input)) }
-        if !say("Answer the question, use // for a literal slash or /cancel to stop.", true) { return .None }
+        if !say(if language == .Russian { "Введите ответ, начните его с // для буквального слеша или введите /cancel для отмены." }
+                else { "Answer the question, use // for a literal slash or /cancel to stop." }, true) { return .None }
     }
 }
 

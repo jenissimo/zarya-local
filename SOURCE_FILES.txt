@@ -146,6 +146,7 @@ core/native/ignore_rules.blood
 core/native/image_attach.blood
 core/native/image_paste.blood
 core/native/incident.blood
+core/native/index_lower.blood
 core/native/inspect.blood
 core/native/intent.blood
 core/native/intent_rules.blood
@@ -490,6 +491,7 @@ core/test/posix_sandbox.py
 core/test/posix_sandbox_seccomp.c
 core/test/posix_sandbox_vm.c
 core/test/posix_sessions.py
+core/test/posix_spec.py
 core/test/posix_supervise.c
 core/test/private_switch.py
 core/test/process_meter.py

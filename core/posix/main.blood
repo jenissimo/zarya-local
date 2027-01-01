@@ -11,11 +11,12 @@ priv struct ProjectCall {
     change: Option<FileChange> = .None
     filter_index: Option<u64> = .None
     build: Option<PosixBuild> = .None
+    question: Option<InterviewQuestion> = .None
 }
 
 // Reject the entire batch before any file access if the request includes
 // duplicate IDs, malformed arguments or capabilities outside this profile.
-priv fn inspection_batch(answer: Answer, writable: [str], editable: [str], filters: [str], sandbox: bool) -> Option<Vec<ProjectCall>> needs { SseHost } {
+priv fn inspection_batch(answer: Answer, writable: [str], editable: [str], filters: [str], sandbox: bool, interview: bool) -> Option<Vec<ProjectCall>> needs { SseHost } {
     let calls: Vec<ProjectCall> = []
     let doc = std.json.Doc.new()
     for i in 0..answer.calls.len() {
@@ -31,7 +32,13 @@ priv fn inspection_batch(answer: Answer, writable: [str], editable: [str], filte
         let change: Option<FileChange> = .None
         let filter_index: Option<u64> = .None
         let build: Option<PosixBuild> = .None
-        if name == "bash" {
+        let question: Option<InterviewQuestion> = .None
+        if name == "ask_user" {
+            if !interview || answer.calls.len() != 1 { return .None }
+            let prompt = InterviewQuestion {}
+            if interview_args(doc.root(), mut prompt) != "" { return .None }
+            question = .Some(move prompt)
+        } else if name == "bash" {
             if !sandbox || answer.calls.len() != 1 { return .None }
             build = posix_build_args(doc.root())
             if build is .None { return .None }
@@ -57,7 +64,7 @@ priv fn inspection_batch(answer: Answer, writable: [str], editable: [str], filte
                 if creation is .None { return .None }
             } else { return .None }
         } else if tool_arguments(name, doc.root(), mut input) != "" { return .None }
-        calls.push(ProjectCall { id: call.id.clone(), name, args, input, creation, change, filter_index, build })
+        calls.push(ProjectCall { id: call.id.clone(), name, args, input, creation, change, filter_index, build, question })
     }
     .Some(move calls)
 }
@@ -67,7 +74,7 @@ priv fn inspection_batch(answer: Answer, writable: [str], editable: [str], filte
 priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot,
                      mut memory: ChatMemory, user: str, mut file: PosixLog, language: UiLanguage,
                      mut reader: std.io.StdinLineReader, mut review: TaskReview) -> u8
-    needs { std.sys.Stdio, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ApprovalOS, std.Unsafe }
+    needs { std.sys.Stdio, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ApprovalOS, ReaderOS, std.Unsafe }
 {
     if file.name != "" && file.fd < 0 && !posix_log_open(project, mut file, true, mut memory) {
         return fail_chat("Cannot create this session. Choose a new name and a private state directory.")
@@ -84,7 +91,10 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
     let held: Vec<PosixVersion> = []
     defer posix_release_versions(held.view_linear())
     loop {
-        let schema = if review.spec.mode == .Intent { INSPECT_SCHEMA } else { assigned.clone() }
+        let interview = review.spec.mode == .Interview
+        let schema = if interview && review.spec.explored && review.spec.answers < 4 && !review.spec.wrote { INTERVIEW_INSPECT_SCHEMA }
+                     else if review.spec.mode == .Intent || review.spec.mode == .Spec || interview { INSPECT_SCHEMA }
+                     else { assigned.clone() }
         let turn = Budget {}
         let edits: Vec<ContextReplacement> = []
         if !context_budget(memory.history.view_linear(), schema, memory.bytes + schema.len(), 0, 0, link.limit, mut turn, mut edits) {
@@ -123,9 +133,14 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             let final_row = chat_row("assistant", reply)
             memory.bytes += final_row.len()
             memory.history.push(move final_row)
-            if review.spec.mode == .Intent {
-                if !say(reply, false) { return 1 }
-                let decision = intent_decision(mut review, mut reader, language) ?? return fail_chat("Intent ended without a decision.")
+            if review.spec.mode == .Intent || review.spec.mode == .Spec || interview {
+                let decision = if review.spec.mode == .Spec || interview {
+                    posix_spec_decision(mut review, reply, mut reader, settings, project, mut held,
+                                        memory.history.len(), mut attempted_write, language) ?? return fail_chat("Cannot confirm SPEC.md. Implementation stopped.")
+                } else {
+                    if !say(reply, false) { return 1 }
+                    intent_decision(mut review, mut reader, language) ?? return fail_chat("Intent ended without a decision.")
+                }
                 if review.cancelled {
                     memory.history.truncate(start)
                     memory.bytes = original_bytes
@@ -144,14 +159,15 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         count += stream.answer.calls.len()
         if count > 128 { return fail_chat("Project tool call limit reached.") }
         let batch_start = memory.history.len()
-        let batch = inspection_batch(stream.answer, settings.writable.view_linear(), settings.editable.view_linear(), settings.filters.view_linear(), settings.sandbox)
+        let batch = inspection_batch(stream.answer, settings.writable.view_linear(), settings.editable.view_linear(), settings.filters.view_linear(), settings.sandbox, interview)
             ?? return fail_chat(if settings.read_only { "Invalid read-only tool batch." } else { "Invalid project tool batch or unassigned write." })
         let row = assistant_row(stream.answer, batch.view_linear())
         memory.bytes += row.len()
         memory.history.push(move row)
-        if intent_blocked(mut review, batch.view_linear()) {
+        let barrier = review_barrier(mut review, batch.view_linear())
+        if barrier != "" {
             for item in batch.view_linear() {
-                let denied = result_row(item.id, "error: No calls in this batch ran. $INTENT_REQUEST")
+                let denied = result_row(item.id, "error: No calls in this batch ran. $barrier")
                 memory.bytes += denied.len()
                 memory.history.push(move denied)
             }
@@ -161,7 +177,16 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             let c = batch[i]
             let ok = false
             let interrupted = false
-            let result = if c.build is .Some(call) {
+            let result = if c.question is .Some(question) {
+                let answer = interview_ask(question, mut review, mut reader, language) ?? return fail_chat("Unable to collect the interview answer.")
+                if review.cancelled {
+                    memory.history.truncate(start)
+                    memory.bytes = original_bytes
+                    return 0
+                }
+                let _ = spec_step(mut review.spec, .Completed, "ask", false)
+                answer
+            } else if c.build is .Some(call) {
                 if settings.task is .None {
                     let status = if language == .Russian { "Сборка в песочнице · Ctrl+C для отмены" } else { "Sandbox build · Ctrl+C to cancel" }
                     if !say(status, true) { return 1 }
@@ -182,13 +207,16 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
                 if uncertain { return fail_chat(reply) }
                 reply
             } else if c.name == "read" && settings.editable.len() != 0 {
-                posix_observe(project, c.input, settings.editable.view_linear(), memory.history.len(), mut held) catch {
+                posix_observe(project, c.input, settings.editable.view_linear(), memory.history.len(), mut held, mut ok) catch {
                     ProjectLimit {} => "error: project file exceeds the inspection limit"
                 }
             } else {
                 tool_inspect(project, c.name, c.input, mut ok) catch {
                     ProjectLimit {} => "error: project file or directory exceeds the inspection limit"
                 }
+            }
+            if interview && ok && inspecting(c.name) {
+                let _ = spec_step(mut review.spec, .Observed, "", false)
             }
             let name = c.name
             let args = c.args
@@ -292,7 +320,19 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
         let trimmed = dialog_trim(task)
         if trimmed == "" { continue }
         let review = TaskReview {}
-        if task_command(trimmed, "/intent") || task_command(trimmed, "/build") {
+        if task_command(trimmed, "/spec") || task_command(trimmed, "/interview") {
+            let interview = task_command(trimmed, "/interview")
+            let offset = if interview { 10u64 } else { 5u64 }
+            task = dialog_trim(trimmed[offset..].clone())
+            if task == "" {
+                if !say("/spec TASK   /interview TASK", true) { return 1 }
+                continue
+            }
+            let _ = spec_step(mut review.spec, .Start, "", interview)
+            task.push("\n\n$POSIX_SPEC_REQUEST")
+            if interview { task.push("\n$POSIX_INTERVIEW") }
+            if posix_editable(settings.editable.view_linear(), "SPEC.md") { task.push("\n$POSIX_SPEC_READ") }
+        } else if task_command(trimmed, "/intent") || task_command(trimmed, "/build") {
             let intent = task_command(trimmed, "/intent")
             let offset = if intent { 7u64 } else { 6u64 }
             task = dialog_trim(trimmed[offset..].clone())
@@ -351,6 +391,10 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                 continue
             }
             if cmd == "/help" {
+                if !say(if controls.language == .Russian { "/interview ЗАДАЧА   сначала задать вопросы" }
+                       else { "/interview TASK   ask questions before drafting" }, true) { return 1 }
+                if !say(if controls.language == .Russian { "/spec ЗАДАЧА   обсудить документ до реализации" }
+                       else { "/spec TASK   review a document before implementation" }, true) { return 1 }
                 if !say(if controls.language == .Russian { "/intent ЗАДАЧА   согласовать план   /build ЗАДАЧА   выполнить сразу" }
                        else { "/intent TASK   review a plan   /build TASK   run directly" }, true) { return 1 }
                 if !say(if controls.language == .Russian { "/reader ПУТЬ   открыть файл проекта без обращения к модели" }

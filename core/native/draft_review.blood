@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Each invocation owns notes against one immutable source. A comment alone
 // never counts as acceptance, even when it quotes a command or the document.
-priv fn draft_review_input(mut review: TaskReview, text: str, mut reader: std.io.StdinLineReader) -> Option<str>
+priv fn draft_review_input(mut review: TaskReview, text: str, mut reader: std.io.StdinLineReader, language: UiLanguage) -> Option<str>
     needs { std.sys.Stdio, ApprovalOS, ReaderOS, std.Unsafe }
 {
     let notes = ReaderReview {}
     if !review_input_ready(mut reader) { return .None }
     loop {
         let n = reader_review_count(notes)
-        if !say("SPEC.md   /approve   /cancel   or type feedback\n/reader   /view N   /note N-M comment   /send   /clear   ($n notes)", true) { return .None }
+        if !say(if language == .Russian { "SPEC.md   /approve принять   /cancel отменить   или напишите отзыв\n/reader   /view N   /note N-M текст   /send   /clear   (заметок $n)" }
+                    else { "SPEC.md   /approve   /cancel   or type feedback\n/reader   /view N   /note N-M comment   /send   /clear   ($n notes)" }, true) { return .None }
         let line = read_prompt(mut reader) catch { ChatInputError { .. } => return .None }
         let input = dialog_trim(line ?? "")
         if review_cancelled(mut review, input, line is .None) { return .Some("") }
         let cmd = std.text.ascii_lower_str(input)
         if cmd == "/approve" {
             if n == 0 { return .Some("") }
-            if !say("Send outstanding notes with /send or remove them with /clear before approval.", true) { return .None }
+            if !say(if language == .Russian { "Сначала отправьте заметки через /send или удалите их через /clear." }
+                    else { "Send outstanding notes with /send or remove them with /clear before approval." }, true) { return .None }
             continue
         }
         if cmd == "/reader" {
@@ -32,26 +34,30 @@ priv fn draft_review_input(mut review: TaskReview, text: str, mut reader: std.io
             let start = if cmd == "/view" { 1u64 } else { std.num.parse_u64(dialog_trim(input[6..].clone())) ?? 0 }
             if reader_source_view(text, start, 20, 88) is .Some(page) {
                 if !say(page, false) { return .None }
-            } else if !say("Choose a source line in SPEC.md.", true) { return .None }
+            } else if !say(if language == .Russian { "Выберите строку SPEC.md." }
+                    else { "Choose a source line in SPEC.md." }, true) { return .None }
             continue
         }
         if cmd.starts_with("/note ") {
             if !reader_review_note(mut notes, text, dialog_trim(input[6..].clone())) {
-                if !say("Choose a nonempty line or range and a short comment. Up to 16 notes.", true) { return .None }
+                if !say(if language == .Russian { "Укажите непустую строку или диапазон и короткий комментарий. До 16 заметок." }
+                    else { "Choose a nonempty line or range and a short comment. Up to 16 notes." }, true) { return .None }
             }
             continue
         }
         let feedback = input.clone()
         if cmd == "/send" {
             if n == 0 {
-                if !say("Add a note first or type your feedback directly.", true) { return .None }
+                if !say(if language == .Russian { "Добавьте заметку или напишите отзыв." }
+                    else { "Add a note first or type your feedback directly." }, true) { return .None }
                 continue
             }
             feedback = ""
         } else if cmd.starts_with("//") {
             feedback = input[1..].clone()
         } else if cmd.starts_with("/") {
-            if !say("Unknown review command. Use // for a literal slash.", true) { return .None }
+            if !say(if language == .Russian { "Неизвестная команда. Начните комментарий с //." }
+                    else { "Unknown review command. Use // for a literal slash." }, true) { return .None }
             continue
         }
         if n > 0 {

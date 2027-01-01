@@ -68,7 +68,7 @@ priv fn draft_reminder(mut review: TaskReview) -> str {
     }
 }
 
-priv fn draft_response(mut review: TaskReview, summary: str, mut reader: std.io.StdinLineReader) -> Option<str>
+priv fn draft_response(mut review: TaskReview, summary: str, mut reader: std.io.StdinLineReader, language: UiLanguage) -> Option<str>
     needs { std.sys.Stdio, ApprovalOS, ReaderOS, std.Unsafe, ProjectFs, std.sys.Env }
 {
     if spec_step(mut review.spec, .Ready, "", draft_current(review.draft)) != .Yes {
@@ -87,7 +87,7 @@ priv fn draft_response(mut review: TaskReview, summary: str, mut reader: std.io.
     if !say(summary, false) || !say("\n--- SPEC.md ---", false) || !say(text, false) || !say("--- end SPEC.md ---", false) {
         return .None
     }
-    let feedback = draft_review_input(mut review, text, mut reader) ?? return .None
+    let feedback = draft_review_input(mut review, text, mut reader, language) ?? return .None
     if review.cancelled {
         if !say("Spec review cancelled. SPEC.md remains in the project.", true) { return .None }
         return .Some("The user cancelled draft review. Do not implement it.")

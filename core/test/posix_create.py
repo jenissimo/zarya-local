@@ -192,6 +192,22 @@ class PosixCreate(unittest.TestCase):
         self.assertFalse((self.work / name).exists())
         self.assertEqual(self.snapshot(), before)
 
+    def test_spec_only_publishes_the_approved_revision(self):
+        path = self.work / "SPEC.md"
+        accepted = "# Revision 2\n\nПроверка 🐾\n"
+
+        def revise():
+            self.assertFalse(path.exists())
+            return wire.http(wire.answer(accepted))
+
+        replies = [wire.answer("# Revision 1"), revise, wire.answer(FINAL)]
+        code, out, err, req = self.execute(["--allow-write", "./SPEC.md", "--interactive"], replies,
+                                           "/spec draft it\nadd tests\n/approve\n/exit\n")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(req), 3)
+        self.assertEqual(path.read_bytes(), accepted.encode())
+        self.assertIn("add tests", str(req[1]["messages"]))
+
     def test_interactive_private_is_separate_and_has_no_tools(self):
         name = "interactive-created.txt"
         lines = "/build public question\n/private\nprivate question\n/back\nsecond public\n/exit\n"

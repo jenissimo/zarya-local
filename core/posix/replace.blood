@@ -41,7 +41,7 @@ priv fn posix_fold_versions(mut held: Vec<PosixVersion>, omitted: [ContextReplac
 }
 
 priv fn posix_observe(project: ProjectRoot, input: ToolInput, eligible: [str],
-                      proof: u64, mut held: Vec<PosixVersion>) -> str needs { ProjectFs } fails { ProjectLimit } {
+                      proof: u64, mut held: Vec<PosixVersion>, mut ok: bool) -> str needs { ProjectFs } fails { ProjectLimit } {
     let name = posix_create_name(input.path) ?? ""
     let grant = name != "" && posix_editable(eligible, name)
     if grant && posix_take_version(mut held, name) is .Some(old) {
@@ -50,6 +50,7 @@ priv fn posix_observe(project: ProjectRoot, input: ToolInput, eligible: [str],
     let data = std.bytes.Bytes.new()
     let coverage = Coverage {}
     let result = tool_inspect_read(project, input, mut data, mut coverage)?
+    ok = coverage.valid
     if grant && coverage.valid && coverage.whole && data.len() <= TOOL_BYTES {
         let bytes = data.into_str() ?? return result
         let fd = ProjectFs.hold(project.fd, name, name.len(), bytes, bytes.len())

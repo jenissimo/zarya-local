@@ -44,6 +44,39 @@ class PosixReplace(unittest.TestCase):
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         return [p.read_bytes() for p in folder.iterdir() if p.name != ".gitignore"]
 
+    def test_spec_replacement_requires_a_complete_read_and_preserves_the_original(self):
+        self.path = self.work / "SPEC.md"
+        self.path.write_bytes(b"# Existing\n")
+        approved = "# Accepted\n\nПроверка данных\n"
+        replies = [wire.answer("Uninformed draft"), call("read", "read", {"path": "SPEC.md"}),
+                   wire.answer(approved), call("again", "read", {"path": "SPEC.md"}),
+                   call("rewrite", "write", {"path": "SPEC.md", "content": "different"}), wire.answer(FINAL)]
+        code, out, err, req = self.execute(["--allow-edit", "SPEC.md", "--interactive"], replies,
+                                           "/spec draft it\n/approve\n/exit\n")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(req), len(replies))
+        self.assertNotIn("Uninformed draft", out)
+        self.assertIn("Existing", fixture.results(req[2])["read"])
+        self.assertIn("No calls in this batch ran", fixture.results(req[-1])["rewrite"])
+        self.assertEqual(self.path.read_bytes(), approved.encode())
+        self.assertEqual(self.recovery(), [b"# Existing\n"])
+
+    def test_spec_approval_stops_on_concurrent_replacement(self):
+        path = self.work / "SPEC.md"
+        path.write_bytes(b"# Existing\n")
+
+        def mutate():
+            path.write_bytes(b"changed by another editor\n")
+            return wire.http(wire.answer("# Proposed"))
+
+        replies = [call("r", "read", {"path": "SPEC.md"}), mutate, wire.answer(FINAL)]
+        code, out, err, req = self.execute(["--allow-edit", "SPEC.md", "--interactive"], replies,
+                                           "/spec draft it\n/approve\n/exit\n")
+        self.assertGreater(code, 0, (out, err))
+        self.assertEqual(len(req), 2)
+        self.assertIn("Implementation stopped", err)
+        self.assertEqual(path.read_bytes(), b"changed by another editor\n")
+
     def test_read_then_write_and_edit_retain_original_versions(self):
         original = self.path.read_bytes()
         updated = "новое содержимое\nneedle 🐾\n"

@@ -5,6 +5,8 @@ priv struct TaskReview {
     leave: bool = false
     cancelled: bool = false
     private_chat: bool = false
+    approved_spec: bool = false
+    reminders: u64 = 0
 }
 
 priv fn review_input_ready(mut reader: std.io.StdinLineReader) -> bool
@@ -17,10 +19,91 @@ priv fn review_input_ready(mut reader: std.io.StdinLineReader) -> bool
     true
 }
 
-priv fn intent_blocked(mut review: TaskReview, batch: [ProjectCall]) -> bool {
-    if review.spec.mode != .Auto && review.spec.mode != .Intent { return false }
+priv const POSIX_SPEC_REQUEST: str = "Inspect the project as needed with ls, find, grep or read. Return the full proposed SPEC.md as Markdown in the user's language. Include scope, assumptions, concrete examples, failure and data preservation cases, and acceptance tests. No implementation yet. The host handles document review and any authorized saving. Do not write files or run commands."
+priv const POSIX_SPEC_READ: str = "Read the full existing SPEC.md in a separate read call before proposing its replacement. Preserve relevant requirements."
+
+priv const POSIX_INTERVIEW: str = "Before drafting, inspect the project successfully, then call ask_user alone for one to four important design decisions. Offer two to four choices per question, recommended first. Wait for the user's answers."
+
+priv fn review_barrier(mut review: TaskReview, batch: [ProjectCall]) -> str {
     for call in batch {
-        if spec_step(mut review.spec, .Permit, call.name, false) != .Yes { return true }
+        if review.approved_spec {
+            let path = if call.creation is .Some(new) { new.path.clone() }
+                       else if call.change is .Some(edit) { edit.path.clone() } else { "" }
+            if std.text.ascii_lower_str(path) == "spec.md" { return "Leave the reviewed SPEC.md unchanged." }
+        } else if review.spec.mode == .Spec || review.spec.mode == .Interview {
+            if call.name == "ask_user" {
+                let permit = spec_step(mut review.spec, .Permit, "ask", false)
+                if permit == .CheckQuestion { continue }
+                if permit == .Inspect { return POSIX_INTERVIEW }
+                return "No further questions. $POSIX_SPEC_REQUEST"
+            }
+            if !inspecting(call.name) { return POSIX_SPEC_REQUEST }
+        } else if review.spec.mode == .Auto || review.spec.mode == .Intent {
+            if spec_step(mut review.spec, .Permit, call.name, false) != .Yes { return INTENT_REQUEST }
+        }
     }
-    false
+    ""
+}
+
+// One completed assistant message is the entire draft. The same immutable
+// string is displayed, annotated and (only with a grant) published.
+priv fn posix_spec_decision(mut review: TaskReview, text: str, mut reader: std.io.StdinLineReader,
+                            settings: Options, project: ProjectRoot, mut held: Vec<PosixVersion>,
+                            proof_end: u64, mut attempted_write: bool, language: UiLanguage) -> Option<str>
+    needs { std.sys.Stdio, ApprovalOS, ReaderOS, std.Unsafe, ProjectFs }
+{
+    if text.contains("\x00") || text.len() > PROJECT_BYTES { return .None }
+    if review.spec.mode == .Interview && (!review.spec.explored || review.spec.answers == 0) {
+        review.reminders += 1
+        if review.reminders > 3 { return .None }
+        return .Some(POSIX_INTERVIEW)
+    }
+    let create = posix_editable(settings.writable.view_linear(), "SPEC.md")
+    let edit = posix_editable(settings.editable.view_linear(), "SPEC.md")
+    if edit {
+        let ready = false
+        for version in held.view_linear() {
+            if version.path == "SPEC.md" && version.proof < proof_end { ready = true }
+        }
+        if !ready {
+            review.reminders += 1
+            if review.reminders > 3 || !say(POSIX_SPEC_READ, true) { return .None }
+            return .Some("$POSIX_SPEC_READ\n$POSIX_SPEC_REQUEST")
+        }
+    }
+    let _ = spec_step(mut review.spec, .Completed, "write", false)
+    let label = if language == .Russian {
+        if create { "После одобрения будет создан SPEC.md." }
+        else if edit { "После одобрения SPEC.md будет заменён с сохранением резервной копии." }
+        else { "Документ останется в диалоге. Файл SPEC.md в проекте не создаётся." }
+    } else if create { "Approval creates SPEC.md." } else if edit { "Approval replaces SPEC.md with a recovery copy." }
+                else { "In-memory review. SPEC.md will not be saved to the project." }
+    if !say("--- SPEC.md ---", false) || !say(text, false) || !say("--- end SPEC.md ---", false) ||
+       !say(label, true) || spec_step(mut review.spec, .Review, "", true) != .Yes { return .None }
+    let feedback = draft_review_input(mut review, text, mut reader, language) ?? return .None
+    if review.cancelled { return .Some("") }
+    if feedback != "" {
+        let _ = spec_step(mut review.spec, .RequestReview, "", false)
+        return .Some("User feedback on SPEC.md:\n$feedback\n\nRevise the full document. $POSIX_SPEC_REQUEST")
+    }
+    if create || edit {
+        let uncertain = false
+        let result = if create {
+            posix_create(project, PosixCreate { path: "SPEC.md", content: text.clone() }, mut uncertain)
+        } else {
+            let change = FileChange { path: "SPEC.md", content: text.clone(), write: true }
+            posix_replace(project, change, proof_end, mut held, mut uncertain)
+        }
+        if uncertain || result.starts_with("error:") {
+            let _ = say(result, true)
+            return .None
+        }
+        attempted_write = true
+        if !say(result, true) { return .None }
+    }
+    if spec_step(mut review.spec, .Approve, "", true) != .Yes { return .None }
+    let _ = spec_step(mut review.spec, .Task, "", false)
+    review.approved_spec = true
+    let saved = if create || edit { "The host saved it to SPEC.md." } else { "The reviewed document exists only in this conversation." }
+    .Some("The user approved the latest SPEC.md. $saved Implement and verify it within the original grants. Leave SPEC.md unchanged.")
 }

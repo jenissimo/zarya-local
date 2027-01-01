@@ -295,7 +295,7 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
             workflow_decision(mut review, c.name, settings, mut reader, mut status.bad) ?? return "Cannot read the workflow selection."
         }
         else if c.name == "ask_user" {
-            let value = interview_ask(c.question, mut review, mut reader) ?? return "Unable to collect the interview answer."
+            let value = interview_ask(c.question, mut review, mut reader, ui.language) ?? return "Unable to collect the interview answer."
             status.bad = review.cancelled
             value
         }
@@ -514,7 +514,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                 if !tui_close(mut ui) { return "Cannot release the screen for review." }
                 activity_mark(.Hold)
                 let choice = if drafting(review) {
-                    draft_response(mut review, text, mut reader) ?? return "Spec review ended without a decision."
+                    draft_response(mut review, text, mut reader, ui.language) ?? return "Spec review ended without a decision."
                 } else {
                     if !say(text, false) { return "Cannot show the proposal." }
                     intent_decision(mut review, mut reader, ui.language) ?? return "Intent ended without a decision."

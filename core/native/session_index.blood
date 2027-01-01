@@ -7,35 +7,6 @@ priv struct SessionItem {
     modified: u64
 }
 
-// Rust lowercases the full path before hashing. Blood's scalar lowercase
-// mapping needs separate handling for dotted I and word-final Greek sigma.
-priv fn index_cased(project: str, position: u64, forward: bool) -> bool {
-    let at = position
-    while (forward && at < project.len()) || (!forward && at > 0) {
-        if !forward { at = project.floor_char_boundary(at - 1) }
-        let ch = std.text.decode_char(project, at)
-        if forward { at += ch.len }
-        if ch.c == 39 || ch.c == 46 || ch.c == 0x2019 || std.text.char_width(ch.c) == 0 { continue }
-        return std.text.lower_char(ch.c) != std.text.upper_char(ch.c)
-    }
-    false
-}
-
-priv fn index_lower(project: str) -> str {
-    if !project.contains("Σ") { return std.text.lower(project.replace("İ", "i\u{307}")) }
-    let text = ""
-    let at = 0u64
-    while at < project.len() {
-        let ch = std.text.decode_char(project, at)
-        if ch.c == 0x130 { text.push("i\u{307}") }
-        else if ch.c == 0x3a3 && index_cased(project, at, false) && !index_cased(project, at + ch.len, true) {
-            text.push("ς")
-        } else { text.push_char(std.text.lower_char(ch.c)) }
-        at += ch.len
-    }
-    text
-}
-
 @overflow(wrap)
 priv fn session_label(project: str) -> str {
     let lower = index_lower(project)
