@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <limits.h>
 #include <stdio.h>
@@ -383,4 +384,152 @@ int32_t zarya_undo_write(int32_t dir, int32_t fd, const uint8_t *data, uint64_t 
     }
     if (fsync(fd) || !same_file(dir,fd,UNDO_FILE,&st) || (uint64_t)st.st_size!=len || !dir_identity(dir)) return -1;
     return 0;
+}
+
+
+// Reader state uses a stable lock separate from its atomically replaced data.
+#define READER_LIMIT (512u * 1024u)
+#define READER_FILE "reader.state"
+#define READER_LOCK "reader.lock"
+
+static int reader_lock(int dir, int create) {
+    int created=0;
+    int flags=O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK;
+    int fd=-1;
+    if (create) {
+        fd=openat(dir,READER_LOCK,flags|O_CREAT|O_EXCL,0600);
+        if (fd>=0) created=1;
+        else if (errno!=EEXIST) return -1;
+    }
+    if (fd<0) fd=openat(dir,READER_LOCK,flags);
+    if (fd<0) return -1;
+    struct stat st;
+    if (flock(fd,LOCK_EX|LOCK_NB) || !dir_identity(dir) || !same_file(dir,fd,READER_LOCK,&st) ||
+        st.st_size!=0 || (created && (fsync(fd) || fsync(dir))) ||
+        !same_file(dir,fd,READER_LOCK,&st) || st.st_size!=0 || !dir_identity(dir)) {
+        close(fd); return -1;
+    }
+    return fd;
+}
+
+static int reader_same(const struct stat *a, const struct stat *b) {
+    if (!same_inode(a,b) || a->st_size!=b->st_size || a->st_mode!=b->st_mode ||
+        a->st_uid!=b->st_uid || a->st_gid!=b->st_gid || a->st_nlink!=b->st_nlink) return 0;
+#ifdef __APPLE__
+    return a->st_mtimespec.tv_sec==b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec==b->st_mtimespec.tv_nsec &&
+           a->st_ctimespec.tv_sec==b->st_ctimespec.tv_sec && a->st_ctimespec.tv_nsec==b->st_ctimespec.tv_nsec;
+#else
+    return a->st_mtim.tv_sec==b->st_mtim.tv_sec && a->st_mtim.tv_nsec==b->st_mtim.tv_nsec &&
+           a->st_ctim.tv_sec==b->st_ctim.tv_sec && a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
+#endif
+}
+
+// Returns an open descriptor for an existing file, -2 for absence, -1 for
+// invalid or changed state. Bind contents to the canonical project pathname.
+static int reader_read(int dir, const uint8_t *cwd, uint8_t *out, size_t *len, struct stat *identity) {
+    int fd=openat(dir,READER_FILE,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if (fd<0) return errno==ENOENT ? -2 : -1;
+    struct stat first,last;
+    size_t pathlen=strlen((const char *)cwd);
+    uint8_t header[8];
+    if (!same_file(dir,fd,READER_FILE,&first) || first.st_size<8 ||
+        (uint64_t)first.st_size>READER_LIMIT+SESSION_PATH+8u ||
+        pread(fd,header,sizeof header,0)!=(ssize_t)sizeof header || memcmp(header,"ZRD1",4)) goto fail;
+    uint32_t n=(uint32_t)header[4]|((uint32_t)header[5]<<8)|((uint32_t)header[6]<<16)|((uint32_t)header[7]<<24);
+    if (n!=pathlen || (uint64_t)first.st_size<=8u+n || (uint64_t)first.st_size-8u-n>READER_LIMIT) goto fail;
+    uint8_t path[SESSION_PATH];
+    if (pread(fd,path,n,8)!=(ssize_t)n || memcmp(path,cwd,n)) goto fail;
+    size_t count=(size_t)first.st_size-8u-n, at=0;
+    while (at<count) {
+        ssize_t got=pread(fd,out+at,count-at,(off_t)(8u+n+at));
+        if (got<0 && errno==EINTR) continue;
+        if (got<=0) goto fail;
+        at+=(size_t)got;
+    }
+    if (!same_file(dir,fd,READER_FILE,&last) || !reader_same(&first,&last) || !dir_identity(dir)) goto fail;
+    *identity=last; *len=count;
+    return fd;
+fail:
+    close(fd); return -1;
+}
+
+int64_t zarya_reader_store_load(int32_t root, uint8_t *out, uint64_t cap) {
+    if (!out || cap<READER_LIMIT) return -1;
+    uint8_t cwd[SESSION_PATH];
+    int dir=zarya_session_dir(root,0,cwd,sizeof cwd);
+    if (dir==-2) return 0;
+    if (dir<0) return -1;
+    int lock=-1, fd=-1;
+    int64_t result=-1;
+    struct stat initial;
+    // A missing lock is valid only before a state file exists.
+    if (fstatat(dir,READER_LOCK,&initial,AT_SYMLINK_NOFOLLOW)<0) {
+        if (errno==ENOENT && fstatat(dir,READER_FILE,&initial,AT_SYMLINK_NOFOLLOW)<0 && errno==ENOENT && dir_identity(dir)) result=0;
+        goto done;
+    }
+    lock=reader_lock(dir,0);
+    if (lock<0) goto done;
+    size_t len=0; struct stat st, held;
+    fd=reader_read(dir,cwd,out,&len,&st);
+    if ((fd>=0 || fd==-2) && same_file(dir,lock,READER_LOCK,&held) && held.st_size==0 && dir_identity(dir))
+        result=fd==-2 ? 0 : (int64_t)len;
+done:
+    if (fd>=0) close(fd);
+    if (lock>=0) close(lock);
+    close(dir);
+    return result;
+}
+
+int32_t zarya_reader_store_save(int32_t root, const uint8_t *expected, uint64_t expected_len,
+                                const uint8_t *data, uint64_t len) {
+    if ((!expected && expected_len) || !data || !len || expected_len>READER_LIMIT || len>READER_LIMIT) return -1;
+    uint8_t cwd[SESSION_PATH];
+    int dir=zarya_session_dir(root,1,cwd,sizeof cwd);
+    if (dir<0) return -1;
+    int lock=reader_lock(dir,1), fd=-1, temp=-1, result=-1;
+    uint8_t *old=NULL;
+    char stage[80]="";
+    struct stat prior, now, held;
+    if (lock<0) goto done;
+    old=malloc(READER_LIMIT);
+    if (!old) goto done;
+    size_t oldlen=0;
+    fd=reader_read(dir,cwd,old,&oldlen,&prior);
+    if (fd==-1 || oldlen!=expected_len || (oldlen && memcmp(old,expected,oldlen))) goto done;
+    static _Atomic unsigned counter;
+    for (unsigned tries=0;tries<128;tries++) {
+        unsigned sequence=atomic_fetch_add_explicit(&counter,1,memory_order_relaxed)+1;
+        int n=snprintf(stage,sizeof stage,".reader-%ld-%u.tmp",(long)getpid(),sequence);
+        if (n<0 || (size_t)n>=sizeof stage) goto done;
+        temp=openat(dir,stage,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+        if (temp>=0 || errno!=EEXIST) break;
+    }
+    if (temp<0) goto done;
+    size_t pathlen=strlen((const char *)cwd);
+    uint8_t header[8]={'Z','R','D','1',(uint8_t)pathlen,(uint8_t)(pathlen>>8),(uint8_t)(pathlen>>16),(uint8_t)(pathlen>>24)};
+    const uint8_t *parts[3]={header,cwd,data};
+    size_t lengths[3]={sizeof header,pathlen,(size_t)len};
+    for (size_t i=0;i<3;i++) for (size_t at=0;at<lengths[i];) {
+        ssize_t n=write(temp,parts[i]+at,lengths[i]-at);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) goto done;
+        at+=(size_t)n;
+    }
+    if (fsync(temp) || !same_file(dir,temp,stage,&now) ||
+        !same_file(dir,lock,READER_LOCK,&held) || held.st_size!=0 || !dir_identity(dir)) goto done;
+    if (fd>=0) {
+        if (!same_file(dir,fd,READER_FILE,&now) || !reader_same(&prior,&now)) goto done;
+    } else if (!fstatat(dir,READER_FILE,&now,AT_SYMLINK_NOFOLLOW) || errno!=ENOENT) goto done;
+    if (renameat(dir,stage,dir,READER_FILE)) goto done;
+    if (fsync(dir) || !same_file(dir,temp,READER_FILE,&now) ||
+        !same_file(dir,lock,READER_LOCK,&held) || held.st_size!=0 || !dir_identity(dir)) goto done;
+    result=0;
+done:
+    // Do not unlink a staged name: a same-UID process can substitute it.
+    if (temp>=0) close(temp);
+    if (fd>=0) close(fd);
+    free(old);
+    if (lock>=0) close(lock);
+    close(dir);
+    return result;
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Offline viewer and Spec annotation mode. Ordinary notes stay in memory and
+// Offline viewer and Spec annotation mode. Ordinary notes use a separate shelf and
 // never enter review feedback. Review decisions stay in the caller.
 priv fn reader_find_page(mut page: ReaderPage, sheet: ReaderSheet, back: bool) {
     if reader_search(sheet, page.query, page.focus, back) is .Some(index) {
@@ -13,6 +13,132 @@ priv const READER_DOCUMENTS: u64 = 8
 priv struct ReaderPrevious { file: str, text: str, visit: ReaderVisit }
 priv struct ReaderLocalLink { path: str, anchor: str }
 priv struct ReaderLocalNote { file: str, note: ReaderReviewNote }
+
+// Paths from disk are lookup keys only. Only the normal project reader
+// can open a document, and review snapshots never receive this shelf.
+priv struct ReaderPlace { file: str, visit: ReaderVisit }
+priv struct ReaderShelf {
+    local: Vec<ReaderLocalNote> = []
+    places: Vec<ReaderPlace> = []
+    persistent: bool = false
+    prior: str = ""
+    commit: bool = false
+}
+
+priv fn reader_shelf_key(row: std.json.DocNode) -> Option<str> {
+    let file = (row.at(0) ?? return .None).as_str() ?? return .None
+    if file == "" || file.len() > 4096 || file.contains("\x00") { return .None }
+    .Some(file)
+}
+
+priv fn reader_shelf_load(data: str) -> Option<ReaderShelf> {
+    let shelf = ReaderShelf { persistent: true, prior: data.clone() }
+    if data == "" { return .Some(move shelf) }
+    if data.len() > 512 * 1024 { return .None }
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into_with(data, std.json.ParseOptions { max_depth: 5, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_array() || root.len() != 3 || (root.at(0) ?? return .None).as_u64() != .Some(1u64) { return .None }
+    let places = root.at(1) ?? return .None
+    let notes = root.at(2) ?? return .None
+    if !places.is_array() || places.len() > 64 || !notes.is_array() || notes.len() > 16 { return .None }
+    let it = places.elems()
+    while it.next(places) is .Some(row) {
+        if !row.is_array() || row.len() != 4 { return .None }
+        let file = reader_shelf_key(row) ?? return .None
+        for saved in shelf.places { if saved.file == file { return .None } }
+        let line = (row.at(1) ?? return .None).as_u64() ?? return .None
+        let within = (row.at(2) ?? return .None).as_u64() ?? return .None
+        let above = (row.at(3) ?? return .None).as_u64() ?? return .None
+        if line == 0 || line > READER_MD_BYTES + 1 || within > READER_MD_BYTES || above > 250 { return .None }
+        shelf.places.push(ReaderPlace { file, visit: ReaderVisit { line, within, above } })
+    }
+    let total = 0u64
+    let entries = notes.elems()
+    while entries.next(notes) is .Some(row) {
+        if !row.is_array() || row.len() != 5 { return .None }
+        let file = reader_shelf_key(row) ?? return .None
+        let from = (row.at(1) ?? return .None).as_u64() ?? return .None
+        let to = (row.at(2) ?? return .None).as_u64() ?? return .None
+        let quote = (row.at(3) ?? return .None).as_str() ?? return .None
+        let comment = (row.at(4) ?? return .None).as_str() ?? return .None
+        let whole = from == 0
+        total += quote.len() + comment.len()
+        if total > 65536 || comment.len() > 4096 || reader_review_blank(comment) || comment.contains("\x00") ||
+           quote.len() > 8192 || quote.contains("\x00") || to < from || to > READER_MD_BYTES + 1 ||
+           (whole && (to != 0 || quote != "")) || (!whole && reader_review_blank(quote)) { return .None }
+        shelf.local.push(ReaderLocalNote { file, note: ReaderReviewNote { from, to, quote, comment, whole } })
+    }
+    .Some(move shelf)
+}
+
+priv fn reader_shelf_encode(shelf: ReaderShelf) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[1,[")
+    for i in 0..shelf.places.len() {
+        let place = shelf.places[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        std.json.push_str_bytes(mut out, place.file)
+        out.push_byte(','); out.push_u64(place.visit.line)
+        out.push_byte(','); out.push_u64(place.visit.within)
+        out.push_byte(','); out.push_u64(place.visit.above)
+        out.push_byte(']')
+    }
+    out.push_str("],[")
+    for i in 0..shelf.local.len() {
+        let entry = shelf.local[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        std.json.push_str_bytes(mut out, entry.file)
+        out.push_byte(','); out.push_u64(entry.note.from)
+        out.push_byte(','); out.push_u64(entry.note.to)
+        out.push_byte(','); std.json.push_str_bytes(mut out, entry.note.quote)
+        out.push_byte(','); std.json.push_str_bytes(mut out, entry.note.comment)
+        out.push_byte(']')
+    }
+    out.push_str("]]")
+    if out.len() > 512 * 1024 { return .None }
+    .Some(out.into_str() ?? return .None)
+}
+
+priv fn reader_place_save(mut shelf: ReaderShelf, file: str, sheet: ReaderSheet, page: ReaderPage) {
+    if !shelf.persistent || file.len() > 4096 { return }
+    let visit = reader_visit(sheet, page) ?? return
+    for i in 0..shelf.places.len() {
+        if shelf.places[i].file == file {
+            let _ = shelf.places.try_remove(i)
+            break
+        }
+    }
+    if visit.line == 1 && visit.within == 0 { return }
+    if shelf.places.len() >= 64 { let _ = shelf.places.try_remove(0) }
+    shelf.places.push(ReaderPlace { file: file.clone(), visit })
+}
+
+priv fn reader_place_restore(shelf: ReaderShelf, file: str, sheet: ReaderSheet, mut page: ReaderPage) {
+    for place in shelf.places {
+        if place.file == file {
+            let v = place.visit
+            page.back.push(ReaderVisit { line: v.line, within: v.within, above: v.above })
+            reader_go_back(mut page, sheet)
+            return
+        }
+    }
+}
+
+test "reader shelf validates the whole record and preserves Unicode" {
+    let data = "[1,[[\"a.md\",3,0,1]],[[\"a.md\",3,3,\"текст\",\"note\"],[\"b.md\",0,0,\"\",\"whole\"]]]"
+    let book = reader_shelf_load(data) ?? { assert false; return }
+    assert reader_shelf_encode(book) == .Some(data.clone())
+    assert book.local[1].note.whole
+    for bad in ["[1,[],[]", "[2,[],[]]", "[1,[[\"x\",0,0,0]],[]]", "[1,[],[[\"x\",0,2,\"\",\"a\"]]]",
+                "[1,[],[[\"x\",1,2,\"quoted\",\" \"]]]", "[1,[[\"x\",1,0,0],[\"x\",2,0,0]],[]]"] {
+        assert reader_shelf_load(bad) is .None
+    }
+}
 
 priv fn reader_local_count(notes: Vec<ReaderLocalNote>, file: str) -> u64 {
     let n = 0u64
@@ -218,13 +344,12 @@ priv fn reader_type(mut page: ReaderPage, sheet: ReaderSheet, key: u32, text: st
 }
 
 priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, review: bool, mut notes: ReaderReview,
-                    project: Option<ProjectRoot>) -> bool
+                    project: Option<ProjectRoot>, mut shelf: ReaderShelf) -> bool
     needs { ProjectFs, std.sys.Stdio, ApprovalOS, std.Unsafe }
 {
     let text = initial.clone()
     let file = initial_file.clone()
     let documents: Vec<ReaderPrevious> = []
-    let local: Vec<ReaderLocalNote> = []
     let page = ReaderPage {}
     let sheet = ReaderSheet {}
     let source = false
@@ -233,18 +358,25 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
         if term.width < 16 || term.height < 5 {
             if !reader_paint("Resize / Esc") { return false }
             let key = reader_key(mut term) ?? return false
-            if key == 3 || (key == 27 && page.mode == 0) || (key == 113 && page.mode == 0) { return true }
+            if key == 3 { return true }
+            if (key == 27 || key == 113) && page.mode == 0 {
+                reader_place_save(mut shelf, file, sheet, page)
+                shelf.commit = shelf.persistent
+                return true
+            }
             if key == 27 { page.mode = 0; page.edit = ReaderField {}; page.links = [] }
             continue
         }
         let width = std.num.min(term.width - 2, 512u64)
         let height = std.num.min(term.height - 3, 250u64)
         if sheet.room != width || source != sheet.source {
-            let line = if sheet.rows.len() == 0 { 1u64 } else { sheet.parts[sheet.rows[page.focus].block].line }
+            let first_layout = sheet.rows.len() == 0
+            let line = if first_layout { 1u64 } else { sheet.parts[sheet.rows[page.focus].block].line }
             if reader_sheet(text, width, source) is .Some(next) {
                 sheet = move next
                 page.focus = reader_seek_line(sheet, line)
                 page.top = page.focus.saturating_sub(height / 3)
+                if first_layout { reader_place_restore(shelf, file, sheet, mut page) }
             } else {
                 if sheet.rows.len() == 0 { return false }
                 source = sheet.source
@@ -252,7 +384,7 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
             }
         }
         reader_window(mut page, sheet.rows.len(), height)
-        let count = if review { reader_review_count(notes) } else { reader_local_count(local, file) }
+        let count = if review { reader_review_count(notes) } else { reader_local_count(shelf.local, file) }
         let frame = reader_frame(sheet, page, file, height, review, count)
         if !reader_paint(frame) { return false }
         let key = reader_key(mut term) ?? return false
@@ -264,18 +396,18 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
         if page.mode == 6 {
             if key == 27 { page.mode = 0 }
             else if key == 9 {
-                page.link_at = (page.link_at + 1) % reader_local_count(local, file)
-                let _ = reader_local_display(mut page, local, file, text)
+                page.link_at = (page.link_at + 1) % reader_local_count(shelf.local, file)
+                let _ = reader_local_display(mut page, shelf.local, file, text)
             } else if key == READER_DOWN || key == 'j' {
                 let rows = reader_rows(page.note_text, sheet.room, false)
                 page.note_top = std.num.min(page.note_top + 1, rows.len().saturating_sub(1))
             } else if key == READER_UP || key == 'k' { page.note_top = page.note_top.saturating_sub(1) }
             else if key == 'd' {
-                if reader_local_index(local, file, page.link_at) is .Some(at) { let _ = local.try_remove(at) }
-                if !reader_local_display(mut page, local, file, text) { page.mode = 0; page.message = "Note deleted" }
+                if reader_local_index(shelf.local, file, page.link_at) is .Some(at) { let _ = shelf.local.try_remove(at) }
+                if !reader_local_display(mut page, shelf.local, file, text) { page.mode = 0; page.message = "Note deleted" }
             } else if key == 13 {
-                if reader_local_index(local, file, page.link_at) is .Some(at) {
-                    let note = local[at].note
+                if reader_local_index(shelf.local, file, page.link_at) is .Some(at) {
+                    let note = shelf.local[at].note
                     if note.whole { page.mode = 0 }
                     else if reader_local_matches(note, text) {
                         reader_remember(mut page, sheet)
@@ -314,6 +446,7 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
                         let row: Option<u64> = if open_anchor == "" { .Some(0u64) } else { reader_jump_heading(next, open_anchor) }
                         if row is .Some(destination) {
                             if reader_visit(sheet, page) is .Some(visit) {
+                                reader_place_save(mut shelf, file, sheet, page)
                                 if documents.len() >= READER_DOCUMENTS { let _ = documents.try_remove(0) }
                                 documents.push(ReaderPrevious { file: file.clone(), text: text.clone(), visit })
                                 file = move open_path
@@ -323,6 +456,7 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
                                 page = ReaderPage {}
                                 page.focus = destination
                                 page.top = destination
+                                if open_anchor == "" { reader_place_restore(shelf, file, sheet, mut page) }
                                 continue
                             }
                         }
@@ -334,10 +468,10 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
         }
         if !review && (page.mode == 2 || page.mode == 4) && key == 13 {
             let value = reader_field_text(page.edit)
-            if reader_local_add(mut local, file, text, sheet, page.focus, page.mode == 4, value) {
+            if reader_local_add(mut shelf.local, file, text, sheet, page.focus, page.mode == 4, value) {
                 page.mode = 0
                 page.edit = ReaderField {}
-                page.message = "Note kept until reader closes"
+                page.message = if shelf.persistent { "Note will be saved on close" } else { "Note kept until reader closes" }
             } else { page.message = "Note limit or empty source/comment. Esc to cancel." }
             continue
         }
@@ -346,7 +480,11 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
             continue
         }
         match key {
-            27 | 'q' => return true,
+            27 | 'q' => {
+                reader_place_save(mut shelf, file, sheet, page)
+                shelf.commit = shelf.persistent
+                return true
+            },
             READER_UP | 'k' => page.focus = page.focus.saturating_sub(1),
             READER_DOWN | 'j' => page.focus += 1,
             READER_PGUP => page.focus = page.focus.saturating_sub(height - 1),
@@ -365,6 +503,7 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
                 if page.back.len() > 0 || documents.len() == 0 { reader_go_back(mut page, sheet) }
                 else if documents.try_remove(documents.len() - 1) is .Some(previous) {
                     if reader_sheet(previous.text, width, false) is .Some(next) {
+                        reader_place_save(mut shelf, file, sheet, page)
                         file = previous.file.clone()
                         text = previous.text.clone()
                         sheet = move next
@@ -400,7 +539,7 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
             'w' => page.mode = 4,
             'a' => if !review {
                 page.link_at = 0
-                if !reader_local_display(mut page, local, file, text) { page.message = "No notes for this document" }
+                if !reader_local_display(mut page, shelf.local, file, text) { page.message = "No notes for this document" }
             },
             _ => {},
         }
@@ -478,11 +617,12 @@ priv fn reader_show(file: str, text: str, review: bool, mut notes: ReaderReview)
 priv fn reader_show_checked(file: str, text: str, review: bool, mut notes: ReaderReview, mut fatal: bool) -> bool
     needs { ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
-    reader_show_project(file, text, review, mut notes, mut fatal, .None)
+    let shelf = ReaderShelf {}
+    reader_show_project(file, text, review, mut notes, mut fatal, .None, mut shelf)
 }
 
 priv fn reader_show_project(file: str, text: str, review: bool, mut notes: ReaderReview, mut fatal: bool,
-                            project: Option<ProjectRoot>) -> bool
+                            project: Option<ProjectRoot>, mut shelf: ReaderShelf) -> bool
     needs { ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) {
@@ -496,7 +636,7 @@ priv fn reader_show_project(file: str, text: str, review: bool, mut notes: Reade
         if terminal.input != 0 && !reader_close(mut terminal) { fatal = true }
         return false
     }
-    let shown = reader_loop(mut terminal, file, text, review, mut notes, project)
+    let shown = reader_loop(mut terminal, file, text, review, mut notes, project, mut shelf)
     if !reader_close(mut terminal) {
         let _ = reader_close(mut terminal)
         fatal = true
@@ -505,13 +645,34 @@ priv fn reader_show_project(file: str, text: str, review: bool, mut notes: Reade
     shown
 }
 
+priv fn reader_shelf_enabled(save: bool) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    save && (std.sys.Env.var("ZARYA_NO_SESSION") ?? "") != "1" &&
+        std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+}
+
+priv fn reader_shelf_start(data: Option<str>) -> ReaderShelf {
+    if data is .Some(raw) {
+        if reader_shelf_load(raw) is .Some(saved) { return move saved }
+    }
+    ReaderShelf {}
+}
+
+priv fn reader_shelf_changed(shelf: ReaderShelf) -> Option<str> {
+    if !shelf.commit || (shelf.prior == "" && shelf.local.len() == 0 && shelf.places.len() == 0) { return .Some("") }
+    let encoded = reader_shelf_encode(shelf) ?? return .None
+    if encoded == shelf.prior { return .Some("") }
+    .Some(encoded)
+}
+
+priv const READER_SAVE_FAILED: str = "Could not save reader notes and position. Check private storage or changes from another reader."
+
 // Borrow the same project root and credential restrictions as file tools.
-priv fn reader_project_at(project: ProjectRoot, file: str, mut fatal: bool) -> bool
+priv fn reader_project_at(project: ProjectRoot, file: str, mut fatal: bool, mut shelf: ReaderShelf) -> bool
     needs { ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
     let text = reader_project_text(project, file) ?? return false
     let notes = ReaderReview {}
-    reader_show_project(file, text, false, mut notes, mut fatal, .Some(project.clone()))
+    reader_show_project(file, text, false, mut notes, mut fatal, .Some(project.clone()), mut shelf)
 }
 
 priv const READER_ISSUE: str = "Cannot display document. Choose a readable project-relative UTF-8 text file up to 1 MiB within the layout limits."

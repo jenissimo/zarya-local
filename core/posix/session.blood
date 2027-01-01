@@ -8,9 +8,26 @@ priv extern service PosixStore {
     fn read(dir: i32, fd: i32, @ptr name: [u8], len: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_session_read"
     fn append(dir: i32, fd: i32, @ptr name: [u8], len: u64, offset: u64,
               @ptr data: [u8], count: u64) -> i32 = "zarya_session_append"
+    fn reader_load(root: i32, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_reader_store_load"
+    fn reader_save(root: i32, @ptr expected: [u8], expected_len: u64,
+                   @ptr data: [u8], len: u64) -> i32 = "zarya_reader_store_save"
     fn undo_open(root: i32, mut dir: i32, @ptr mut cwd: [u8], cap: u64) -> i32 = "zarya_undo_open"
     fn undo_read(dir: i32, fd: i32, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_undo_read"
     fn undo_write(dir: i32, fd: i32, @ptr data: [u8], len: u64) -> i32 = "zarya_undo_write"
+}
+
+priv const READER_STORE_BYTES: u64 = 512 * 1024
+
+priv fn reader_store_load(project: ProjectRoot) -> Option<str> needs { ProjectFs, PosixStore } {
+    let buf = Vec.filled<u8>(READER_STORE_BYTES, 0)
+    let count = PosixStore.reader_load(project.fd, mut buf.slice_mut(0, READER_STORE_BYTES), READER_STORE_BYTES)
+    if count < 0 || count.to_u64() > READER_STORE_BYTES { return .None }
+    .Some(std.bytes.to_str(buf.view_linear()[..count.to_u64()]) ?? return .None)
+}
+
+priv fn reader_store_save(project: ProjectRoot, expected: str, data: str) -> bool needs { ProjectFs, PosixStore } {
+    if expected.len() > READER_STORE_BYTES || data.len() > READER_STORE_BYTES { return false }
+    PosixStore.reader_save(project.fd, expected, expected.len(), data, data.len()) == 0
 }
 
 priv const UNDO_RECORD_BYTES: u64 = 768 * 1024

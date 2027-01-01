@@ -32,13 +32,16 @@ class PosixReader(unittest.TestCase):
     def setUp(self):
         project.PosixProject.setUp(self)
         self.env.pop("ZARYA_NO_SESSION", None)
+        self.home.chmod(0o700)
         self.name = "папка/описание проекта.md"
         self.path = self.work / self.name
         self.path.write_text(DOCUMENT, encoding="utf-8")
 
     def tearDown(self):
         self.assertEqual(self.connections, 0, "offline reader contacted the model")
-        self.assertFalse((self.home / "sessions").exists())
+        self.assertFalse(list((self.home / "sessions").glob("**/*.jsonl")))
+        if not hasattr(self, "master"):
+            self.assertFalse((self.home / "sessions").exists())
 
     def redirected(self, *args, lines="", code=0):
         result = subprocess.run([self.exe, *args], cwd=self.work, env=self.env, input=lines.encode(),
@@ -86,7 +89,7 @@ class PosixReader(unittest.TestCase):
                 self.path.write_bytes(content)
                 self.redirected("--reader", self.name, code=1)
 
-    def open_reader(self):
+    def open_reader(self, *, restored=False):
         self.master, self.slave = os.openpty()
         self.addCleanup(os.close, self.master)
         self.addCleanup(os.close, self.slave)
@@ -99,9 +102,12 @@ class PosixReader(unittest.TestCase):
         frame = self.expect("q close")
         self.assertIn(b"\x1b[?1049h", frame)
         self.assertIn(("Markdown  /  " + self.name).encode(), frame)
-        self.assertIn("Начало обзора".encode(), frame)
-        self.assertIn("цвет".encode(), frame)
-        self.assertNotIn("Последняя глава".encode(), frame)
+        if restored:
+            self.assertIn("› Уникальный поиск ЖУК".encode(), CSI.sub(b"", frame))
+        else:
+            self.assertIn("Начало обзора".encode(), frame)
+            self.assertIn("цвет".encode(), frame)
+            self.assertNotIn("Последняя глава".encode(), frame)
         self.assertFalse(termios.tcgetattr(self.slave)[3] & (termios.ICANON | termios.ECHO))
 
     def expect(self, marker, keys=""):
@@ -127,6 +133,44 @@ class PosixReader(unittest.TestCase):
             tail += os.read(self.master, 65536)
         self.assertIn(b"\x1b[?1049l", tail)
         self.assertEqual(project.terminal_settings(termios.tcgetattr(self.slave)), project.terminal_settings(self.original))
+
+    def test_pty_saved_notes_and_position_are_private_and_optional(self):
+        self.open_reader()
+        self.expect("› Уникальный поиск ЖУК", "/ЖУК\r")
+        self.expect("Note will be saved on close", "cзаметка\r")
+        self.close_reader("q")
+        path, = (self.home / "sessions").glob("*/reader.state")
+        saved = path.read_bytes()
+        self.assertIn("заметка".encode(), saved)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.env["ZARYA_NO_SESSION"] = "1"
+        self.open_reader()
+        self.expect("No notes for this document", "a")
+        self.expect("Note kept until reader closes", "wtemporary\r")
+        self.close_reader("q")
+        self.assertEqual(path.read_bytes(), saved)
+        self.env.pop("ZARYA_NO_SESSION")
+        self.open_reader(restored=True)
+        self.expect("заметка", "a")
+        self.expect("Note deleted", "d")
+        self.close_reader("\x1b")
+        self.assertNotIn("заметка".encode(), path.read_bytes())
+        self.open_reader(restored=True)
+        self.expect("No notes for this document", "a")
+        self.close_reader("q")
+
+    def test_pty_reader_preserves_external_change_on_close(self):
+        self.open_reader()
+        self.expect("Note will be saved on close", "wfirst\r")
+        self.close_reader("q")
+        path, = (self.home / "sessions").glob("*/reader.state")
+        self.open_reader()
+        self.expect("Note will be saved on close", "wsecond\r")
+        replacement = path.read_bytes().replace(b"first", b"other")
+        path.write_bytes(replacement)
+        self.expect("Could not save reader notes", "q")
+        self.assertEqual(self.client.wait(timeout=5), 1)
+        self.assertEqual(path.read_bytes(), replacement)
 
     def test_pty_search_headings_source_and_quit(self):
         self.open_reader()

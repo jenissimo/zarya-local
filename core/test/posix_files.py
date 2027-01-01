@@ -46,8 +46,14 @@ class PosixFiles(unittest.TestCase):
         cls.build.cleanup()
 
     def test_locked_recovery_slot(self):
-        source = Path(__file__).with_name("posix_undo_store.c")
-        exe = Path(self.build.name) / "undo-store"
+        self.check_store("posix_undo_store")
+
+    def test_private_reader_store(self):
+        self.check_store("posix_reader_store")
+
+    def check_store(self, name):
+        source = Path(__file__).with_name(name + ".c")
+        exe = Path(self.build.name) / name
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra",
                         str(source), "-o", str(exe)], check=True, timeout=30)
         subprocess.run([exe], check=True, timeout=15)

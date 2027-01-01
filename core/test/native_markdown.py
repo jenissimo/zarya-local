@@ -165,6 +165,7 @@ class Markdown(unittest.TestCase):
 
     def test_real_conpty_local_note_refuses_to_jump_after_source_changes(self):
         import console
+        self.env["ZARYA_NO_SESSION"] = "1"
         self.doc.write_text("# Original source\n\nOrdinary paragraph.\n", encoding="utf8")
         with patch.object(console, "EXE", self.exe):
             app = self.terminal("--reader", self.name)
@@ -186,6 +187,149 @@ class Markdown(unittest.TestCase):
             self.assertTrue(app.ended(4000), app.screen())
         self.assertEqual(self.requests, [])
         self.assertFalse(self.files())
+
+    def test_reader_restores_position_and_note_then_persists_deletion(self):
+        import console
+        self.doc.write_text("# Start\n\n" + "\n".join(f"Paragraph {i}\n" for i in range(80)) +
+                            "\n# Last section\n\nUnique destination.\n", encoding="utf8")
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Start")
+            app.key("/Unique destination\r")
+            self.expect(app, "› Unique destination.")
+            app.key("cRESTORED-NOTE\r")
+            self.expect(app, "Note will be saved on close")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            paths = list((self.home / "reader-blood").glob("*/state.json"))
+            self.assertEqual(len(paths), 1)
+            self.assertIn(b"RESTORED-NOTE", paths[0].read_bytes())
+
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "› Unique destination.")
+            app.key("a")
+            self.expect(app, "RESTORED-NOTE")
+            app.key("d")
+            self.expect(app, "Note deleted")
+            app.key("\x1b")
+            self.assertTrue(app.ended(4000), app.screen())
+
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "› Unique destination.")
+            app.key("a")
+            self.expect(app, "No notes for this document")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            self.assertNotIn(b"RESTORED-NOTE", paths[0].read_bytes())
+            self.assertFalse(list(paths[0].parent.glob(".tmp-*")))
+        self.assertEqual(self.requests, [])
+        self.assertFalse(self.files())
+
+    def test_reader_no_session_neither_loads_nor_changes_saved_state(self):
+        import console
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Заголовок обзора")
+            app.key("cSAVED-NOTE\r")
+            self.expect(app, "Note will be saved on close")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            path, = (self.home / "reader-blood").glob("*/state.json")
+            saved = path.read_bytes()
+
+            self.env["ZARYA_NO_SESSION"] = "1"
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Заголовок обзора")
+            app.key("a")
+            self.expect(app, "No notes for this document")
+            app.key("cTEMPORARY-NOTE\r")
+            self.expect(app, "Note kept until reader closes")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            self.assertEqual(path.read_bytes(), saved)
+            self.env.pop("ZARYA_NO_SESSION")
+
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Заголовок обзора")
+            app.key("a")
+            self.expect(app, "SAVED-NOTE")
+            self.assertNotIn("TEMPORARY-NOTE", app.screen())
+            app.key("\x1b")
+            self.expect(app, "q close")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+        self.assertEqual(self.requests, [])
+
+    def test_reader_preserves_malformed_state(self):
+        import console
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Заголовок обзора")
+            app.key("G")
+            self.expect(app, "› Ищем")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            path, = (self.home / "reader-blood").glob("*/state.json")
+            broken = b'{"broken":\xff\n'
+            path.write_bytes(broken)
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Заголовок обзора")
+            app.key("wUNSAVED\r")
+            self.expect(app, "Note kept until reader closes")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            self.assertEqual(path.read_bytes(), broken)
+        self.assertEqual(self.requests, [])
+
+    def test_reader_does_not_overwrite_concurrent_changes(self):
+        import console
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Заголовок обзора")
+            app.key("wFIRST\r")
+            self.expect(app, "Note will be saved on close")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            path, = (self.home / "reader-blood").glob("*/state.json")
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "1 local notes")
+            changed = path.read_bytes().replace(b"FIRST", b"OTHER")
+            path.write_bytes(changed)
+            app.key("wSECOND\r")
+            self.expect(app, "Note will be saved on close")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            self.assertEqual(path.read_bytes(), changed)
+        self.assertEqual(self.requests, [])
+
+    def test_reader_does_not_follow_linked_state(self):
+        import console
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Заголовок обзора")
+            app.key("G")
+            self.expect(app, "› Ищем")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            path, = (self.home / "reader-blood").glob("*/state.json")
+            target = self.work.parent / "unrelated-reader-state.txt"
+            target.write_text("UNRELATED", encoding="utf8")
+            original = path.with_name("original-state.json")
+            path.rename(original)
+            try:
+                os.symlink(target, path)
+            except (OSError, NotImplementedError):
+                os.link(target, path)
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Заголовок обзора")
+            app.key("wUNSAVED\r")
+            self.expect(app, "Note kept until reader closes")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            self.assertTrue(path.samefile(target))
+            self.assertEqual(target.read_text(encoding="utf8"), "UNRELATED")
+            self.assertTrue(original.is_file())
+        self.assertEqual(self.requests, [])
 
     def test_real_conpty_reload_keeps_position_and_rejects_invalid_utf8(self):
         import console

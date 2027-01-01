@@ -344,6 +344,15 @@ priv fn inspect_banner(file: PosixLog, read_only: bool, can_edit: bool, sandbox:
     say("ZARYA   read-only project   /new   /resume NAME   /private   /effort   /exit\n$mode The local server controls its cache and logs.", true)
 }
 
+priv fn posix_reader_saved(project: ProjectRoot, file: str, save: bool, mut fatal: bool) -> str
+    needs { ProjectFs, PosixStore, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    let shelf = if reader_shelf_enabled(save) { reader_shelf_start(reader_store_load(project)) } else { ReaderShelf {} }
+    if !reader_project_at(project, file, mut fatal, mut shelf) { return READER_ISSUE }
+    let data = reader_shelf_changed(shelf) ?? return READER_SAVE_FAILED
+    if data == "" || reader_store_save(project, shelf.prior, data) { "" } else { READER_SAVE_FAILED }
+}
+
 priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
     needs { ModelAccess, std.sys.Env, std.sys.Stdio, std.sys.Clock, PluginApi, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ReaderOS, ApprovalOS, PosixEditor, std.Unsafe }
 {
@@ -578,9 +587,10 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
             if cmd == "/reader" || cmd.starts_with("/reader ") {
                 let path = dialog_trim(trimmed[7..].clone())
                 let fatal = false
-                if path == "" || !reader_project_at(project, path, mut fatal) {
+                let issue = if path == "" { READER_ISSUE } else { posix_reader_saved(project, path, settings.save, mut fatal) }
+                if issue != "" {
                     if fatal { return fail_chat("Cannot restore the terminal after reading.") }
-                    if !say(READER_ISSUE, true) { return 1 }
+                    if !say(issue, true) { return 1 }
                 }
                 continue
             }
@@ -717,11 +727,12 @@ pub fn main() -> u8 {
             if args.len() == 1 && args[0] == "--reader-diff" { return reader_cli(false) }
             if args.len() == 1 && args[0] == "--reader-blocks" { return reader_cli(true) }
             if args.len() == 2 && args[0] == "--reader" {
-                provide { ProjectFs } {
+                provide { ProjectFs, PosixStore } {
                     let root = project_root() ?? return fail_chat(READER_ISSUE)
                     defer { let _ = project_close(root) }
                     let fatal = false
-                    if !reader_project_at(root, args[1], mut fatal) { return fail_chat(READER_ISSUE) }
+                    let issue = posix_reader_saved(root, args[1], true, mut fatal)
+                    if issue != "" { return fail_chat(issue) }
                     return 0
                 }
             }

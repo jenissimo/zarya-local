@@ -544,10 +544,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !tui_close(mut ui) { return 1 }
             if healthy { let _ = activity_sample(extensions, .Hold, std.sys.Clock.now(), 0, 0) }
             let fatal = false
-            let opened = reader_project_checked(dialog_trim(input[7..].clone()), mut fatal)
+            let issue = reader_project_checked(dialog_trim(input[7..].clone()), settings.save, mut fatal)
             if fatal { return fail_chat("Cannot restore document terminal.") }
             if healthy { let _ = activity_sample(extensions, .Idle, std.sys.Clock.now(), 0, 0) }
-            if !opened && !tui_message(mut ui, .Fail, READER_ISSUE) { return 1 }
+            if issue != "" && !tui_message(mut ui, .Fail, issue) { return 1 }
             if !review_input_ready(mut reader) || (!ui.enabled && !dialog_banner(settings, theme)) { return 1 }
             continue
         }

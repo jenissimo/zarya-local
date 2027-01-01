@@ -413,6 +413,7 @@ core/test/posix_progress.py
 core/test/posix_project.py
 core/test/posix_publish.c
 core/test/posix_reader.py
+core/test/posix_reader_store.c
 core/test/posix_replace.py
 core/test/posix_sandbox.c
 core/test/posix_sandbox.py

@@ -1,14 +1,106 @@
 // SPDX-License-Identifier: Apache-2.0
-priv fn reader_project(file: str) -> bool
-    needs { ProjectFs, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+// Blood reader state has its own project-keyed file, separate from the Rust
+// reader and from conversations. All pins and the writer lock are scoped to
+// one operation; no workspace file is created or changed.
+priv const READER_STORE_LIMIT: u64 = 512 * 1024
+
+priv fn reader_store_path(project: ProjectRoot, create: bool, mut pins: Vec<u64>, mut path: str) -> StoreState
+    needs { ProjectFs, ProjectWrite, std.sys.Env }
 {
-    let fatal = false
-    reader_project_checked(file, mut fatal)
+    if !project_scope() { return .Failed }
+    let (root, state) = store_roots(mut pins) ?? return .Failed
+    let given = std.sys.utf8_to_utf16_nul(project.path)
+    let actual = std.sys.utf8_to_utf16_nul(root)
+    if ProjectFs.compare(given, -1, actual, -1, 1) != 2 { return .Failed }
+    // store_roots pinned the project directory and all its parents.
+    if pins.is_empty() { return .Failed }
+    let info: [u32; 13] = [0; 13]
+    if ProjectFs.info(pins[pins.len() - 1], mut info) == 0 || (info[0] & 0x410) != 0x10 { return .Failed }
+    let volume = info[7]
+    let high = info[11]
+    let low = info[12]
+    let dir = secret_join(secret_join(state, "reader-blood"), journal_hash("$volume-$high-$low/$root"))
+    path = secret_join(dir, "state.json")
+    open_store_folder(dir, create, mut pins)
 }
 
-priv fn reader_project_checked(file: str, mut fatal: bool) -> bool
-    needs { ProjectFs, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+priv fn reader_store_load(project: ProjectRoot) -> Option<str>
+    needs { ProjectFs, ProjectWrite, std.sys.Env }
 {
-    let project = project_root() ?? return false
-    reader_project_at(project, file, mut fatal)
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let path = ""
+    match reader_store_path(project, false, mut pins, mut path) {
+        .Missing => return .Some(""),
+        .Failed => return .None,
+        .Present => {},
+    }
+    let data = std.bytes.Bytes.new()
+    match store_read(path, READER_STORE_LIMIT, mut data) {
+        .Missing => .Some(""),
+        .Failed => .None,
+        .Present => if data.len() == 0 { .None } else { .Some(data.into_str() ?? return .None) },
+    }
+}
+
+// Writers serialize on a private lock and compare the exact prior bytes.
+// A busy lock fails closed; callers can retry without blocking the reader.
+priv fn reader_store_save(project: ProjectRoot, expected: str, data: str) -> bool
+    needs { ProjectFs, ProjectWrite, std.sys.Env }
+{
+    if expected.len() > READER_STORE_LIMIT || data.len() == 0 || data.len() > READER_STORE_LIMIT { return false }
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let path = ""
+    if reader_store_path(project, true, mut pins, mut path) != .Present { return false }
+    let lock_name = store_name("$path.lock") ?? return false
+    let busy = false
+    let lock = store_try_lock(lock_name, mut busy) ?? return false
+    defer { let _ = ProjectFs.close(lock) }
+    let prior = std.bytes.Bytes.new()
+    let state = store_read(path, READER_STORE_LIMIT, mut prior)
+    if state == .Failed || (state == .Missing && expected != "") ||
+       (state == .Present && (expected == "" || !std.bytes.eq(prior.view_of(), expected))) { return false }
+    if state == .Missing { return store_publish(path, data, false) }
+    let dest = store_name(path) ?? return false
+    let random = Vec.filled<u8>(16, 0)
+    if ProjectWrite.random(0, mut random.slice_mut(0, 16), 16, 2) != 0 { return false }
+    let nonce = std.text.to_hex(random)
+    let slash = path.rfind("\\") ?? return false
+    let dir = path[..slash].clone()
+    let stage = store_name(secret_join(dir, ".tmp-$nonce")) ?? return false
+    let backup = store_name(secret_join(dir, ".tmp-old-$nonce")) ?? return false
+    let (pin, fresh) = publish_stage(stage, data) ?? return false
+    let installed = false
+    defer {
+        if !installed { publish_cleanup(stage, fresh) }
+        let _ = ProjectFs.close(pin)
+    }
+    let (old_handle, old) = publish_original(dest, prior.view_of()) ?? return false
+    installed = publish_install(dest, stage, backup, old, fresh, data)
+    // The displaced file can remain delete-pending until its last handle
+    // closes. Report a save failure if old notes are still present.
+    if ProjectFs.close(old_handle) == 0 || !installed || !publish_absent(backup) { return false }
+    let result = publish_pin(dest, fresh) ?? return false
+    ProjectFs.close(result) != 0
+}
+
+priv fn reader_project(file: str) -> str
+    needs { ProjectFs, ProjectWrite, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    let fatal = false
+    reader_project_checked(file, true, mut fatal)
+}
+
+priv fn reader_project_checked(file: str, save: bool, mut fatal: bool) -> str
+    needs { ProjectFs, ProjectWrite, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    let project = project_root() ?? return READER_ISSUE
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let remember = reader_shelf_enabled(save) && store_folder(project.path, false, mut pins)
+    let shelf = if remember { reader_shelf_start(reader_store_load(project)) } else { ReaderShelf {} }
+    if !reader_project_at(project, file, mut fatal, mut shelf) { return READER_ISSUE }
+    let data = reader_shelf_changed(shelf) ?? return READER_SAVE_FAILED
+    if data == "" || reader_store_save(project, shelf.prior, data) { "" } else { READER_SAVE_FAILED }
 }

@@ -14,7 +14,8 @@ pub fn main() -> u8 {
                     }
                 }
                 if args.len() == 2 && args[0] == "--reader" {
-                    if !reader_project(args[1]) { return fail_chat(READER_ISSUE) }
+                    let issue = reader_project(args[1])
+                    if issue != "" { return fail_chat(issue) }
                     return 0
                 }
                 if args.len() == 1 && args[0] == "--reader-diff" { return reader_cli(false) }

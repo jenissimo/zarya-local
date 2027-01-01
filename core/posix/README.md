@@ -155,7 +155,11 @@ Run `/absolute/path/to/zarya-posix --reader README.md` from a project, or use
 Both commands work without a model or server. In a project conversation use
 `/reader README.md`. The viewer uses the file tools' project and credential
 checks and accepts UTF-8 documents up to 1 MiB. Opening a document sends
-no model request and creates no session entry.
+no model request and creates no conversation entry. In a terminal, `q` or
+Esc saves reading positions and local notes including quoted lines to
+`sessions/<project id>/reader.state` under the private state directory.
+Set `ZARYA_NO_SESSION=1` for memory-only reading. See the
+[reader guide](../../reader/blood/README.md#local-notes-and-reading-positions).
 
 Use the arrow keys or PgUp/PgDn to move, `[` and `]` to jump between headings,
 `/` to search, `n` and `N` to repeat, `v` to switch to the source, `l` to
