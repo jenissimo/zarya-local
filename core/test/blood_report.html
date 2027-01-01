@@ -183,6 +183,13 @@ function pairTable(){
  $('pairs').innerHTML=html;
  $('pairs').querySelectorAll('button').forEach(b=>b.onclick=()=>{selected=+b.dataset.p;pairTable();detail()});
 }
+function summaryLabel(code){
+ const labels={'ok':'верно','missing':'нет данных','missing-or-unsafe':'отсутствует или недоступен',
+  'oversize':'превышен размер','unreadable':'ошибка чтения','invalid-json':'ошибка JSON или повтор ключа',
+  'not-object':'ожидался объект','wrong-keys':'неверный набор сервисов','not-integer':'нецелое значение',
+  'wrong-counts':'неверные числа','edit':'правка вместо записи'};
+ return Object.hasOwn(labels,code)?labels[code]:'—';
+}
 function detail(){
  const p=pairs[selected-1], end=Math.max(1,...p.map(r=>r.wall_ms));
  const errors=p.map(r=>Object.keys(r.checks).filter(k=>!r.checks[k]).map(safe).join(', '));
@@ -190,7 +197,10 @@ function detail(){
   const color=c?'b':'a';
   const sum=r.metrics.steps.reduce((s,f)=>s+f.ms,0);
   const segments=r.metrics.steps.map(f=>'<span class="frag" title="'+safe(f.kind)+' · '+fmt(f.ms)+' мс" style="width:'+100*f.ms/Math.max(end,sum)+'%;background:var(--'+color+');opacity:'+(f.kind==='inference'?'.46':'1')+'"></span>').join('');
-  return '<div class="seq"><b class="'+color+'">'+(c?'Blood':'Rust')+'</b><div class="track">'+segments+'</div><strong>'+fmt(sec(r.wall_ms),2)+' с</strong></div>'+(errors[c]?'<p class="warn">Не пройдены проверки '+errors[c]+'</p>':'');
+  const d=r.summary_status;
+  const summary=d?['bjq.exe '+(d.bjq?.map(summaryLabel).join(' → ')||'—'),'запись '+summaryLabel(d.write),'чтение '+summaryLabel(d.read_back),'файл '+summaryLabel(d.file)].map(safe).join(' · '):'';
+  const why=errors[c]?'<p class="warn">Не пройдены проверки '+errors[c]+'</p><p class="dim">'+safe(r.terminal_status||'')+(summary?' · '+summary:'')+'</p>':'';
+  return '<div class="seq"><b class="'+color+'">'+(c?'Blood':'Rust')+'</b><div class="track">'+segments+'</div><strong>'+fmt(sec(r.wall_ms),2)+' с</strong></div>'+why;
  }).join('');
  const row=f=>f?'<td>'+safe(f.kind)+'</td><td>'+fmt(f.ms,2)+'</td><td>'+(f.ok===false?'ошибка':f.ok?'ок':'—')+'</td>':'<td colspan="3"></td>';
  let table='<tr><th>№</th><th class="a">Rust</th><th>мс</th><th>Статус</th><th class="b">Blood</th><th>мс</th><th>Статус</th></tr>';

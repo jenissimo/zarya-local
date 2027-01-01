@@ -124,6 +124,48 @@ class NativeFold(unittest.TestCase):
         result = bodies[-1]["messages"][-1]
         self.assertEqual(result, {"role": "tool", "tool_call_id": "small", "content": small})
 
+    def test_exhausted_context_keeps_tool_exchange_and_original_session(self):
+        self.env.pop("ZARYA_NO_SESSION", None)
+        prior = 'sample "quoted" \\ path 🐈\n' * 170
+        calls = []
+        results = ["result 0", "result 1", "specification " * 850]
+        for index in range(3):
+            name = "SPEC.md" if index == 2 else f"item-{index}.txt"
+            (self.work / name).write_text(results[index], encoding="utf8")
+            payload = agent.call(f"call-{index}", "read", {"path": name})
+            calls.append(wire.http(payload.replace(wire.event({"reasoning_content": wire.HIDDEN}),
+                                                   wire.event({"reasoning_content": prior if index < 2 else wire.HIDDEN}))))
+        bodies, _ = self.run_model(calls + [wire.http(wire.answer(agent.FINAL))], QUESTION)
+        self.assertEqual(len(bodies), 4)
+        final = bodies[-1]["messages"]
+        self.assertEqual(final[1], {"role": "user", "content": QUESTION})
+        self.assertEqual(len(final), 8)
+        self.assertFalse(final[2].get("reasoning_content"))
+        self.assertEqual(final[6]["reasoning_content"], wire.HIDDEN)
+        for index in range(3):
+            action, answer = final[2+2*index:4+2*index]
+            self.assertEqual(action["tool_calls"][0]["id"], f"call-{index}")
+            self.assertEqual(answer, {"role": "tool", "tool_call_id": f"call-{index}", "content": results[index]})
+        journal, = (self.home / "sessions").glob("*/*.jsonl")
+        # A compatible writer may put role after the message content.
+        # Keep the raw row order during replay and only shorten the request.
+        saved = rows(journal)
+        for item in saved:
+            message = item.get("m", {})
+            if message.get("role") == "assistant":
+                message["role"] = message.pop("role")
+        journal.write_bytes(b"".join((json.dumps(item, ensure_ascii=False) + "\n").encode() for item in saved))
+        prefix = journal.read_bytes()
+        compact, _ = self.run_model([wire.http(wire.answer(agent.FINAL))], "Review", "--resume", journal.name)
+        self.assertTrue(journal.read_bytes().startswith(prefix))
+        prior_calls = [m for m in compact[0]["messages"] if m.get("tool_calls")]
+        self.assertEqual(len(prior_calls), 3)
+        self.assertFalse(prior_calls[0].get("reasoning_content"))
+        self.env["ZARYA_CONTEXT"] = "65536"
+        restored, _ = self.run_model([wire.http(wire.answer(agent.FINAL))], FOLLOWUP, "--resume", journal.name)
+        self.assertEqual([row["reasoning_content"] for row in restored[0]["messages"] if row.get("tool_calls")],
+                         [prior, prior, wire.HIDDEN])
+
     def test_unfit_user_request_fails_without_model_or_session_append(self):
         self.env.pop("ZARYA_NO_SESSION", None)
         self.run_model([wire.http(wire.answer(agent.FINAL))], "Keep this conversation")

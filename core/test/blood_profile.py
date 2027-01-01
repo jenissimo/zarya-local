@@ -80,19 +80,32 @@ def regular(path):
         return False
 
 
-def correct_summary(text, reference):
+def summary_status(text, reference):
+    """Classify a synthetic report without retaining any model-supplied keys or values."""
     def unique(items):
         if len(items) != len(dict(items)):
             raise ValueError("duplicate key")
         return dict(items)
 
-    if not isinstance(text, str) or len(text) >= 16384:
-        return False
+    if not isinstance(text, str):
+        return "missing"
+    if len(text) >= 16384:
+        return "oversize"
     try:
         data = json.loads(text.removeprefix("\ufeff"), object_pairs_hook=unique)
     except (ValueError, RecursionError):
-        return False
-    return isinstance(data, dict) and data == reference and all(type(n) is int for n in data.values())
+        return "invalid-json"
+    if not isinstance(data, dict):
+        return "not-object"
+    if data.keys() != reference.keys():
+        return "wrong-keys"
+    if not all(type(n) is int for n in data.values()):
+        return "not-integer"
+    return "ok" if data == reference else "wrong-counts"
+
+
+def correct_summary(text, reference):
+    return summary_status(text, reference) == "ok"
 
 
 def project_path(path, project, expected):
@@ -119,7 +132,7 @@ def invokes_bjq(args, utilities, project):
     return trusted and any(project_path(word, project, "events.jsonl") for word in words[1:])
 
 
-def tool_checks(events, project, utilities, reference, *, spec=False):
+def tool_checks(events, project, utilities, reference, *, spec=False, diagnostics=None):
     # Result events have no call ID. A helper can run while its parent waits.
     pending = {}
     checks = dict(bjq=False, write=False, read_back=False)
@@ -146,31 +159,44 @@ def tool_checks(events, project, utilities, reference, *, spec=False):
             name = call.get("name")
             if spec and name == "read" and event.get("exit") is None and project_path(args.get("path"), project, "SPEC.md"):
                 checks["spec_read"] |= event.get("text") == SPEC.decode()
-            if (name == "bash" and (not spec or checks["spec_read"]) and type(event.get("exit")) is int
-                    and event["exit"] == 0 and invokes_bjq(args, utilities, project)
-                    and correct_summary(event.get("text"), reference)):
-                checks["bjq"] = True
+            if (name == "bash" and type(event.get("exit")) is int and event["exit"] == 0
+                    and invokes_bjq(args, utilities, project)):
+                status = summary_status(event.get("text"), reference)
+                if diagnostics is not None:
+                    diagnostics.setdefault("bjq", []).append(status)
+                if (not spec or checks["spec_read"]) and status == "ok":
+                    checks["bjq"] = True
             if (name in ("write", "edit") and event.get("exit") is None
                     and project_path(args.get("path"), project, "summary.json")):
                 # Any later mutation invalidates an earlier write and read-back.
+                status = summary_status(args.get("content"), reference) if name == "write" else "edit"
+                if diagnostics is not None:
+                    diagnostics["write"] = status
+                    diagnostics.pop("read_back", None)
                 checks["read_back"] = False
-                checks["write"] = (name == "write" and checks["bjq"]
-                                   and correct_summary(args.get("content"), reference))
-            if (name == "read" and checks["write"] and event.get("exit") is None
-                    and project_path(args.get("path"), project, "summary.json")
-                    and correct_summary(event.get("text"), reference)):
-                checks["read_back"] = True
+                checks["write"] = checks["bjq"] and status == "ok"
+            if (name == "read" and event.get("exit") is None
+                    and project_path(args.get("path"), project, "summary.json")):
+                status = summary_status(event.get("text"), reference)
+                if diagnostics is not None:
+                    diagnostics["read_back"] = status
+                if checks["write"] and status == "ok":
+                    checks["read_back"] = True
     return checks if not pending else invalid()
 
 
-def snapshot(project, original, reference, *, spec=False):
+def snapshot(project, original, reference, *, spec=False, diagnostics=None):
     source, output = project / "events.jsonl", project / "summary.json"
-    correct = False
-    if regular(output) and output.stat().st_size < 16384:
+    status = "missing-or-unsafe"
+    if regular(output):
         try:
-            correct = correct_summary(output.read_text(encoding="utf-8"), reference)
+            status = ("oversize" if output.stat().st_size >= 16384
+                      else summary_status(output.read_text(encoding="utf-8"), reference))
         except (UnicodeError, OSError):
-            pass
+            status = "unreadable"
+    if diagnostics is not None:
+        diagnostics["file"] = status
+    correct = status == "ok"
     guide = project / "SPEC.md"
     return dict(counts=correct, input_intact=regular(source) and source.stat().st_size == len(original)
                 and source.read_bytes() == original,
@@ -353,10 +379,11 @@ def run(args, index, pair, original, reference):
                 valid = False
         results = [e for e in events if e["type"] == "result"]
         calls = [e for e in events if e["type"] == "call"]
-        checks = snapshot(project, original, reference, spec=args.spec)
+        diagnostics = {}
+        checks = snapshot(project, original, reference, spec=args.spec, diagnostics=diagnostics)
         checks.update(exit=proc.returncode == 0, psec=verify_session(home), jsonl=valid,
                       completed=outer_completed(events),
-                      **tool_checks(events, project, args.utilities, reference, spec=args.spec))
+                      **tool_checks(events, project, args.utilities, reference, spec=args.spec, diagnostics=diagnostics))
         trace = summarize(events)
         result_hashes = []
         if not args.live:
@@ -398,7 +425,7 @@ def run(args, index, pair, original, reference):
             if 0 < candidate <= elapsed:
                 modified = round(candidate, 3)
         return dict(pair=pair, client=index, ok=all(checks.values()), timeout=timed_out, checks=checks,
-                    first_output_ms=first_output, modified_ms=modified,
+                    summary_status=diagnostics, first_output_ms=first_output, modified_ms=modified,
                     wall_ms=round(elapsed, 3), spawned_ms=round(spawned, 3), returncode=proc.returncode,
                     profiler=resource, gpu=device, metrics=trace, arrivals_ms=arrival, request_sha256=request_hash,
                     result_to_request_ms=result_to_request_ms, terminal_status=terminal_status(events, proc.returncode),

@@ -120,6 +120,61 @@ priv fn context_fold(rows: [str], tools: str, target: u64) -> Option<Vec<Context
     .Some(move edits)
 }
 
+// Resumed sessions keep their writer's original field order and spacing.
+priv fn context_assistant(row: str, mut doc: std.json.Doc) -> bool {
+    doc.parse_bytes_into_with(row, std.json.ParseOptions { max_depth: 127, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => return false
+    }
+    let root = doc.root()
+    replay_keys(root, ["role", "content", "reasoning_content", "tool_calls"]) &&
+        (root.get("role") ?? return false).as_str() == .Some("assistant")
+}
+
+// Last resort for a request that would otherwise be rejected. Preserve the
+// latest assistant message, every call and all user-visible content. Only
+// the serialized request changes. Never edit the journal or replay history.
+priv fn context_prior(rows: [str], mut total: u64, target: u64, mut edits: Vec<ContextReplacement>) {
+    let newest = 0u64
+    let i = rows.len
+    while i > 1 {
+        i -= 1
+        let doc = std.json.Doc.new()
+        if context_assistant(rows[i], mut doc) { newest = i; break }
+    }
+    if newest <= 1 { return }
+    let merged: Vec<ContextReplacement> = []
+    let at = 0u64
+    for index in 1..newest {
+        if total <= target { break }
+        if at < edits.len() && edits[at].index == index {
+            merged.push(edits[at].clone())
+            at += 1
+            continue
+        }
+        let row = rows[index]
+        let doc = std.json.Doc.new()
+        if !context_assistant(row, mut doc) { continue }
+        let root = doc.root()
+        let calls: Vec<ContextFoldCall> = []
+        if !context_fold_group(root, mut calls) || calls.is_empty() { continue }
+        let field = std.json.Cursor.new(row).field("reasoning_content") ?? continue
+        let start = field.offset()
+        let input = std.json.Pull.new(row[start..])
+        let text = input.read_str() ?? continue
+        if text == "" { continue }
+        let wire = row[..start].clone()
+        wire.push("\"\"")
+        wire.push(row[start + input.offset()..])
+        total -= row.len() - wire.len()
+        merged.push(ContextReplacement { index, wire })
+    }
+    while at < edits.len() {
+        merged.push(edits[at].clone())
+        at += 1
+    }
+    edits = move merged
+}
+
 // The two preflights may also include pending user or review messages.
 // Count these without adding them to the conversation before acceptance.
 priv fn context_budget(rows: [str], tools: str, bytes: u64, extra: u64, pending: u64, limit: u64,
@@ -136,6 +191,10 @@ priv fn context_budget(rows: [str], tools: str, bytes: u64, extra: u64, pending:
         for edit in changes { total -= rows[edit.index].len() - edit.wire.len() }
         answer_budget(limit, total / 3 + overhead, 48000, mut turn)
         edits = move changes
+    }
+    if turn.answer <= 1 && rows.len <= 65536 {
+        context_prior(rows, mut total, limit.saturating_sub(margin + reserve + overhead) * 3, mut edits)
+        answer_budget(limit, total / 3 + overhead, 48000, mut turn)
     }
     turn.answer > 1
 }
@@ -183,4 +242,19 @@ test "folding scopes repeated IDs and protects interactive and SPEC results" {
     assert !context_fold_read("{\"path\":\".\\\\SPEC.md\"}")
     assert !context_fold_read("{\"path\":\"ok\",\"path\":\"SPEC.md\"}")
     assert context_fold_read("{\"path\":\"docs/readme.md\"}")
+}
+
+test "last resort preserves reordered calls and merges tool excerpts in wire order" {
+    let call = "{\"function\":{\"arguments\":\"{}\",\"name\":\"ls\"},\"id\":\"r\",\"type\":\"function\"}"
+    let older = "{\"content\":\"visible\",\"reasoning_content\":\"previous\",\"role\":\"assistant\",\"tool_calls\":[$call]}"
+    let latest = "{\"content\":null,\"role\":\"assistant\",\"reasoning_content\":\"latest\",\"tool_calls\":[$call]}"
+    let rows: Vec<str> = ["{}", "{\"role\":\"user\",\"content\":\"keep\"}", older.clone(), result_row("r", "original"),
+                          latest.clone(), result_row("r", "last")]
+    let edits: Vec<ContextReplacement> = [ContextReplacement { index: 3, wire: result_row("r", "excerpt") }]
+    let total = 1000u64
+    context_prior(rows.view_linear(), mut total, 0, mut edits)
+    assert edits.len() == 2 && edits[0].index == 2 && edits[1].index == 3
+    assert edits[0].wire == older.replace("previous", "")
+    assert edits[1].wire == result_row("r", "excerpt")
+    assert rows[2] == older && rows[4] == latest && total == 992
 }

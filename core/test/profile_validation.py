@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from blood_profile import SPEC, outer_completed, replay_calls, terminal_status, tool_checks
+from blood_profile import SPEC, summary_status, outer_completed, replay_calls, terminal_status, tool_checks
 from model_meter import summarize
 
 
@@ -27,6 +27,26 @@ def sequence():
 
 
 class Validation(unittest.TestCase):
+    def test_report_diagnostics_do_not_relax_order_or_keep_supplied_text(self):
+        events = sequence()
+        events[1]["text"] = '{"api":123456}'
+        status = {}
+        verdict = tool_checks(events, "C:/work", "C:/tools", {"api": 1}, diagnostics=status)
+        self.assertEqual(status, {"bjq": ["wrong-counts"], "write": "ok", "read_back": "ok"})
+        self.assertFalse(any(verdict.values()))
+        events.extend([call("write", {"path": "summary.json", "content": '{"private-key":"private-value"}'}),
+                       result(text="private reply")])
+        status = {}
+        tool_checks(events, "C:/work", "C:/tools", {"api": 1}, diagnostics=status)
+        self.assertEqual(status, {"bjq": ["wrong-counts"], "write": "wrong-keys"})
+
+    def test_report_categories(self):
+        for text, status in ((None, "missing"), ("x" * 16384, "oversize"), ("{", "invalid-json"),
+                             ('{"api":1,"api":1}', "invalid-json"), ("[]", "not-object"),
+                             ('{"api":true}', "not-integer"), ('{"api":1.0}', "not-integer"),
+                             ('{"api":1}', "ok")):
+            self.assertEqual(summary_status(text, {"api": 1}), status)
+
     def test_complete_and_aliases(self):
         events = sequence()
         self.assertEqual(check(*events), dict(bjq=True, write=True, read_back=True))
