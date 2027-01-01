@@ -132,7 +132,7 @@ priv fn posix_log_open(project: ProjectRoot, mut file: PosixLog, create: bool, m
 
 // Persist one whole turn, including all call/results, only after a valid stop.
 // Never write the system prompt or rows from the separate private memory.
-priv fn posix_log_commit(mut file: PosixLog, memory: ChatMemory, start: u64, task: str) -> bool needs { PosixStore } {
+priv fn posix_log_commit(mut file: PosixLog, memory: ChatMemory, start: u64) -> bool needs { PosixStore, SseHost } {
     if file.name == "" { return true }
     let count = memory.history.len()
     if file.fd < 0 || start == 0 || start + 2 > count || memory.bytes + INSPECT_SCHEMA.len() > CHAT_INPUT_LIMIT {
@@ -144,7 +144,12 @@ priv fn posix_log_commit(mut file: PosixLog, memory: ChatMemory, start: u64, tas
     for i in start..count {
         let offset = data.len()
         data.push_byte('{')
-        if i == start {
+        // A reviewed task may contain several proposals and operator replies.
+        // Save all of them atomically, with the same replay checks as chat.
+        if memory.history[i].starts_with("{\"role\":\"user\",") {
+            let doc = std.json.Doc.new()
+            if decode(mut doc, memory.history[i], detached_sink()) != .Ok { return false }
+            let task = (doc.root().get("content") ?? return false).as_str() ?? return false
             data.push_str("\"asked\":")
             std.json.push_str_bytes(mut data, task)
             data.push_byte(',')

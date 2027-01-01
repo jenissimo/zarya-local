@@ -10,6 +10,8 @@
 #include <termios.h>
 #include <unistd.h>
 
+int32_t zarya_review_flush(void) { return tcflush(STDIN_FILENO, TCIFLUSH); }
+
 enum { UP = 0x110000, DOWN, PGUP, PGDN, HOME, END, LEFT, RIGHT, RESIZE };
 enum { ERROR_KEY = -1, TIMEOUT = -2, SKIP = -3 };
 

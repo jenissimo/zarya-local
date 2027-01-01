@@ -287,7 +287,7 @@ class PosixBuild(unittest.TestCase):
                               start_new_session=True) as client:
             try:
                 if interactive:
-                    client.stdin.write(("/lang ru\n" + QUESTION + "\n").encode())
+                    client.stdin.write(("/lang ru\n/build " + QUESTION + "\n").encode())
                     client.stdin.flush()
                 child = self.wait_for_sleep(client)
                 os.killpg(client.pid, signal.SIGINT)

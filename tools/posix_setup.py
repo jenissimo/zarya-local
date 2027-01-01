@@ -161,7 +161,7 @@ def regression(exe, *, kernel=None, bwrap=None):
         raise ValueError('Run the regression without Python optimization')
     root = Path(__file__).resolve().parents[1]
     cases = [('posix_files', [])] + [(name, [str(exe)]) for name in (
-        'posix_project', 'posix_sessions', 'posix_create', 'posix_replace', 'posix_interrupt',
+        'posix_project', 'posix_sessions', 'posix_create', 'posix_replace', 'posix_interrupt', 'posix_progress', 'posix_intent',
         'posix_reader', 'native_reader', 'native_blocks')]
     if sys.platform == 'linux':
         cases += [('posix_sandbox', []), ('posix_filter', [str(exe)]),

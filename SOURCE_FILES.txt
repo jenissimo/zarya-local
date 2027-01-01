@@ -148,6 +148,7 @@ core/native/image_paste.blood
 core/native/incident.blood
 core/native/inspect.blood
 core/native/intent.blood
+core/native/intent_rules.blood
 core/native/interview.blood
 core/native/inventory.blood
 core/native/job_host.blood
@@ -256,6 +257,7 @@ core/posix/project_publish.c
 core/posix/reader_tty.blood
 core/posix/reader_tty.c
 core/posix/replace.blood
+core/posix/review.blood
 core/posix/sandbox_linux.c
 core/posix/sandbox_linux.h
 core/posix/session.blood
@@ -476,7 +478,9 @@ core/test/posix_create.py
 core/test/posix_files.py
 core/test/posix_filter.py
 core/test/posix_filter_vm.c
+core/test/posix_intent.py
 core/test/posix_interrupt.py
+core/test/posix_progress.py
 core/test/posix_project.py
 core/test/posix_publish.c
 core/test/posix_reader.py

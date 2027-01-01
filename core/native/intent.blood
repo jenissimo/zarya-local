@@ -22,15 +22,6 @@ priv struct TaskReview {
     verified: bool = false
 }
 
-priv const INTENT_REQUEST: str = "Stay in read-only Intent review. Inspect only with ls, find, grep or read. End this turn with a brief proposal in the user's language, key choices, one concrete example, and how to check it. If changing stored data, include what must survive a failure. Wait for the user's approval."
-priv const INTENT_APPROVED: str = "The user approved the latest Intent proposal for this task. Implement and verify it now, preserving the original requirements and corrections. Submit any needed tools again."
-
-priv fn task_command(text: str, name: str) -> bool {
-    if text.len() < name.len() || text.floor_char_boundary(name.len()) != name.len() { return false }
-    if std.text.ascii_lower_str(text[..name.len()].clone()) != name { return false }
-    text.len() == name.len() || command_edge(std.text.decode_char(text, name.len()).c)
-}
-
 // Check all operations first, including any read ahead of the first write.
 // A denied batch never acquires read coverage and is never replayed.
 priv fn intent_blocked(mut review: TaskReview, batch: [ProjectCall]) -> bool {
@@ -56,47 +47,4 @@ priv fn review_input_ready(mut reader: std.io.StdinLineReader) -> bool
         if ApprovalOS.flush(input.address) == 0 { return false }
     }
     true
-}
-
-priv fn review_cancelled(mut review: TaskReview, input: str, eof: bool) -> bool {
-    let cmd = std.text.ascii_lower_str(dialog_trim(input))
-    review.private_chat = cmd == "/private" || cmd == "/incognito"
-    review.leave = cmd == "/exit" || cmd == "/quit" || eof
-    review.cancelled = review.leave || review.private_chat || cmd == "" || cmd == "/cancel" || cmd == "/cancel-spec"
-    review.cancelled
-}
-
-priv fn intent_decision(mut review: TaskReview, mut reader: std.io.StdinLineReader) -> Option<str>
-    needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
-{
-    if !review_input_ready(mut reader) { return .None }
-    loop {
-        if !say("Intent   /approve to proceed   /cancel to stop   or enter feedback to revise", true) { return .None }
-        let line = read_prompt(mut reader) catch { ChatInputError { .. } => return .None }
-        let input = dialog_trim(line ?? "")
-        let cmd = std.text.ascii_lower_str(input)
-        if cmd == "/approve" {
-            if spec_step(mut review.spec, .ApproveIntent, "", false) != .Yes { return .None }
-            return .Some(INTENT_APPROVED)
-        }
-        // The outer dialog switches modes before reading the next line.
-        if review_cancelled(mut review, input, line is .None) {
-            if !say("Intent cancelled. No changes approved.", true) { return .None }
-            return .Some("The user cancelled this proposal. Do not implement it.")
-        }
-        if cmd.starts_with("/") && !cmd.starts_with("//") {
-            if !say("Unknown review command. Prefix literal feedback with //.", true) { return .None }
-            continue
-        }
-        let feedback = if cmd.starts_with("//") { input[1..].clone() } else { input.clone() }
-        return .Some("User feedback on Intent:\n$feedback\n\n$INTENT_REQUEST")
-    }
-}
-
-test "Intent commands have a real boundary" {
-    assert task_command("/INTENT\tproject", "/intent")
-    assert task_command("/intent\u{a0}猫", "/intent")
-    assert !task_command("/intentions", "/intent")
-    assert !task_command("//intent", "/intent")
-    assert !task_command("/buil猫", "/build")
 }

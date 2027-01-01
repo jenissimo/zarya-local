@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only the current task owns an approval. Session replay supplies messages only.
+priv struct TaskReview {
+    spec: SpecState = SpecState {}
+    leave: bool = false
+    cancelled: bool = false
+    private_chat: bool = false
+}
+
+priv fn review_input_ready(mut reader: std.io.StdinLineReader) -> bool
+    needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
+{
+    if std.sys.Stdio.is_tty(0) {
+        reader = chat_reader()
+        return ApprovalOS.flush() == 0
+    }
+    true
+}
+
+priv fn intent_blocked(mut review: TaskReview, batch: [ProjectCall]) -> bool {
+    if review.spec.mode != .Auto && review.spec.mode != .Intent { return false }
+    for call in batch {
+        if spec_step(mut review.spec, .Permit, call.name, false) != .Yes { return true }
+    }
+    false
+}

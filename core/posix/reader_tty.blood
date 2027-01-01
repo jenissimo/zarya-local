@@ -6,6 +6,7 @@ priv extern service ReaderOS {
 }
 
 priv extern service ApprovalOS {
+    fn flush() -> i32 = "zarya_review_flush"
     fn size(mut width: u64, mut height: u64) -> i32 = "zarya_reader_size"
     fn key() -> i32 = "zarya_reader_key"
 }

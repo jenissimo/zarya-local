@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // There is no Windows console adapter or terminal capability in this build.
-priv struct WatchState {}
+priv struct WatchState {
+    language: UiLanguage = .English
+    last_draw: u64 = 0
+    visible: bool = false
+    progress: bool = false
+}
 
 priv struct ModelLink {
     address: str

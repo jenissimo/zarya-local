@@ -60,6 +60,19 @@ class PosixSessions(unittest.TestCase):
         self.assertTrue(path.read_bytes().endswith(b"\n"))
         return path
 
+    def test_review_replays_only_completed_public_turns(self):
+        replies = [wire.answer(s) for s in ("PROPOSAL", "REVISED", "DONE", "DISCARDED", "SECRET-ANSWER")]
+        self.run_client(["--read-only", "--interactive", "--save-session", "fixture"], replies,
+                        "/intent first\nmore detail\n/approve\n/intent second\n/private\nSECRET-ASK\n/back\n/exit\n")
+        _, _, req = self.run_client(["--read-only", "--resume", "fixture", "-p", "NEXT"],
+                                    [wire.answer("NEXT-ANSWER")])
+        history = str(req[0]["messages"])
+        for expected in ("PROPOSAL", "more detail", "REVISED", "DONE"):
+            self.assertIn(expected, history)
+        for excluded in ("DISCARDED", "SECRET-ASK", "SECRET-ANSWER"):
+            self.assertNotIn(excluded, history)
+            self.assertNotIn(excluded, self.journal().read_text(encoding="utf-8"))
+
     def seed(self, name="fixture"):
         replies = [agent.call("read-once", "read", {"path": self.doc}), wire.answer("SAVED-ANSWER-82")]
         out, _, req = self.run_client(["--read-only", "--save-session", name, "-p", "ORIGINAL-ASK-82"], replies)

@@ -234,7 +234,7 @@ class PosixReplace(unittest.TestCase):
         replies = [call("r", "read", {"path": self.doc}), wire.answer("FIRST-DONE"),
                    call("w", "write", {"path": self.doc, "content": "bad"}), wire.answer("SECOND-DONE")]
         code, out, err, req = self.execute(["--allow-edit", self.doc, "--interactive"], replies,
-                                           "first task\nsecond task\n/exit\n")
+                                           "first task\n/build second task\n/exit\n")
         self.assertEqual(code, 0, (out, err))
         self.assertEqual(len(req), 4)
         self.assertTrue(fixture.results(req[-1])["w"].lower().startswith("error"))

@@ -517,7 +517,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                     draft_response(mut review, text, mut reader) ?? return "Spec review ended without a decision."
                 } else {
                     if !say(text, false) { return "Cannot show the proposal." }
-                    intent_decision(mut review, mut reader) ?? return "Intent ended without a decision."
+                    intent_decision(mut review, mut reader, ui.language) ?? return "Intent ended without a decision."
                 }
                 if !tui_open(mut ui) { return "Cannot reopen the project screen." }
                 let decision = chat_row("user", choice)

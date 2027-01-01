@@ -194,7 +194,7 @@ class PosixCreate(unittest.TestCase):
 
     def test_interactive_private_is_separate_and_has_no_tools(self):
         name = "interactive-created.txt"
-        lines = "public question\n/private\nprivate question\n/back\nsecond public\n/exit\n"
+        lines = "/build public question\n/private\nprivate question\n/back\nsecond public\n/exit\n"
         replies = [agent.call("create", "write", {"path": name, "content": "saved\n"}),
                    wire.answer("PUBLIC-FIRST"), wire.answer("PRIVATE-ANSWER"), wire.answer("PUBLIC-SECOND")]
         code, out, err, req = self.execute(["--allow-write", name, "--interactive"], replies, lines)

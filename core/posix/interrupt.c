@@ -4,6 +4,14 @@
 #define _POSIX_C_SOURCE 200809L
 #include <signal.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+uint64_t zarya_progress_width(void) {
+    struct winsize size;
+    if (ioctl(STDERR_FILENO, TIOCGWINSZ, &size)) return 0;
+    return size.ws_col ? size.ws_col : 80;
+}
 
 static struct sigaction previous;
 static volatile sig_atomic_t stopped;

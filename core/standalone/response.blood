@@ -14,6 +14,8 @@ priv const CHAT_EVENT_LIMIT: u64 = 256 * 1024
 priv enum StreamPreview { Off, Text, Expanded }
 
 priv struct ChatStream {
+    language: UiLanguage = .English
+    interactive: bool = false
     preview: StreamPreview = .Off
     answer: Answer
     line: std.bytes.Bytes

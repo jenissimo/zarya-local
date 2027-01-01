@@ -64,7 +64,7 @@ class PreviewSetup(unittest.TestCase):
                 setup.check('check', ['--preview', '--prefix', str(self.prefix), '--offline', '--full'])
                 smoke.assert_called_once_with(exe)
                 expected = ['posix_files', 'posix_project', 'posix_sessions', 'posix_create', 'posix_replace',
-                            'posix_interrupt', 'posix_reader', 'native_reader', 'native_blocks']
+                            'posix_interrupt', 'posix_progress', 'posix_intent', 'posix_reader', 'native_reader', 'native_blocks']
                 if system == 'linux':
                     expected += ['posix_sandbox', 'posix_filter', 'posix_build']
                 self.assertEqual(len(run.call_args_list), len(expected))

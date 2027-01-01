@@ -65,13 +65,14 @@ priv fn inspection_batch(answer: Answer, writable: [str], editable: [str], filte
 // A failed or incomplete tool batch terminates the session. Never issue a
 // later request from partially updated history.
 priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot,
-                     mut memory: ChatMemory, user: str, task: str, mut file: PosixLog, language: UiLanguage) -> u8
-    needs { std.sys.Stdio, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore }
+                     mut memory: ChatMemory, user: str, mut file: PosixLog, language: UiLanguage,
+                     mut reader: std.io.StdinLineReader, mut review: TaskReview) -> u8
+    needs { std.sys.Stdio, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ApprovalOS, std.Unsafe }
 {
     if file.name != "" && file.fd < 0 && !posix_log_open(project, mut file, true, mut memory) {
         return fail_chat("Cannot create this session. Choose a new name and a private state directory.")
     }
-    let schema = posix_schema(settings)
+    let assigned = posix_schema(settings)
     let start = memory.history.len()
     let original_bytes = memory.bytes
     let attempted_write = false
@@ -83,6 +84,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
     let held: Vec<PosixVersion> = []
     defer posix_release_versions(held.view_linear())
     loop {
+        let schema = if review.spec.mode == .Intent { INSPECT_SCHEMA } else { assigned.clone() }
         let turn = Budget {}
         let edits: Vec<ContextReplacement> = []
         if !context_budget(memory.history.view_linear(), schema, memory.bytes + schema.len(), 0, 0, link.limit, mut turn, mut edits) {
@@ -95,6 +97,8 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         }, edits.view_linear())
         if body.len() > CHAT_BODY_LIMIT { return fail_chat("Project request too large.") }
         let stream = chat_stream(turn.thoughts)
+        stream.language = language
+        stream.interactive = settings.task is .None
         stream.allow_tools = true
         match LineRequest.post(link, body.view_of(), mut stream) {
             .Failed => return fail_chat("Incomplete project response."),
@@ -119,7 +123,20 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             let final_row = chat_row("assistant", reply)
             memory.bytes += final_row.len()
             memory.history.push(move final_row)
-            if !posix_log_commit(mut file, memory, start, task) {
+            if review.spec.mode == .Intent {
+                if !say(reply, false) { return 1 }
+                let decision = intent_decision(mut review, mut reader, language) ?? return fail_chat("Intent ended without a decision.")
+                if review.cancelled {
+                    memory.history.truncate(start)
+                    memory.bytes = original_bytes
+                    return 0
+                }
+                let next = chat_row("user", decision)
+                memory.bytes += next.len()
+                memory.history.push(move next)
+                continue
+            }
+            if !posix_log_commit(mut file, memory, start) {
                 return fail_chat("Cannot save the completed turn. Check the session before continuing.")
             }
             return if say(reply, false) { 0 } else { 1 }
@@ -132,6 +149,14 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         let row = assistant_row(stream.answer, batch.view_linear())
         memory.bytes += row.len()
         memory.history.push(move row)
+        if intent_blocked(mut review, batch.view_linear()) {
+            for item in batch.view_linear() {
+                let denied = result_row(item.id, "error: No calls in this batch ran. $INTENT_REQUEST")
+                memory.bytes += denied.len()
+                memory.history.push(move denied)
+            }
+            continue
+        }
         for i in 0..batch.len() {
             let c = batch[i]
             let ok = false
@@ -248,20 +273,41 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
             return fail_chat("Cannot resume this session. Check the name, project, permissions and journal.")
         }
     }
+    let reader = chat_reader()
     if settings.task is .Some(task) {
         if blank(task) { return fail_chat(POSIX_HELP) }
-        return inspect_turn(settings, config, project, mut memory, chat_row("user", task), task, mut file, settings.language)
+        let direct = TaskReview {}
+        return inspect_turn(settings, config, project, mut memory, chat_row("user", task), mut file, settings.language, mut reader, mut direct)
     }
-    let reader = chat_reader()
+    let enter_private = false
     let controls = ChatControlState { effort: config.effort.clone(), language: settings.language }
     let efforts = GLIMMER_EFFORTS
     if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
     loop {
-        let line = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
+        let line: Option<str> = if enter_private { .Some("/private") } else {
+            read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
+        }
+        enter_private = false
         let task = line ?? return 0
         let trimmed = dialog_trim(task)
         if trimmed == "" { continue }
-        if trimmed.starts_with("/") {
+        let review = TaskReview {}
+        if task_command(trimmed, "/intent") || task_command(trimmed, "/build") {
+            let intent = task_command(trimmed, "/intent")
+            let offset = if intent { 7u64 } else { 6u64 }
+            task = dialog_trim(trimmed[offset..].clone())
+            if task == "" {
+                if !say("/intent TASK   /build TASK", true) { return 1 }
+                continue
+            }
+            if intent {
+                let _ = spec_step(mut review.spec, .StartIntent, "", false)
+                task.push("\n\n$INTENT_REQUEST")
+            } else {
+                let _ = spec_step(mut review.spec, .Direct, "", false)
+                let _ = spec_step(mut review.spec, .Task, "", false)
+            }
+        } else if trimmed.starts_with("/") {
             let cmd = std.text.ascii_lower_str(trimmed)
             if cmd == "/exit" || cmd == "/quit" { return 0 }
             if cmd == "/reader" || cmd.starts_with("/reader ") {
@@ -305,6 +351,8 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                 continue
             }
             if cmd == "/help" {
+                if !say(if controls.language == .Russian { "/intent ЗАДАЧА   согласовать план   /build ЗАДАЧА   выполнить сразу" }
+                       else { "/intent TASK   review a plan   /build TASK   run directly" }, true) { return 1 }
                 if !say(if controls.language == .Russian { "/reader ПУТЬ   открыть файл проекта без обращения к модели" }
                        else { "/reader PATH   read a project file offline" }, true) { return 1 }
                 if !say(ui_help(controls.language, "/lang          interface language"), true) { return 1 }
@@ -319,6 +367,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
             } else if !say("Unknown command. Use /help.", true) { return 1 }
             continue
         }
+        if review.spec.mode == .Open { let _ = spec_step(mut review.spec, .Ordinary, "", false) }
         let user = chat_row("user", task)
         let budget = Budget {}
         let edits: Vec<ContextReplacement> = []
@@ -327,8 +376,9 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
             if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
             continue
         }
-        let result = inspect_turn(settings, config, project, mut memory, user, task, mut file, controls.language)
-        if result != 0 { return result }
+        let result = inspect_turn(settings, config, project, mut memory, user, mut file, controls.language, mut reader, mut review)
+        if result != 0 || review.leave { return result }
+        enter_private = review.private_chat
     }
 }
 

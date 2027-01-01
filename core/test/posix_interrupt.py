@@ -129,7 +129,7 @@ class PosixInterrupt(unittest.TestCase):
 
     def test_completed_write_is_retained_and_reported(self):
         self.start("--allow-write", "new.txt", "--interactive")
-        self.send(CANCEL)
+        self.send("/build " + CANCEL)
         self.exchange(CANCEL, agent.call("completed-write", "write", {"path": "new.txt", "content": "saved"}))
         self.exchange(None, after_write=True)
         self.send("NEXT", "/exit")

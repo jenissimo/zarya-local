@@ -138,6 +138,8 @@ priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task:
             continue
         }
         let stream = chat_stream(turn.thoughts)
+        stream.language = controls.language
+        stream.interactive = task is .None
         match LineRequest.post(link, body.view_of(), mut stream) {
             .Failed => return fail_chat("Local model request failed. Check the server and ZARYA_URL."),
             .Cancelled => {
