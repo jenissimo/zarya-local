@@ -213,6 +213,23 @@ static void version_tests(int root) {
     version_equals(saved,"late",4,0600);
     version_equals("version","new",3,0600);
     assert(!zarya_release(prior) && !unlink(saved) && !unlink("version"));
+    // A verified exchange returns the new inode, not a later pathname open.
+    create_version("version","old",3,0600);
+    prior=hold_version(root,"version","old",3);
+    memset(backup,0,sizeof backup);
+    int published=zarya_replace_version_held(root,(const uint8_t *)"version",7,prior,
+        (const uint8_t *)"old",3,(const uint8_t *)"new",3,backup,sizeof backup);
+    assert(published>=0);
+    int current=hold_version(root,"version","new",3);
+    assert(current>=0 && zarya_same_version(published,current)==1);
+    assert(!zarya_release(current));
+    create_version("version-other","new",3,0600);
+    assert(!rename("version-other","version"));
+    current=hold_version(root,"version","new",3);
+    assert(current>=0 && zarya_same_version(published,current)==0);
+    assert(snprintf(saved,sizeof saved,".zarya-recovery/%s",backup)>0);
+    assert(!zarya_release(current) && !zarya_release(published) && !zarya_release(prior));
+    assert(!unlink(saved) && !unlink("version"));
     create_version("version",NULL,0,0600);
     int held=hold_version(root,"version",NULL,0);
     assert(held>=0 && replace_version(root,"version",held,NULL,0,NULL,0)==0);

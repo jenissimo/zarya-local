@@ -417,6 +417,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
     }
     let enter_private = false
     let undo = PosixUndo {}
+    defer posix_reset_undo(mut undo)
     let controls = ChatControlState { effort: config.effort.clone(), language: settings.language }
     let efforts = GLIMMER_EFFORTS
     if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
@@ -482,6 +483,19 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                     continue
                 }
                 if !review_input_ready(mut reader) { return fail_chat("Cannot prepare confirmation.") }
+                // Bind confirmation to the inspected inode, even if another process
+                // replaces the path with identical bytes while the prompt is open.
+                let expected = if redo { undo.before.clone() } else { undo.after.clone() }
+                let fd = ProjectFs.hold(project.fd, undo.path, undo.path.len(), expected, expected.len())
+                if fd < 0 {
+                    if !say("File changed or is unavailable. No undo or redo was performed.", true) { return 1 }
+                    continue
+                }
+                defer { let _ = ProjectFs.release(fd) }
+                if ProjectFs.same_version(fd, undo.fd) != 1 {
+                    if !say("File changed or is unavailable. No undo or redo was performed.", true) { return 1 }
+                    continue
+                }
                 let label = if redo { "Redo" } else { "Undo" }
                 let path = undo.path
                 if !say("$label the latest single replacement of $path? Type yes to confirm:", true) { return 1 }
@@ -491,7 +505,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                     continue
                 }
                 let affected = false
-                let message = posix_undo_apply(project, settings, mut undo, redo, mut affected)
+                let message = posix_undo_apply(project, settings, mut undo, redo, fd, mut affected)
                 if affected {
                     posix_log_close(mut file)
                     memory = chat_memory(config.system)
@@ -519,7 +533,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 let changed = false
                 let message = posix_access(mut settings, trimmed[7..].clone(), can_grant_files, mut changed)
                 if changed {
-                    undo = PosixUndo {}
+                    posix_reset_undo(mut undo)
                     // Do not carry a stale assignment, schema or earlier tool
                     // calls into a conversation after rights have changed.
                     schema = posix_schema(settings)
@@ -549,7 +563,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 continue
             }
             if cmd == "/new" || cmd == "/clear" {
-                undo = PosixUndo {}
+                posix_reset_undo(mut undo)
                 posix_log_close(mut file)
                 memory = chat_memory(config.system)
                 if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
@@ -595,12 +609,12 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 posix_log_close(mut file)
                 file = move next
                 memory = move restored
-                undo = PosixUndo {}
+                posix_reset_undo(mut undo)
                 if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
                 continue
             }
             if cmd == "/private" || cmd == "/incognito" {
-                undo = PosixUndo {}
+                posix_reset_undo(mut undo)
                 // A single buffered reader spans both modes. Never hand the
                 // private chat project memory, tool results or a project prompt.
                 let chat = chat_config(PROMPT_SOURCE, settings.model, config.effort, 98304)
@@ -660,7 +674,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
             if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
             continue
         }
-        undo = PosixUndo {}
+        posix_reset_undo(mut undo)
         let result = inspect_turn(settings, config, project, mut memory, user, mut file, controls.language, mut reader, mut review, mut undo)
         if result != 0 || review.leave { return result }
         enter_private = review.private_chat

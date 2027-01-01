@@ -339,9 +339,9 @@ static int replace_exchange(int parent, const char *leaf, int dir, const char *s
 // -1: no swap; 0: swapped and checked; 2: swapped but conflicted or not
 // durable. On both 0 and 2 backup contains the retained sibling basename.
 // Do not discard it automatically: another editor may still hold its inode.
-int32_t zarya_replace_version_named(int32_t root, const uint8_t *path, uint64_t path_len,
+static int32_t replace_version_internal(int32_t root, const uint8_t *path, uint64_t path_len,
     int32_t held, const uint8_t *expected, uint64_t expected_len,
-    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity) {
+    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity, int *published) {
     if (held<0 || (!expected && expected_len) || (!data && data_len) ||
         expected_len>Z_PUBLISH_LIMIT || data_len>Z_PUBLISH_LIMIT || !backup || capacity<45) return -1;
     backup[0]=0;
@@ -386,10 +386,36 @@ done:
     // Never unlink by a checked pathname: a concurrent same-UID process can
     // replace that name between the check and unlink. Even a failed staging
     // file is left inside the private, ignored recovery directory.
-    if (temp>=0 && close(temp) && result==0) result=2;
     if (dir>=0 && close(dir) && result==0) result=2;
     close_walk(&w);
+    // Transfer the exact inode verified at the exchange boundary to the
+    // caller. A later reopen could accept an identical substituted file.
+    if (result==0 && published) { *published=temp; temp=-1; }
+    if (temp>=0 && close(temp) && result==0) result=2;
     return result;
+}
+
+int32_t zarya_replace_version_named(int32_t root, const uint8_t *path, uint64_t path_len,
+    int32_t held, const uint8_t *expected, uint64_t expected_len,
+    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity) {
+    return replace_version_internal(root,path,path_len,held,expected,expected_len,data,data_len,backup,capacity,NULL);
+}
+
+// Return the verified destination descriptor, -1 for no exchange, or -2
+// for an exchange whose result was not verified and made durable.
+int32_t zarya_replace_version_held(int32_t root, const uint8_t *path, uint64_t path_len,
+    int32_t held, const uint8_t *expected, uint64_t expected_len,
+    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity) {
+    int published=-1;
+    int result=replace_version_internal(root,path,path_len,held,expected,expected_len,data,data_len,backup,capacity,&published);
+    return result==0 ? published : result==-1 ? -1 : -2;
+}
+
+// Both descriptors must name the same live inode. The caller independently
+// verifies the current pathname and contents with zarya_hold_version.
+int32_t zarya_same_version(int32_t a, int32_t b) {
+    struct stat x,y;
+    return a>=0 && b>=0 && !fstat(a,&x) && !fstat(b,&y) && same_id(&x,&y);
 }
 
 int32_t zarya_replace_version(int32_t root, const uint8_t *path, uint64_t path_len,

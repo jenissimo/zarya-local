@@ -11,7 +11,8 @@ priv shareable extern service ProjectFs {
     fn publish(fd: i32, @ptr path: [u8], path_len: u64, @ptr data: [u8], size: u64) -> i32 = "zarya_publish_new"
     fn hold(fd: i32, @ptr path: [u8], path_len: u64, @ptr expected: [u8], size: u64) -> i32 = "zarya_hold_version"
     fn swap_file(fd: i32, @ptr path: [u8], path_len: u64, held: i32, @ptr expected: [u8], old_size: u64,
-                 @ptr data: [u8], size: u64, @ptr mut backup: [u8], room: u64) -> i32 = "zarya_replace_version_named"
+                 @ptr data: [u8], size: u64, @ptr mut backup: [u8], room: u64) -> i32 = "zarya_replace_version_held"
+    fn same_version(a: i32, b: i32) -> i32 = "zarya_same_version"
     fn recovery_compare(fd: i32, @ptr path: [u8], path_len: u64, @ptr backup: [u8], backup_len: u64) -> i32 = "zarya_recovery_compare"
     fn inspect(fd: i32, mode: u32, @ptr path: [u8], path_len: u64,
                @ptr mut out: [u8], cap: u64) -> i64 = "zarya_inspect"
