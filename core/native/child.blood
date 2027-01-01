@@ -278,7 +278,7 @@ priv fn child_life_abort(mut life: ChildLife, mut report: ChildReport, console_e
 priv fn child_life_finish(mut life: ChildLife, mut report: ChildReport) -> u32
     needs { ChildPipe, WinJobs, WinLaunch, std.sys.Clock }
 {
-    while !child_life_reap(mut life, mut report) { ChildPipe.pause(2) }
+    while !child_life_reap(mut life, mut report) { std.sys.Clock.sleep(std.time.millis(2)) }
     life.result
 }
 
@@ -361,7 +361,7 @@ priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
         // Drain actively without an extra PeekNamedPipe. When quiet, wake
         // immediately on process exit instead of sleeping through completion.
         if before != life.received { continue }
-        if life.ended { ChildPipe.pause(2); continue }
+        if life.ended { std.sys.Clock.sleep(std.time.millis(2)); continue }
         let wait = WinJobs.wait(life.child.process, 4)
         if wait != 0 && wait != 258 {
             life.result = win_failure()
