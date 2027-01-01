@@ -339,6 +339,7 @@ class Managed(unittest.TestCase):
         self.pause.unlink()
         owner = self.client("--private", stdin="one\ntwo\n/exit\n")
         _, private = self.starts()
+        self.assertFalse(running(private["pid"]), "private listener outlived the client")
         self.gone(public)
         self.gone(private)
         self.assertEqual(private["private_owner"], owner)

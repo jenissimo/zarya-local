@@ -17,6 +17,9 @@ priv struct ModelLink {
     defaults: str = ""
     extra: str = ""
     child: WinChild = WinChild {}
+    // The Python venv launcher can exit before the CUDA process releases
+    // its socket. Keep a wait-only handle for the private job's lifetime.
+    private_server: u64 = 0
     gate: u64 = 0
     pid_file: str = ""
     pins: Vec<u64> = []
@@ -75,7 +78,8 @@ priv fn engine_loading_close(mut state: WatchState, mut link: ModelLink, ui: Tui
 
 priv fn close_link(mut link: ModelLink) needs { WinLaunch, WinJobs, ProjectFs, ProjectWrite, ChildPipe } {
     if link.gate == 0 && link.pins.len() == 0 && link.child.job == 0 { return }
-    engine_cleanup(mut link.child, link.pid_file)
+    engine_cleanup(mut link.child, link.pid_file, link.private_server)
+    link.private_server = 0
     if link.gate != 0 {
         let _ = ProjectFs.close(link.gate)
         link.gate = 0
@@ -178,7 +182,8 @@ priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop
         // process this client started. Never reconnect by address alone.
         if owner == 0 || link.gate == 0 || WinJobs.wait(link.child.process, 0) != 258
             || engine_probe(profile.address, mut info, mut loading, ui) != .Online || !info.ready
-            || info.owner != owner || info.launcher != WinJobs.id(link.child.process)
+            || info.owner != owner || info.launcher != WinJobs.id(link.child.process) || info.engine != link.pid
+            || (link.private_server != 0 && WinJobs.wait(link.private_server, 0) != 258)
             || !engine_check(profile, info, false) { return ENGINE_UNKNOWN }
         link.pid = info.engine
         link.limit = std.num.min(link.limit, info.room)
@@ -239,6 +244,12 @@ priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop
         if !engine_start(profile, owner, mut link.child) { return ENGINE_FAILED }
         let issue = engine_wait(profile, owner, link.child, mut info, mut loading, ui)
         if issue != "" { return issue }
+        if owner != 0 && info.engine != info.launcher {
+            let server = EngineOS.open(0x100000, 0, info.engine)
+            if !win_owned(server) { return ENGINE_UNKNOWN }
+            link.private_server = server
+            if !engine_tcp(profile.port, 0, info.engine) || WinJobs.wait(server, 0) != 258 { return ENGINE_UNKNOWN }
+        }
         // Complete cancellation while this client still owns the job.
         if !engine_loading_tick(mut loading, true, ui) { return ENGINE_TERMINAL }
         if owner == 0 && !engine_detach(mut link.child) { return ENGINE_FAILED }

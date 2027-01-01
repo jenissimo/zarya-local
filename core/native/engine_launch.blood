@@ -84,12 +84,18 @@ priv fn engine_detach(mut child: WinChild) -> bool needs { WinLaunch, std.Unsafe
     true
 }
 
-priv fn engine_cleanup(mut child: WinChild, path: str)
+priv fn engine_cleanup(mut child: WinChild, path: str, server: u64)
     needs { WinLaunch, WinJobs, ProjectFs, ProjectWrite, ChildPipe }
 {
     if child.job == 0 { return }
     let launcher = WinJobs.id(child.process)
     let _ = job_kill(child.job)
+    if server != 0 {
+        // A job's ActiveProcesses can already be zero during process
+        // teardown. Hold the lease until the listener itself signals.
+        let _ = WinJobs.wait(server, 10000)
+        let _ = WinLaunch.close(server)
+    }
     let _ = WinJobs.wait(child.process, 5000)
     for _ in 0..200 {
         if !job_active(child.job) {

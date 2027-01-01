@@ -161,6 +161,12 @@ Only these five events are supported. The profile lifetime is one project task. 
 
 ## Managed QEngine on Windows
 
+For a live release check use a dedicated idle installation and a free GPU. Close other clients first and keep them closed for the whole test. The command loads Muse twice, uses a disposable profile and project, and stops the managed server. It checks a random file identifier, session resume, protected writing and readback, private profile isolation and shutdown. The model may answer differently on another run. This optional test is separate from offline CI.
+
+~~~powershell
+python -B -X utf8 core/test/native_muse.py out/native/zarya.exe --install C:\path\to\installation --release local --exclusive
+~~~
+
 For a side-by-side trial, run the new executable by full path from a separate project and set `ZARYA_HOME` to a fresh directory outside that project in the trial shell. Keep the installed release name in `ZARYA_RELEASE`. Close the trial shell to discard its environment changes. The model installation and server state are still shared. A private request can replace an idle public server.
 
 Use an ordinary project task or `--read-only` to test `/resume`. A restricted `--allow-write` task has no resumable session. With `--protect` its recovery records still exist separately. Run `--check-engine` from the intended project directory to check for an unsafe overlap, inaccessible folders or a missing or disallowed file before loading weights.
