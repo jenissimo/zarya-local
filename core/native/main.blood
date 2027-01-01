@@ -60,6 +60,8 @@ pub fn main() -> u8 {
                 }
                 let grants = output_config(mut settings.outputs, settings.ask_output)
                     ?? return fail_chat("Use distinct, empty or new project directories for --allow-output.")
+                let startup = WinSandbox {}
+                defer psec_release(mut startup)
                 if settings.sandbox {
                     let fields = Fields { bad: true }
                     let stop = false
@@ -72,6 +74,9 @@ pub fn main() -> u8 {
                         run_check(ShellCheck {}, true, mut fields, mut stop, mut probe, mut empty, false, mut cancelled, bus, mut book, .Ordinary, TuiScreen {})
                     }
                     let _ = std.sync.Mutex.into_inner(move bus)
+                    if settings.protect && settings.task is .Some(_) && !fields.bad && !stop {
+                        startup = std.mem.replace(mut book.probe, WinSandbox {})
+                    }
                     job_release(move book)
                     if fields.bad || stop { return fail_chat(error) }
                 }
@@ -80,7 +85,7 @@ pub fn main() -> u8 {
                 let config = project_config(settings) ?? return fail_chat("Invalid Lua prompt or model settings.")
                 config.system.push(rule)
                 config.system.push(grants)
-                provide { ManagedAccess, std.tasks.Tasks.Live } { run_project(mut settings, config) }
+                provide { ManagedAccess, std.tasks.Tasks.Live } { run_project(mut settings, config, mut startup) }
             }
         }
     }

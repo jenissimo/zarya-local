@@ -20,6 +20,8 @@ priv struct JobResult {
 }
 
 priv linear struct JobBook {
+    // Only the startup check may leave a drained environment for the caller.
+    probe: WinSandbox = WinSandbox {}
     leases: Vec<JobLease>
     done: Vec<JobResult> = []
     count: u32 = 0
@@ -39,7 +41,8 @@ priv fn job_book() -> JobBook {
 }
 
 priv fn job_release(move book: JobBook) needs { Psec } {
-    let JobBook { leases, .. } = move book
+    let JobBook { leases, probe, .. } = move book
+    psec_release(mut probe)
     Vec.drain_with(move leases) { move permit =>
         let JobLease { wall, .. } = move permit
         sandbox_close(move wall)

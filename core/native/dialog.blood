@@ -162,7 +162,7 @@ priv fn dialog_preview(rows: [str]) -> bool needs { std.sys.Stdio, SseHost } {
     true
 }
 
-priv fn run_project(mut settings: Options, config: ChatConfig) -> u8
+priv fn run_project(mut settings: Options, config: ChatConfig, mut startup: WinSandbox) -> u8
     needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, UiLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
@@ -170,13 +170,13 @@ priv fn run_project(mut settings: Options, config: ChatConfig) -> u8
     let ui = TuiScreen { enabled: settings.task is .None && tui_requested() }
     language_screen(mut ui, settings, std.sys.Env.var("ZARYA_MOTION") != .Some("0"))
     let inbox = std.sync.Mutex.new(SteerInput {})
-    let result = project_dialog(mut settings, config, mut ui, inbox)
+    let result = project_dialog(mut settings, config, mut ui, inbox, mut startup)
     let _ = std.sync.Mutex.into_inner(move inbox)
     if !tui_close(mut ui) { let _ = tui_close(mut ui); return 1 }
     result
 }
 
-priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScreen, inbox: std.sync.Mutex<SteerInput>) -> u8
+priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScreen, inbox: std.sync.Mutex<SteerInput>, mut startup: WinSandbox) -> u8
     needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, UiLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
@@ -226,7 +226,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         defer plugin_close(handle)
         review.plugin.guide = guide.clone()
         return provide { QuietActivity } {
-            project_task(settings, active, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
+            project_task(settings, active, task, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job, mut startup,
                          mut review, mut reader, mut ui)
         }
     }
@@ -781,7 +781,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         healthy = healthy && ui_event(mut extensions, "task", "")
         inbox.with { mut slot => slot = SteerInput { enabled: keyboard } }
         let status = provide { ProjectActivity(extensions, motion, inbox, remember) } {
-            project_task(settings, active, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
+            project_task(settings, active, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job, mut startup,
                          mut review, mut reader, mut ui)
         }
         if remember && !scene_save(extensions) && !tui_message(mut ui, .Fail, "Could not save the visual preference.") { return 1 }

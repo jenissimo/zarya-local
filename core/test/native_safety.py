@@ -96,6 +96,24 @@ class Safety(unittest.TestCase):
         self.assertTrue(result["text"].startswith("error: "), result)
         self.assertEqual(agent.files(self.work), before)
 
+    @unittest.skipUnless(os.environ.get("ZARYA_BASH"), "set ZARYA_BASH for the PSEC startup test")
+    def test_sandbox_checkpoint_failure_precedes_inference_and_allows_restart(self):
+        self.env.update(ZARYA_BASH=os.environ["ZARYA_BASH"], LOCALAPPDATA=os.environ["LOCALAPPDATA"])
+        self.seed_store()
+        original = self.usage.read_bytes()
+        self.usage.write_bytes(b"[0,0]")
+        before = agent.files(self.root)
+        out, err = self.run_client("--sandbox", "--protect", code=1)
+        self.assertIn("initial recovery point", out + err)
+        self.assertEqual(self.connections, 1)
+        self.assertEqual(agent.files(self.root), before)
+        self.usage.write_bytes(original)
+        self.responses.append(wire.http(wire.answer(agent.FINAL)))
+        self.run_client("--sandbox", "--protect")
+        self.assertFalse(self.responses)
+        self.assertEqual(self.connections, 2)
+        self.assertEqual(self.doc.read_bytes(), self.original)
+
     @unittest.skipUnless(os.environ.get("ZARYA_BASH"), "set ZARYA_BASH for the PSEC command test")
     def test_sandbox_exit_zero_alone_does_not_verify_the_project(self):
         # The PSEC temporary profile uses the OS-managed LOCALAPPDATA for MSYS.

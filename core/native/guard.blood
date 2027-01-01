@@ -148,16 +148,20 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
         pump_enqueue(bus, PumpSlot { id, life, report, pins: std.mem.replace(mut pins, []) })
         return text
     }
-    if !probe && report.drained && report.stop == .None {
-        pump_retire(bus, move sandbox)
-    } else { sandbox_close(move sandbox) }
     if report.cancelled { cancelled = true }
     if report.stop == .Unconfirmed || report.stop == .Console { stop = true }
-    if !probe { return check_final(mut report, command, mut fields, mut trial) }
-    if report.error == 0 && report.code == 0 && report.output.view_of() == b"psec-ok" {
+    if probe && report.drained && report.stop == .None && !report.cancelled && report.error == 0 &&
+       report.code == 0 && report.output.view_of() == b"psec-ok" {
+        // The probe owns no live processes. Only its caller may retire it.
+        let Sandbox { raw } = move sandbox
+        book.probe = move raw
         fields.bad = false
         return ""
     }
+    if !probe && report.drained && report.stop == .None {
+        pump_retire(bus, move sandbox)
+    } else { sandbox_close(move sandbox) }
+    if !probe { return check_final(mut report, command, mut fields, mut trial) }
     let code = report.code
     let error = report.error
     "error: PSEC Git Bash probe failed (Windows $error, exit $code)."

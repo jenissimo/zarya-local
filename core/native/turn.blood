@@ -98,8 +98,42 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
     .Some(move batch)
 }
 
+priv fn initial_checkpoint(mut state: Recovery, mut pins: Vec<u64>, sandbox: bool) -> str
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
+{
+    let dir = journal_folder(mut pins) ?? return "Cannot open a separate local recovery store."
+    if !recovery_start(mut state, dir, sandbox) { return "Cannot save the initial recovery point or audit record." }
+    ""
+}
+
+// Only a protected one-shot task can carry the drained startup probe.
+// Close it while opening the recovery store and publishing the first snapshot.
+// Even a failed checkpoint must join the closer before returning to the caller.
+priv fn start_recovery(mut state: Recovery, mut pins: Vec<u64>, sandbox: bool, mut startup: WinSandbox) -> str
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock, Psec, std.tasks.Tasks }
+{
+    if startup.handle == 0 || std.tasks.Tasks.width() <= 1 {
+        psec_release(mut startup)
+        return initial_checkpoint(mut state, mut pins, sandbox)
+    }
+    let pending = std.sync.Mutex.new(std.mem.replace(mut startup, WinSandbox {}))
+    let result = scope(max_concurrency = 2) {
+        let closer = fork {
+            let wall = pending.with { mut slot => std.mem.replace(mut slot, WinSandbox {}) }
+            psec_release(mut wall)
+            true
+        }
+        let problem = initial_checkpoint(mut state, mut pins, sandbox)
+        let _ = std.tasks.Task.join_ok(move closer)
+        problem
+    }
+    let rest = std.sync.Mutex.into_inner(move pending)
+    psec_release(mut rest)
+    result
+}
+
 priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
-                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants, mut last_job: u32,
+                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants, mut last_job: u32, mut startup: WinSandbox,
                      mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen) -> u8
     needs { ChatLua, PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity, std.tasks.Tasks }
@@ -122,10 +156,8 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
         // Tool-free private chat never enters this function.
         state.advice.enabled = !settings.flags.private_chat && !settings.flags.chat && !settings.read_only &&
             (std.sys.Env.var("ZARYA_RISK_JUDGE") ?? "") == "1"
-        let dir = journal_folder(mut pins) ?? return project_end(mut head, "Cannot open a separate local recovery store.")
-        if !recovery_start(mut state, dir, settings.sandbox) {
-            return project_end(mut head, "Cannot save the initial recovery point or audit record.")
-        }
+        let problem = start_recovery(mut state, mut pins, settings.sandbox, mut startup)
+        if problem != "" { return project_end(mut head, problem) }
     }
     let answer = FinalAnswer {}
     let book = job_book()
