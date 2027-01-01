@@ -99,7 +99,7 @@ local function now(app)
   for _, key in ipairs(ORDER) do
     local want, seen = level(key), run.shown[key]
     if key == "flicker" or key == "band" or key == "jitter" then want = want * run.live end
-    if seen and seen ~= want and key ~= "kind" then
+    if not app.crt_static and seen and seen ~= want and key ~= "kind" then
       local step = max(dt * 0.16, 0.5)
       want = seen < want and min(want, seen + step) or max(want, seen - step)
       if want ~= level(key) then zarya.animate(60, 16) end
@@ -108,6 +108,7 @@ local function now(app)
     out[key] = floor(want + 0.5)
   end
   out.power, out.clock_low, out.clock_high = 63, run.clock % 64, floor(run.clock / 64)
+  if app.crt_static then run.warm = nil end
   if run.warm then
     out.power = floor(63 * clamp((t - run.warm) / 800))
     if out.power < 63 then zarya.animate(100, 16) else run.warm = nil end

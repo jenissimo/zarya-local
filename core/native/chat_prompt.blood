@@ -93,6 +93,9 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
             dirty = ui.enabled
         }
         if dirty {
+            if ui.crt && tui_fit(mut ui) {
+                ui.header = Activity.tube(ui.history.width, ui.history.height + 3, ui.colors.back) ?? std.bytes.Bytes.new()
+            }
             if !tui_paint(mut ui) { fail ChatInputError {} }
             dirty = false
         }

@@ -114,9 +114,25 @@ priv fn tui_grid(h: TuiHistory, widths: [u8], colors: ThemeColors, title: str, s
 }
 
 priv fn tui_frame(h: TuiHistory, widths: [u8], colors: ThemeColors, title: str, status: str, selection: TuiSelection) -> Option<str> {
+    tui_frame_with_header(h, widths, colors, title, status, selection, "")
+}
+
+// The editor owns the bottom row. Use the shader's top copy only, without
+// passing any title, editor text or history to the renderer.
+priv fn tui_stamp(mut grid: [TerminalCell], width: u64, header: [u8]) {
+    if header.len != 480 || width < 30 || grid.len < width { return }
+    for i in 0..30 {
+        let mask = if i == 0 { 0x07070fu32 } else { 0x030303u32 }
+        let bits = scene_u32(header, i * 16 + 8) & mask
+        grid[i].bg = (grid[i].bg & (0xffffffu32 ^ mask)) | bits
+    }
+}
+
+priv fn tui_frame_with_header(h: TuiHistory, widths: [u8], colors: ThemeColors, title: str, status: str, selection: TuiSelection, header: [u8]) -> Option<str> {
     let grid = tui_grid(h, widths, colors, title, status) ?? return .None
     let width = h.width
     let count = grid.len()
+    tui_stamp(mut grid.slice_mut(0, count), width, header)
     if selection.active && selection.moved && selection.width == width && selection.height == h.height {
         if !tui_selection_highlight(selection, mut grid.slice_mut(width, count - width), colors.back, colors.accent) { return .None }
     }

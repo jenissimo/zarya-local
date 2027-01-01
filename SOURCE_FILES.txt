@@ -259,6 +259,8 @@ core/prompts/plan.md
 core/prompts/scout-and-plan.md
 core/prompts/spec-review.md
 core/prompts/spec.md
+core/shader/install.ps1
+core/shader/zarya.hlsl
 core/skills/fix-bug/SKILL.md
 core/skills/review-code/SKILL.md
 core/src/activity.rs
@@ -381,6 +383,7 @@ core/test/native_crew.py
 core/test/native_crew_engine.py
 core/test/native_crew_live.py
 core/test/native_crew_wall.py
+core/test/native_crt.py
 core/test/native_diff.py
 core/test/native_engine.py
 core/test/native_engine_stop.py
@@ -476,6 +479,8 @@ core/test/protection_judge.py
 core/test/protection_wall.py
 core/test/reliability.py
 core/test/scene_host.lua
+core/test/shader.py
+core/test/shader_install.py
 core/test/spec_flow.py
 core/test/themes.lua
 core/test/themes.py

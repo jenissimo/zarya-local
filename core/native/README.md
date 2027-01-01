@@ -257,6 +257,10 @@ The project terminal remembers the last F8 scene, chosen intro and motion mode i
 
 Letter effects are opt-in on completed answers in the full-screen project terminal. The first key interrupts the effect and goes to the editor. The built-in Lua renderer receives column references, character classes and colors. Blood restores the characters from the original grid. Selection and session history use the original answer. The preference lives in `interface.text` with a fallback to the old `fx_text` setting.
 
+The original Zarya picture tube shader and its CPU checks are in `core/shader` and `core/test/shader.py`. From the source root, run `powershell -NoProfile -File core\shader\install.ps1 -Exe .\out\zarya\zarya.exe` with the path to your Blood build. Open the new **Zarya Blood** Windows Terminal profile. Keep the checkout in place because the profile points to the shader file. Run the same script with `-Remove` to remove the fragment. The client never installs it automatically.
+
+The project editor sends static settings on redraw through low color bits in the top row. Animated overlays use both rows and advance the shader clock. Continuous idle motion and startup warmup are pending. Stored adjustments live in `interface.crt`. With `--no-session` they last until exit.
+
 When you select a different theme, a color wave crosses the chat over 520 ms. The first input ends the effect and goes to the editor. Set ZARYA_MOTION=0 to switch instantly.
 
 Completed answers with Markdown headings, code, lists, links or tables can use the document reader's formatting and the active theme. If the bounded parser cannot format a message, the screen shows plain text instead. Selection copies visible text. The session journal keeps the original Markdown. Reflow and theme changes do not contact the model.
@@ -299,6 +303,7 @@ Input recall keeps up to 64 ordinary project questions and 128 KiB in memory. Lo
 | `/theme` or `/theme NAME` | Preview colors with the arrow keys, press Enter to select or Esc to cancel. A name applies directly. |
 | `/fx` or `/fx NAME` | Browse the 12 animated logos with arrows or Tab. Enter selects the intro, R chooses a random one on each start, Esc cancels. A name such as `/fx synthgrid` plays and selects it directly. Typing during the intro goes to the editor. |
 | `/fx text` or `/fx text NAME` | Preview letter styles, choose one with Enter or press R for a different style per task. For example, try `/fx text decrypt`. Use `/fx text plain` for immediate display. |
+| `/crt` or `/crt green` | Optional Windows Terminal shader. In the Zarya Blood profile use 1–7 for presets, arrows to adjust, Space to toggle, Tab to switch columns and Esc to save. The panel needs 75 × 23 cells and full effects. Named presets work in calm mode. |
 | `/fx calm` or `/fx full` | Disable or restore scenes, animated logos, letter effects, palette transitions and the motion meter. Live status, token rate and cancellation remain available. `ZARYA_MOTION=0` overrides the command. |
 | `/reader FILE` | Read a local document without sending it to the model. |
 | `/gloss [PATH]` | Read a project file, open a folder's README or index, or pick from up to nine recent Markdown documents. Use c to annotate the current block or w for the whole document. On exit with q, choose 1 to send feedback or 0 to discard it. Sending comments does not approve a specification. |

@@ -63,6 +63,7 @@ priv service Activity {
     fn metric(kind: str, value: u64) -> bool
     fn scene(key: str) -> bool
     fn frame(width: u64, height: u64, now: u64) -> Option<std.bytes.Bytes>
+    fn tube(w: u64, h: u64, back: u32) -> Option<std.bytes.Bytes>
     fn arrival(width: u64, height: u64, elapsed: u64, mask: [u8]) -> Option<std.bytes.Bytes>
     fn sample(phase: ActivityPhase, now: u64, tokens: u64, pieces: u64) -> RhythmFrame
     fn result(bad: bool, ms: u64) -> bool
@@ -77,6 +78,7 @@ priv layer QuietActivity: Activity {
     fn metric(kind: str, value: u64) -> bool { false }
     fn scene(key: str) -> bool { false }
     fn frame(width: u64, height: u64, now: u64) -> Option<std.bytes.Bytes> { .None }
+    fn tube(w: u64, h: u64, back: u32) -> Option<std.bytes.Bytes> { .None }
     fn arrival(width: u64, height: u64, elapsed: u64, mask: [u8]) -> Option<std.bytes.Bytes> { .None }
     fn sample(phase: ActivityPhase, now: u64, tokens: u64, pieces: u64) -> RhythmFrame { RhythmFrame {} }
     fn result(bad: bool, ms: u64) -> bool { true }
@@ -92,6 +94,9 @@ priv layer ProjectActivity(host: UiVm, motion: bool, inbox: std.sync.Mutex<Steer
     fn pending() -> bool { inbox.with { mut slot => slot.waiting.len() != 0 } }
     fn urgent() -> bool { inbox.with { mut slot => slot.hurry } }
     fn scenes() -> bool { motion }
+    fn tube(w: u64, h: u64, back: u32) -> Option<std.bytes.Bytes> {
+        ui_vm_cells(host, "crt", "header", "$w $h $back", 480)
+    }
     fn save_scene() -> bool { !remember || scene_save(host) }
     fn metric(kind: str, value: u64) -> bool {
         if kind != "call" && kind != "reply" && kind != "rate" { return false }

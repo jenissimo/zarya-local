@@ -6,12 +6,41 @@ local ffi = require('ffi')
 local core, opened, menu, previous_ms, matrix, loading_since
 local prefs = {effect=zarya.app.effect, last_scene=zarya.app.last_scene}
 local changes, fx = {}, nil
+local header_cells
 local keys = { tab = true, backtab = true, enter = true, space = true, esc = true,
   left = true, right = true, up = true, down = true, home = true }
 
+-- Fixed order, 35 ASCII bytes. The high bit of each seven-bit value mutes
+-- a control without losing its strength. Never deserialize Lua source.
+local presets = { [0]='own', 'day','phosphor','green','amber','dawn','arcade','off' }
+local controls = { 'bloom','burn','scanlines','mask','curve','bezel','vignette','phosphor',
+  'kind','fringe','noise','flicker','band','jitter','light','spread' }
+local modes = { [0]='off', 'work', 'always' }
+local function pack_crt(p)
+  local preset, mode, disabled = 0, 0, {}
+  for i,v in ipairs(presets) do if p.preset == v then preset = i end end
+  for i,v in ipairs(modes) do if p.motion == v then mode = i end end
+  for k in p.off:gmatch('%a+') do disabled[k] = true end
+  local out = {preset, p.warm and 1 or 0, mode}
+  for _,k in ipairs(controls) do out[#out+1] = ('%02x'):format(p.values[k] + (disabled[k] and 64 or 0)) end
+  return table.concat(out)
+end
+local function unpack_crt(data)
+  if #data ~= 35 or not data:match('^[0-7][01][012][0-9a-f]+$') then return end
+  local p = {preset=presets[tonumber(data:sub(1,1))], warm=data:sub(2,2)=='1',
+    motion=modes[tonumber(data:sub(3,3))], values={}, off=''}
+  for i,k in ipairs(controls) do
+    local value = tonumber(data:sub(2*i+2,2*i+3),16)
+    if value >= 128 or (k == 'kind' and value%64 > 4) then return end
+    p.values[k] = value%64
+    if value >= 64 then p.off = p.off..' '..k end
+  end
+  return p
+end
+
 local function build()
   if type(sources) ~= 'table' then return false end
-  local modules = { 'look', 'scenes', 'scene_city', 'scene_road', 'scene_nature', 'orbit', 'effects', 'motion', 'shows' }
+  local modules = { 'look', 'scenes', 'scene_city', 'scene_road', 'scene_nature', 'orbit', 'effects', 'motion', 'shows', 'crt' }
   if type(sources.core) ~= 'string' or #sources.core == 0 or #sources.core > 1048576 then return false end
   for _, name in ipairs(modules) do
     if type(sources[name]) ~= 'string' or #sources[name] == 0 or #sources[name] > 1048576 then return false end
@@ -21,7 +50,9 @@ local function build()
   local engine = chunk()
   if type(engine) ~= 'table' then return false end
   local settings = {effect=prefs.effect, last_scene=prefs.last_scene, fx_text=prefs.fx_text}
+  settings.crt = prefs.crt
   engine.setting = function(name, value)
+    if name == 'crt' and value ~= nil then prefs.crt, changes.crt = value, pack_crt(value) end
     if value ~= nil then settings[name] = value end
     if value ~= nil and (name == 'last_scene' or name == 'effect' or name == 'fx_text') then
       prefs[name], changes[name] = value, value
@@ -128,8 +159,37 @@ end
 local function dispatch(action, name, data)
   if type(action) ~= 'string' or type(name) ~= 'string' or type(data) ~= 'string' then return 'error' end
   if action == 'arrival' then return arrival(name, data) end
+  if action == 'crt' then
+    if opened or os.getenv('ZARYA_CRT') ~= '1' then return 'error' end
+    if name == 'restore' then
+      local value = unpack_crt(data)
+      if not value then return 'error' end
+      prefs.crt = value
+      return build() and 'ok' or 'error'
+    end
+    if name == 'header' then
+      local w,h,b = data:match('^(%d+) (%d+) (%d+)$')
+      w,h,b = tonumber(w),tonumber(h),tonumber(b)
+      if not w or w < 30 or w > 256 or h < 4 or h > 203 or b > 0xffffff then return 'error' end
+      -- Allocate once for this optional profile. The header renderer only
+      -- modifies low color bits, which it overwrites on every draw.
+      header_cells = header_cells or ffi.new('zarya_cell[?]', 256*203)
+      local cells = header_cells
+      local app = core.app
+      app.ground, app.crt_static = b, true
+      core.draw('last', cells, w, 0, 0, w, h, 0, h)
+      app.crt_static = nil
+      return ffi.string(cells, 30*16)
+    end
+    if name ~= 'preset' or (data ~= '' and not data:match('^[a-z]+$')) then return 'error' end
+    local ok,message = core.run('crt', data)
+    if not ok then return 'error' end
+    if message then return message end
+    fx, opened = 'crt', true
+    return 'open'
+  end
   if action == 'fx' then
-    if name == 'take' and (data == 'effect' or data == 'last_scene' or data == 'fx_text') then
+    if name == 'take' and (data == 'effect' or data == 'last_scene' or data == 'fx_text' or data == 'crt') then
       local value = changes[data]
       changes[data] = nil
       return value or 'none'
@@ -158,6 +218,7 @@ local function dispatch(action, name, data)
     return 'open'
   end
   if action == 'scene' then
+    if name:match('^[1-7]$') and fx ~= 'crt' then name = 'other' end
     if data ~= '' then return 'error' end
     if name == 'state' then return opened and 'open' or 'closed' end
     if name == 'animated' then return prefs.fx_text and prefs.fx_text ~= 'plain' and 'open' or 'closed' end
@@ -174,6 +235,13 @@ local function dispatch(action, name, data)
       return 'open'
     end
     if opened and fx then
+      if fx == 'crt' and name ~= 'esc' then
+        if name:match('^[1-7]$') then core.key('char', name)
+        elseif name == 'space' then core.key('char',' ')
+        elseif name == 'backtab' then core.key('tab')
+        elseif keys[name] and name ~= 'home' then core.key(name) end
+        return 'open'
+      end
       if fx == 'gallery' then
         if name == 'backtab' then name = 'left' end
         if name == 'left' or name == 'right' or name == 'up' or name == 'down' or name == 'tab' then
@@ -221,8 +289,10 @@ local function dispatch(action, name, data)
   -- The original overlay requires 40x14. Render at its minimum size and
   -- crop for tiny terminals rather than asking the scene to draw negative windows.
   local cw, ch = math.max(40, w), math.max(14, h)
+  if fx == 'crt' then cw, ch = math.max(75,w), math.max(23,h) end
   local cells = ffi.new('zarya_cell[?]', cw * ch)
   if not core.show(cells, cw, ch) then opened = false; return 'error' end
+  if cw == w and ch == h then core.draw('last', cells, w, 0, 0, w, h, 0, h) end
   if cw == w and ch == h then return ffi.string(cells, w * h * 16) end
   local out = ffi.new('uint8_t[?]', w * h * 16)
   for y = 0, h - 1 do ffi.copy(out + y*w*16, cells + y*cw, w*16) end

@@ -51,7 +51,7 @@ priv fn scene_leave(mut surface: SceneSurface, ui: TuiScreen, live: bool) -> boo
     // for minutes, so restore its background immediately on closing F8.
     if ui.active && live && !ui.tiny {
         let status = if ui.status == "" { ui.hint.clone() } else { ui.status.clone() }
-        let grid = tui_frame(ui.history, ui.widths.view_linear(), ui.colors, ui.title, status, ui.selection) ?? return false
+        let grid = tui_frame_with_header(ui.history, ui.widths.view_linear(), ui.colors, ui.title, status, ui.selection, ui.header.view_of()) ?? return false
         return tui_write_frame(grid, ui.history.height)
     }
     true
@@ -61,7 +61,7 @@ priv fn scene_save(host: UiVm) -> bool
     needs { ChatLua, UiLua, ProjectFs, ProjectWrite, std.sys.Env, ChildPipe, std.sys.Clock }
 {
     let ok = true
-    for key in [InterfaceKey.Scene, InterfaceKey.Effect, InterfaceKey.Text] {
+    for key in [InterfaceKey.Scene, InterfaceKey.Effect, InterfaceKey.Text, InterfaceKey.Tube] {
         let (_, name) = interface_names(key)
         let value = ui_vm_invoke(host, "fx", "take", name) ?? return false
         if value != "none" && !interface_save(key, value) { ok = false }
@@ -73,6 +73,7 @@ priv fn scene_key(key: ChatKey) -> str {
     match key.key {
         CHAT_F7 | CHAT_F8 => "close", 27 => "esc", 13 => "enter", 32 => "space",
         9 => if key.shift { "backtab" } else { "tab" },
+        '1' => "1", '2' => "2", '3' => "3", '4' => "4", '5' => "5", '6' => "6", '7' => "7",
         READER_LEFT => "left", READER_RIGHT => "right", READER_HOME => "home",
         READER_UP => "up", READER_DOWN => "down", 'R' | 'r' | 0x41a | 0x43a => "random", _ => "other",
     }

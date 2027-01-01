@@ -250,14 +250,17 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     let allowed_motion = std.sys.Env.var("ZARYA_MOTION") != .Some("0")
     let preference = if remember { interface_saved(.Motion) } else { "" }
     let motion = allowed_motion && preference != "calm"
+    ui.crt = keyboard && ui.enabled && healthy && std.sys.Env.var("ZARYA_CRT") == .Some("1")
     language_screen(mut ui, settings, motion)
     if keyboard && settings.language == .Russian { let _ = ui_vm_invoke(extensions, "fx", "language", "ru") }
     if remember && healthy {
         let last = interface_saved(.Scene)
         let intro = interface_saved(.Effect)
         let letters = interface_saved(.Text)
-        if last != "" || intro != "" || letters != "" {
+        let tube = if ui.crt { interface_saved(.Tube) } else { "" }
+        if last != "" || intro != "" || letters != "" || tube != "" {
             let restored = ui_vm_invoke(extensions, "fx", "restore", "$last $intro") == .Some("ok")
+            if restored && tube != "" { let _ = ui_vm_invoke(extensions, "crt", "restore", tube) }
             if restored && letters != "" { let _ = ui_vm_invoke(extensions, "fx", "restore_text", letters) }
             if restored && motion && intro != "" && history.len() <= 1 {
                 let _ = ui_vm_invoke(extensions, "fx", "startup", intro)
@@ -305,6 +308,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 control.message.push("/plan  /spec-review  /skill:fix-bug  /skill:review-code  use a template\n")
                 control.message.push("/check  /implement  /implement-and-review  /scout-and-plan  delegate by role\n")
                 if keyboard { control.message.push("/fx            intro gallery, /fx text for letters, /fx calm or /fx full\n") }
+                if ui.crt { control.message.push("/crt           Windows Terminal picture tube, presets and controls\n") }
                 if keyboard && motion { control.message.push("/matrix        F7 digital rain\n/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n") }
                 if healthy {
                     let extra = ui_vm_invoke(extensions, "commands", "", "") ?? ""
@@ -380,6 +384,23 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 else if !radio { "Radio unavailable." }
                 else { ui_vm_invoke(extensions, "command", name, args) ?? "error" }
             if !tui_message(mut ui, .Note, if message == "error" { "Use /radio list or /radio status." } else { message }) { return 1 }
+            continue
+        }
+        if task_command(input, "/crt") {
+            let name = dialog_trim(cmd[4..].clone())
+            let message = if !ui.crt { "Use the Zarya Blood profile in Windows Terminal (core/shader/install.ps1)." }
+                else if name == "" && !motion { "Use /fx full for the panel or /crt day, green, amber, dawn, phosphor, arcade, off." }
+                else if name == "" && (ui.history.width < 75 || ui.history.height < 20) { "The CRT panel needs 75 x 23 cells." }
+                else if name != "" && name != "day" && name != "green" && name != "amber" && name != "phosphor"
+                     && name != "dawn" && name != "arcade" && name != "off" { "Unknown preset. Use /crt to browse." }
+                else {
+                    let reply = ui_vm_invoke(extensions, "crt", "preset", name) ?? "error"
+                    if reply == "open" { continue }
+                    if reply == "error" { "Picture tube unavailable." }
+                    else if remember && !scene_save(extensions) { "Could not save the visual preference." }
+                    else { reply }
+                }
+            if !tui_message(mut ui, .Note, message) { return 1 }
             continue
         }
         if task_command(input, "/fx") {

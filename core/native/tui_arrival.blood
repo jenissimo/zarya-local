@@ -98,6 +98,7 @@ priv fn tui_arrival(mut term: ChatTerminal, ui: TuiScreen) -> bool
         let data = Activity.arrival(width, rows, now, mask.view_of()) ?? return true
         let grid = target.clone()
         if !tui_arrival_frame(cells, mut grid.slice_mut(first, end), width, widths, data.view_of()) { return true }
+        tui_stamp(mut grid.slice_mut(0, width), width, ui.header.view_of())
         let frame = tui_encode(grid.view_linear(), width, widths) ?? return true
         if !tui_write_frame(frame, height) || !reader_write(prompt) { return false }
         due = std.num.min(1500u64, now + 33)

@@ -51,6 +51,7 @@ priv fn tui_transition(mut term: ChatTerminal, ui: TuiScreen, old: ThemeColors) 
         let more = tui_cascade_frame(before.view_linear(), mut grid.slice_mut(0, count), width, height + 2,
             elapsed, old.text, old.back, ui.colors.text, ui.colors.back, ui.colors.accent, true) ?? return true
         if !more { return true }
+        tui_stamp(mut grid.slice_mut(0, width), width, ui.header.view_of())
         let frame = tui_encode(grid.view_linear(), width, widths) ?? return true
         if !tui_write_frame(frame, height) || !reader_write(prompt) { return false }
         let wait = WinJobs.wait(term.input, 16)

@@ -60,7 +60,7 @@ def review_path(name):
                     and name != "core/.cargo/config.toml") or
                    re.match(r"(?i)^(?:aux|prn|con|nul|lpt\d|com\d)(?:\.|$)", p)
                    for p in parts)
-            or (name not in PINS and parts[-1] not in DOTFILES | {"LICENSE"}
+            or (name != "core/shader/zarya.hlsl" and name not in PINS and parts[-1] not in DOTFILES | {"LICENSE"}
                 and PurePosixPath(name).suffix not in SUFFIXES)):
         raise ValueError(f"Unexpected source path {name!r}")
 

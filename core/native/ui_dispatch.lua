@@ -154,7 +154,7 @@ local function dispatch(action, name, data)
     end
     return result
   end
-  if action == "scene" or action == "frame" or action == "fx" then
+  if action == "scene" or action == "frame" or action == "fx" or action == "crt" then
     if action == "fx" and name == "language" then
       if data ~= "ru" and data ~= "en" then return "error" end
       app.language = data
