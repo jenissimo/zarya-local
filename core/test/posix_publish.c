@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <assert.h>
 #include <sys/wait.h>
+#include <time.h>
 
 enum fault { NONE, DATA_SYNC, DIRECTORY_SYNC, LATE_ARRIVAL,
              VERSION_INODE, VERSION_CONTENT, VERSION_POST_SWAP };
@@ -219,7 +220,7 @@ static void version_tests(int root) {
     memset(backup,0,sizeof backup);
     uint8_t captured[48], observed[48];
     int published=zarya_replace_version_held(root,(const uint8_t *)"version",7,prior,
-        (const uint8_t *)"old",3,(const uint8_t *)"new",3,backup,sizeof backup,captured,sizeof captured);
+        (const uint8_t *)"old",3,(const uint8_t *)"new",3,backup,sizeof backup,captured,sizeof captured,NULL,0);
     assert(published>=0);
     int current=hold_version(root,"version","new",3);
     assert(zarya_undo_version(current,observed,sizeof observed)==1 && !memcmp(captured,observed,sizeof captured));
@@ -230,6 +231,28 @@ static void version_tests(int root) {
     assert(!zarya_undo_version(current,NULL,sizeof token));
     assert(!zarya_undo_version(current,same,sizeof same-1));
     assert(!zarya_undo_version(-1,same,sizeof same));
+    // Same inode and bytes, but a rewrite after approval changes the token.
+    static const char hex[]="0123456789abcdef";
+    uint8_t required[96], next[48], refused[128]={0};
+    for (size_t i=0;i<sizeof token;i++) {
+        required[2*i]=(uint8_t)hex[token[i]>>4];
+        required[2*i+1]=(uint8_t)hex[token[i]&15];
+    }
+    int writer=open("version",O_WRONLY|O_CLOEXEC);
+    assert(writer>=0);
+    struct timespec delay={0,10000000};
+    for (int tries=0;tries<200;tries++) {
+        assert(pwrite(writer,"new",3,0)==3);
+        assert(zarya_undo_version(current,same,sizeof same)==1);
+        if (memcmp(token,same,sizeof token)) break;
+        assert(!nanosleep(&delay,NULL));
+    }
+    assert(!close(writer) && memcmp(token,same,sizeof token));
+    assert(zarya_replace_version_held(root,(const uint8_t *)"version",7,current,
+        (const uint8_t *)"new",3,(const uint8_t *)"old",3,refused,sizeof refused,
+        next,sizeof next,required,sizeof required)==-1);
+    assert(!refused[0]);
+    version_equals("version","new",3,0600);
     assert(!zarya_release(current));
     create_version("version-other","new",3,0600);
     assert(!rename("version-other","version"));
@@ -241,6 +264,23 @@ static void version_tests(int root) {
     assert(!unlink("version-link"));
     assert(snprintf(saved,sizeof saved,".zarya-recovery/%s",backup)>0);
     assert(!zarya_release(current) && !zarya_release(published) && !zarya_release(prior));
+    assert(!unlink(saved) && !unlink("version"));
+    // An unchanged captured token permits the exchange.
+    create_version("version","old",3,0600);
+    prior=hold_version(root,"version","old",3);
+    assert(prior>=0 && zarya_undo_version(prior,token,sizeof token)==1);
+    for (size_t i=0;i<sizeof token;i++) {
+        required[2*i]=(uint8_t)hex[token[i]>>4];
+        required[2*i+1]=(uint8_t)hex[token[i]&15];
+    }
+    memset(backup,0,sizeof backup);
+    published=zarya_replace_version_held(root,(const uint8_t *)"version",7,prior,
+        (const uint8_t *)"old",3,(const uint8_t *)"new",3,backup,sizeof backup,
+        captured,sizeof captured,required,sizeof required);
+    assert(published>=0);
+    version_equals("version","new",3,0600);
+    assert(snprintf(saved,sizeof saved,".zarya-recovery/%s",backup)>0);
+    assert(!zarya_release(published) && !zarya_release(prior));
     assert(!unlink(saved) && !unlink("version"));
     create_version("version",NULL,0,0600);
     int held=hold_version(root,"version",NULL,0);

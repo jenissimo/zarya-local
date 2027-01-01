@@ -112,7 +112,7 @@ priv fn posix_replace(project: ProjectRoot, change: FileChange, batch: u64,
     let backup: [u8; 128] = [0; 128]
     let version: [u8; 48] = [0; 48]
     let code = ProjectFs.swap_file(project.fd, path, path.len(), old.fd, old.bytes, old.bytes.len(),
-                                   fresh, fresh.len(), mut backup, 128, mut version, 48)
+                                   fresh, fresh.len(), mut backup, 128, mut version, 48, "", 0)
     if code == -1 { return "error: file changed or could not be replaced. Read it again and check permissions." }
     defer { if code >= 0 && undo.fd != code { let _ = ProjectFs.release(code) } }
     uncertain = true
@@ -146,7 +146,8 @@ priv fn posix_replace(project: ProjectRoot, change: FileChange, batch: u64,
 priv fn posix_undo_apply(project: ProjectRoot, settings: Options, mut undo: PosixUndo, redo: bool, fd: i32, mut affected: bool) -> str
     needs { ProjectFs, std.sys.Stdio }
 {
-    if !undo.ready || undo.undone != redo || !posix_editable(settings.editable.view_linear(), undo.path) {
+    if !undo.ready || undo.undone != redo || undo.token.len() != 96 ||
+       !posix_editable(settings.editable.view_linear(), undo.path) {
         return "Undo or redo is unavailable for this task."
     }
     let expected = if redo { undo.before.clone() } else { undo.after.clone() }
@@ -154,7 +155,7 @@ priv fn posix_undo_apply(project: ProjectRoot, settings: Options, mut undo: Posi
     let backup: [u8; 128] = [0; 128]
     let version: [u8; 48] = [0; 48]
     let code = ProjectFs.swap_file(project.fd, undo.path, undo.path.len(), fd, expected, expected.len(),
-                                   target, target.len(), mut backup, 128, mut version, 48)
+                                   target, target.len(), mut backup, 128, mut version, 48, undo.token, undo.token.len())
     if code == -1 { return "File changed or could not be replaced. No undo or redo was confirmed." }
     defer { if code >= 0 && undo.fd != code { let _ = ProjectFs.release(code) } }
     // Any uncertain exchange invalidates the in-memory proof. Never retry it.

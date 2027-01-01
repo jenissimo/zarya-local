@@ -124,8 +124,18 @@ class PosixReplace(unittest.TestCase):
     def test_same_inode_rewritten_between_publication_and_answer_stays_unavailable(self):
         def rewrite():
             self.assertEqual(self.path.read_bytes(), b"replacement")
-            self.path.write_bytes(b"intervening write")
-            self.path.write_bytes(b"replacement")
+            # Require an observable change even on coarse filesystem clocks.
+            before = self.path.stat()
+            deadline = time.monotonic() + 2
+            while True:
+                self.path.write_bytes(b"intervening write")
+                self.path.write_bytes(b"replacement")
+                after = self.path.stat()
+                self.assertEqual(before.st_ino, after.st_ino)
+                if before.st_ctime_ns != after.st_ctime_ns:
+                    break
+                self.assertLess(time.monotonic(), deadline, "filesystem ctime did not advance")
+                time.sleep(.01)
             return wire.http(wire.answer(FINAL))
 
         replies = [call("r", "read", {"path": self.doc}),

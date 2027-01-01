@@ -350,14 +350,28 @@ static void undo_version_bytes(const struct stat *s, uint8_t *out) {
         for (size_t j=0;j<8;j++) out[i*8+j]=(uint8_t)(words[i]>>(8*j));
 }
 
+// Undo callers supply the saved token in its persisted lowercase hex form.
+static int undo_version_matches(const struct stat *st, const uint8_t *expected, size_t len) {
+    if (!len) return 1;
+    if (!expected || len!=96) return 0;
+    uint8_t token[48];
+    static const char hex[]="0123456789abcdef";
+    undo_version_bytes(st,token);
+    for (size_t i=0;i<sizeof token;i++)
+        if (expected[2*i]!=(uint8_t)hex[token[i]>>4] || expected[2*i+1]!=(uint8_t)hex[token[i]&15]) return 0;
+    return 1;
+}
+
 // -1: no swap; 0: swapped and checked; 2: swapped but conflicted or not
 // durable. On both 0 and 2 backup contains the retained sibling basename.
 // Do not discard it automatically: another editor may still hold its inode.
 static int32_t replace_version_internal(int32_t root, const uint8_t *path, uint64_t path_len,
     int32_t held, const uint8_t *expected, uint64_t expected_len,
-    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity, int *published, uint8_t *version) {
+    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity, int *published, uint8_t *version,
+    const uint8_t *required_version, uint64_t required_len) {
     if (held<0 || (!expected && expected_len) || (!data && data_len) ||
-        expected_len>Z_PUBLISH_LIMIT || data_len>Z_PUBLISH_LIMIT || !backup || capacity<45) return -1;
+        expected_len>Z_PUBLISH_LIMIT || data_len>Z_PUBLISH_LIMIT || !backup || capacity<45 ||
+        (required_len!=0 && (required_len!=96 || !required_version))) return -1;
     backup[0]=0;
     struct policy p; struct walk w={0}; char leaf[256], stage[45]="";
     int dir=-1, temp=-1, result=-1;
@@ -365,7 +379,8 @@ static int32_t replace_version_internal(int32_t root, const uint8_t *path, uint6
     if (!replace_parent(root,path,path_len,&p,&w,leaf)) goto done;
     int parent=w.fd[w.count-1];
     if (!policy_fd(&p,held) || !publish_same_entry(parent,leaf,held) ||
-        !replace_matches(held,expected,(size_t)expected_len,&old) || !replace_writeable(parent,leaf,held)) goto done;
+        !replace_matches(held,expected,(size_t)expected_len,&old) ||
+        !undo_version_matches(&old,required_version,(size_t)required_len) || !replace_writeable(parent,leaf,held)) goto done;
     dir=replace_open_dir(root,parent);
     if (dir<0) goto done;
     unsigned char random[16]; static const char hex[]="0123456789abcdef";
@@ -381,7 +396,8 @@ static int32_t replace_version_internal(int32_t root, const uint8_t *path, uint6
         (fresh.st_mode & 0777)!=(old.st_mode & 0777)) goto done;
     if (!replace_dir_ok(parent,dir) || !replace_gitignore(dir,0) || !publish_same_entry(dir,stage,temp) || !walk_ok(&w) ||
         !policy_fd(&p,parent) || !publish_same_entry(parent,leaf,held) ||
-        !replace_matches(held,expected,(size_t)expected_len,&now) || !unchanged(&old,&now) || old.st_gid!=now.st_gid ||
+        !replace_matches(held,expected,(size_t)expected_len,&now) || !unchanged(&old,&now) ||
+        !undo_version_matches(&now,required_version,(size_t)required_len) || old.st_gid!=now.st_gid ||
         !replace_writeable(parent,leaf,held)) goto done;
     if (!replace_exchange(parent,leaf,dir,stage)) goto done;
     result=2;
@@ -413,17 +429,18 @@ done:
 int32_t zarya_replace_version_named(int32_t root, const uint8_t *path, uint64_t path_len,
     int32_t held, const uint8_t *expected, uint64_t expected_len,
     const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity) {
-    return replace_version_internal(root,path,path_len,held,expected,expected_len,data,data_len,backup,capacity,NULL,NULL);
+    return replace_version_internal(root,path,path_len,held,expected,expected_len,data,data_len,backup,capacity,NULL,NULL,NULL,0);
 }
 
 // Return the verified destination descriptor, -1 for no exchange, or -2
 // for an exchange whose result was not verified and made durable.
 int32_t zarya_replace_version_held(int32_t root, const uint8_t *path, uint64_t path_len,
     int32_t held, const uint8_t *expected, uint64_t expected_len,
-    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity, uint8_t *version, uint64_t version_cap) {
+    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity, uint8_t *version, uint64_t version_cap,
+    const uint8_t *required_version, uint64_t required_len) {
     if (!version || version_cap!=48) return -1;
     int published=-1;
-    int result=replace_version_internal(root,path,path_len,held,expected,expected_len,data,data_len,backup,capacity,&published,version);
+    int result=replace_version_internal(root,path,path_len,held,expected,expected_len,data,data_len,backup,capacity,&published,version,required_version,required_len);
     return result==0 ? published : result==-1 ? -1 : -2;
 }
 
