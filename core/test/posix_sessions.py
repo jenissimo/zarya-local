@@ -89,6 +89,92 @@ class PosixSessions(unittest.TestCase):
             path, before = unchanged
             self.assertEqual(path.read_bytes(), before)
 
+    def test_resume_after_a_successful_format_retry(self):
+        invalid = wire.event({"content": "DISCARDED-FRAGMENT"}) + (
+            b'data: {"error":{"type":"ValueError","message":"Unsupported or malformed request"}}\n\n')
+        for with_profile in (False, True):
+            name = "lua-retry" if with_profile else "plain-retry"
+            env = self.env.copy()
+            if with_profile:
+                profile = self.root / "retry-profile"
+                profile.mkdir(mode=0o700)
+                (profile / "test.lua").write_text(
+                    'zarya.tool { name="noop", description="Do nothing", run=function() return "ok" end }',
+                    encoding="utf-8")
+                env["ZARYA_LUA"] = str(profile)
+            _, _, requests = self.run_client(["--read-only", "--save-session", name, "-p", "ORIGINAL"],
+                                             [invalid, wire.answer("RECOVERED")], env=env)
+            self.assertEqual(len(requests), 2)
+            saved = self.journal(name)
+            self.assertNotIn(b"DISCARDED-FRAGMENT", saved.read_bytes())
+            _, _, requests = self.run_client(["--read-only", "--resume", name, "-p", "CONTINUE"],
+                                             [wire.answer("RESUMED")], env=env)
+            self.assertEqual(len(requests), 1)
+            self.assertIn("RECOVERED", str(requests[0]["messages"]))
+            self.assertNotIn("DISCARDED-FRAGMENT", str(requests[0]["messages"]))
+
+    def test_profile_session_requires_the_same_sources_and_does_not_replay_calls(self):
+        profile = self.root / "profile"
+        profile.mkdir(mode=0o700)
+        source = profile / "fixture.lua"
+        source.write_text(f"""
+zarya.prompt(function() return "Read the sample through the profile." end)
+zarya.tool {{
+  name = "read_sample", description = "Open sample",
+  run = function() return zarya.read{{path={json.dumps(self.doc, ensure_ascii=False)}}} end,
+}}
+""", encoding="utf-8")
+        configured = dict(self.env, ZARYA_LUA=str(profile))
+        plain = self.seed("plain")
+        first = ["--read-only", "--save-session", "fixture", "-p", "ORIGINAL"]
+        _, _, requests = self.run_client(first,
+            [agent.call("custom", "read_sample", {}), wire.answer("PROFILE-ANSWER")], env=configured)
+        self.assertEqual(project.tools(requests[0]), {"read_sample"})
+        self.assertIn("needle Жук", project.results(requests[1])["custom"])
+        saved = self.journal()
+        before = saved.read_bytes()
+        header = json.loads(before.splitlines()[0])
+        self.assertRegex(header["profile"], r"^[a-f0-9]{64}$")
+        self.assertNotIn(b"zarya.tool", before)
+        resume = ["--read-only", "--resume", "fixture", "-p", "FOLLOWUP"]
+        self.reject_without_model(resume, unchanged=(saved, before))
+        self.reject_without_model(["--read-only", "--resume", "plain", "-p", "FOLLOWUP"],
+                                  env=configured, unchanged=(plain, plain.read_bytes()))
+        original = source.read_bytes()
+        source.write_bytes(original + b"\n-- same schema, different implementation\n")
+        self.reject_without_model(resume, env=configured, unchanged=(saved, before))
+        source.write_bytes(original)
+
+        # A valid call/result structure with a foreign tool name is still
+        # invalid for this profile and must leave the journal untouched.
+        rows = before.splitlines(keepends=True)
+        rows[2] = rows[2].replace(b'"read_sample"', b'"foreign_tool"')
+        corrupted = b"".join(rows)
+        self.assertNotEqual(corrupted, before)
+        saved.write_bytes(corrupted)
+        self.reject_without_model(resume, env=configured, unchanged=(saved, corrupted))
+        saved.write_bytes(before)
+
+        # No fresh file read is needed to replay the historical tool result.
+        (self.work / self.doc).unlink()
+        _, _, requests = self.run_client(resume, [wire.answer("RESUMED")], env=configured)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(project.tools(requests[0]), {"read_sample"})
+        self.assertIn("needle Жук", project.results(requests[0])["custom"])
+        self.assertTrue(saved.read_bytes().startswith(before))
+        _, err, requests = self.run_client(["--read-only", "--interactive"],
+            [wire.answer("CONTINUED")], "/resume\n1\nnext\n/exit\n", env=configured)
+        self.assertIn("1. fixture", err)
+        self.assertNotIn(". plain", err)
+        self.assertEqual(len(requests), 1)
+        self.assertIn("RESUMED", str(requests[0]["messages"]))
+        saved_before = saved.read_bytes()
+        _, err, requests = self.run_client(["--allow-write", "new.txt", "--interactive"],
+                                          [], "/resume fixture\n/exit\n", env=configured)
+        self.assertIn("Unknown command", err)
+        self.assertFalse(requests)
+        self.assertEqual(saved.read_bytes(), saved_before)
+
     def test_opt_in_create_and_resume_both_forms_without_replaying_tools(self):
         # Without an explicit opt-in there is no session store at all.
         self.run_client(["--read-only", "-p", "UNSAVED-82"], [wire.answer("UNSAVED-ANSWER-82")])

@@ -375,8 +375,8 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
 {
     let can_grant_files = !settings.read_only && (settings.writable.len() + settings.editable.len() != 0)
     if std.sys.Env.var("ZARYA_LUA") is .Some(_) &&
-       (settings.flags.pick || settings.record_as != "" || settings.sandbox || settings.filters.len() != 0) {
-        return fail_chat("ZARYA_LUA needs a project without conversation journals, filters or builds.")
+       (settings.sandbox || settings.filters.len() != 0) {
+        return fail_chat("ZARYA_LUA needs a project without filters or builds.")
     }
     let schema = posix_schema(settings)
     let prompt = if settings.read_only || (settings.writable.len() == 0 && settings.editable.len() == 0) { INSPECT_PROMPT } else if settings.editable.len() != 0 { REPLACE_PROMPT } else { CREATE_PROMPT }
@@ -425,7 +425,11 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
         base_system = config.system.clone()
     }
     let memory = chat_memory(config.system)
-    let file = PosixLog { name: settings.record_as.clone() }
+    let binding = if handle != 0 && settings.read_only && settings.save &&
+                     (settings.task is .None || settings.flags.pick || settings.record_as != "") {
+        posix_log_profile(sources.view_linear(), profile) ?? return fail_chat(PLUGIN_LOAD_ERROR)
+    } else { PosixLogProfile {} }
+    let file = PosixLog { name: settings.record_as.clone(), binding: binding.clone() }
     defer posix_log_close(mut file)
     if file.name != "" && !posix_log_name(file.name) { return fail_chat("Invalid session name.") }
     if settings.flags.pick {
@@ -620,9 +624,9 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
                 continue
             }
-            if (cmd == "/resume" || cmd.starts_with("/resume ")) && settings.save {
+            if (cmd == "/resume" || cmd.starts_with("/resume ")) && settings.save && settings.read_only {
                 let name = if cmd == "/resume" {
-                    let names = posix_log_list(project)
+                    let names = posix_log_list(project, config.system, binding)
                     if names is .None {
                         if !say(if controls.language == .Russian { "Не удалось получить список сессий. Текущий диалог сохранён." }
                                 else { "Cannot list sessions. Current conversation unchanged." }, true) { return 1 }
@@ -650,7 +654,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                     }
                     items[choice - 1].clone()
                 } else { dialog_trim(trimmed[8..].clone()) }
-                let next = PosixLog { name }
+                let next = PosixLog { name, binding: binding.clone() }
                 let restored = chat_memory(config.system)
                 if !posix_log_open(project, mut next, false, mut restored) {
                     posix_log_close(mut next)
@@ -717,6 +721,9 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
         } else { ToolProfile {} }
         let active_handle = active.handle
         defer plugin_close(active_handle)
+        if file.name != "" && handle != 0 && (active.schema != profile.schema || active.prompt != profile.prompt) {
+            return fail_chat("Lua profile changed its schema or prompt. Current session was not updated.")
+        }
         if active.handle != 0 && plugin_step(active.handle, "task", "", task, 1) != .Some("") { return fail_chat(PROFILE_ERROR) }
         review.profile = move active
         let user = chat_row("user", task)
