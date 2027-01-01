@@ -162,7 +162,7 @@ def regression(exe, *, kernel=None, bwrap=None):
     root = Path(__file__).resolve().parents[1]
     cases = [('posix_files', [])] + [(name, [str(exe)]) for name in (
         'posix_project', 'posix_sessions', 'posix_create', 'posix_replace', 'posix_interrupt', 'posix_progress', 'posix_intent', 'posix_spec',
-        'posix_reader', 'native_reader', 'native_blocks')]
+        'posix_reader', 'native_reader', 'native_blocks', 'native_laptop')]
     if sys.platform == 'linux':
         cases += [('posix_sandbox', []), ('posix_filter', [str(exe)]),
                   ('posix_build', [str(exe)] + (['--bwrap', str(bwrap)] if bwrap else []))]

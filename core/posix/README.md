@@ -146,7 +146,7 @@ An interactive terminal shows elapsed time and the current response phase. Witho
 
 Press Ctrl+C while waiting for a model response to cancel the current task. The client closes the socket, drops the partial reply and returns to interactive input. In single-task mode it exits with code 130. Read-only and private conversations return to the previous completed turn. If a write or edit tool has run, earlier file operations remain in effect and their results stay in memory with a cancellation notice. Check those changes before retrying. At an edited prompt Ctrl+C discards the draft and queued terminal input; Ctrl+D on an empty prompt exits. With the unified launcher, a second Ctrl+C during the same stalled server request stops the application.
 
-The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid response or an unexpected network failure ends the session. Linux can optionally run fixed filters or isolated build commands as described below. The client has no downloads or managed inference. Only single project requests support external Lua tool profiles.
+The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid response or an unexpected network failure ends the session. Linux can optionally run fixed filters or isolated build commands as described below. The client has no downloads or managed inference. Single project requests and interactive project conversations support external Lua tool profiles.
 
 ## Reading a project document offline
 

@@ -66,7 +66,7 @@ def select(report, no_draft=False, context=None):
         return Recipe('cuda',context or 8192,not no_draft,profile['gpu_index'])
     if report['os']=='Darwin' and profile['id']=='apple-silicon-16gb':
         if report['arch']!='arm64':
-            raise ValueError('Use native arm64 Python and Rust on Apple Silicon. Check for Rosetta.')
+            raise ValueError('Use native arm64 Python on Apple Silicon. Check for Rosetta.')
         return Recipe('metal',context or 4096,False)
     raise ValueError('No supported laptop profile. Use the unified launcher with a supported profile.')
 
@@ -92,8 +92,7 @@ def plan(recipe, runtime, cache):
     size = sum(f.size for f in recipe.files)
     if not runtime:
         size+=llama_runtime.DOWNLOAD_BYTES[recipe.backend]
-    extra = ', plus any Rust dependencies' if recipe.backend == 'metal' else ''
-    print(f'Full download {size/1024**3:.2f} GiB{extra}. Cache: {cache}')
+    print(f'Full download {size/1024**3:.2f} GiB. Cache: {cache}')
     if recipe.backend=='metal':
         print('macOS and apps share this memory. Close large apps and monitor memory pressure and swap.')
     print('See docs/LAPTOPS.md for upstream terms, memory estimates and the test protocol.')
