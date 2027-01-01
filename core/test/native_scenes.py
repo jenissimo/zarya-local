@@ -17,7 +17,9 @@ import blood_chat as wire
 import native_agent as agent
 import native_live as live
 
+F7 = "\x1b[18~"
 F8 = "\x1b[19~"
+RAIN = "WAITING FOR A TASK"
 ESC = "\x1b"
 DOWN = "\x1b[B"
 BACKTAB = "\x1b[Z"
@@ -77,6 +79,27 @@ class Scenes(unittest.TestCase):
         self.assertEqual(len(self.live_requests), 1, "/orbit must be local")
         app.key(ESC)
         self.expect(app, lambda screen: "zarya ·" not in screen and "›" in screen)
+        self.finish(app)
+
+    def test_matrix_command_and_f7_keep_unsent_editor_input(self):
+        self.env["ZARYA_TUI"] = "1"
+        pending = self.stream()
+        app = self.start()
+        app.key("/matrix\r")
+        self.expect(app, RAIN)
+        app.key("x")
+        self.expect(app, lambda screen: RAIN not in screen and "›" in screen)
+        app.key("Draft before rain")
+        self.expect(app, "Draft before rain")
+        app.key(F7)
+        self.expect(app, RAIN)
+        app.key(ESC)
+        self.expect(app, lambda screen: RAIN not in screen and "Draft before rain" in screen)
+        self.assertFalse(self.live_requests)
+        app.key("!\r")
+        self.completed_answer(pending, "Draft sent")
+        self.expect(app, "Draft sent")
+        self.assertEqual(self.live_requests[-1]["messages"][-1]["content"], "Draft before rain!")
         self.finish(app)
 
     def test_scene_escape_then_generation_escape_never_runs_pending_tool(self):
@@ -157,18 +180,26 @@ class Scenes(unittest.TestCase):
         self.finish(app)
 
     def test_question_closes_scene_and_receives_the_next_key(self):
+        self.ask_over_scene(F8, ORBIT)
+
+    def test_question_closes_rain_and_receives_the_next_key(self):
+        self.ask_over_scene(F7, "THINKING")
+
+    def ask_over_scene(self, shortcut, title):
         pending, follow = self.stream(), self.stream()
         app = self.start()
         app.key("Ask an operator question\r")
         self.opened(pending)
         self.expect(app, "Esc stop")
-        app.key(F8)
-        self.expect(app, ORBIT)
+        pending.send(wire.event({"reasoning_content": "working", "zarya_tokens": 4}))
+        self.expect(app, "Thinking")
+        app.key(shortcut)
+        self.expect(app, title)
         question = agent.function(0, "scene-question", "ask_user", json.dumps({
             "question": "Which color should be used?", "options": ["red", "green"]}))
         pending.send(wire.event({"tool_calls": [question]}) + agent.TOOL_END + wire.DONE)
         pending.finish()
-        self.expect(app, lambda screen: "Which color should be used?" in screen and "zarya ·" not in screen)
+        self.expect(app, lambda screen: "Which color should be used?" in screen and title not in screen)
         app.key("2\r")
         self.completed_answer(follow, "Question received")
         self.expect(app, "Question received")
@@ -184,6 +215,8 @@ class Scenes(unittest.TestCase):
         self.expect(app, "Scenes disabled by ZARYA_MOTION=0.")
         app.key("Motion off draft")
         self.expect(app, "Motion off draft")
+        app.key(F7)
+        self.assertFalse(app.until(RAIN, 0.4), app.screen())
         app.key(F8)
         self.assertFalse(app.until(ORBIT, 0.4), app.screen())
         app.key("!\r")
@@ -200,6 +233,8 @@ class Scenes(unittest.TestCase):
         self.expect(app, "ZARYA PRIVATE")
         app.key("Private scene draft")
         self.expect(app, "Private scene draft")
+        app.key(F7)
+        self.assertFalse(app.until(RAIN, 0.4), app.screen())
         app.key(F8)
         self.assertFalse(app.until(ORBIT, 0.4), app.screen())
         app.key("!\r")

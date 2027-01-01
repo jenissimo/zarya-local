@@ -58,10 +58,10 @@ priv fn scene_leave(mut surface: SceneSurface, ui: TuiScreen, live: bool) -> boo
 
 priv fn scene_key(key: ChatKey) -> str {
     match key.key {
-        CHAT_F8 => "close", 27 => "esc", 13 => "enter", 32 => "space",
+        CHAT_F7 | CHAT_F8 => "close", 27 => "esc", 13 => "enter", 32 => "space",
         9 => if key.shift { "backtab" } else { "tab" },
         READER_LEFT => "left", READER_RIGHT => "right", READER_HOME => "home",
-        READER_UP => "up", READER_DOWN => "down", _ => "",
+        READER_UP => "up", READER_DOWN => "down", _ => "other",
     }
 }
 
@@ -72,17 +72,10 @@ priv fn scene_idle(mut term: ChatTerminal, ui: TuiScreen, mut surface: SceneSurf
     loop {
         let now = std.sys.Clock.now()
         if !scene_paint(mut surface, term.output, ui, now, false) { return .Some(true) }
-        loop {
-            let event = chat_terminal_poll(mut term, 80) ?? return .None
-            let .Key(key) = event else { break }
-            if key.key == 3 { return .Some(false) }
-            if key.key == READER_RESIZE { break }
-            let action = scene_key(key)
-            if action != "" {
-                if !Activity.scene(action) { return .Some(true) }
-                break
-            }
-            if std.sys.Clock.now().saturating_sub(now) >= 80000000 { break }
-        }
+        let event = chat_terminal_poll(mut term, 80) ?? return .None
+        let .Key(key) = event else { continue }
+        if key.key == 3 { return .Some(false) }
+        if key.key == READER_RESIZE { continue }
+        if !Activity.scene(scene_key(key)) { return .Some(true) }
     }
 }

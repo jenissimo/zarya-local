@@ -3,13 +3,13 @@
 -- project content enter this renderer. The returned frame owns its bytes.
 local zarya, sources = ...
 local ffi = require('ffi')
-local core, opened, menu, previous_ms
+local core, opened, menu, previous_ms, matrix, loading_since
 local keys = { tab = true, backtab = true, enter = true, space = true, esc = true,
   left = true, right = true, up = true, down = true, home = true }
 
 local function build()
   if type(sources) ~= 'table' then return false end
-  for _, name in ipairs { 'core', 'scenes', 'orbit', 'scene_city', 'scene_road', 'scene_nature', 'look' } do
+  for _, name in ipairs { 'core', 'scenes', 'orbit', 'scene_city', 'scene_road', 'scene_nature', 'look', 'shows' } do
     if type(sources[name]) ~= 'string' or #sources[name] == 0 or #sources[name] > 1048576 then return false end
   end
   local chunk = loadstring(sources.core, '=builtin-core')
@@ -37,11 +37,11 @@ local function build()
     bridge = bridge .. '\nzarya.on("orbit_radio", zarya.app.__meter)'
   end
   if engine.load('00-bridge', bridge, 0, '') then return false end
-  for i, name in ipairs { 'look', 'scenes', 'scene_city', 'scene_road', 'scene_nature', 'orbit' } do
+  for i, name in ipairs { 'look', 'scenes', 'scene_city', 'scene_road', 'scene_nature', 'orbit', 'shows' } do
     if engine.load(('builtin-%02d-%s'):format(i, name), sources[name], 0, '') then return false end
   end
   app.__rhythm, app.__meter = nil, nil
-  core, opened, menu = engine, false, false
+  core, opened, menu, matrix = engine, false, false, false
   return true
 end
 
@@ -87,14 +87,18 @@ local function dispatch(action, name, data)
     if name == 'state' then return opened and 'open' or 'closed' end
     if name == 'reset' then return build() and 'closed' or 'error' end
     if name == 'close' then core.dismiss(); opened, menu = false, false; return 'closed' end
-    if name == 'open' or name == 'orbit' then
+    if name == 'open' or name == 'orbit' or name == 'matrix' or name == 'matrix_load' then
       if opened then core.dismiss() end
-      if name == 'open' then core.emit('open_scenes') else core.run('orbit', '') end
+      matrix = name == 'matrix' or name == 'matrix_load'
+      loading_since = name == 'matrix_load' and true or nil
+      if name == 'open' then core.emit('open_scenes') else core.run(matrix and 'matrix' or 'orbit', '') end
       opened, menu = true, false
       return 'open'
     end
-    if not keys[name] then return 'error' end
+    if name == 'other' and not matrix then return opened and 'open' or 'closed' end
+    if not keys[name] and name ~= 'other' then return 'error' end
     if not opened then return 'closed' end
+    if matrix then core.dismiss(); opened = false; return 'closed' end
     if name == 'esc' then
       if menu then core.key('esc'); menu = false else core.dismiss(); opened = false end
     elseif name == 'home' then
@@ -116,6 +120,9 @@ local function dispatch(action, name, data)
   if w < 1 or w > 256 or h < 1 or h > 200 or ms > 9007199254740991 or (previous_ms and ms < previous_ms) then return 'error' end
   previous_ms = ms
   sync(ms)
+  if loading_since == true then loading_since = ms end
+  core.app.loading = loading_since and {name='QEngine', seconds=(ms-loading_since)/1000} or nil
+  if matrix and not core.app.active then core.app.phase = 'idle' end
   core.now = ms
   -- The original overlay requires 40x14. Render at its minimum size and
   -- crop for tiny terminals rather than asking the scene to draw negative windows.

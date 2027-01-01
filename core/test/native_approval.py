@@ -9,10 +9,12 @@ from ctypes import wintypes as W
 from pathlib import Path
 import re
 import sys
+import threading
 import unittest
 
 import blood_chat as wire
 import native_agent as agent
+from native_changes import Replies
 import native_console as fixture
 import native_sandbox as sandbox
 import native_terminal as tty
@@ -70,6 +72,27 @@ class Approval(unittest.TestCase):
             self.assertNotRegex(str(messages), rf"\b{code}\b")
             for _, _, body in self.requests:
                 self.assertNotRegex(str(body["messages"]), rf"\b{code}\b")
+
+    def test_matrix_releases_keyboard_before_output_request(self):
+        release = threading.Event()
+        def command():
+            release.wait(10)
+            return wire.http(agent.call("rain", "bash", WRITE))
+        self.responses = Replies([command, wire.http(wire.answer("finished task"))])
+        app = self.terminal(*ASK)
+        self.expect(app, "local history")
+        try:
+            app.key("/build request permission\r")
+            self.expect(app, "Esc stop")
+            app.key("\x1b[18~")
+            self.expect(app, "READING THE CONTEXT")
+        finally:
+            release.set()
+        code = self.challenge(app, 0, WRITE)
+        self.assertNotIn("READING THE CONTEXT", app.screen())
+        app.key("\r")
+        self.complete(app, code)
+        self.assertFalse(self.result.parent.exists())
 
     def test_intent_approval_does_not_grant_sandbox_write_access(self):
         self.responses.extend([

@@ -199,7 +199,7 @@ priv fn live_cancel(mut term: LiveTerminal) -> Option<bool>
 // using live_cancel and never see these commands. Consumers must process the
 // complete returned batch in order, including a Cancel after Toggle/Escape.
 @derive(Copy, Eq)
-priv enum LiveSceneKey { Toggle, Next, Previous, Escape, Cancel, Enter, Left, Right, Up, Down, Space, Edit(ChatKey) }
+priv enum LiveSceneKey { Toggle, Matrix, Next, Previous, Escape, Cancel, Enter, Left, Right, Up, Down, Space, Edit(ChatKey) }
 
 priv fn live_scene_escape(mut keys: Vec<LiveSceneKey>) {
     // Only the host knows whether Esc closes a gallery, a scene, or cancels.
@@ -207,7 +207,7 @@ priv fn live_scene_escape(mut keys: Vec<LiveSceneKey>) {
 }
 
 // Feed one key-down. ConPTY may deliver native VKs, or a split VT sequence:
-// F8 is CSI 19 ~ and Shift+Tab is CSI Z. Unknown CSI/SS3 sequences are eaten
+// F7/F8 are CSI 18~/19~ and Shift+Tab is CSI Z. Unknown CSI/SS3 sequences are eaten
 // as one key; they are never mistaken for a cancellation or pasted input.
 priv fn live_scene_key(mut term: LiveTerminal, vk: u32, c: u32, flags: u32,
                       mut keys: Vec<LiveSceneKey>) {
@@ -243,8 +243,9 @@ priv fn live_scene_key(mut term: LiveTerminal, vk: u32, c: u32, flags: u32,
         }
         if term.scene_sequence == 1 && c == ';' { term.scene_modifier = true; return }
         if c >= 0x40 && c <= 0x7e {
-            if term.scene_sequence == 1 && c == '~' && term.scene_number == 19 {
-                keys.push(.Toggle)
+            if term.scene_sequence == 1 && c == '~' {
+                if term.scene_number == 18 { keys.push(.Matrix) }
+                if term.scene_number == 19 { keys.push(.Toggle) }
             } else if term.scene_sequence == 1 && c == 'Z' { keys.push(.Previous) }
             else if term.scene_sequence == 1 {
                 match c { 'A' => keys.push(.Up), 'B' => keys.push(.Down),
@@ -254,6 +255,7 @@ priv fn live_scene_key(mut term: LiveTerminal, vk: u32, c: u32, flags: u32,
         }
         return
     }
+    if vk == 118 { keys.push(.Matrix); return }
     if vk == 119 { keys.push(.Toggle); return }
     if vk == 9 || c == 9 {
         keys.push(if (flags & 0x10) != 0 { .Previous } else { .Next })
@@ -306,7 +308,7 @@ priv fn live_scene_poll(mut term: LiveTerminal, final_poll: bool, editing: bool)
             // Prefixes belong to the VT decoder. Decode ordinary text as
             // UTF-16 here, including Alt releases synthesized by ConPTY.
             if editing && !term.scene_escape && term.scene_sequence == 0 &&
-               vk != 27 && c != 27 && vk != 119 && vk != 9 && c != 9 && c != 3 &&
+               vk != 27 && c != 27 && vk != 118 && vk != 119 && vk != 9 && c != 9 && c != 3 &&
                !(vk == 67 && (flags & 12) != 0 && (flags & 3) == 0) {
                 if chat_text_key(mut term.high, down, vk, c, flags) is .Some(key) {
                     keys.push(.Edit(key))
@@ -315,7 +317,7 @@ priv fn live_scene_poll(mut term: LiveTerminal, final_poll: bool, editing: bool)
             }
             if down == 0 { continue }
             term.high = 0
-            if c == 0 && vk != 27 && vk != 67 && vk != 119 && vk != 9 &&
+            if c == 0 && vk != 27 && vk != 67 && vk != 118 && vk != 119 && vk != 9 &&
                vk != 13 && (vk < 37 || vk > 40) { continue }
             live_scene_key(mut term, vk, c, event[pos + 4], mut keys)
         }
@@ -362,6 +364,15 @@ test "scene input preserves ordering and distinguishes close from cancel" {
     live_scene_key(mut term, 67, 3, 8, mut keys)
     assert keys.len() == 5 && keys[0] == .Toggle && keys[1] == .Next && keys[2] == .Previous
     assert keys[3] == .Escape && keys[4] == .Cancel
+}
+
+test "live native and split VT F7 preserve a preceding standalone Escape" {
+    let term = LiveTerminal {}
+    let keys: Vec<LiveSceneKey> = []
+    live_scene_key(mut term, 27, 27, 0, mut keys)
+    live_scene_key(mut term, 118, 0, 0, mut keys)
+    for c in [27u32, '[', '1', '8', '~'] { live_scene_key(mut term, 0, c, 0, mut keys) }
+    assert keys.len() == 3 && keys[0] == .Escape && keys[1] == .Matrix && keys[2] == .Matrix
 }
 
 test "scene input decodes split VT F8 and backtab without false escape" {

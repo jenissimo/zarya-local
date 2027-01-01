@@ -200,7 +200,7 @@ def ui_adapter():
     host = (CORE / 'native/scene_host.lua').read_text(encoding='utf-8')
     radio = (ROOT / 'plugins/radio/vibe.lua').read_text(encoding='utf-8')
     files = {'core': CORE / 'src/core.lua'}
-    for key in ('look', 'scenes', 'orbit', 'scene_city', 'scene_road', 'scene_nature'):
+    for key in ('look', 'scenes', 'orbit', 'scene_city', 'scene_road', 'scene_nature', 'shows'):
         files[key] = CORE / 'lua' / (key + '.lua')
     sources = ',\n'.join(f'{key} = {lua_source(path)}' for key, path in files.items())
     # Only the built-in preloader is needed for LuaJIT FFI. A project's

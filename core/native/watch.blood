@@ -29,7 +29,8 @@ priv fn watch_keys(mut state: WatchState, final_poll: bool) -> Option<bool>
     let submitted = false
     for key in keys.view_linear() {
         if key == .Cancel || (key == .Escape && !state.overlay) { return .Some(true) }
-        if !state.overlay && state.editor.enabled && key != .Toggle {
+        let toggle = key == .Toggle || key == .Matrix
+        if !state.overlay && state.editor.enabled && !toggle {
             if steer_event(key) is .Some(event) {
                 if submitted {
                     if !state.editor.overflow && state.editor.notice == "" {
@@ -43,15 +44,16 @@ priv fn watch_keys(mut state: WatchState, final_poll: bool) -> Option<bool>
             continue
         }
         if !state.scenes { continue }
-        if !state.overlay && key != .Toggle { continue }
+        if !state.overlay && !toggle { continue }
         let action = match key {
+            .Matrix => if state.overlay { "close" } else if state.monitor_startup { "matrix_load" } else { "matrix" },
             .Toggle => if state.overlay { "close" } else { "open" },
             .Escape => "esc", .Next => "tab", .Previous => "backtab", .Enter => "enter",
             .Left => "left", .Right => "right", .Up => "up", .Down => "down",
             .Space => "space", .Cancel => return .Some(true),
             .Edit(event) => match event.key {
                 13 => "enter", 32 => "space", READER_LEFT => "left", READER_RIGHT => "right",
-                READER_UP => "up", READER_DOWN => "down", _ => continue,
+                READER_UP => "up", READER_DOWN => "down", _ => "other",
             },
         }
         state.overlay = Activity.scene(action)

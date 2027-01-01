@@ -287,7 +287,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 if keyboard { control.message.push("During a task, type an update and press Enter. Up recalls it. Enter again interrupts generation.\n") }
                 control.message.push("/plan  /spec-review  /skill:fix-bug  /skill:review-code  use a template\n")
                 control.message.push("/check  /implement  /implement-and-review  /scout-and-plan  delegate by role\n")
-                if keyboard && motion { control.message.push("/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n") }
+                if keyboard && motion { control.message.push("/matrix        F7 digital rain\n/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n") }
                 if healthy {
                     let extra = ui_vm_invoke(extensions, "commands", "", "") ?? ""
                     if extra.starts_with("/") { control.message.push(extra) }
@@ -363,11 +363,12 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !tui_message(mut ui, .Note, if message == "error" { "Use /radio list or /radio status." } else { message }) { return 1 }
             continue
         }
-        if task_command(input, "/orbit") {
-            let message = if cmd != "/orbit" { "Use /orbit without arguments." }
+        if task_command(input, "/orbit") || task_command(input, "/matrix") {
+            let stage = if task_command(input, "/orbit") { "orbit" } else { "matrix" }
+            let message = if cmd != "/$stage" { "Use /$stage without arguments." }
                 else if !keyboard { "Scenes require an interactive terminal." }
                 else if !motion { "Scenes disabled by ZARYA_MOTION=0." }
-                else if healthy && ui_vm_invoke(extensions, "scene", "orbit", "") == .Some("open") { continue }
+                else if healthy && ui_vm_invoke(extensions, "scene", stage, "") == .Some("open") { continue }
                 else { "Scenes unavailable." }
             if !tui_message(mut ui, .Note, message) { return 1 }
             continue

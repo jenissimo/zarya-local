@@ -103,6 +103,12 @@ test "built-in scenes accept binary frames only while open and reset with the pr
         assert ui_vm_invoke(ui, "scene", "state", "") == .Some("closed")
         assert ui_vm_invoke(ui, "scene", "open", "") == .Some("open")
         assert ui_vm_frame(ui, 1, 1, 5) is .Some(_)
+        assert ui_vm_invoke(ui, "scene", "matrix", "") == .Some("open")
+        assert ui_vm_frame(ui, 80, 25, 6) is .Some(_)
+        assert ui_vm_frame(ui, 1, 1, 806) is .Some(_)
+        assert ui_vm_invoke(ui, "scene", "tab", "") == .Some("closed")
+        assert ui_vm_invoke(ui, "scene", "open", "") == .Some("open")
+        assert ui_vm_invoke(ui, "scene", "tab", "") == .Some("open")
     }
 }
 

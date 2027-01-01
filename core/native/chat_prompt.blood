@@ -101,8 +101,8 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
             let .Key(key) = next else { continue }
             key
         } else { chat_terminal_key(mut term) ?? fail ChatInputError {} }
-        if event.key == CHAT_F8 {
-            open = scenes && Activity.scene("open")
+        if event.key == CHAT_F7 || event.key == CHAT_F8 {
+            open = scenes && Activity.scene(if event.key == CHAT_F7 { "matrix" } else { "open" })
             continue
         }
         if event.key == READER_RESIZE {
