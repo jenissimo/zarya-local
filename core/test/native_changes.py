@@ -77,6 +77,28 @@ class Changes(unittest.TestCase):
             self.assertTrue(result.startswith("error: "), result[:180])
         self.assertEqual(agent.files(self.root), before)
 
+    def test_protected_directory_pins_expire_between_calls(self):
+        import _winapi
+        alias = self.home / "shared"
+        alias.mkdir()
+        target = self.work / "relocated"
+        target.mkdir()
+        (target / "credentials").write_text(agent.SECRET, encoding="utf8")
+        self.env.update(NETRC=str(alias / "credentials"),
+                        AWS_SHARED_CREDENTIALS_FILE=str(alias / "other"))
+
+        def relocate():
+            # The first scan must have released the shared directory. Its
+            # missing leaves must be resolved anew through the new junction.
+            alias.rename(self.home / "previous")
+            _winapi.CreateJunction(str(target), str(alias))
+
+        visible, denied = self.exchange(("read", {"path": self.file}),
+                                        ("read", {"path": "relocated/credentials"}),
+                                        before={1: relocate}, argv=("--read-only", "-p", "-"))
+        self.assertIn("needle", visible)
+        self.assertTrue(denied.startswith("error: "), denied)
+
     def test_folded_read_cannot_authorize_overwrite_or_forget_stale_version(self):
         self.env["ZARYA_CONTEXT"] = "8192"
         data = ("first\n" + "middle\n" * 900 + "last " + "x" * 32000).encode()

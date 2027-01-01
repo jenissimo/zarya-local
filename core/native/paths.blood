@@ -29,10 +29,19 @@ priv fn project_drive(path: str) -> bool {
 priv fn project_full(name: str) -> Option<str> needs { ProjectFs } {
     if name.contains("\x00") { return .None }
     let path = std.sys.utf8_to_utf16_nul(name)
-    let buffer = Vec.filled<u16>(32768, 0)
-    let n = ProjectFs.full(path, 32768, mut buffer.slice_mut(0, 32768), 0).to_u64()
-    if n == 0 || n >= 32768 { return .None }
-    let text = std.sys.utf16_slice_to_utf8(buffer.view_linear()[..n]) ?? return .None
+    // Most paths fit in a small stack buffer. Both Windows APIs return
+    // the required capacity including NUL on overflow. Recheck the second
+    // result independently because the required length can change.
+    let local: [u16; 512] = [0; 512]
+    let n = ProjectFs.full(path, 512, mut local, 0).to_u64()
+    if n == 0 || n > 32768 { return .None }
+    let text = if n < 512 { std.sys.utf16_slice_to_utf8(local[..n]) ?? return .None }
+    else {
+        let buffer = Vec.filled<u16>(32768, 0)
+        let got = ProjectFs.full(path, 32768, mut buffer.slice_mut(0, 32768), 0).to_u64()
+        if got == 0 || got >= 32768 { return .None }
+        std.sys.utf16_slice_to_utf8(buffer.view_linear()[..got]) ?? return .None
+    }
     if !project_drive(text) { return .None }
     .Some(text)
 }
@@ -40,28 +49,38 @@ priv fn project_full(name: str) -> Option<str> needs { ProjectFs } {
 // A drive letter can hide a network mapping. Query its local DOS device
 // mapping before opening any component, including after a link redirect.
 priv fn project_local(path: str) -> bool needs { ProjectFs } {
-    if !project_drive(path) { return false }
+    project_volume(path) is .Some(_)
+}
+
+priv fn project_volume(path: str) -> Option<str> needs { ProjectFs } {
+    if !project_drive(path) { return .None }
     let drive = std.sys.utf8_to_utf16_nul(path[..2].clone())
     let target: [u16; 1024] = [0; 1024]
     let n = ProjectFs.device(drive, mut target, 1024).to_u64()
-    if n == 0 || n > 1024 { return false }
+    if n == 0 || n > 1024 { return .None }
     let end = 0u64
     while end < n && target[end] != 0 { end += 1 }
-    if end == n { return false }
-    let device = std.sys.utf16_slice_to_utf8(target[..end]) ?? return false
-    let id = std.text.strip_prefix(device, "\\Device\\HarddiskVolume") ?? return false
-    if id == "" { return false }
+    if end == n { return .None }
+    let device = std.sys.utf16_slice_to_utf8(target[..end]) ?? return .None
+    let id = std.text.strip_prefix(device, "\\Device\\HarddiskVolume") ?? return .None
+    if id == "" { return .None }
     for i in 0..id.len() {
-        if id.byte(i) < '0' || id.byte(i) > '9' { return false }
+        if id.byte(i) < '0' || id.byte(i) > '9' { return .None }
     }
-    true
+    .Some(device)
 }
 
 priv fn project_final(h: u64) -> Option<str> needs { ProjectFs } {
-    let out = Vec.filled<u16>(32768, 0)
-    let n = ProjectFs.final_path(h, mut out.slice_mut(0, 32768), 32768, 0).to_u64()
-    if n == 0 || n >= 32768 { return .None }
-    let absolute = std.sys.utf16_slice_to_utf8(out.view_linear()[..n]) ?? return .None
+    let local: [u16; 512] = [0; 512]
+    let n = ProjectFs.final_path(h, mut local, 512, 0).to_u64()
+    if n == 0 || n > 32768 { return .None }
+    let absolute = if n < 512 { std.sys.utf16_slice_to_utf8(local[..n]) ?? return .None }
+    else {
+        let out = Vec.filled<u16>(32768, 0)
+        let got = ProjectFs.final_path(h, mut out.slice_mut(0, 32768), 32768, 0).to_u64()
+        if got == 0 || got >= 32768 { return .None }
+        std.sys.utf16_slice_to_utf8(out.view_linear()[..got]) ?? return .None
+    }
     let name = std.text.strip_prefix(absolute, "\\\\?\\") ?? return .None
     if !project_drive(name) { return .None }
     .Some(name)
@@ -101,11 +120,29 @@ priv fn project_redirect(h: u64, parent: str) -> Option<str> needs { ProjectFs }
     project_target(mut data.slice_mut(0, got.to_u64()), parent)
 }
 
+// Owned only by one protected-path enumeration. A hit requires the same
+// local volume and exact canonical spelling of every ancestor. Cache no
+// leaves, aliases, missing paths or reparse points. Keep the handle chain
+// pinned without write or delete sharing until all lookups have finished.
+priv struct ProfilePins {
+    volume: str = ""
+    handles: Vec<u64> = []
+    dirs: Map<str, u64> = Map.new()
+}
+
+priv fn project_resolve_once(path: str) -> Option<(str, bool)> needs { ProjectFs } {
+    let pins = ProfilePins {}
+    project_walk_once(path, mut pins, false)
+}
+
 // Examine one component at a time, holding each ancestor against rename
 // and reparse changes. On a link, restart from a checked local drive. Never
 // ask CreateFileW to follow an unchecked link, even for a metadata query.
-priv fn project_resolve_once(path: str) -> Option<(str, bool)> needs { ProjectFs } {
-    if !project_local(path) { return .None }
+priv fn project_walk_once(path: str, mut pins: ProfilePins, share: bool) -> Option<(str, bool)> needs { ProjectFs } {
+    let volume = project_volume(path) ?? return .None
+    if share && pins.volume == "" { pins.volume = volume.clone() }
+    let reusable = share && pins.volume == volume
+    let previous = 0u64
     let open: Vec<u64> = []
     defer project_release(open)
     let at = 3u64
@@ -115,6 +152,14 @@ priv fn project_resolve_once(path: str) -> Option<(str, bool)> needs { ProjectFs
         let part = path[at..end].clone()
         if part == "" || part == "." || part == ".." || part.contains(":") { return .None }
         let child = path[..end].clone()
+        if reusable && end < path.len() {
+            if pins.dirs.get_cloned(child) is .Some(saved) {
+                previous = saved
+                parent = child
+                at = end + 1
+                continue
+            }
+        }
         let name = std.sys.utf8_to_utf16_nul("\\\\?\\$child")
         // FILE_READ_ATTRIBUTES only. No contents or directory listings.
         let h = ProjectFs.open(name, 0x80, 1, 0, 3, 0x02200000, 0)
@@ -122,7 +167,7 @@ priv fn project_resolve_once(path: str) -> Option<(str, bool)> needs { ProjectFs
             let error = ProjectFs.error()
             if error != 2 && error != 3 { return .None }
             // Only an absent component permits appending an unresolved suffix.
-            if !open.is_empty() { parent = project_final(open[open.len() - 1]) ?? return .None }
+            if previous != 0 { parent = project_final(previous) ?? return .None }
             return .Some((secret_join(parent, path[at..].clone()), false))
         }
         open.push(h)
@@ -135,6 +180,12 @@ priv fn project_resolve_once(path: str) -> Option<(str, bool)> needs { ProjectFs
         }
         if end == path.len() { return .Some((project_final(h) ?? return .None, false)) }
         if (info[0] & 0x10) == 0 { return .None }
+        previous = h
+        if reusable && pins.handles.len() < 32 && project_final(h) == .Some(child.clone()) {
+            open.truncate(open.len() - 1)
+            pins.handles.push(h)
+            pins.dirs.insert(child.clone(), h)
+        } else { reusable = false }
         parent = child
         at = end + 1
     }
@@ -142,9 +193,14 @@ priv fn project_resolve_once(path: str) -> Option<(str, bool)> needs { ProjectFs
 }
 
 priv fn project_resolve(path: str) -> Option<str> needs { ProjectFs } {
+    let pins = ProfilePins {}
+    project_resolve_with(path, mut pins, false)
+}
+
+priv fn project_resolve_with(path: str, mut pins: ProfilePins, share: bool) -> Option<str> needs { ProjectFs } {
     let current = path.clone()
     for _ in 0..32 {
-        let (name, redirect) = project_resolve_once(current) ?? return .None
+        let (name, redirect) = project_walk_once(current, mut pins, share) ?? return .None
         if !redirect { return .Some(name) }
         current = name
     }
@@ -173,13 +229,15 @@ priv fn project_protected() -> Option<Vec<Vec<u16>>> needs { ProjectFs, std.sys.
     let protected = windows_secret_paths(move profiles) ?? return .None
     protected.push(state)
     let closed: Vec<Vec<u16>> = []
+    let pins = ProfilePins {}
+    defer project_release(pins.handles)
     for item in protected {
         let full = project_full(item) ?? return .None
         let n = full.len()
         while n > 3 && full.byte(n - 1) == '\\' { n -= 1 }
         let logical = full[..n].clone()
         closed.push(std.sys.utf8_to_utf16_nul(logical))
-        let resolved = project_resolve(logical) ?? return .None
+        let resolved = project_resolve_with(logical, mut pins, true) ?? return .None
         if resolved != logical { closed.push(std.sys.utf8_to_utf16_nul(resolved)) }
     }
     .Some(closed)

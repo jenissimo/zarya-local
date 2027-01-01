@@ -186,6 +186,29 @@ class NativeAgent(unittest.TestCase):
         self.env["AWS_SHARED_CREDENTIALS_FILE"] = "config/data.txt"
         self.denied(("read", {"path": "config/data.txt"}))
 
+    def test_long_profile_path_still_excludes_only_the_secret(self):
+        import tempfile
+        # Use extended names for Python's fixture traversal and cleanup even
+        # if the host has disabled long paths for ordinary Win32 callers.
+        self.root = Path("\\\\?\\" + str(self.root))
+        work = self.root / self.work.name
+        tmp = tempfile.TemporaryDirectory(dir=work)
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name)
+        while len(str(folder)) < 540:
+            folder /= "segment-" + "x" * 72
+        folder.mkdir(parents=True)
+        secret = folder / "protected.txt"
+        secret.write_text(SECRET, encoding="utf8")
+        public = folder / "visible.txt"
+        public.write_text("visible sibling", encoding="utf8")
+        self.env["AWS_SHARED_CREDENTIALS_FILE"] = str(secret)
+        denied, visible = self.tools(
+            ("read", {"path": secret.relative_to(work).as_posix()}),
+            ("read", {"path": public.relative_to(work).as_posix()}))
+        self.assertTrue(denied.startswith("error: "), denied)
+        self.assertEqual(visible, "visible sibling")
+
     def test_oversized_event_never_enters_history(self):
         large = wire.event({"content": "x" * (256 * 1024)})
         _, bodies = self.exchange([wire.http(large + wire.STOP + wire.DONE)], code=1)
