@@ -175,6 +175,32 @@ def verify_session(home):
         for e in map(json.loads, records[0].read_bytes().splitlines()))
 
 
+def terminal_status(events, returncode):
+    end = next((event for event in reversed(events) if event.get('type') == 'end'), None)
+    if end is None:
+        return 'missing-end'
+    trouble = end.get('trouble')
+    if trouble is None:
+        return 'ok' if returncode == 0 else 'nonzero-after-end'
+    # Persist only fixed client diagnostics. Some end messages can include
+    # data derived from a local path, command or model response.
+    known = {
+        'Invalid tool call batch.': 'invalid-tool-batch',
+        'Project tool call limit reached.': 'tool-limit',
+        'Cannot confirm background check completion.': 'background-check',
+        'Cannot save the final recovery point. Check the project before proceeding.': 'final-recovery',
+        'Cannot save the recovery point for the current project. Check the project before proceeding.': 'recheck-recovery',
+        'Insufficient context for the final verification. Review the project.': 'verification-context',
+        'Project context full.': 'context-full',
+        'Project task exceeds the configured context.': 'context-full',
+        'Project request exceeds the local server body limit.': 'request-size',
+        'Local model request failed or returned an incomplete response.': 'incomplete-response',
+        'Incomplete project response.': 'incomplete-response',
+        'Expected a final response.': 'missing-answer',
+    }
+    return known.get(trouble, 'other-error') if isinstance(trouble, str) else 'other-error'
+
+
 def observe_output(pipe, output, began, seen):
     # Optional wall-clock trace. The receiver observes stdout, not the exact
     # instant the child emitted it, so scheduling can delay a sample.
@@ -339,7 +365,7 @@ def run(args, index, pair, original, reference):
                     first_output_ms=first_output, modified_ms=modified,
                     wall_ms=round(elapsed, 3), spawned_ms=round(spawned, 3), returncode=proc.returncode,
                     profiler=resource, gpu=device, metrics=trace, arrivals_ms=arrival, request_sha256=request_hash,
-                    result_to_request_ms=result_to_request_ms,
+                    result_to_request_ms=result_to_request_ms, terminal_status=terminal_status(events, proc.returncode),
                     stdout_bytes=(root / "stdout").stat().st_size, stderr_bytes=(root / "stderr").stat().st_size,
                     state_bytes=sum(p.stat().st_size for p in home.rglob("*") if regular(p)),
                     result_hashes=result_hashes)
