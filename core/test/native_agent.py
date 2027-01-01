@@ -168,6 +168,22 @@ class NativeAgent(unittest.TestCase):
         self.denied(("ls", {"path": ".."}), ("find", {"pattern": "*", "path": ".git"}),
                     ("grep", {"pattern": "needle", "path": "../outside"}))
 
+    def test_default_appdata_alias_still_protects_project_files(self):
+        import _winapi
+        appdata = self.home / "AppData"
+        appdata.mkdir()
+        for key, leaf, private in (("APPDATA", "Roaming", "gh"), ("LOCALAPPDATA", "Local", "Microsoft/Credentials")):
+            profile = appdata / leaf
+            _winapi.CreateJunction(str(self.work), str(profile))
+            self.env[key] = str(profile)
+            folder = self.work / private
+            folder.mkdir(parents=True)
+            (folder / "blocked.txt").write_text(SECRET, encoding="utf8")
+            self.denied(("read", {"path": private + "/blocked.txt"}))
+        found, = self.tools(("find", {"pattern": "*.txt"}))
+        self.assertIn(self.file, found)
+        self.assertNotIn("blocked.txt", found)
+
     def test_relocated_profile_alias(self):
         import _winapi
         folder = self.work / "config"
