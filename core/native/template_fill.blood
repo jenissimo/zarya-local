@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure expansion of trusted prompt and skill text. No path is opened here.
+priv const TEMPLATE_SOURCE_LIMIT: u64 = 256 * 1024
+priv const TEMPLATE_OUTPUT_LIMIT: u64 = 1024 * 1024
+
+priv fn template_valid(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+// Lua's %s and %S operate on bytes under the C locale, not Unicode spaces.
+priv fn template_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+priv fn template_body(source: str) -> str {
+    let normalized = source.replace("\r\n", "\n")
+    let body = source.clone()
+    if normalized.starts_with("---\n") {
+        let tail = normalized[4..].clone()
+        let end = tail.find("\n---\n") ?? tail.len()
+        if end < tail.len() { body = tail[end + 5..].clone() }
+    }
+    let first = 0u64
+    let last = body.len()
+    while first < last && template_space(body.byte(first)) { first += 1 }
+    while last > first && template_space(body.byte(last - 1)) { last -= 1 }
+    body[first..last].clone()
+}
+
+priv fn template_add(mut out: std.bytes.Bytes, text: [u8]) -> bool {
+    if text.len > TEMPLATE_OUTPUT_LIMIT || out.len() > TEMPLATE_OUTPUT_LIMIT - text.len { return false }
+    out.push_bytes(text)
+    true
+}
+
+// Only the first nine words can be referenced. Lua's $0 expands to empty.
+priv fn template_words(args: str) -> Vec<(u64, u64)> {
+    let words: Vec<(u64, u64)> = []
+    let at = 0u64
+    while at < args.len() && words.len() < 9 {
+        while at < args.len() && template_space(args.byte(at)) { at += 1 }
+        let begin = at
+        while at < args.len() && !template_space(args.byte(at)) { at += 1 }
+        if begin < at { words.push((begin, at)) }
+    }
+    words
+}
+
+// First Lua gsub: defaults are resolved before dollar substitutions. A
+// byte-1 sentinel stands for the complete, never-rescanned argument string.
+priv fn template_defaults(text: str, args: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    let start = 0u64
+    while at < text.len() {
+        if text.byte(at) == '$' && text[at..].starts_with("$${@:-") {
+            let close = std.bytes.find_byte(text, at + 5, text.len(), '}')
+            // No closing brace remains anywhere, so there can be no later
+            // complete default either. Avoid repeatedly searching the suffix.
+            if close == text.len() { break }
+            if !template_add(mut out, text[start..at]) { return .None }
+            if args == "" {
+                if !template_add(mut out, text[at + 5..close]) { return .None }
+            } else if !template_add(mut out, b"\x01") { return .None }
+            at = close + 1
+            start = at
+        } else { at += 1 }
+    }
+    if !template_add(mut out, text[start..]) { return .None }
+    .Some(out.into_str() ?? return .None)
+}
+
+// Second and final scan resolves placeholders without scanning arguments.
+priv fn template_fill_part(text: str, args: str, words: [(u64, u64)], mut out: std.bytes.Bytes) -> bool {
+    let at = 0u64
+    let start = 0u64
+    while at < text.len() {
+        let c = text.byte(at)
+        if c != '$' && c != 1 { at += 1; continue }
+        let end = at + 1
+        let value = ""
+        let matched = false
+        if c == 1 { value = args.clone(); matched = true }
+        else if end < text.len() {
+            let next = text.byte(end)
+            if next == '@' { end += 1; value = args.clone(); matched = true }
+            else if next >= '0' && next <= '9' {
+                end += 1
+                let n = (next - '0').to_u64()
+                if n > 0 && n <= words.len {
+                    let (first, last) = words[n - 1]
+                    value = args[first..last].clone()
+                }
+                matched = true
+            } else if text[end..].starts_with("ARGUMENTS") {
+                end += 9; value = args.clone(); matched = true
+            }
+        }
+        if matched {
+            if !template_add(mut out, text[start..at]) || !template_add(mut out, value) { return false }
+            at = end
+            start = at
+        } else { at += 1 }
+    }
+    template_add(mut out, text[start..])
+}
+
+priv fn template_xml(mut out: std.bytes.Bytes, value: str) -> bool {
+    let start = 0u64
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let replacement = match c { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", '\'' => "&apos;", _ => "" }
+        if replacement != "" {
+            if !template_add(mut out, value[start..i]) || !template_add(mut out, replacement) { return false }
+            start = i + 1
+        }
+    }
+    template_add(mut out, value[start..])
+}
+
+priv fn template_expand(name: str, source: str, folder: str, args: str, skill: bool) -> Option<str> {
+    if !template_valid(name) || source.len() > TEMPLATE_SOURCE_LIMIT || args.len() > TEMPLATE_OUTPUT_LIMIT ||
+       folder.len() > TEMPLATE_OUTPUT_LIMIT || source.contains("\x00") || args.contains("\x00") ||
+       folder.contains("\x00") || (!skill && folder != "") || (skill && folder == "") { return .None }
+    // XML attributes may not contain controls, including UTF-8 C1 controls.
+    if skill {
+        let at = 0u64
+        while at < folder.len() {
+            let d = std.text.decode_char(folder, at)
+            if d.c < 32 || (d.c >= 127 && d.c <= 159) { return .None }
+            at += d.len
+        }
+    }
+    let body = template_body(source)
+    let out = std.bytes.Bytes.new()
+    if skill {
+        if !template_add(mut out, "<skill name=\"") || !template_xml(mut out, name) ||
+           !template_add(mut out, "\" folder=\"") || !template_xml(mut out, folder) ||
+           !template_add(mut out, "\">\n") || !template_add(mut out, body) ||
+           !template_add(mut out, "\n</skill>") { return .None }
+        if args != "" && (!template_add(mut out, "\n\n") || !template_add(mut out, args)) { return .None }
+    } else {
+        let words = template_words(args)
+        let staged = template_defaults(body, args) ?? return .None
+        if !template_fill_part(staged, args, words.view_linear(), mut out) { return .None }
+    }
+    .Some(out.into_str() ?? return .None)
+}
+
+test "template names are bounded ASCII" {
+    assert template_valid("abc-9_X")
+    for name in ["", "x/y", "skill:x", "猫", "a.b", "_ x"] { assert !template_valid(name) }
+    let long = ""; for _ in 0..65 { long.push("a") }
+    assert !template_valid(long)
+}
+
+test "prompt placeholders preserve arguments without rescanning them" {
+    assert template_expand("p", "$$@|$$ARGUMENTS|$$1|$$2|$$0|$$10", "", "one $$2", false) ==
+        .Some("one $$2|one $$2|one|$$2||one0")
+    assert template_expand("p", "$${@:-hi $$1 $$@}", "", "", false) == .Some("hi  ")
+    assert template_expand("p", "$${@:-unused $$1}", "", "  ", false) == .Some("  ")
+    assert template_expand("p", "$${@:-missing $$1", "", "ok", false) == .Some("$${@:-missing ok")
+    assert template_expand("p", "$${@:-$$}1", "", "", false) == .Some("")
+}
+
+test "headers and skill wrapping follow the Lua source contract" {
+    assert template_expand("p", "---\r\ndescription: hi\r\n---\r\n  Body \r\n", "", "", false) == .Some("Body")
+    assert template_expand("p", "---\n---\n body ", "", "", false) == .Some("---\n---\n body")
+    assert template_expand("p", "  unclosed\r\n text  ", "", "", false) == .Some("unclosed\r\n text")
+    assert template_expand("s", "  $$1 ", "logical & \"B\"", "go", true) ==
+        .Some("<skill name=\"s\" folder=\"logical &amp; &quot;B&quot;\">\n$$1\n</skill>\n\ngo")
+}
+
+
+test "template rejects size overflow and keeps literal substitutions bounded" {
+    let input = Vec.filled<u8>(TEMPLATE_OUTPUT_LIMIT, 'x')
+    let args = std.bytes.to_str(input) ?? ""
+    let exact = template_expand("p", "$$@", "", args, false) ?? ""
+    assert exact.len() == TEMPLATE_OUTPUT_LIMIT
+    assert template_expand("p", "$$@!", "", args, false) is .None
+    let raw = Vec.filled<u8>(TEMPLATE_SOURCE_LIMIT + 1, 'x')
+    let source = std.bytes.to_str(raw) ?? ""
+    assert template_expand("p", source, "", "", false) is .None
+    assert template_expand("p", "ok", "", "bad\x00", false) is .None
+    assert template_expand("p", "ok", "extra", "", false) is .None
+    assert template_expand("s", "ok", "folder\nline", "", true) is .None
+}
+
+test "template uses Lua byte whitespace and sentinel replacement" {
+    assert template_expand("p", "$$1|$$2|$$3", "", "a\u{a0}b\tc\x0bd", false) == .Some("a\u{a0}b|c|d")
+    assert template_expand("p", "\x01 $$@", "", "$$1", false) == .Some("$$1 $$1")
+    assert template_expand("p", "$${@:-fallback}after", "", "$$1", false) == .Some("$$1after")
+}

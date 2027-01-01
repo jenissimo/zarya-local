@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+// A protected tool has one before point and at most one direct publication.
+// Preserve the object identities separately from the content-addressed tree.
+// A diff alone cannot attribute another program's edits to this client.
+@derive(Eq)
+priv struct PublishedVersion {
+    object: PublishId
+    hash: str
+    mode: u32
+}
+
+priv struct Publication {
+    serial: u64
+    path: str
+    previous: Option<PublishedVersion>
+    current: PublishedVersion
+}
+
+priv struct PublicationSpan {
+    serial: u64
+    current: PublishId
+    continuous: bool
+}
+
+priv fn publication_confirmed(state: Recovery, final_tree: Snapshot) -> str {
+    let serials: Vec<u64> = []
+    for path in state.published.keys() {
+        let span = state.published.get_cloned(path) ?? continue
+        let mark = final_tree.files.get_cloned(path) ?? continue
+        if span.continuous && mark.identity == .Some(span.current) { serials.push(span.serial) }
+    }
+    serials.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..serials.len() {
+        if i != 0 { out.push_byte(',') }
+        out.push_u64(serials[i])
+    }
+    out.push_byte(']')
+    out.into_str() ?? "[]"
+}
+
+priv fn publication_mark(id: PublishId, digest: str, mode: u32) -> str {
+    let volume = id.volume
+    let high = id.high
+    let low = id.low
+    "{\"volume\":$volume,\"high\":$high,\"low\":$low,\"mode\":$mode,\"hash\":\"$digest\"}"
+}
+
+// A successful API call and a matching content hash are individually
+// insufficient. Check both snapshots, the actual post-install handle and
+// the original name, including the before point's spelling on Windows.
+priv fn publication_receipt(mut state: Recovery, after: Snapshot, path: str, proof: PublishProof)
+    -> Option<str> needs { ProjectFs }
+{
+    let task = state.journal.task_id
+    let serial = state.serial
+    if !proof.enabled || !proof.installed || !proof.verified || !point_hex(task, 32) || serial == 0 { return .None }
+    let current = proof.current ?? return .None
+    let name = recovery_name(state.last, path)
+    if extract_parts(name) is .None || snapshot_omitted(state.last, name) || snapshot_omitted(after, name) { return .None }
+    let now = after.files.get_cloned(name) ?? return .None
+    if now.digest != proof.new_hash || now.mode != proof.new_mode { return .None }
+    let continuous = state.initial.get_cloned(name) == proof.previous
+    if state.published.get_cloned(name) is .Some(prior_span) {
+        continuous = prior_span.continuous && proof.previous == .Some(prior_span.current)
+    }
+    if now.identity != .Some(current) { continuous = false }
+    let prior = "null"
+    if proof.previous is .Some(id) {
+        let old = state.last.files.get_cloned(name) ?? return .None
+        if id == current || old.digest != proof.old_hash || old.mode != proof.old_mode { return .None }
+        if old.identity != .Some(id) { continuous = false }
+        prior = publication_mark(id, proof.old_hash, proof.old_mode)
+    } else if state.last.files.contains(name) || proof.old_hash != "" { return .None }
+    let latest = publication_mark(current, proof.new_hash, proof.new_mode)
+    let data = std.bytes.Bytes.new()
+    data.push_str(",\"publication\":{\"task\":\"$task\",\"serial\":$serial,\"path\":")
+    std.json.push_str_bytes(mut data, name)
+    data.push_str(",\"previous\":$prior,\"current\":$latest}")
+    let text = data.into_str() ?? return .None
+    state.published.insert(name.clone(), PublicationSpan { serial, current, continuous })
+    .Some(move text)
+}
+
+priv fn publication_version(row: std.json.DocNode) -> Option<PublishedVersion> {
+    if !replay_keys(row, ["volume", "high", "low", "mode", "hash"]) { return .None }
+    let volume = (row.get("volume") ?? return .None).as_u64() ?? return .None
+    let high = (row.get("high") ?? return .None).as_u64() ?? return .None
+    let low = (row.get("low") ?? return .None).as_u64() ?? return .None
+    let mode = (row.get("mode") ?? return .None).as_u64() ?? return .None
+    let hash = (row.get("hash") ?? return .None).as_str() ?? return .None
+    if volume > 4294967295 || high > 4294967295 || low > 4294967295 || mode != 0 || !point_hex(hash, 64) { return .None }
+    let object = PublishId { volume: volume.to_u32(), high: high.to_u32(), low: low.to_u32() }
+    .Some(PublishedVersion { object, hash, mode: mode.to_u32() })
+}
+
+priv fn publication_parse(row: std.json.DocNode, task: str, serial: u64, target: str) -> Option<Publication> {
+    if serial == 0 || !point_hex(target, 64) || !point_hex(task, 32) ||
+       !replay_keys(row, ["task", "serial", "path", "previous", "current"]) ||
+       (row.get("task") ?? return .None).as_str() != .Some(task.clone()) ||
+       (row.get("serial") ?? return .None).as_u64() != .Some(serial) { return .None }
+    let path = (row.get("path") ?? return .None).as_str() ?? return .None
+    if extract_parts(path) is .None || journal_hash(path) != target { return .None }
+    let current = publication_version(row.get("current") ?? return .None) ?? return .None
+    let previous: Option<PublishedVersion> = .None
+    let old = row.get("previous") ?? return .None
+    if !old.is_null() {
+        let before = publication_version(old) ?? return .None
+        if before.object == current.object { return .None }
+        previous = .Some(move before)
+    }
+    .Some(Publication { path, previous, current, serial })
+}
+
+// Only a continuous sequence of installed objects can account for a
+// complete initial-to-final change. An intervening replacement with the
+// same bytes still breaks the chain. This is not a check of the live tree.
+priv fn publication_paths(records: [Publication], confirmed: [u64], first: Snapshot, last: Snapshot) -> Map<str, bool> {
+    let ends = Map.new<str, PublishedVersion>()
+    let invalid = Map.new<str, bool>()
+    let accepted = Map.new<str, bool>()
+    let cursor = 0u64
+    for record in records {
+        let path = record.path
+        let seen = cursor < confirmed.len && confirmed[cursor] == record.serial
+        if seen { cursor += 1 }
+        accepted.insert(path.clone(), seen)
+        if invalid.contains(path) { continue }
+        let valid = false
+        if ends.get_cloned(path) is .Some(prior) {
+            if record.previous is .Some(old) { valid = prior == old }
+        } else if first.files.get_cloned(path) is .Some(initial) {
+            if record.previous is .Some(old) { valid = old.hash == initial.digest && old.mode == initial.mode }
+        } else { valid = record.previous is .None }
+        if !valid { invalid.insert(path.clone(), true); continue }
+        ends.insert(path.clone(), record.current.clone())
+    }
+    let paths = Map.new<str, bool>()
+    if cursor != confirmed.len { return paths }
+    for path in ends.keys() {
+        if invalid.contains(path) || accepted.get_cloned(path) != .Some(true) { continue }
+        if last.files.get_cloned(path) is .Some(final) && ends.get_cloned(path) is .Some(mark) {
+            if final.digest == mark.hash && final.mode == mark.mode { paths.insert(path.clone(), true) }
+        }
+    }
+    move paths
+}

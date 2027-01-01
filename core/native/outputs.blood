@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: Apache-2.0
+// A project command can request one output directory. Only the host grants
+// it. A retained handle protects its identity, never authorizes another call.
+priv struct OutputSpace {
+    held: Vec<str> = []
+    pins: Vec<u64> = []
+    declined: Vec<str> = []
+}
+
+priv const OUTPUT_DENIED: str = "error: output directory not granted or unsafe. Keep project inputs read-only."
+
+priv fn output_name(raw: str) -> Option<str> {
+    if raw.len() > 4096 { return .None }
+    let parts = project_parts(raw, false) ?? return .None
+    if parts.len() == 0 || parts.len() > INVENTORY_DEPTH { return .None }
+    for part in parts {
+        if entry_rule(part, .SkipDir) { return .None }
+    }
+    .Some(assigned_name(raw))
+}
+
+priv fn output_allowed(dirs: [str], name: str) -> bool {
+    for dir in dirs { if name == dir { return true } }
+    false
+}
+
+priv fn output_overlap(dirs: [str], name: str) -> bool needs { ProjectFs } {
+    let win = name.replace("/", "\\")
+    for dir in dirs {
+        if scope_intersects(dir.replace("/", "\\"), win) { return true }
+    }
+    false
+}
+
+// Hold parents while checking the exact long name. Never use a stale
+// approval to create missing ancestors or to adopt nonempty directories.
+priv fn output_leaf(project: ProjectRoot, name: str, mut view: ProjectView) -> Option<str> needs { ProjectFs } {
+    let parts = project_parts(name, false) ?? return .None
+    let last = parts.len() - 1
+    if !project_enter(project, mut view, parts.view_linear()[..last], true) { return .None }
+    let full = secret_join(view.path, parts[last])
+    if !check_sensitive(project, full) || !psec_path(full, false) { return .None }
+    .Some(full)
+}
+
+priv fn output_fresh(project: ProjectRoot, full: str) -> bool needs { ProjectFs } {
+    let size = 0u64
+    let h = project_open(full, project.closed.view_linear(), true, mut size) ?? return false
+    defer { let _ = ProjectFs.close(h) }
+    let leaf = full[(full.rfind("\\") ?? return false)..].clone()
+    (project_final(h) ?? return false).ends_with(leaf) && store_contents(h, 0)
+}
+
+priv fn output_available(project: ProjectRoot, name: str) -> bool needs { ProjectFs } {
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    let full = output_leaf(project, name, mut view) ?? return false
+    let wide = publish_path(project, full) ?? return false
+    publish_absent(wide) || output_fresh(project, full)
+}
+
+priv fn output_config(mut dirs: Vec<str>, ask: bool) -> Option<str> needs { ProjectFs, std.sys.Env } {
+    if ask { return .Some(access_output_text(dirs, true)) }
+    if dirs.len() == 0 { return .Some("") }
+    let project = project_root() ?? return .None
+    project.exact = true
+    for i in 0..dirs.len() {
+        let name = output_name(dirs[i]) ?? return .None
+        if output_overlap(dirs.view_linear()[..i], name) || !output_available(project, name) { return .None }
+        dirs[i] = move name
+    }
+    .Some(access_output_text(dirs, false))
+}
+
+// A filtered listing alone cannot prove that a previously used directory
+// remains safe. Require the count of ALL physical entries to agree at every
+// level. This blocks hidden files, reparse points and multiply linked files.
+priv fn output_tree(project: ProjectRoot, name: str, depth: u64, mut count: u64) -> bool needs { ProjectFs } {
+    if depth > INVENTORY_DEPTH { return false }
+    let parts = project_parts(name, true) ?? return false
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, parts, true) { return false }
+    let found = project_list(project, name) catch { ProjectLimit {} => return false }
+    let entries = found ?? return false
+    count += entries.len()
+    if count > TOOL_ENTRIES || !store_contents(view.handles[view.handles.len() - 1], entries.len()) { return false }
+    for entry in entries {
+        if entry.ends_with("/") {
+            let leaf = entry[..entry.len() - 1].clone()
+            if !output_tree(project, tool_join(name, leaf), depth + 1, mut count) { return false }
+        }
+    }
+    true
+}
+
+priv fn output_permission(settings: Options, check: ShellCheck, mut space: OutputSpace) -> str
+    needs { LocalMode, std.sys.Env, std.sys.Stdio, ApprovalOS, ProjectFs, ProjectWrite, std.Unsafe }
+{
+    if !settings.sandbox || settings.writable.len() != 0 { return OUTPUT_DENIED }
+    if !settings.ask_output {
+        return if output_allowed(settings.outputs, check.output) { "" } else { OUTPUT_DENIED }
+    }
+    let intent = check_intent(check)
+    if intent == .Destructive || intent == .External || output_overlap(space.declined, check.output) { return OUTPUT_DENIED }
+    let project = project_root() ?? return OUTPUT_DENIED
+    project.exact = true
+    if output_allowed(space.held, check.output) {
+        let count = 0u64
+        if !output_tree(project, check.output, 0, mut count) { return OUTPUT_DENIED }
+    } else if space.held.len() >= 8 || output_overlap(space.held, check.output) ||
+              !output_available(project, check.output) { return OUTPUT_DENIED }
+    if approve_output(check) { return "" }
+    space.declined.push(check.output.clone())
+    "error: output permission declined. Do not repeat this request."
+}
+
+// Called only after policy, executable and source preflight. Keep the
+// directory and all parents pinned against replacement across commands.
+priv fn output_acquire(project: ProjectRoot, name: str, mut space: OutputSpace) -> Option<str>
+    needs { ProjectFs, ProjectWrite }
+{
+    let exact = project.clone()
+    exact.exact = true
+    let view = ProjectView { path: exact.path.clone() }
+    defer project_release(view.handles)
+    let full = output_leaf(exact, name, mut view) ?? return .None
+    if output_allowed(space.held, name) {
+        let count = 0u64
+        if !output_tree(exact, name, 0, mut count) { return .None }
+    } else {
+        if space.held.len() >= 8 || output_overlap(space.held, name) { return .None }
+        let wide = publish_path(exact, full) ?? return .None
+        if publish_absent(wide) && ProjectWrite.mkdir(wide, 0) == 0 { return .None }
+        let pins: Vec<u64> = []
+        if !store_folder(full, false, mut pins) || !output_fresh(exact, full) {
+            project_release(pins)
+            return .None
+        }
+        for h in pins { space.pins.push(h) }
+        space.held.push(name.clone())
+    }
+    .Some(full)
+}
+
+test "output grants use exact project paths and disallow installed dependencies" {
+    assert (output_name(".\\artifacts\\sample") ?? "") == "artifacts/sample"
+    for name in ["", ".", "../out", "a//b", "out/", ".git", "app/Node_Modules/cache", "NUL", "aux.txt", "out~1"] {
+        assert output_name(name) is .None
+    }
+    let allowed: Vec<str> = ["build", "nested/tmp"]
+    assert output_allowed(allowed, "build") && !output_allowed(allowed, "Build")
+    assert !output_allowed(allowed, "build/sub") && !output_allowed(allowed, "nested")
+}

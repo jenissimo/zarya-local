@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+// Validate the endpoint separately from /health. A venv python.exe can
+// forward to the base interpreter, which actually owns the listening socket.
+@repr(C)
+priv struct EngineProcess {
+    size: u32 = 568
+    usage: u32 = 0
+    pid: u32 = 0
+    heap: u64 = 0
+    module_id: u32 = 0
+    threads: u32 = 0
+    parent: u32 = 0
+    priority: i32 = 0
+    flags: u32 = 0
+    image: [u16; 260] = [0; 260]
+}
+
+priv extern service EngineOS {
+    fn open(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn image(h: u64, flags: u32, @ptr mut name: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn times(h: u64, mut born: u64, mut end: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+    fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot"
+    fn first(h: u64, mut row: EngineProcess) -> i32 = "Process32FirstW"
+    fn next(h: u64, mut row: EngineProcess) -> i32 = "Process32NextW"
+    fn tcp(@ptr mut data: [u32], mut size: u32, sort: i32, family: u32, kind: u32, flags: u32) -> u32 = "GetExtendedTcpTable"
+}
+
+// MIB_TCPTABLE_OWNER_PID on Windows x64. The address and low 16 bits
+// of the port are in network order. A zero client port selects LISTEN.
+priv fn engine_socket(rows: [u32], port: u32, local: u32, pid: u32) -> bool {
+    if pid == 0 || port == 0 || port > 65535 || local > 65535 || local == port || rows.len == 0 { return false }
+    let count = rows[0].to_u64()
+    if count > (rows.len - 1) / 6 { return false }
+    let expected = ((port & 255) << 8) | (port >> 8)
+    let remote = ((local & 255) << 8) | (local >> 8)
+    let state = if local == 0 { 2u32 } else { 5u32 }
+    let found = false
+    for i in 0..count {
+        let at = 1 + 6 * i
+        if (rows[at + 2] & 65535) != expected { continue }
+        // For ESTABLISHED require the server side of this exact connection.
+        // Other clients using the same server port do not identify our peer.
+        if local != 0 && (rows[at + 3] != 0x0100007f || (rows[at + 4] & 65535) != remote) { continue }
+        let address = rows[at + 1]
+        if address == 0 { return false }
+        if address != 0x0100007f { continue }
+        if found || rows[at] != state || rows[at + 5] != pid { return false }
+        found = true
+    }
+    found
+}
+
+priv fn engine_tcp(port: u32, local: u32, pid: u32) -> bool needs { EngineOS } {
+    // TCP_TABLE_OWNER_PID_LISTENER or TCP_TABLE_OWNER_PID_CONNECTIONS.
+    let kind = if local == 0 { 3u32 } else { 4u32 }
+    let size = 16384u32
+    for _ in 0..4 {
+        if size < 4 || size > 4194304 { return false }
+        let words = (size.to_u64() + 3) / 4
+        let data = Vec.filled<u32>(words, 0)
+        // The table may grow between calls. Retry ERROR_INSUFFICIENT_BUFFER only.
+        let code = EngineOS.tcp(mut data.slice_mut(0, words), mut size, 0, 2, kind, 0)
+        if code == 122 { continue }
+        return code == 0 && engine_socket(data.view_linear(), port, local, pid)
+    }
+    false
+}
+
+priv fn engine_peer(port: u32, local: u32, pid: u32) -> bool needs { EngineOS } {
+    local != 0 && engine_tcp(port, local, pid)
+}
+
+priv fn engine_born(h: u64) -> u64 needs { EngineOS } {
+    let born = 0u64
+    let end = 0u64
+    let kernel = 0u64
+    let user = 0u64
+    if EngineOS.times(h, mut born, mut end, mut kernel, mut user) == 0 { return 0 }
+    born
+}
+
+priv fn engine_child(launcher: u32, engine: u32, parent: u64, child: u64) -> bool
+    needs { EngineOS, WinLaunch, std.Unsafe }
+{
+    // A recycled parent PID must not authorize killing an older process.
+    let born = engine_born(parent)
+    if born == 0 || born > engine_born(child) || std.mem.size_of<EngineProcess>() != 568 { return false }
+    let snap = EngineOS.snapshot(2, 0)
+    if !win_owned(snap) { return false }
+    defer { let _ = WinLaunch.close(snap) }
+    let row = EngineProcess {}
+    let more = EngineOS.first(snap, mut row)
+    while more != 0 {
+        if row.pid == engine { return row.parent == launcher }
+        more = EngineOS.next(snap, mut row)
+    }
+    false
+}
+
+priv fn engine_identity(launcher: u32, engine: u32, program: str, port: u32, stop: bool) -> bool
+    needs { EngineOS, WinLaunch, WinJobs, ProjectFs, std.Unsafe }
+{
+    let me = WinJobs.id(WinLaunch.current())
+    if me == 0 || launcher == me || engine == me || launcher == 0 || engine == 0 { return false }
+    // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION. Request termination
+    // rights only on the exclusive, idle unload path.
+    let mode = if stop { 0x101001u32 } else { 0x101000u32 }
+    let parent = EngineOS.open(mode, 0, launcher)
+    if !win_owned(parent) { return false }
+    defer { let _ = WinLaunch.close(parent) }
+    let name = Vec.filled<u16>(32768, 0)
+    let size = 32768u32
+    if EngineOS.image(parent, 0, mut name.slice_mut(0, 32768), mut size) == 0
+        || size == 0 || size >= 32768 { return false }
+    let path = std.sys.utf16_slice_to_utf8(name.view_linear()[..size.to_u64()]) ?? return false
+    if !program_same(path, program.replace("/", "\\")) { return false }
+
+    let separate = engine != launcher
+    let child = if separate { EngineOS.open(mode, 0, engine) } else { parent }
+    if !win_owned(child) { return false }
+    defer { if separate { let _ = WinLaunch.close(child) } }
+    if separate && !engine_child(launcher, engine, parent, child) { return false }
+    if !engine_tcp(port, 0, engine) || WinJobs.wait(parent, 0) != 258 || WinJobs.wait(child, 0) != 258 {
+        return false
+    }
+    if !stop { return true }
+
+    // Operate only on these same handles. The venv redirector normally
+    // exits on its own as soon as the interpreter finishes.
+    if WinLaunch.stop(child, 1) == 0 || WinJobs.wait(child, 10000) != 0 { return false }
+    if !separate { return true }
+    let state = WinJobs.wait(parent, 2000)
+    if state == 0 { return true }
+    if state != 258 { return false }
+    let _ = WinLaunch.stop(parent, 1)
+    WinJobs.wait(parent, 3000) == 0
+}
+
+test "managed listener requires one exact loopback socket and owner" {
+    let rows: [u32; 13] = [2, 2, 0x0100007f, 0x3412, 0, 0, 42, 2, 0, 0x3413, 0, 0, 43]
+    assert engine_socket(rows, 0x1234, 0, 42)
+    assert !engine_socket(rows, 0x3412, 0, 42)
+    assert !engine_socket(rows, 0x1234, 0, 43)
+    assert !engine_socket(rows[..12], 0x1234, 0, 42)
+    rows[9] = 0x3412
+    assert !engine_socket(rows, 0x1234, 0, 42)
+    rows[8] = 0x0100007f
+    rows[12] = 42
+    assert !engine_socket(rows, 0x1234, 0, 42)
+    rows[0] = 1
+    rows[1] = 5
+    assert !engine_socket(rows, 0x1234, 0, 42)
+}
+
+test "managed POST requires the expected peer on the connected loopback socket" {
+    let ip = 0x0100007fu32
+    let rows: [u32; 19] = [3,
+        5, ip, 0xdcfe, ip, 0x3412, 71,
+        5, ip, 0x3412, ip, 0xddfe, 42,
+        5, ip, 0x3412, ip, 0xdcfe, 42]
+    assert engine_socket(rows, 0x1234, 0xfedc, 42)
+    assert !engine_socket(rows, 0x1234, 0xfedc, 71)
+    assert !engine_socket(rows, 0x1234, 0xfede, 42)
+    assert !engine_socket(rows, 0xfedc, 0x1234, 42)
+    rows[18] = 43
+    assert !engine_socket(rows, 0x1234, 0xfedc, 42)
+    rows[18] = 42
+    rows[13] = 8
+    assert !engine_socket(rows, 0x1234, 0xfedc, 42)
+    rows[13] = 5
+    rows[16] = 0x0200007f
+    assert !engine_socket(rows, 0x1234, 0xfedc, 42)
+    rows[16] = ip
+    rows[11] = 0xdcfe
+    assert !engine_socket(rows, 0x1234, 0xfedc, 42)
+}

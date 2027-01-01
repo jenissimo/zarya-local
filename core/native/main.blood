@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: Apache-2.0
+priv const AGENT_HELP: str = "zarya [-m model] [--effort level] [--read-only | --sandbox] [--json] [--protect] [--trust-project] [--allow DIR]... [--allow-write FILE]... [--allow-output DIR ... | --ask-output] [-c | -r [NAME] | --no-session] [-p -|text | --interactive]\nzarya --check-engine | --stop | --unload\nzarya --worker-view (--only FILE ... | --manifest -)\nzarya --worker-collect\nzarya --workers\nzarya --reader FILE\nzarya --reader-diff | --reader-blocks\nzarya --sessions\nzarya --iterations\nzarya --compare BEFORE AFTER\nzarya --extract ID NEW_FOLDER [--only PATH]...\nIn a terminal, enter one question per line. Use --interactive for redirected lines. Use /reader FILE, /resume, /new, /private, /back or /exit.\nInteractive changes require Intent review. Use /start TASK for a menu or /intent, /spec, /interview or /build followed by a task.\nProject tasks save local sessions by default. Use --no-session to opt out.\n-c, --continue resumes the latest session. -r, --resume NAME uses a name from --sessions. Use -r alone for the menu.\n--allow-write restricts edits and writes to assigned files. Repeat for multiple files.\n--protect saves project snapshots outside the workspace.\n--trust-project includes the project root AGENTS.md or CLAUDE.md as instructions.\nRun a task with project file access. By default the model may write and edit project files.\nUse --allow DIR or /access DIR to grant a local folder to file tools. /access -N revokes a listed grant. With --protect, external folders are read-only. /stats shows local task and tool counts.\nUse /network in a terminal to review HTTPS download permissions.\nUse --read-only for inspection or --private for tool-free chat.\n--sandbox also enables PSEC commands with read-only project access.\nWith --sandbox choose up to eight --allow-output DIR grants or use --ask-output for one command at a time in a terminal. Each directory must start empty or be a new leaf inside the project.\n--json requires -p and includes tool arguments and results. Only use it with trusted consumers.\nSet ZARYA_URL to a loopback HTTP server or ZARYA_INSTALL to a trusted QEngine installation. Use -p - for UTF-8 stdin."
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live,
+                  std.sys.Clock.Live, ChatLua, UiLua, PluginApi, DetachedSse, ProjectFs, ProjectWrite, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ClipboardOS, EngineOS, TrustedEnv } {
+            provide { ManagedPeer } {
+                let args = std.os.args()
+                if args.len() == 2 && args[0] == "--resolve-fetch-host" {
+                    provide { FetchDns } {
+                        let ip = fetch_ipv4(args[1]) ?? return 1
+                        return if say(ip, false) { 0 } else { 1 }
+                    }
+                }
+                if args.len() == 2 && args[0] == "--reader" {
+                    let issue = reader_project(args[1])
+                    if issue != "" { return fail_chat(issue) }
+                    return 0
+                }
+                if args.len() == 1 && args[0] == "--reader-diff" { return reader_cli(false) }
+                if args.len() == 1 && args[0] == "--reader-blocks" { return reader_cli(true) }
+                if args.len() == 1 && args[0] == "--workers" {
+                    provide { ManagedAccess } { return run_workers() }
+                }
+                if args.len() == 1 && args[0] == "--worker-collect" { return worker_collect() }
+                if args.len() > 0 && args[0] == "--worker-view" { return worker_view(args.view_linear()[1..]) }
+                if args.len() == 1 && args[0] == "--check-engine" { return check_engine() }
+                if args.len() == 1 && (args[0] == "--stop" || args[0] == "--unload") { return stop_engine() }
+                if args.len() == 1 && args[0] == "--sessions" { return show_sessions() }
+                if args.len() > 0 && (args[0] == "--iterations" || args[0] == "--compare" || args[0] == "--extract") {
+                    return recover_offline(args.view_linear())
+                }
+                let settings = options("zarya", AGENT_HELP, false) catch { Exit { code } => return code }
+                if settings.address == "" {
+                    let profile = engine_profile(settings.model, settings.effort) ?? return fail_chat(ENGINE_CONFIG_ERROR)
+                    settings.model = profile.model.clone()
+                    settings.limit = std.num.min(settings.limit, profile.limit)
+                }
+                if settings.flags.private_chat || settings.flags.chat {
+                    provide { ManagedAccess } {
+                        if settings.task is .None && watch_console() {
+                            let config = chat_config(PROMPT_SOURCE, settings.model, settings.effort, 98304)
+                                ?? return fail_chat("Invalid private prompt or model settings.")
+                            let back = false
+                            let theme = theme_initial(true, .None, "")
+                            return private_live(settings, config, false, settings.flags.private_chat, mut back, mut theme)
+                        }
+                        return provide { BasicLine } { private_session(settings) }
+                    }
+                }
+                let rule = write_assignment(mut settings.writable) ?? return fail_chat("Invalid or conflicting --allow-write file paths.")
+                if !project_scope() { return fail_chat("Choose an ordinary local project folder, or use --private for tool-free chat.") }
+                if settings.task is .Some(task) {
+                    if blank(task) { return fail_chat("Provide a non-empty task.") }
+                    let input = dialog_trim(task)
+                    for mode in ["/start", "/intent", "/spec", "/interview"] {
+                        if task_command(input, mode) { return fail_chat("$mode requires an interactive project console.") }
+                    }
+                }
+                let grants = output_config(mut settings.outputs, settings.ask_output)
+                    ?? return fail_chat("Use distinct, empty or new project directories for --allow-output.")
+                let startup = WinSandbox {}
+                defer psec_release(mut startup)
+                if settings.sandbox {
+                    let fields = Fields { bad: true }
+                    let stop = false
+                    let probe = Trial {}
+                    let preview = CheckPreview {}
+                    let empty = OutputSpace {}
+                    let cancelled = false
+                    let bus = std.sync.Mutex.new(JobQueue {})
+                    let book = job_book()
+                    let error = provide { QuietActivity } {
+                        run_check(ShellCheck {}, true, mut fields, mut stop, mut probe, mut empty, false, mut cancelled, bus, mut book, .Ordinary, TuiScreen {}, mut preview)
+                    }
+                    let _ = std.sync.Mutex.into_inner(move bus)
+                    if settings.protect && settings.task is .Some(_) && !fields.bad && !stop {
+                        startup = std.mem.replace(mut book.probe, WinSandbox {})
+                    }
+                    job_release(move book)
+                    if fields.bad || stop { return fail_chat(error) }
+                }
+                settings.network = settings.task is .None && !settings.read_only && settings.writable.len() == 0 &&
+                    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+                let config = project_config(settings) ?? return fail_chat("Invalid Lua prompt or model settings.")
+                config.system.push(rule)
+                config.system.push(grants)
+                provide { ManagedAccess, std.tasks.Tasks.Live } { run_project(mut settings, config, mut startup) }
+            }
+        }
+    }
+}
+
+priv fn project_config(settings: Options) -> Option<ChatConfig> needs { ChatLua } {
+    let adapter = if settings.network {
+        if settings.ask_output || settings.outputs.len() > 0 { WEB_OUTPUT_PROMPT }
+        else if settings.sandbox { WEB_SANDBOX_PROMPT } else { WEB_AGENT_PROMPT }
+    } else if settings.read_only { INSPECT_PROMPT } else if settings.ask_output || settings.outputs.len() > 0 { OUTPUT_PROMPT } else if settings.sandbox { SANDBOX_PROMPT } else { AGENT_PROMPT }
+    prompt_config(adapter, PROMPT_SOURCE, settings.model, settings.effort, 98304)
+}

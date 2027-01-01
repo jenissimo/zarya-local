@@ -62,7 +62,7 @@ The optional risk judge is off by default. `ZARYA_RISK_JUDGE=1` enables advisory
 
 ## Coverage and limits
 
-Only the working project is captured. Extra `--allow` directories and temporary folders outside it are outside the journal. The [capture code](../core/src/iterations.rs) defines eligibility independently of Git. Excluded items may be absent even with an empty `skipped` list.
+Only the working project is captured. Extra `--allow` directories and temporary folders outside it are outside the journal. The [Windows capture policy](../core/native/README.md#recovery) defines eligibility independently of Git. Excluded items may be absent even with an empty `skipped` list.
 
 | Limit | Scope |
 |---|---|

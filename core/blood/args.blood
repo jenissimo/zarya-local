@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: Apache-2.0
+// Option names only. Values stay with the host, including prompts that look
+// like options. A final call is distinct from an empty command-line argument.
+@repr(C) @derive(Copy)
+pub struct Flags {
+    pub events: bool = false
+    pub chat: bool = false
+    pub last: bool = false
+    pub pick: bool = false
+    pub private_chat: bool = false
+    pub unload: bool = false
+    pub trust_project: bool = false
+    pub unix: bool = false
+}
+
+// In ABI order. The host consumes the requested operands before the next call.
+@repr(u8) @derive(Copy, Eq)
+pub enum Arg {
+    Next, Task, Model, Effort, Protect, Allow, Anywhere,
+    Version, Help, Unknown, Conflict, Start,
+}
+
+@export("zarya_arg")
+pub fn argument(mut flags: Flags, name: [u8], end: bool) -> Arg {
+    argument_step(mut flags, name, end)
+}
+
+priv fn argument_step(mut flags: Flags, name: [u8], end: bool) -> Arg {
+    if end {
+        if flags.private_chat && (flags.last || flags.pick) { return .Conflict }
+        return .Start
+    }
+    let option = std.bytes.to_str(name) ?? return .Unknown
+    match option {
+        "--core" => return .Next,
+        "--json" => { flags.events = true },
+        "--chat" => { flags.chat = true },
+        "--trust-project" => { flags.trust_project = true },
+        "-c" | "--continue" => { flags.last = true },
+        "-r" | "--resume" => { flags.pick = true },
+        "--private" | "--incognito" => { flags.private_chat = true },
+        "--stop" | "--unload" => { flags.unload = true },
+        "-p" => return .Task,
+        "--model" | "-m" => return .Model,
+        "--effort" => return .Effort,
+        "--protect" | "--host-checkpoints" | "--iterations" | "--extract" | "--only" | "--compare" => return .Protect,
+        "--allow" => return .Allow,
+        "--anywhere" => { if flags.unix { return .Anywhere } else { return .Unknown } },
+        "--version" => return .Version,
+        "--help" | "-h" => return .Help,
+        _ => return .Unknown,
+    }
+    .Next
+}
+
+test "help and version end parsing before checking private resume" {
+    let flags = Flags {}
+    assert argument(mut flags, "--private", false) == .Next
+    assert argument(mut flags, "-r", false) == .Next
+    assert argument(mut flags, "-h", false) == .Help
+    assert argument(mut flags, "--version", false) == .Version
+    assert argument(mut flags, "", false) == .Unknown
+    assert argument(mut flags, "", true) == .Conflict
+}
+
+test "only Unix containers accept the unrestricted root option" {
+    let flags = Flags {}
+    assert argument(mut flags, "--anywhere", false) == .Unknown
+    flags.unix = true
+    assert argument(mut flags, "--anywhere", false) == .Anywhere
+}

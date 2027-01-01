@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: Apache-2.0
+// Bounded, per-line grep. Match counts exclude context lines.
+priv const GREP_WORK_LIMIT: u64 = 67108864
+priv const GREP_PATTERN_LIMIT: u64 = 4096
+priv const GREP_COMPLEXITY_LIMIT: u64 = 4096
+
+priv struct GrepQuery {
+    pattern: str = ""
+    matcher: Option<regex.Matcher> = .None
+    exact: bool = false
+    fold: bool = false
+    context: u64 = 0
+    complexity: u64 = 1
+}
+
+// Bound repeated-program expansion before invoking the runtime compiler.
+// False positives are deliberately refused rather than consuming unbounded
+// CPU or silently turning an unsupported expression into "no matches".
+priv fn grep_complexity(pattern: str) -> Option<u64> {
+    if pattern.len() > GREP_PATTERN_LIMIT { return .None }
+    let weight = std.num.max(pattern.len(), 1u64)
+    let at = 0u64
+    let class = false
+    while at < pattern.len() {
+        let c = pattern.byte(at)
+        if c == '\\' { at += 1; if at < pattern.len() { at += 1 }; continue }
+        if c == '[' { class = true; at += 1; continue }
+        if c == ']' && class { class = false; at += 1; continue }
+        if c == '{' && !class {
+            let i = at + 1
+            let first = 0u64
+            while i < pattern.len() && pattern.byte(i) >= '0' && pattern.byte(i) <= '9' {
+                if first > GREP_COMPLEXITY_LIMIT / 10 { return .None }
+                first = first * 10 + (pattern.byte(i) - '0').to_u64()
+                if first > GREP_COMPLEXITY_LIMIT { return .None }
+                i += 1
+            }
+            let max = first
+            if i < pattern.len() && pattern.byte(i) == ',' {
+                i += 1
+                let upper = 0u64
+                let has = false
+                while i < pattern.len() && pattern.byte(i) >= '0' && pattern.byte(i) <= '9' {
+                    has = true
+                    if upper > GREP_COMPLEXITY_LIMIT / 10 { return .None }
+                    upper = upper * 10 + (pattern.byte(i) - '0').to_u64()
+                    if upper > GREP_COMPLEXITY_LIMIT { return .None }
+                    i += 1
+                }
+                if has { max = upper }
+            }
+            if i < pattern.len() && pattern.byte(i) == '}' && i > at + 1 {
+                let factor = std.num.max(max, 1u64)
+                if weight > GREP_COMPLEXITY_LIMIT / factor { return .None }
+                weight *= factor
+                at = i + 1; continue
+            }
+        }
+        at += 1
+    }
+    .Some(weight)
+}
+
+priv fn grep_escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+    out.into_str() ?? ""
+}
+
+// Plain patterns denote the same literal in the default dialect. Keep
+// the byte search for these as well as for explicit literal requests.
+priv fn grep_plain(pattern: str) -> bool {
+    for i in 0..pattern.len() {
+        match pattern.byte(i) {
+            '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn grep_prepare(pattern: str, exact: bool, fold: bool, context: u64, mut query: GrepQuery) -> str {
+    query = GrepQuery {}
+    if pattern.len() > GREP_PATTERN_LIMIT { return "error: grep pattern exceeds the complexity limit" }
+    if !fold && (exact || grep_plain(pattern)) {
+        query = GrepQuery { pattern: pattern.clone(), exact: true, context, complexity: 1 }
+        return ""
+    }
+    let source = if exact { grep_escaped(pattern) } else { pattern.clone() }
+    let weight = grep_complexity(source) ?? return "error: grep pattern exceeds the complexity limit"
+    let expression = if fold { "(?i:$source)" } else { source.clone() }
+    let info = regex.analyze_runtime(expression) catch { regex.Refused { .. } => return "error: invalid or unsupported grep pattern" }
+    // Rust regex rejects lookaround; never silently accept a wider dialect.
+    if info.has_lookaround { return "error: unsupported grep lookaround" }
+    let matcher = regex.Matcher.compile(expression, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => return "error: invalid or unsupported grep pattern"
+    }
+    query = GrepQuery { pattern: pattern.clone(), matcher: .Some(move matcher), exact, fold, context, complexity: weight }
+    ""
+}
+
+// Returns false on the output budget; out.count is not changed here.
+priv fn grep_show(mut out: ToolResults, name: str, row: u64, data: [u8], matched: bool) -> bool {
+    let end = data.len
+    if end > 0 && data[end - 1] == '\r' { end -= 1 }
+    // One extra Unicode scalar is enough to establish clipping. Do not
+    // materialize megabytes of text for a single very long matched line.
+    let line = std.text.from_utf8_lossy(data[..std.num.min(end, 2004u64)])
+    let at = 0u64
+    let scalars = 0u64
+    while at < line.len() && scalars < 500 {
+        at += std.text.decode_char(line, at).len
+        scalars += 1
+    }
+    let text = if at < line.len() {
+        out.clipped_lines = true
+        let clipped = line[..at].clone(); clipped.push("... [truncated]"); clipped
+    } else { line.clone() }
+    let sign = if matched { ":" } else { "-" }
+    let rendered = "$name$sign$row$sign $text"
+    let separator = if out.text.len() > 0 { 1u64 } else { 0u64 }
+    if out.text.len() + separator + rendered.len() > TOOL_BYTES { out.truncated = true; return false }
+    if separator != 0 { out.text.push_byte('\n') }
+    out.text.push_str(rendered)
+    true
+}
+
+priv fn grep_matches(data: [u8], query: GrepQuery) -> bool {
+    if query.exact && !query.fold { return std.bytes.find(data, 0, data.len, query.pattern) < data.len || query.pattern == "" }
+    let .Some(matcher) = query.matcher else { return false }
+    regex.is_match_bytes(matcher, data)
+}
+
+priv fn grep_fast(mut out: ToolResults, name: str, data: [u8], query: GrepQuery) -> bool {
+    // Public tool validates limit <= 2000; retain a defensive bound here.
+    if out.count > out.limit || out.limit > 2000 { out.truncated = true; return false }
+    let rows: [u64; 6003] = [0; 6003]
+    let n = literal(data, query.pattern, mut rows[..3 * (out.limit - out.count + 1)])
+    for i in 0..n {
+        if out.count == out.limit { out.grep_more = true; return false }
+        let start = rows[i * 3 + 1]
+        let end = rows[i * 3 + 2]
+        out.count += 1
+        if !grep_show(mut out, name, rows[i * 3], data[start..end], true) { return false }
+    }
+    true
+}
+
+priv fn grep_lines(mut out: ToolResults, name: str, data: [u8], query: GrepQuery) -> bool {
+    if out.scanned > TOOL_SCAN || data.len > TOOL_SCAN - out.scanned { out.truncated = true; return false }
+    out.scanned += data.len
+    if tool_binary(data) { return true }
+    if query.exact && !query.fold && query.context == 0 && query.pattern != "" &&
+       !query.pattern.contains("\n") && !query.pattern.contains("\r") {
+        return grep_fast(mut out, name, data, query)
+    }
+    let start = 0u64
+    let row = 1u64
+    let shown = 0u64
+    let after = 0u64
+    while start < data.len {
+        let end = std.bytes.find_byte(data, start, data.len, '\n')
+        let next = if end < data.len { end + 1 } else { end }
+        let text_end = if end > start && data[end - 1] == '\r' { end - 1 } else { end }
+        let matched = false
+        if !out.grep_more {
+            let size = std.num.max(text_end - start, 1u64)
+            if out.grep_work > GREP_WORK_LIMIT || size > (GREP_WORK_LIMIT - out.grep_work) / query.complexity {
+                out.truncated = true; return false
+            }
+            out.grep_work += size * query.complexity
+            matched = grep_matches(data[start..text_end], query)
+        }
+        if matched && out.count < out.limit {
+            let begin = start
+            let before = 0u64
+            while begin > shown && before < query.context {
+                let previous = std.bytes.rfind_byte(data[shown..begin - 1], '\n')
+                begin = if previous is .Some(index) { shown + index + 1 } else { shown }
+                before += 1
+            }
+            let p = begin
+            let number = row - before
+            while p < start {
+                let e = std.bytes.find_byte(data, p, start, '\n')
+                if !grep_show(mut out, name, number, data[p..e], false) { return false }
+                p = e + 1; number += 1
+            }
+            out.count += 1
+            if !grep_show(mut out, name, row, data[start..end], true) { return false }
+            after = query.context
+            shown = next
+        } else {
+            if matched { out.grep_more = true }
+            if after > 0 {
+                if !grep_show(mut out, name, row, data[start..end], false) { return false }
+                after -= 1
+                shown = next
+            }
+            if out.grep_more && after == 0 { return false }
+        }
+        start = next
+        row += 1
+    }
+    !out.grep_more
+}
+
+test "grep regex literal unicode fold and invalid patterns" {
+    let query = GrepQuery {}
+    assert grep_prepare("h.llo", false, false, 0, mut query) == ""
+    let out = ToolResults { text: std.bytes.Bytes.new(), limit: 10 }
+    assert grep_lines(mut out, "a", "hello\nhallo\nhxllo\n", query)
+    assert out.count == 3 && (out.text.to_str() ?? "") == "a:1: hello\na:2: hallo\na:3: hxllo"
+    assert grep_prepare(".х", true, true, 0, mut query) == ""
+    let folded = ToolResults { text: std.bytes.Bytes.new(), limit: 10 }
+    assert grep_lines(mut folded, "a", "xХ\n.Х\n", query)
+    assert folded.count == 1 && (folded.text.to_str() ?? "") == "a:2: .Х"
+    assert grep_prepare("(", false, false, 0, mut query).starts_with("error:")
+    assert grep_prepare("(?!x)", false, false, 0, mut query).starts_with("error:")
+    assert grep_prepare("(a{1000}){1000}", false, false, 0, mut query).starts_with("error:")
+}
+
+test "grep context merges and extra match is trailing context" {
+    let query = GrepQuery {}
+    assert grep_prepare("hit", true, false, 1, mut query) == ""
+    let out = ToolResults { text: std.bytes.Bytes.new(), limit: 10 }
+    assert grep_lines(mut out, "f", "a\nhit\nmid\nhit\nz", query)
+    assert out.count == 2 && (out.text.to_str() ?? "") == "f-1- a\nf:2: hit\nf-3- mid\nf:4: hit\nf-5- z"
+    let limit = ToolResults { text: std.bytes.Bytes.new(), limit: 1 }
+    assert !grep_lines(mut limit, "f", "hit\nhit\nx", query)
+    assert limit.grep_more && limit.count == 1 && (limit.text.to_str() ?? "") == "f:1: hit\nf-2- hit"
+}
+
+test "grep displays 500 unicode scalars and handles binary and lookahead limit" {
+    let query = GrepQuery {}
+    assert grep_prepare("кот", true, false, 0, mut query) == ""
+    let line = "кот"; for _ in 0..500 { line.push("я") }
+    let out = ToolResults { text: std.bytes.Bytes.new(), limit: 1 }
+    assert grep_lines(mut out, "f", line, query) && out.clipped_lines && !out.grep_more
+    assert (out.text.to_str() ?? "").ends_with("... [truncated]")
+    assert !grep_lines(mut out, "next", "кот", query) && out.grep_more
+    let binary = ToolResults { text: std.bytes.Bytes.new(), limit: 1 }
+    assert grep_lines(mut binary, "f", "кот\x00", query) && binary.count == 0
+}

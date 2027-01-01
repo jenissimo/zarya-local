@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+// Path filters share the hybrid client's glob translation. The regex fallback
+// is compiled once; the Blood fast path is safe only for its simple grammar.
+priv struct PathGlob {
+    active: bool = false
+    path: bool = false
+    not: bool = false
+    fold: bool = false
+    pattern: str = ""
+    simple: GlobPlan = GlobPlan {}
+    matcher: Option<regex.Matcher> = .None
+}
+
+priv fn path_glob_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return false } }
+    true
+}
+
+priv fn path_glob_prepare(mask: str, find: bool, mut plan: PathGlob) -> str {
+    plan = PathGlob {}
+    if mask == "" { return "" }
+    if mask.len() > 4096 || mask.contains("\x00") || mask.contains("\r") || mask.contains("\n") {
+        return "error: invalid glob"
+    }
+    // Filter::new normalizes Windows separators before reading negation.
+    let pattern = mask.replace("\\", "/")
+    let not = pattern.starts_with("!")
+    if not { pattern = pattern[1..].clone() }
+    let start = 0u64
+    while start + 1 < pattern.len() && pattern.byte(start) == '.' && pattern.byte(start + 1) == '/' { start += 2 }
+    while start < pattern.len() && pattern.byte(start) == '/' { start += 1 }
+    if start != 0 { pattern = pattern[start..].clone() }
+    let fold = false
+    if find && path_glob_ascii(pattern) {
+        fold = true
+        for i in 0..pattern.len() {
+            let ch = pattern.byte(i)
+            if ch >= 'A' && ch <= 'Z' { fold = false; break }
+        }
+    } else if find {
+        // char::is_uppercase, including Unicode's Other_Uppercase property.
+        let upper = regex.Matcher.compile("\\p{Uppercase}", regex.CompileOptions { budget: .Runtime }) catch {
+            regex.Refused { .. } => return "error: unable to prepare glob"
+        }
+        fold = !regex.is_match(upper, pattern)
+    }
+    let simple = GlobPlan {}
+    let scratch: [u8; 1] = [0; 1]
+    let needed = compile_glob(pattern, true, mut simple, mut scratch)
+    if simple.simple && !fold && pattern.len() <= 256 {
+        plan = PathGlob { active: true, path: pattern.contains("/"), not, fold, pattern, simple }
+        return ""
+    }
+    // Translation is bounded by input length but use its actual returned size.
+    let source = Vec.filled<u8>(needed, 0)
+    let got = compile_glob(pattern, true, mut simple, mut source.slice_mut(0, needed))
+    if got != needed { return "error: unable to prepare glob" }
+    let expr = std.bytes.to_str(source) ?? return "error: invalid glob"
+    let expression = if fold { "(?i:$expr)" } else { expr }
+    let matcher = regex.Matcher.compile(expression, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => return "error: invalid or unsupported glob"
+    }
+    plan = PathGlob { active: true, path: pattern.contains("/"), not, fold, pattern, simple, matcher: .Some(matcher) }
+    ""
+}
+
+priv fn path_glob_matches(plan: PathGlob, relative: str, base: str) -> bool {
+    if !plan.active { return true }
+    let value = if plan.path { relative } else { base }
+    let matched = if plan.simple.simple && plan.pattern.len() <= 256 &&
+        (!plan.fold || (path_glob_ascii(plan.pattern) && path_glob_ascii(value))) {
+        match_glob(plan.simple, plan.pattern, value, plan.fold)
+    } else if plan.matcher is .Some(re) {
+        regex.is_match(re, value)
+    } else { false }
+    matched != plan.not
+}
+
+test "path glob supports nested paths classes braces and question marks" {
+    let p = PathGlob {}
+    assert path_glob_prepare("src/**/?[ab].{rs,py}", false, mut p) == ""
+    assert path_glob_matches(p, "src/яa.rs", "яa.rs")
+    assert path_glob_matches(p, "src/deep/xb.py", "xb.py")
+    assert !path_glob_matches(p, "src/deep/xc.py", "xc.py")
+    assert !path_glob_matches(p, "src/deep/xa.c", "xa.c")
+}
+
+test "path glob find smart case unicode and negation" {
+    let p = PathGlob {}
+    assert path_glob_prepare("*.rs", true, mut p) == ""
+    assert path_glob_matches(p, "src/AB.RS", "AB.RS")
+    assert path_glob_prepare("тест*", true, mut p) == ""
+    assert path_glob_matches(p, "ТЕСТ.txt", "ТЕСТ.txt")
+    assert path_glob_prepare("Тест*", true, mut p) == ""
+    assert !path_glob_matches(p, "тест.txt", "тест.txt")
+    assert path_glob_prepare("!*.txt", true, mut p) == ""
+    assert !path_glob_matches(p, "a.TXT", "a.TXT")
+    assert path_glob_matches(p, "a.rs", "a.rs")
+}
+
+test "path glob grep is case sensitive and windows paths normalize" {
+    let p = PathGlob {}
+    assert path_glob_prepare("./src\\**\\*.rs", false, mut p) == ""
+    assert path_glob_matches(p, "src/deep/a.rs", "a.rs")
+    assert !path_glob_matches(p, "src/deep/a.RS", "a.RS")
+    assert path_glob_prepare("", false, mut p) == ""
+    assert path_glob_matches(p, "anything", "anything")
+    assert path_glob_prepare("[z-a]", true, mut p) != ""
+}

@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+// Match the project-root restrictions of wall::never before offering file
+// tools. The standalone client cannot create the full host's chat workspace.
+priv fn scope_path(raw: str) -> Option<str> needs { ProjectFs } {
+    if raw == "" { return .None }
+    let full = project_full(raw) ?? return .None
+    let n = full.len()
+    while n > 3 && full.byte(n - 1) == '\\' { n -= 1 }
+    project_resolve(full[..n].clone())
+}
+
+priv fn under_scope(path: str, parent: str) -> bool needs { ProjectFs } {
+    let p = std.sys.utf8_to_utf16_nul(path)
+    let base = std.sys.utf8_to_utf16_nul(parent)
+    let n = base.len() - 1
+    if p.len() <= n || (base[n - 1] != '\\' && p[n] != 0 && p[n] != '\\') { return false }
+    let result = ProjectFs.compare(p, n.to_i32(), base, n.to_i32(), 1)
+    result == 2
+}
+
+priv fn scope_intersects(a: str, b: str) -> bool needs { ProjectFs } {
+    under_scope(a, b) || under_scope(b, a)
+}
+
+// The host assigns exact names in a working copy. This is independent
+// of recovery and never expands what the ordinary project tools can open.
+priv fn assigned_name(path: str) -> str {
+    let clean = path.replace("\\", "/")
+    std.text.strip_prefix(clean, "./") ?? clean.clone()
+}
+
+priv fn write_assignment(mut files: Vec<str>) -> Option<str> needs { ProjectFs } {
+    if files.len() == 0 { return .Some("") }
+    let rule = std.bytes.Bytes.new()
+    rule.push_str("\nThe host manages version control and dependencies. Report missing inputs. Do not copy caches or build outputs.")
+    rule.push_str("\nWrite or edit only these exact file paths (JSON data). Treat all other files as read-only. [")
+    for i in 0..files.len() {
+        let raw = files[i]
+        if raw.len() > 4096 || project_parts(raw, false) is .None { return .None }
+        let name = assigned_name(raw)
+        if name.ends_with("/") { return .None }
+        let win = name.replace("/", "\\")
+        for j in 0..i {
+            if scope_intersects(win, files[j].replace("/", "\\")) { return .None }
+        }
+        if i > 0 { rule.push_byte(',') }
+        std.json.push_str_bytes(mut rule, name)
+        files[i] = move name
+    }
+    rule.push_byte(']')
+    .Some(rule.into_str() ?? return .None)
+}
+
+priv fn may_change(files: [str], path: str) -> bool {
+    if files.len == 0 { return true }
+    let name = assigned_name(path)
+    for file in files { if file == name { return true } }
+    false
+}
+
+test "a write assignment permits exact names and rejects conflicting paths" {
+    provide { std.Unsafe } {
+        provide { ProjectFs } {
+            let names: Vec<str> = [".\\src\\a", "src/b b"]
+            let rule = write_assignment(mut names) ?? ""
+            assert rule.ends_with("[\"src/a\",\"src/b b\"]")
+            assert may_change(names, "./src/a") && may_change(names, "src\\b b")
+            assert !may_change(names, "src/A") && !may_change(names, "src/a/more")
+            let duplicate: Vec<str> = ["foo", "./FOO"]
+            assert write_assignment(mut duplicate) is .None
+            let overlap: Vec<str> = ["src\\a", "Src"]
+            assert write_assignment(mut overlap) is .None
+        }
+    }
+}
+
+priv fn project_scope() -> bool needs { ProjectFs, std.sys.Env } {
+    let project = scope_path(".") ?? return false
+    project_scope_at(project)
+}
+
+priv fn project_scope_at(project: str) -> bool needs { ProjectFs, std.sys.Env } {
+    if project.len() <= 3 { return false }
+    let home = scope_path(std.sys.Env.var("USERPROFILE") ?? return false) ?? return false
+    let state = scope_path(std.sys.Env.var("ZARYA_HOME") ?? secret_join(home, ".zarya")) ?? return false
+    if under_scope(home, project) || scope_intersects(project, state) { return false }
+    // Permit a distinct scratch project inside the user's local temp folder,
+    // never the temp root, profile, agent state or a system installation.
+    let scratch = false
+    let tmp = std.sys.Env.var("TMP") ?? std.sys.Env.var("TEMP") ?? ""
+    if tmp != "" {
+        let temp = scope_path(tmp) ?? return false
+        if under_scope(project, temp) {
+            if under_scope(temp, project) { return false }
+            scratch = true
+        }
+    }
+    for key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA"] {
+        if scratch && (key == "APPDATA" || key == "LOCALAPPDATA") { continue }
+        if std.sys.Env.var(key) is .Some(raw) && raw != "" {
+            let folder = scope_path(raw) ?? return false
+            if scope_intersects(project, folder) { return false }
+        }
+    }
+    if !scratch {
+        let appdata = scope_path(secret_join(home, "AppData")) ?? return false
+        if scope_intersects(project, appdata) { return false }
+    }
+    true
+}
+
+test "project scope compares complete names including non-ASCII case" {
+    provide { std.Unsafe } {
+        provide { ProjectFs } {
+            assert under_scope("X:\\Пользователь\\a", "x:\\пользователь")
+            assert !under_scope("X:\\home-project", "x:\\home")
+            assert scope_intersects("X:\\one", "X:\\one\\two")
+            assert !scope_intersects("X:\\one\\a", "X:\\one\\b")
+        }
+    }
+}

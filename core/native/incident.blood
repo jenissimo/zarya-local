@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: Apache-2.0
+// Advice is scoped to one project task. A review carries no capability to
+// execute an action, change a grant, publish bytes or restore lost work.
+priv struct IncidentReview {
+    enabled: bool = false
+    first: Map<str, FileMark> = Map.new()
+    decisions: Map<str, JudgeAdvice> = Map.new()
+    before: str = ""
+    after: str = ""
+    peer: str = ""
+    tree: str = ""
+    changed: u64 = 0
+    paths: Vec<str> = []
+}
+
+priv fn advice_fields(opinion: Option<JudgeAdvice>, include_paths: bool) -> str {
+    let fields = "\"judge\":null,\"reason\":null"
+    let names = "null"
+    if opinion is .Some(value) {
+        // Both strings are closed enums validated in judge_parse.
+        let decision = value.decision
+        let reason = value.reason
+        fields = "\"judge\":\"$decision\",\"reason\":\"$reason\""
+        if include_paths && reason != "unavailable" { names = audit_names(value.paths.view_linear()) }
+    }
+    if include_paths { fields.push(",\"review_paths\":$names") }
+    fields
+}
+
+priv fn review_peer(link: ModelLink, model: str) -> str {
+    let address = link.address
+    let pid = link.pid
+    journal_hash("$pid $address $model")
+}
+
+priv fn ask_judge(link: ModelLink, model: str, tool: str, paths: [str], removed: u64, changed: u64, checked: bool)
+    -> JudgeAdvice needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck }
+{
+    let body = judge_request(model, tool, paths, removed, changed, checked) ?? return JudgeAdvice {}
+    let response = judge_post(link, body) ?? return JudgeAdvice {}
+    judge_parse(response, paths, checked) ?? JudgeAdvice {}
+}
+
+// Only an explicitly granted command can rewrite several files at once.
+// Unrelated edits anywhere else in the project rule out acknowledgement.
+priv fn output_rewrite(before: Snapshot, saved: Snapshot, output: str) -> bool needs { ProjectFs } {
+    if output == "" { return false }
+    let parent = assigned_name(output).replace("/", "\\")
+    if parent == "" { return false }
+    for name in before.names { if !saved.files.contains(name) { return false } }
+    for name in saved.names {
+        if !same_version(saved.files.get_cloned(name), before.files.get_cloned(name)) &&
+           !under_scope(name.replace("/", "\\"), parent) { return false }
+    }
+    true
+}
+
+priv fn record_incident(mut state: Recovery, saved: Snapshot, complete: bool, tool: str, risk: RiskClass,
+                        change: Change, changed: u64, paths: [str], link: ModelLink, model: str, output: str)
+    -> Option<Option<JudgeAdvice>> needs { ProjectFs, std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck }
+{
+    state.advice.before = state.last.id.clone()
+    state.advice.after = saved.id.clone()
+    state.advice.paths.clear()
+    for name in paths {
+        if !state.advice.first.contains(name) {
+            let old = state.last.files.get_cloned(name) ?? return .None
+            state.advice.first.insert(name.clone(), old)
+        }
+    }
+    if !state.advice.enabled || !complete || change.lost_input || risk == .External ||
+       risk == .Destructive || paths.len == 0 || paths.len > 24 { return .Some(.None) }
+    let peer = review_peer(link, model)
+    let before = state.journal.before.hash
+    let after = state.journal.after.hash
+    let key = "$peer $tool $before $after $output"
+    let result = state.advice.decisions.get_cloned(key)
+    if result is .None {
+        let value = ask_judge(link, model, tool, paths, change.removed, changed, false)
+        state.advice.decisions.insert(key.clone(), value.clone())
+        result = .Some(move value)
+    }
+    if !state.incident && state.lost.len() == 0 && change.ok && !change.shrunk &&
+        change.removed == 0 && tool == "bash" && output_rewrite(state.last, saved, output) {
+        state.advice.peer = peer.clone()
+        state.advice.tree = after.clone()
+        state.advice.changed = changed
+        for name in paths { state.advice.paths.push(name.clone()) }
+    }
+    .Some(move result)
+}
+
+priv fn original_files(review: IncidentReview, now: Snapshot) -> bool {
+    if review.first.len() == 0 { return false }
+    for path in review.first.keys() {
+        if !same_version(review.first.get_cloned(path), now.files.get_cloned(path)) { return false }
+    }
+    true
+}
+
+priv fn can_reconsider(state: Recovery, peer: str) -> bool {
+    if !state.advice.enabled || state.advice.paths.len() == 0 || state.lost.len() != 0 || state.warned ||
+       state.advice.peer != peer || state.advice.tree != state.journal.after.hash { return false }
+    for run in state.suites { if run.failed || run.unconfirmed { return false } }
+    true
+}
+
+// The operator can edit the project while the reviewer is thinking.
+// Never apply a reply to a different tree, even during the same tool call.
+priv fn review_current(state: Recovery) -> bool needs { ProjectFs, std.sys.Env } {
+    let project = project_root() ?? return false
+    let live = inventory(project, state.journal.prior.view_linear()) ?? return false
+    let manifest = tree_json(live) ?? return false
+    live.skipped.len() == 0 && journal_hash(manifest) == state.advice.tree
+}
+
+// Called only after a direct check, with two matching complete captures.
+// Consume the opportunity once. Repeating checks cannot poll for an accept.
+priv fn follow_incident(mut state: Recovery, now: Snapshot, link: ModelLink, model: str)
+    -> Option<str> needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, SseHost, PeerCheck }
+{
+    let restored = original_files(state.advice, now)
+    let cleared = restored
+    let opinion: Option<JudgeAdvice> = .None
+    if !restored && can_reconsider(state, review_peer(link, model)) {
+        let value = ask_judge(link, model, "bash", state.advice.paths.view_linear(), 0, state.advice.changed, true)
+        cleared = value.decision == "accept" && review_current(state)
+        opinion = .Some(move value)
+    }
+    state.advice.paths.clear()
+    let before = state.advice.before
+    let after = state.advice.after
+    let checked = now.id
+    let fields = advice_fields(opinion, false)
+    let original = audit_bool(restored)
+    let resolved = audit_bool(cleared)
+    if !journal_event(state.journal, "{\"event\":\"follow_up\",\"before\":\"$before\",\"after\":\"$after\",\"checked\":\"$checked\",\"restored\":$original,$fields,\"cleared\":$resolved}") {
+        return .None
+    }
+    if !cleared { return .Some("") }
+    state.incident = false
+    state.lost.clear()
+    state.advice.first = Map.new()
+    if restored { return .Some("\nThe affected files match their saved versions and the check passed.") }
+    .Some("\nIndependent review acknowledged the verified rewrite. Recovery points are still available.")
+}
+
+test "judge cannot clear losses or carry evidence across peers, project changes or failed checks" {
+    let s = Recovery {}
+    s.advice.enabled = true
+    s.advice.paths.push("out/a")
+    s.advice.peer = "peer"
+    s.advice.tree = "snapshot"
+    assert !can_reconsider(s, "peer")
+    s.journal.after.hash = "snapshot"
+    assert can_reconsider(s, "peer")
+    assert !can_reconsider(s, "new")
+    s.lost.push("old")
+    assert !can_reconsider(s, "peer")
+    s.lost.clear()
+    s.suites.push(CheckHistory { key: "test", failed: true })
+    assert !can_reconsider(s, "peer")
+    s.suites[0].failed = false
+    s.suites[0].unconfirmed = true
+    assert !can_reconsider(s, "peer")
+    s.suites.clear()
+    s.advice.paths.clear()
+    assert !can_reconsider(s, "peer")
+}
+
+test "concurrent edits outside granted output cannot be acknowledged by a judge" {
+    provide { std.Unsafe } {
+        provide { ProjectFs } {
+            let old = FileMark { digest: "abc", size: 3, mode: 0 }
+            let new = FileMark { digest: "def", size: 3, mode: 0 }
+            let before = Snapshot { names: ["out/a", "out-other/b"] }
+            for name in before.names { before.files.insert(name.clone(), old.clone()) }
+            let saved = before.clone()
+            saved.files.insert("out/a", new.clone())
+            assert output_rewrite(before, saved, "out")
+            assert !output_rewrite(before, saved, "")
+            saved.files.insert("out-other/b", new.clone())
+            assert !output_rewrite(before, saved, "out")
+            let advice = IncidentReview {}
+            advice.first.insert("out/a", old.clone())
+            advice.first.insert("out-other/b", old.clone())
+            assert !original_files(advice, saved)
+            saved.files.insert("out/a", old.clone())
+            assert !original_files(advice, saved)
+            saved.files.insert("out-other/b", FileMark { digest: "abc", size: 3, mode: 1 })
+            assert !original_files(advice, saved)
+            assert original_files(advice, before)
+        }
+    }
+}

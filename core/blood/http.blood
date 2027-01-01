@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: Apache-2.0
+// The socket stays with the host. The request body may be very large, so
+// only the header is formatted here. Return the required space on retry.
+@export("zarya_http_request")
+pub fn http_request(host: [u8], route: [u8], post: bool, length: u64, mut out: [u8]) -> u64 {
+    http_request_head(host, route, post, length, false, mut out)
+}
+
+priv fn http_request_head(host: [u8], route: [u8], post: bool, length: u64, events_only: bool, mut out: [u8]) -> u64 {
+    let head = std.bytes.Bytes.with_capacity(host.len() + route.len() + 192)
+    if post { head.push_str("POST /") } else { head.push_str("GET /") }
+    head.push_bytes(route)
+    head.push_str(" HTTP/1.1\r\nHost: ")
+    head.push_bytes(host)
+    head.push_str("\r\nContent-Type: application/json\r\nAccept: text/event-stream")
+    if !events_only { head.push_str(", application/json") }
+    head.push_str("\r\n")
+    let suffix = "/chat/completions"
+    if post && route.len() >= suffix.len() && std.bytes.eq(route[route.len() - suffix.len()..], suffix) {
+        head.push_str("X-Zarya-Progress: 1\r\n")
+    }
+    head.push_str("Connection: close\r\nContent-Length: ")
+    head.push_u64(length)
+    head.push_str("\r\n\r\n")
+    if out.len() >= head.len() { let _ = std.slice.copy_bytes(mut out, head.view_of()) }
+    head.len()
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum HttpPhase { Status, Header, Size, Separator, Payload, Done }
+
+@repr(C) @derive(Copy)
+pub struct HttpResponse {
+    pub left: u64 = 0
+    pub status: u32 = 0
+    pub phase: HttpPhase = .Status
+    pub chunked: bool = false
+}
+
+// Match the host's trim() for blank headers, lengths and chunk extensions.
+// Header names themselves stay anchored at the first byte.
+priv fn http_trim(data: [u8]) -> [u8] from { data } {
+    let ascii = std.bytes.trim_ascii(data)
+    if ascii.len() == 0 || (ascii[0] < 128 && ascii[ascii.len() - 1] < 128) { return ascii }
+    let lo = 0u64
+    let hi = data.len()
+    while lo < hi {
+        let d = std.bytes.decode_utf8_at(data, lo) catch { std.Malformed { .. } => return data }
+        if !std.text.is_whitespace(d.c) { break }
+        lo += d.len
+    }
+    while hi > lo {
+        let i = hi - 1
+        while i > lo && (data[i] & 0xc0) == 0x80 { i -= 1 }
+        let d = std.bytes.decode_utf8_at(data, i) catch { std.Malformed { .. } => return data }
+        if !std.text.is_whitespace(d.c) { break }
+        hi = i
+    }
+    data[lo..hi]
+}
+
+priv fn http_uint(data: [u8], radix: u8) -> Option<u64> {
+    let i = if data.len() > 0 && data[0] == '+' { 1u64 } else { 0u64 }
+    let value = std.bytes.parse_u64(data, radix, mut i) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if i == data.len() { .Some(value) } else { .None }
+}
+
+priv fn status_code(line: [u8]) -> u32 {
+    let space = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if space == line.len() { return 0 }
+    let end = std.bytes.find_byte(line, space + 1, line.len(), ' ')
+    let n = http_uint(line[space + 1..end], 10) ?? 0
+    if n <= 0xffffffffu64 { n.to_u32() } else { 0 }
+}
+
+priv fn header_prefix(line: [u8], key: str) -> bool {
+    line.len() >= key.len() && std.bytes.eq_ignore_ascii_case(line, 0, key.len(), key)
+}
+
+// Consume one complete control line (including its terminator, empty at EOF)
+// or the number of payload bytes actually read. Never scan payload for CRLF.
+// Chunked takes priority over length in either order, as in the original
+// Glimmer client. An unknown length reads through the close of the stream.
+@export("zarya_http_response")
+pub fn http_response(mut h: HttpResponse, line: [u8], count: u64) {
+    http_response_step(mut h, line, count)
+}
+
+priv fn http_response_step(mut h: HttpResponse, line: [u8], count: u64) {
+    match h.phase {
+        .Status => {
+            h.status = status_code(line)
+            h.left = std.u64.MAX
+            h.phase = .Header
+        },
+        .Header => {
+            let length = "content-length:"
+            if header_prefix(line, length) {
+                if http_uint(http_trim(line[length.len()..]), 10) is .Some(n) { h.left = n }
+            } else if header_prefix(line, "transfer-encoding: chunked") {
+                h.chunked = true
+            } else if http_trim(line).len() == 0 {
+                if h.chunked { h.left = 0; h.phase = .Size }
+                else if h.left == 0 { h.phase = .Done }
+                else { h.phase = .Payload }
+            }
+        },
+        .Separator => { h.phase = .Size },
+        .Size => {
+            let text = http_trim(line)
+            let end = std.bytes.find_byte(text, 0, text.len(), ';')
+            h.left = http_uint(text[..end], 16) ?? 0
+            h.phase = if h.left > 0 { .Payload } else { .Done }
+        },
+        .Payload => {
+            if count == 0 || count > h.left { h.phase = .Done; return }
+            h.left -= count
+            if h.left == 0 { h.phase = if h.chunked { .Separator } else { .Done } }
+        },
+        .Done => {},
+    }
+}
+
+test "HTTP stops at content length and ignores data after a terminal chunk" {
+    let state = HttpResponse {}
+    http_response(mut state, "HTTP/1.1 200 OK\r\n", 0)
+    http_response(mut state, "Content-Length: 3\r\n", 0)
+    http_response(mut state, "\r\n", 0)
+    assert state.phase == .Payload && state.left == 3 && state.status == 200
+    http_response(mut state, "", 2)
+    assert state.phase == .Payload && state.left == 1
+    http_response(mut state, "", 1)
+    assert state.phase == .Done
+    let chunks = HttpResponse {}
+    http_response(mut chunks, "HTTP/1.1 503 Offline\r\n", 0)
+    http_response(mut chunks, "TrAnSfEr-EnCoDiNg: ChuNkEd\r\n", 0)
+    http_response(mut chunks, "Content-Length: 3\r\n", 0)
+    http_response(mut chunks, "\r\n", 0)
+    assert chunks.phase == .Size && chunks.status == 503
+    http_response(mut chunks, "a;key=x\r\n", 0)
+    assert chunks.phase == .Payload && chunks.left == 10
+    http_response(mut chunks, "", 10)
+    assert chunks.phase == .Separator
+    http_response(mut chunks, "\r\n", 0)
+    http_response(mut chunks, "0\r\n", 0)
+    http_response(mut chunks, "a\r\n", 0)
+    assert chunks.phase == .Done
+}

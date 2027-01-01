@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: Apache-2.0
+// Persistent project UI dispatcher for trusted, text-only Lua chunks. This is
+// not a sandbox for project/user code. The owner must never send private chat
+// content or invoke it from concurrent threads. No host callbacks are exposed.
+// The owner must close the unique linear value before leaving its scope.
+priv const UI_VM_CHUNK_LIMIT: u64 = 1024 * 1024
+priv const UI_VM_ACTION_LIMIT: u64 = 32
+priv const UI_VM_NAME_LIMIT: u64 = 64
+priv const UI_VM_DATA_LIMIT: u64 = 16 * 1024
+priv const UI_VM_REPLY_LIMIT: u64 = 16 * 1024
+
+priv extern service UiLua {
+    fn radio_abi() -> u32 = "zv_abi"
+    fn duplicate(vm: ChatVm, index: i32) = "lua_pushvalue"
+    fn top(vm: ChatVm, index: i32) = "lua_settop"
+}
+
+// Slot 1 is the sole persistent root: a dispatcher closure returned by the
+// trusted adapter. The module is a compiled function passed as its argument;
+// the adapter decides whether to invoke it. A failed open closes immediately.
+priv linear struct UiVm { vm: ChatVm }
+
+priv fn ui_vm_open(adapter: str, module: str) -> Option<UiVm> needs { ChatLua, UiLua } {
+    // Anchor the statically linked host without opening a device.
+    if UiLua.radio_abi() != 2 { return .None }
+    if adapter.len() == 0 || module.len() == 0 ||
+       adapter.len() > UI_VM_CHUNK_LIMIT || module.len() > UI_VM_CHUNK_LIMIT { return .None }
+    let vm = ChatLua.create() ?? return .None
+    ChatLua.open(vm)
+    if ChatLua.compile(vm, adapter, c"=ui-adapter", c"t") != 0 {
+        ChatLua.close(vm)
+        return .None
+    }
+    if ChatLua.compile(vm, module, c"=ui-module", c"t") != 0 {
+        ChatLua.close(vm)
+        return .None
+    }
+    if ChatLua.invoke(vm, 1, 1, 0) != 0 || ChatLua.kind(vm, 1) != 6 {
+        ChatLua.close(vm)
+        return .None
+    }
+    .Some(UiVm { vm })
+}
+
+// Action must be nonempty; name and data may be empty. All limits count UTF-8
+// bytes, not scalars. The result must be a nonempty UTF-8 Lua string. Errors,
+// other return types and oversized results are refused. An exception can have
+// mutated trusted Lua closure state, so None is not a transaction rollback.
+// Stack restoration also applies to errors and invalid replies. The copied
+// string is independent of the Lua allocation before this function returns.
+priv fn ui_vm_invoke(ui: UiVm, action: str, name: str, data: str) -> Option<str> needs { ChatLua, UiLua } {
+    if action.len() == 0 || action.len() > UI_VM_ACTION_LIMIT || name.len() > UI_VM_NAME_LIMIT ||
+       data.len() > UI_VM_DATA_LIMIT { return .None }
+    let vm = ui.vm
+    defer UiLua.top(vm, 1)
+    UiLua.duplicate(vm, 1)
+    ChatLua.push(vm, action)
+    ChatLua.push(vm, name)
+    ChatLua.push(vm, data)
+    if ChatLua.invoke(vm, 3, 1, 0) != 0 { return .None }
+    chat_string(vm, 2, UI_VM_REPLY_LIMIT)
+}
+
+// Frames have a separate fixed-size binary protocol, never a console string.
+// Copy before popping the only reference to the Lua string on the VM stack.
+priv fn ui_vm_frame(ui: UiVm, width: u64, height: u64, ms: u64) -> Option<std.bytes.Bytes>
+    needs { ChatLua, UiLua }
+{
+    if width == 0 || width > 256 || height == 0 || height > 200 { return .None }
+    ui_vm_cells(ui, "frame", "", "$width $height $ms", width * height * 16)
+}
+
+priv fn ui_vm_arrival(ui: UiVm, width: u64, height: u64, elapsed: u64, mask: [u8]) -> Option<std.bytes.Bytes>
+    needs { ChatLua, UiLua }
+{
+    if width == 0 || width > 256 || height == 0 || height > 100 || elapsed > 1500 ||
+       mask.len != width * height * 12 { return .None }
+    ui_vm_cells(ui, "arrival", "$width $height $elapsed", mask, width * height * 16)
+}
+
+priv fn ui_vm_cells(ui: UiVm, action: str, name: str, data: [u8], count: u64) -> Option<std.bytes.Bytes>
+    needs { ChatLua, UiLua }
+{
+    let vm = ui.vm
+    defer UiLua.top(vm, 1)
+    UiLua.duplicate(vm, 1)
+    ChatLua.push(vm, action)
+    ChatLua.push(vm, name)
+    ChatLua.push(vm, data)
+    if ChatLua.invoke(vm, 3, 1, 0) != 0 || ChatLua.kind(vm, 2) != 4 { return .None }
+    let size = std.ffi.CSize.from_u64(0)
+    let ptr = ChatLua.read_string(vm, 2, mut size) ?? return .None
+    if size.to_u64() != count { return .None }
+    let bytes = std.bytes.Bytes.zeroed(count)
+    let dst = bytes.slice_mut(0, count)
+    let _ = ChatLua.copy(mut dst, ptr, size)
+    .Some(move bytes)
+}
+
+priv fn ui_vm_close(move ui: UiVm) needs { ChatLua } {
+    let UiVm { vm } = move ui
+    ChatLua.close(vm)
+}
+
+test "built-in scenes accept binary frames only while open and reset with the project" {
+    provide { ChatLua, UiLua } {
+        let .Some(ui) = ui_vm_open(UI_DISPATCH, UI_RHYTHM) else { assert false; return }
+        defer ui_vm_close(move ui)
+        assert ui_vm_frame(ui, 80, 30, 1) is .None
+        assert ui_vm_invoke(ui, "scene", "orbit", "") == .Some("open")
+        assert ui_vm_frame(ui, 257, 1, 2) is .None
+        let .Some(data) = ui_vm_frame(ui, 80, 30, 3) else { assert false; return }
+        assert data.len() == 38400
+        assert ui_vm_invoke(ui, "frame", "", "80 30 4") is .None
+        assert ui_vm_invoke(ui, "event", "new", "") == .Some("ok")
+        assert ui_vm_invoke(ui, "scene", "state", "") == .Some("closed")
+        assert ui_vm_invoke(ui, "scene", "open", "") == .Some("open")
+        assert ui_vm_frame(ui, 1, 1, 5) is .Some(_)
+        assert ui_vm_invoke(ui, "scene", "matrix", "") == .Some("open")
+        assert ui_vm_frame(ui, 80, 25, 6) is .Some(_)
+        assert ui_vm_frame(ui, 1, 1, 806) is .Some(_)
+        assert ui_vm_invoke(ui, "scene", "tab", "") == .Some("closed")
+        assert ui_vm_invoke(ui, "scene", "open", "") == .Some("open")
+        assert ui_vm_invoke(ui, "scene", "tab", "") == .Some("open")
+    }
+}
+
+test "all named intros animate, resize and stop without changing the gallery on startup" {
+    provide { ChatLua, UiLua } {
+        let .Some(ui) = ui_vm_open(UI_DISPATCH, UI_RHYTHM) else { assert false; return }
+        defer ui_vm_close(move ui)
+        let now = 0u64
+        for effect in ["decrypt", "matrix", "beams", "vhstape", "synthgrid", "burn", "laseretch",
+                       "blackhole", "unstable", "slice", "spotlights", "pour", "random"] {
+            assert interface_valid(.Effect, effect)
+            assert ui_vm_invoke(ui, "fx", "startup", effect) == .Some("open")
+            assert ui_vm_frame(ui, 96, 32, now) is .Some(_)
+            assert ui_vm_frame(ui, 96, 32, now + 650) is .Some(_)
+            assert ui_vm_frame(ui, 65, 19, now + 920) is .Some(_)
+            assert ui_vm_frame(ui, 65, 19, now + 20000) is .None
+            assert ui_vm_invoke(ui, "fx", "take", "effect") == .Some("none")
+            now += 21000
+        }
+    }
+}
+
+test "letter effects consume only valid column masks and expire" {
+    provide { ChatLua, UiLua } {
+        let .Some(ui) = ui_vm_open(UI_DISPATCH, UI_RHYTHM) else { assert false; return }
+        defer ui_vm_close(move ui)
+        let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+        let cells = Vec.filled<TerminalCell>(96, TerminalCell { ch: 65, fg: 0xd0d0d0, bg: 0x151515, attr: 0 })
+        cells[95].ch = 32
+        let mask = tui_arrival_mask(cells.view_linear(), 32, widths)
+        for style in ["ember", "laser", "decrypt", "rain", "beams", "wave", "tape", "smoke",
+                      "repair", "slide", "fade", "random"] {
+            assert interface_valid(.Text, style)
+            assert ui_vm_invoke(ui, "fx", "text", style) is .Some(_)
+            assert ui_vm_invoke(ui, "fx", "take", "fx_text") == .Some(style.clone())
+            let .Some(data) = ui_vm_arrival(ui, 32, 3, 42, mask.view_of()) else { assert false; return }
+            let grid = cells.clone()
+            assert tui_arrival_frame(cells.view_linear(), mut grid.slice_mut(0, 96), 32, widths.view_linear(), data.view_of())
+            assert ui_vm_arrival(ui, 32, 3, 1500, mask.view_of()) is .None
+        }
+        assert ui_vm_arrival(ui, 1, 1, 0, mask.view_of()[..11]) is .None
+        assert ui_vm_arrival(ui, 1, 1, 0, "invalid-mask") is .None
+        assert ui_vm_invoke(ui, "fx", "text", "plain") is .Some(_)
+        assert ui_vm_arrival(ui, 32, 3, 42, mask.view_of()) is .None
+    }
+}
+
+test "persistent dispatcher keeps state and accepts empty arguments" {
+    provide { ChatLua, UiLua } {
+        let adapter = r#"
+local module = ...
+local value = module()
+local count = 0
+return function(action, name, data)
+  count = count + 1
+  return action .. ":" .. name .. ":" .. data .. ":" .. value .. ":" .. count
+end
+"#
+        let .Some(ui) = ui_vm_open(adapter, "return 'модуль'") else { assert false; return }
+        defer ui_vm_close(move ui)
+        assert ui_vm_invoke(ui, "emit", "", "") == .Some("emit:::модуль:1")
+        assert ui_vm_invoke(ui, "event", "имя", "🐈") == .Some("event:имя:🐈:модуль:2")
+    }
+}
+
+test "bad dispatcher replies and errors preserve the Lua call stack" {
+    provide { ChatLua, UiLua } {
+        let adapter = r#"
+local module = ...
+module()
+return function(action, name, data)
+  if action == "error" then error("not returned") end
+  if action == "nil" then return nil end
+  if action == "number" then return 7 end
+  if action == "empty" then return "" end
+  if action == "invalid" then return string.char(255) end
+  if action == "large" then return string.rep("x", 16385) end
+  if action == "cap" then return string.rep("x", 16384) end
+  return data
+end
+"#
+        let .Some(ui) = ui_vm_open(adapter, "return true") else { assert false; return }
+        defer ui_vm_close(move ui)
+        for action in ["error", "nil", "number", "empty", "invalid", "large"] {
+            assert ui_vm_invoke(ui, action, "", "") is .None
+            assert ui_vm_invoke(ui, "ok", "", "after") == .Some("after")
+        }
+        assert ui_vm_invoke(ui, "ok", "", "a\x00b") == .Some("a\x00b")
+        assert ui_vm_invoke(ui, "cap", "", "") == .Some(std.text.repeat("x", 16384))
+    }
+}
+
+test "input byte budgets refuse calls before touching dispatcher" {
+    provide { ChatLua, UiLua } {
+        let adapter = r#"
+local module = ...
+local count = 0
+return function(action, name, data) count = count + 1; return tostring(count) end
+"#
+        let .Some(ui) = ui_vm_open(adapter, "return true") else { assert false; return }
+        defer ui_vm_close(move ui)
+        assert ui_vm_invoke(ui, "", "", "") is .None
+        assert ui_vm_invoke(ui, std.text.repeat("a", 33), "", "") is .None
+        assert ui_vm_invoke(ui, "x", std.text.repeat("b", 65), "") is .None
+        assert ui_vm_invoke(ui, "x", "", std.text.repeat("c", 16385)) is .None
+        assert ui_vm_invoke(ui, std.text.repeat("a", 32), std.text.repeat("b", 64), std.text.repeat("c", 16384)) == .Some("1")
+    }
+}
+
+test "open rejects invalid source and non-function dispatcher" {
+    provide { ChatLua, UiLua } {
+        for adapter in ["", "invalid lua", "error('adapter failure')", "return nil", "return 3"] {
+            let maybe = ui_vm_open(adapter, "return true")
+            if move maybe is .Some(ui) { ui_vm_close(move ui); assert false }
+        }
+        for module in ["", "invalid lua", "\x1bLJ"] {
+            let maybe = ui_vm_open("return function() return 'ok' end", module)
+            if move maybe is .Some(ui) { ui_vm_close(move ui); assert false }
+        }
+    }
+}

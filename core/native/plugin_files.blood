@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+// Explicit external Lua profiles and checked directory reads shared with
+// user roles. Never search the project or expose paths to the model.
+priv const PLUGIN_FILES: u64 = 32
+priv const PLUGIN_FILE_BYTES: u64 = 128 * 1024
+priv const PLUGIN_TOTAL_BYTES: u64 = 512 * 1024
+priv const PLUGIN_SCAN: u64 = 16384
+priv struct PluginName { name: str, id: u64, created: u64 }
+
+// True when either absolute Windows path contains the other. A failed
+// CompareStringOrdinal is an error, never evidence that paths differ.
+priv fn plugin_overlaps(a: str, b: str) -> Option<bool> needs { ProjectFs } {
+    let x = std.sys.utf8_to_utf16_nul(a)
+    let y = std.sys.utf8_to_utf16_nul(b)
+    let (short, long) = if x.len() <= y.len() { (x, y) } else { (y, x) }
+    if short.len() == 0 || long.len() == 0 { return .None }
+    let n = short.len() - 1
+    if n == 0 || long.len() <= n { return .None }
+    if short[n - 1] != '\\' && long[n] != 0 && long[n] != '\\' { return .Some(false) }
+    let result = ProjectFs.compare(short, n.to_i32(), long, n.to_i32(), 1)
+    if result == 0 { return .None }
+    .Some(result == 2)
+}
+
+priv fn plugin_safe_dir(project: ProjectRoot, path: str) -> bool needs { ProjectFs } {
+    if !psec_path(path, false) || !project_local(path) { return false }
+    if (plugin_overlaps(project.path, path) ?? return false) { return false }
+    profile_outside(path, project.closed.view_linear())
+}
+
+priv fn profile_outside(path: str, closed: [Vec<u16>]) -> bool needs { ProjectFs } {
+    for value in closed {
+        if value.len() == 0 || value[value.len() - 1] != 0 { return false }
+        let secret = std.sys.utf16_slice_to_utf8(value.view_linear()[..value.len() - 1]) ?? return false
+        if (plugin_overlaps(secret, path) ?? return false) { return false }
+    }
+    true
+}
+
+// Pin each directory from the local drive to the requested leaf, rejecting
+// junctions and short-name aliases. No delete sharing across the operation.
+priv fn plugin_pin(path: str, mut handles: Vec<u64>) -> bool needs { ProjectFs } {
+    let at = 3u64
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '\\')
+        let name = store_name(path[..end].clone()) ?? return false
+        let h = ProjectFs.open(name, 0x81, 3, 0, 3, 0x02200000, 0)
+        if h == 0 || h == std.u64.MAX { return false }
+        handles.push(h)
+        if store_metadata(h, name, true) is .None { return false }
+        at = end + 1
+    }
+    true
+}
+
+// FILE_ID_BOTH_DIR_INFO: variable-size name at 104, 64-bit file ID at 96.
+// Validate the complete batch before considering any filenames.
+priv fn plugin_batch(data: [u8], suffix: str, mut names: Vec<PluginName>, mut seen: u64) -> bool {
+    let at = 0u64
+    loop {
+        if at + 104 > data.len { return false }
+        seen += 1
+        if seen > PLUGIN_SCAN { return false }
+        let next = std.bytes.load_u32_le(data, at).to_u64()
+        let attr = std.bytes.load_u32_le(data, at + 56)
+        let len = std.bytes.load_u32_le(data, at + 60).to_u64()
+        if len == 0 || len % 2 != 0 || at + 104 + len > data.len { return false }
+        let units: Vec<u16> = []
+        for i in 0..len / 2 { units.push(std.bytes.load_u16_le(data, at + 104 + i * 2)) }
+        let name = std.sys.utf16_slice_to_utf8(units) ?? return false
+        if std.text.ascii_lower_str(name).ends_with(suffix) {
+            if !project_name(name) || !entry_rule(name, .Valid) || !project_attrs(attr, false) { return false }
+            if names.len() >= PLUGIN_FILES { return false }
+            let id = std.bytes.load_u64_le(data, at + 96)
+            let created = std.bytes.load_u64_le(data, at + 8)
+            names.push(PluginName { name, id, created })
+        }
+        if next == 0 { return true }
+        if next % 8 != 0 || next < 104 + len || at + next >= data.len { return false }
+        at += next
+    }
+}
+
+priv fn profile_names(dir: u64, suffix: str, mut seen: u64) -> Option<Vec<PluginName>> needs { ProjectFs } {
+    let names: Vec<PluginName> = []
+    let buf = std.bytes.Bytes.new()
+    buf.resize(65536, 0)
+    loop {
+        // FileIdBothDirectoryInfo, file IDs allow rejecting replacement
+        // after enumeration even when the replacement is an ordinary file.
+        if ProjectFs.list(dir, 10, mut buf.slice_mut(0, 65536), 65536) == 0 {
+            if ProjectFs.error() != 18 { return .None }
+            break
+        }
+        if !plugin_batch(buf.view_of(), suffix, mut names, mut seen) { return .None }
+    }
+    names.sort_by(|a: PluginName, b: PluginName| -> std.Ordering { std.bytes.cmp(a.name, b.name) })
+    .Some(move names)
+}
+
+priv fn plugin_read(path: str, expected: u64, created: u64, mut total: u64) -> Option<str> needs { ProjectFs } {
+    let wide = store_name(path) ?? return .None
+    // Withhold write and delete sharing for the entire checked read.
+    let h = ProjectFs.open(wide, 0x81, 1, 0, 3, 0x00200000, 0)
+    if h == 0 || h == std.u64.MAX { return .None }
+    defer { let _ = ProjectFs.close(h) }
+    let before = store_metadata(h, wide, false) ?? return .None
+    let info: [u32; 13] = [0; 13]
+    if ProjectFs.info(h, mut info) == 0 || !project_attrs(info[0], false) { return .None }
+    let id = (info[11].to_u64() << 32) | info[12].to_u64()
+    let birth = (info[2].to_u64() << 32) | info[1].to_u64()
+    if id != expected || birth != created || before.size > PLUGIN_FILE_BYTES || before.size > PLUGIN_TOTAL_BYTES - total { return .None }
+    let found = project_contents(h, before.size, PLUGIN_FILE_BYTES) catch { ProjectLimit {} => return .None }
+    let data = found ?? return .None
+    if store_metadata(h, wide, false) != .Some(before) { return .None }
+    let text = data.into_str() ?? return .None
+    total += before.size
+    .Some(move text)
+}
+
+priv fn plugin_sources(raw: str) -> Option<Vec<str>> needs { ProjectFs, std.sys.Env } {
+    if raw == "" || raw.len() > 32767 || raw.contains("\x00") || raw.starts_with(";") || raw.ends_with(";") || raw.contains(";;") { return .None }
+    let project = project_root() ?? return .None
+    let handles: Vec<u64> = []
+    defer project_release(handles)
+    // Pin project and all selected roots until all sources are copied.
+    if !plugin_pin(project.path, mut handles) { return .None }
+    let result: Vec<str> = []
+    let total = 0u64
+    let dirs = 0u64
+    let seen = 0u64
+    for part in std.text.split(raw, ";") {
+        dirs += 1
+        if dirs > PLUGIN_FILES || part == "" { return .None }
+        let path = part.replace("/", "\\")
+        while path.len() > 3 && path.ends_with("\\") { path = path[..path.len() - 1].clone() }
+        if !plugin_safe_dir(project, path) || !plugin_pin(path, mut handles) { return .None }
+        let dir = handles[handles.len() - 1]
+        let names = profile_names(dir, ".lua", mut seen) ?? return .None
+        for item in names.view_linear() {
+            if result.len() >= PLUGIN_FILES { return .None }
+            let full = secret_join(path, item.name)
+            let text = plugin_read(full, item.id, item.created, mut total) ?? return .None
+            result.push(move text)
+        }
+    }
+    if result.len() == 0 { return .None }
+    .Some(move result)
+}
+
+test "plugin directory records reject malformed length before decoding" {
+    let names: Vec<PluginName> = []
+    let seen = 0u64
+    assert !plugin_batch("short", ".lua", mut names, mut seen)
+    let zeros: [u8; 104] = [0; 104]
+    assert !plugin_batch(zeros, ".lua", mut names, mut seen)
+    assert names.len() == 0
+}
+
+test "plugin directory records retain the enumerated file identity" {
+    let data: [u8; 114] = [0; 114]
+    data[8] = 5
+    data[56] = 0x80
+    data[60] = 10
+    data[96] = 7
+    data[104] = 'a'
+    data[106] = '.'
+    data[108] = 'l'
+    data[110] = 'u'
+    data[112] = 'a'
+    let names: Vec<PluginName> = []
+    let seen = 0u64
+    assert plugin_batch(data, ".lua", mut names, mut seen)
+    assert seen == 1 && names.len() == 1 && names[0].name == "a.lua"
+    assert names[0].id == 7 && names[0].created == 5
+}

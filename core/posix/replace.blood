@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: Apache-2.0
+// Operator-only comparison; neither names nor file contents enter the model.
+// A matching backup name is not evidence of its origin or of a completed swap.
+priv fn posix_recovery_report(project: ProjectRoot, arg: str) -> str needs { ProjectFs } {
+    let text = dialog_trim(arg)
+    let split = 0u64
+    for i in 0..text.len() { if text.byte(i) == ' ' { split = i } }
+    if split == 0 || split + 1 >= text.len() { return "Use /recovery PATH BACKUP-NAME." }
+    let path = posix_create_name(text[..split].clone()) ?? return "Invalid project-relative path."
+    let backup = text[split+1..].clone()
+    let result = ProjectFs.recovery_compare(project.fd, path, path.len(), backup, backup.len())
+    if result < 0 { return "Cannot compare these files safely. Check the path, copy and permissions." }
+    let status = if result == 0 { "The current file and selected copy had identical contents during inspection." }
+                 else { "The current file and selected copy had different contents during inspection." }
+    "$status The copy's origin and whether a replacement completed cannot be verified. No files were changed."
+}
+// Only show the replacement covered by the active grant. Saved bytes
+// remain useful even when the current file has changed or was undone.
+priv fn posix_diff(project: ProjectRoot, settings: Options, undo: PosixUndo, arg: str) -> str
+    needs { ProjectFs, PosixStore, SseHost }
+{
+    let task = task_command(arg, "--task")
+    let raw = if task { dialog_trim(arg[6..].clone()) } else { arg.clone() }
+    let name = if raw == "" { "" } else { posix_create_name(raw) ?? return "Invalid project-relative diff path." }
+    if settings.protect {
+        let slot = posix_open_record(project, false) ?? return "Saved replacement missing, busy or inaccessible."
+        defer posix_undo_close(slot)
+        let saved = posix_saved_record(slot, settings) ?? return POSIX_DIFF_MISSING
+        return posix_diff_render(project, saved, task, name)
+    }
+    if !undo.ready || !posix_undo_granted(undo, settings) { return POSIX_DIFF_MISSING }
+    posix_diff_render(project, undo, task, name)
+}
+
+priv const POSIX_DIFF_MISSING: str = "No saved file changes for this task and the current grants."
+
+priv fn posix_diff_render(project: ProjectRoot, saved: PosixUndo, task: bool, name: str) -> str needs { ProjectFs } {
+    let out = std.bytes.Bytes.new()
+    let title = if task { "Latest file changes (original to saved result)." }
+                else { "Latest file changes (original to current file, including later edits)." }
+    if !chat_diff_line(mut out, title) { return "Cannot format comparison." }
+    let found = false
+    let complete = true
+    for item in saved.items {
+        let path = item.path
+        if name != "" && name != path { continue }
+        found = true
+        if !chat_diff_line(mut out, if item.created { "New file  $path" } else { path.clone() }) { complete = false; break }
+        if item.created && saved.undone {
+            // The public name must still be absent and the parked inode
+            // must match. Do not inspect an unrelated arrival at that path.
+            let fd = posix_undo_hold(project, item, true)
+            if fd < 0 { return "Cannot verify the retained creation or its original path." }
+            let _ = ProjectFs.release(fd)
+            complete = if task { posix_created_diff(mut out, item.after) }
+                       else { chat_diff_line(mut out, "No visible changes.") }
+        } else if task {
+            // Reapply credential exclusions and no-follow checks. Mode 0
+            // with zero capacity returns 0 or -2 for a readable file.
+            let empty: [u8; 0] = []
+            let status = ProjectFs.inspect(project.fd, 0, path, path.len(), mut empty, 0)
+            if status != 0 && status != -2 { return "Cannot safely read the current file." }
+            complete = if item.created { posix_created_diff(mut out, item.after) }
+                       else { chat_diff_text(mut out, item.before, item.after) }
+        } else {
+            let current = project_posix_bytes(project, 0, path, CHAT_DIFF_TEXT) catch {
+                ProjectLimit {} => return "Current file exceeds the comparison limit."
+            }
+            let data = current ?? return "Cannot safely read the current file."
+            complete = if item.created { posix_created_diff(mut out, data.view_of()) }
+                       else if std.bytes.eq(data.view_of(), item.before) { chat_diff_line(mut out, "No visible changes.") }
+                       else { chat_diff_text(mut out, item.before, data.view_of()) }
+        }
+        if !complete { break }
+    }
+    if !found { return POSIX_DIFF_MISSING }
+    if !complete { out.push_str("[Comparison truncated.]") }
+    out.into_str() ?? "Cannot format comparison."
+}
+
+// An absent file has zero lines. In particular an empty creation is a
+// real directory entry even though there is no text hunk to display.
+priv fn posix_created_diff(mut out: std.bytes.Bytes, data: [u8]) -> bool {
+    if data.len == 0 { return chat_diff_line(mut out, "[Empty file]") }
+    if data.len > CHAT_DIFF_TEXT || std.bytes.find_byte(data, 0, data.len, 0) != data.len {
+        return chat_diff_line(mut out, "[Binary or large file; content not shown.]")
+    }
+    let text = std.bytes.to_str(data) ?? return chat_diff_line(mut out, "[Non-UTF-8 file; content not shown.]")
+    let rows = if text.ends_with("\n") { 0u64 } else { 1u64 }
+    for i in 0..data.len { if data[i] == 10 { rows += 1 } }
+    if !chat_diff_line(mut out, "@@ -0,0 +1,$rows @@") { return false }
+    let count = 0u64
+    for line in std.text.split(text, "\n") {
+        if count == rows { break }
+        if count >= CHAT_DIFF_ROWS || !chat_diff_line(mut out, "+$line") { return false }
+        count += 1
+    }
+    true
+}
+
+// One task owns each held descriptor. Full reads are bounded by TOOL_BYTES,
+// and a task issues at most 128 calls. Transcripts never grant write access.
+priv struct PosixVersion {
+    path: str
+    bytes: str
+    fd: i32
+    proof: u64
+}
+
+// One held publication per distinct path. Repeated edits may extend a
+// chain only if the prior publication is still the exact input to the swap.
+// Up to 128 calls. Each replacement requires a separate prior read.
+priv const POSIX_UNDO_FILES: u64 = 128
+priv struct PosixReplacement {
+    path: str
+    fd: i32 = -1
+    token: str
+    before: str
+    after: str
+    created: bool = false
+    parked: str = ""
+}
+
+priv struct PosixUndo {
+    items: Vec<PosixReplacement> = []
+    attempts: u64 = 0
+    confirmed: u64 = 0
+    ready: bool = false
+    undone: bool = false
+}
+
+priv fn posix_reset_undo(mut undo: PosixUndo) needs { ProjectFs } {
+    for item in undo.items { if item.fd >= 0 { let _ = ProjectFs.release(item.fd) } }
+    undo = PosixUndo {}
+}
+
+priv fn posix_undo_index(undo: PosixUndo, path: str) -> Option<u64> {
+    for i in 0..undo.items.len() { if undo.items[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn posix_item_granted(settings: Options, path: str, created: bool) -> bool {
+    if created { return posix_editable(settings.writable.view_linear(), path) }
+    posix_editable(settings.editable.view_linear(), path)
+}
+
+priv fn posix_undo_granted(undo: PosixUndo, settings: Options) -> bool {
+    if undo.items.is_empty() || undo.items.len() > POSIX_UNDO_FILES { return false }
+    for item in undo.items { if !posix_item_granted(settings, item.path, item.created) { return false } }
+    true
+}
+
+priv fn posix_finish_undo(mut undo: PosixUndo, eligible: bool) needs { ProjectFs } {
+    if !eligible || undo.attempts != undo.confirmed { posix_reset_undo(mut undo); return }
+    let i = undo.items.len()
+    while i > 0 {
+        i -= 1
+        if !undo.items[i].created && undo.items[i].before == undo.items[i].after {
+            if undo.items.try_remove(i) is .Some(net_zero) { let _ = ProjectFs.release(net_zero.fd) }
+        }
+    }
+    undo.ready = !undo.items.is_empty()
+}
+
+priv fn posix_editable(paths: [str], name: str) -> bool {
+    for raw in paths {
+        if posix_create_name(raw) is .Some(path) && path == name { return true }
+    }
+    false
+}
+
+priv fn posix_release_versions(held: [PosixVersion]) needs { ProjectFs } {
+    for version in held { let _ = ProjectFs.release(version.fd) }
+}
+
+priv fn posix_take_version(mut held: Vec<PosixVersion>, name: str) -> Option<PosixVersion> {
+    for i in 0..held.len() {
+        if held[i].path == name { return held.try_remove(i) }
+    }
+    .None
+}
+
+priv fn posix_fold_versions(mut held: Vec<PosixVersion>, omitted: [ContextReplacement]) needs { ProjectFs } {
+    if omitted.len == 0 { return }
+    let i = held.len()
+    while i > 0 {
+        i -= 1
+        for row in omitted {
+            if row.index == held[i].proof {
+                if held.try_remove(i) is .Some(old) { let _ = ProjectFs.release(old.fd) }
+                break
+            }
+        }
+    }
+}
+
+priv fn posix_observe(project: ProjectRoot, input: ToolInput, eligible: [str],
+                      proof: u64, mut held: Vec<PosixVersion>, mut ok: bool) -> str needs { ProjectFs } fails { ProjectLimit } {
+    let name = posix_create_name(input.path) ?? ""
+    let grant = name != "" && posix_editable(eligible, name)
+    if grant && posix_take_version(mut held, name) is .Some(old) {
+        let _ = ProjectFs.release(old.fd)
+    }
+    let data = std.bytes.Bytes.new()
+    let coverage = Coverage {}
+    let result = tool_inspect_read(project, input, mut data, mut coverage)?
+    ok = coverage.valid
+    if grant && coverage.valid && coverage.whole && data.len() <= TOOL_BYTES {
+        let bytes = data.into_str() ?? return result
+        let fd = ProjectFs.hold(project.fd, name, name.len(), bytes, bytes.len())
+        if fd >= 0 {
+            held.push(PosixVersion { path: name, bytes, fd, proof })
+        }
+    }
+    result
+}
+
+// No backup paths or prior contents are added to the model response. On a
+// post-swap failure only the operator can inspect and resolve the two files.
+priv fn posix_replace(project: ProjectRoot, change: FileChange, batch: u64,
+                      mut held: Vec<PosixVersion>, mut uncertain: bool, mut undo: PosixUndo) -> str
+    needs { ProjectFs, std.sys.Stdio }
+{
+    let path = change.path
+    let need = "error: read the full current file in a separate earlier request before changing it"
+    let old = posix_take_version(mut held, path) ?? return need
+    defer { let _ = ProjectFs.release(old.fd) }
+    if old.proof >= batch { return need }
+    let fresh = ""
+    let error = apply_change(change, old.bytes, mut fresh)
+    if error != "" { return error }
+    if fresh == old.bytes { return "error: replacement would not change the file" }
+    let record = undo.attempts == undo.confirmed + 1 && old.bytes.len() <= TOOL_BYTES && fresh.len() <= TOOL_BYTES
+    let prior = posix_undo_index(undo, path)
+    let required = ""
+    if prior is .Some(i) {
+        let previous = undo.items[i]
+        if previous.after != old.bytes || ProjectFs.same_version(old.fd, previous.fd) != 1 ||
+           posix_undo_token(old.fd) != .Some(previous.token.clone()) { record = false }
+        if record { required = previous.token.clone() }
+    } else if undo.items.len() >= POSIX_UNDO_FILES { record = false }
+    let backup: [u8; 128] = [0; 128]
+    let version: [u8; 48] = [0; 48]
+    let code = ProjectFs.swap_file(project.fd, path, path.len(), old.fd, old.bytes, old.bytes.len(),
+                                   fresh, fresh.len(), mut backup, 128, mut version, 48, required, required.len())
+    if code == -1 { return "error: file changed or could not be replaced. Read it again and check permissions." }
+    let retained = false
+    defer { if code >= 0 && !retained { let _ = ProjectFs.release(code) } }
+    uncertain = true
+    let end = std.bytes.find_byte(backup, 0, 128, 0)
+    let name = std.bytes.to_str(backup[..end]) ?? ""
+    if end != 43 || !name.starts_with(".zarya-") || !name.ends_with(".tmp") {
+        return "File replacement unconfirmed. Inspect the file and .zarya-recovery in its directory."
+    }
+    let at = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { at = i + 1 }
+    }
+    let parent = path[..at].clone()
+    if !say("Recovery copy for $path in $parent.zarya-recovery/$name", true) {
+        return "Cannot display the recovery path. Inspect the file and .zarya-recovery in its directory."
+    }
+    if code < 0 { return "File replacement unconfirmed. Inspect both files before continuing." }
+    uncertain = false
+    if record {
+        let token = std.enc.hex_str_in(version, .Lower)
+        if prior is .Some(i) {
+            let _ = ProjectFs.release(undo.items[i].fd)
+            undo.items[i].fd = code
+            undo.items[i].token = token
+            undo.items[i].after = fresh.clone()
+        } else {
+            undo.items.push(PosixReplacement { path: path.clone(), fd: code, token, before: old.bytes.clone(), after: fresh.clone() })
+        }
+        retained = true
+        undo.confirmed += 1
+    }
+    "Successfully changed $path. Read the resulting file to verify it."
+}
+
+// Recheck the entire set before any exchange. The descriptor in each
+// item remains open during confirmation and through its own atomic swap.
+priv fn posix_undo_hold(project: ProjectRoot, item: PosixReplacement, redo: bool) -> i32 needs { ProjectFs } {
+    let fd = if item.created && redo {
+        ProjectFs.hold_parked(project.fd, item.path, item.path.len(), item.parked, item.parked.len(), item.after, item.after.len())
+    } else {
+        let expected = if redo { item.before.clone() } else { item.after.clone() }
+        ProjectFs.hold(project.fd, item.path, item.path.len(), expected, expected.len())
+    }
+    if fd < 0 { return -1 }
+    if (item.fd >= 0 && ProjectFs.same_version(fd, item.fd) != 1) || posix_undo_token(fd) != .Some(item.token.clone()) {
+        let _ = ProjectFs.release(fd)
+        return -1
+    }
+    fd
+}
+
+priv fn posix_undo_current(project: ProjectRoot, undo: PosixUndo) -> bool needs { ProjectFs } {
+    for item in undo.items {
+        if item.fd < 0 || ProjectFs.undo_parent(project.fd, item.path, item.path.len()) != 1 { return false }
+        let fd = posix_undo_hold(project, item, undo.undone)
+        if fd < 0 { return false }
+        let _ = ProjectFs.release(fd)
+    }
+    true
+}
+
+priv fn posix_undo_apply(project: ProjectRoot, settings: Options, mut undo: PosixUndo, redo: bool, mut affected: bool) -> str
+    needs { ProjectFs, std.sys.Stdio }
+{
+    if !undo.ready || undo.undone != redo || !posix_undo_granted(undo, settings) {
+        return "Undo or redo is unavailable for this task."
+    }
+    undo.ready = false
+    for i in 0..undo.items.len() {
+        let error = posix_undo_step(project, mut undo.items[i], redo, mut affected)
+        if error != "" {
+            let path = undo.items[i].path
+            return "Stopped at $path. Completed $i. $error"
+        }
+    }
+    undo.undone = !redo
+    undo.ready = true
+    if redo { "Redo completed." } else { "Undo completed." }
+}
+
+priv fn posix_undo_step(project: ProjectRoot, mut undo: PosixReplacement, redo: bool, mut affected: bool) -> str
+    needs { ProjectFs, std.sys.Stdio }
+{
+    if undo.created { return posix_creation_step(project, mut undo, redo, mut affected) }
+    let fd = undo.fd
+    let expected = if redo { undo.before.clone() } else { undo.after.clone() }
+    let target = if redo { undo.after.clone() } else { undo.before.clone() }
+    let backup: [u8; 128] = [0; 128]
+    let version: [u8; 48] = [0; 48]
+    let code = ProjectFs.swap_file(project.fd, undo.path, undo.path.len(), fd, expected, expected.len(),
+                                   target, target.len(), mut backup, 128, mut version, 48, undo.token, undo.token.len())
+    if code == -1 { return "File changed or could not be replaced. Check the retained recovery copies." }
+    defer { if code >= 0 && undo.fd != code { let _ = ProjectFs.release(code) } }
+    affected = true
+    let end = std.bytes.find_byte(backup, 0, 128, 0)
+    let name = std.bytes.to_str(backup[..end]) ?? ""
+    if end != 43 || !name.starts_with(".zarya-") || !name.ends_with(".tmp") {
+        return "Replacement unconfirmed. Inspect the file and its .zarya-recovery directory."
+    }
+    let at = 0u64
+    for i in 0..undo.path.len() { if undo.path.byte(i) == '/' { at = i + 1 } }
+    let parent = undo.path[..at].clone()
+    let path = undo.path
+    if !say("Recovery copy for $path in $parent.zarya-recovery/$name", true) {
+        return "Cannot display the recovery path. Inspect the file and its recovery directory."
+    }
+    if code < 0 { return "Replacement unconfirmed. Inspect both files before continuing." }
+    let _ = ProjectFs.release(undo.fd)
+    undo.fd = code
+    undo.token = std.enc.hex_str_in(version, .Lower)
+    ""
+}
+
+// A successful undo retains the original inode in a private directory.
+// Redo publishes a new file with create-only semantics. Never consume or
+// overwrite a recovery copy, even if the caller no longer needs it.
+priv fn posix_creation_step(project: ProjectRoot, mut item: PosixReplacement, redo: bool, mut affected: bool) -> str
+    needs { ProjectFs, std.sys.Stdio }
+{
+    let path = item.path
+    let version: [u8; 48] = [0; 48]
+    if redo {
+        let parked = posix_undo_hold(project, item, true)
+        if parked < 0 { return "Retained file changed or destination is unavailable." }
+        defer { let _ = ProjectFs.release(parked) }
+        let fd = ProjectFs.publish_held(project.fd, path, path.len(), item.after, item.after.len(), mut version, 48)
+        if fd == -1 { return "Cannot recreate the file. Check whether the name is still free." }
+        affected = true
+        if fd < 0 { return "Creation unconfirmed. Inspect the destination and recovery copy." }
+        let _ = ProjectFs.release(item.fd)
+        item.fd = fd
+        item.parked = ""
+    } else {
+        let backup: [u8; 128] = [0; 128]
+        let status = ProjectFs.park_created(project.fd, path, path.len(), item.fd, item.after, item.after.len(),
+                                            item.token, item.token.len(), mut backup, 128, mut version, 48)
+        if status == -1 { return "Cannot move the file to recovery. Check its version and permissions." }
+        affected = true
+        let end = std.bytes.find_byte(backup, 0, 128, 0)
+        let name = std.bytes.to_str(backup[..end]) ?? ""
+        if !posix_backup_name(name) { return "Move unconfirmed. Inspect the destination and recovery directory." }
+        if !say("Retained $path in its sibling .zarya-recovery/$name", true) { return "Cannot display the recovery path." }
+        if status != 0 { return "Move unconfirmed. Inspect the destination and recovery directory." }
+        item.parked = name
+    }
+    item.token = std.enc.hex_str_in(version, .Lower)
+    ""
+}
+
+priv fn posix_backup_name(name: str) -> bool {
+    if name.len() != 43 || !name.starts_with(".zarya-") || !name.ends_with(".tmp") { return false }
+    for i in 7u64..39u64 {
+        let c = name.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}

@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+// UTF-16 buffers for CreateProcessW. The launcher owns path validation,
+// handles, the job and the security environment.
+priv fn win_wide(text: str) -> Option<Vec<u16>> {
+    if text.contains("\x00") { return .None }
+    .Some(std.sys.utf8_to_utf16_nul(text))
+}
+
+// Match proc.rs::quoted exactly. Blood's general-purpose Win32 quoting
+// also encloses a lone CR or vertical tab; Zarya leaves those unquoted.
+priv fn win_word(word: str, mut line: Vec<u16>) -> bool {
+    if word.len() > 3 * 32766 || word.contains("\x00") { return false }
+    if word == "" || word.contains(" ") || word.contains("\t") || word.contains("\n") || word.contains("\"") {
+        let quoted = std.sys.win_quote_arg(word)
+        std.utf16.wtf8_to_utf16_into(quoted, mut line) catch { std.Malformed { .. } => return false }
+    } else {
+        std.utf16.wtf8_to_utf16_into(word, mut line) catch { std.Malformed { .. } => return false }
+    }
+    line.len() < 32767
+}
+
+priv fn win_command(program: str, args: [str]) -> Option<Vec<u16>> {
+    let line: Vec<u16> = []
+    if program == "" || !win_word(program, mut line) { return .None }
+    for word in args {
+        line.push(32)
+        if !win_word(word, mut line) { return .None }
+    }
+    line.push(0)
+    .Some(move line)
+}
+
+// Only these inherited keys reach tool processes. An ASCII fold is
+// intentional: a Unicode case conversion can create a different key.
+priv fn win_shell_variable(key: [u8]) -> bool {
+    let upper = std.bytes.Bytes.with_capacity(key.len)
+    for c in key {
+        if c > 127 { return false }
+        upper.push_byte(std.text.ascii_upper(c))
+    }
+    let name = upper.into_str() ?? return false
+    match name {
+        "PATH" | "HOME" | "USER" | "LOGNAME" | "SHELL" | "PWD" | "TEMP" | "TMP" | "TMPDIR"
+        | "LANG" | "LANGUAGE" | "LC_ALL" | "LC_CTYPE" | "LC_MESSAGES" | "LC_TIME" | "LC_NUMERIC" | "TZ"
+        | "TERM" | "NO_COLOR" | "USERPROFILE" | "USERNAME" | "HOMEDRIVE" | "HOMEPATH"
+        | "SYSTEMDRIVE" | "SYSTEMROOT" | "WINDIR" | "COMSPEC" | "PATHEXT" | "NUMBER_OF_PROCESSORS"
+        | "PROGRAMFILES" | "PROGRAMFILES(X86)" | "PROGRAMW6432" | "PROGRAMDATA" | "APPDATA" | "LOCALAPPDATA"
+        | "COMMONPROGRAMFILES" | "COMMONPROGRAMFILES(X86)" | "COMMONPROGRAMW6432" | "PROCESSOR_ARCHITECTURE"
+        | "MSYSTEM" | "MSYS2_PATH_TYPE" | "INCLUDE" | "LIB" | "LIBPATH" | "WINDOWSSDKDIR" | "WINDOWSSDKVERSION"
+        | "VCINSTALLDIR" | "VCTOOLSINSTALLDIR" | "VSINSTALLDIR" | "CUDA_PATH" | "CUDA_HOME" | "CUDA_VISIBLE_DEVICES"
+        | "SDKROOT" | "DEVELOPER_DIR" | "MACOSX_DEPLOYMENT_TARGET" | "CARGO_HOME" | "RUSTUP_HOME"
+        | "CARGO_TARGET_DIR" | "GOPATH" | "GOROOT" | "JAVA_HOME" | "DOTNET_ROOT" | "VIRTUAL_ENV" | "CONDA_PREFIX"
+        | "PYTHONUTF8" | "PYTHONIOENCODING" | "PYTHONDONTWRITEBYTECODE" | "XDG_CONFIG_HOME" | "XDG_DATA_HOME"
+        | "XDG_CACHE_HOME" => true,
+        _ => false,
+    }
+}
+
+priv fn win_var(name: str, value: str) -> std.sys.EnvEntryBytes {
+    std.sys.EnvEntryBytes {
+        key: std.bytes.Bytes.from_vec(std.bytes.of_str(name)),
+        value: std.bytes.Bytes.from_vec(std.bytes.of_str(value)),
+    }
+}
+
+priv fn win_env_order(a: std.sys.EnvEntryBytes, b: std.sys.EnvEntryBytes) -> Ordering {
+    std.bytes.cmp(a.key.view_of(), b.key.view_of())
+}
+
+// The Python default belongs only to tools. Keep explicit UTF-8 mode
+// settings and non-UTF-8 encodings, including those with an error handler.
+priv fn win_python_default(env: Vec<std.sys.EnvEntryBytes>) -> bool {
+    for entry in env {
+        let key = entry.key.view_of()
+        if std.bytes.eq_ignore_ascii_case(key, 0, key.len, "PYTHONUTF8") { return false }
+        if std.bytes.eq_ignore_ascii_case(key, 0, key.len, "PYTHONIOENCODING") {
+            let value = entry.value.view_of()
+            let n = std.bytes.find_byte(value, 0, value.len, ':')
+            if n > 0 && !std.bytes.eq_ignore_ascii_case(value, 0, n, "utf-8")
+                     && !std.bytes.eq_ignore_ascii_case(value, 0, n, "utf8") { return false }
+        }
+    }
+    true
+}
+
+priv fn win_add_bin(mut env: Vec<std.sys.EnvEntryBytes>, dir: str) -> bool {
+    if dir == "" || dir.contains(";") || dir.contains("\x00") { return false }
+    for entry in mut env {
+        let key = entry.key.view_of()
+        if !std.bytes.eq_ignore_ascii_case(key, 0, key.len, "PATH") { continue }
+        let n = entry.value.len()
+        if n != 0 && entry.value.byte(n - 1) != ';' { entry.value.push_byte(';') }
+        entry.value.push_str(dir)
+        return true
+    }
+    env.push(win_var("PATH", dir))
+    true
+}
+
+// Overrides come from the trusted launcher, after inherited variables are
+// filtered. A Windows name match removes all inherited case variants.
+// The final BTreeMap in proc.rs sorts *exact* WTF-8 keys, last value wins.
+priv fn win_env_block(move inherited: Vec<std.sys.EnvEntryBytes>, vars: [(str, str)],
+                      shell: bool, blood_bin: Option<str>) -> Option<Vec<u16>> {
+    inherited.retain(|e| {
+        let key = e.key.view_of()
+        if shell && !win_shell_variable(key) { return false }
+        for pair in vars {
+            if std.bytes.eq_ignore_ascii_case(key, 0, key.len, pair.0) { return false }
+        }
+        true
+    })
+    for pair in vars {
+        if pair.0 == "" || pair.0.contains("=") || pair.0.contains("\x00") || pair.1.contains("\x00") {
+            return .None
+        }
+        inherited.push(win_var(pair.0, pair.1))
+    }
+    inherited.sort_by(win_env_order)
+    let env: Vec<std.sys.EnvEntryBytes> = []
+    for entry in move inherited {
+        let n = env.len()
+        if n > 0 && std.bytes.eq(env[n - 1].key.view_of(), entry.key.view_of()) {
+            env[n - 1] = move entry
+        } else {
+            env.push(move entry)
+        }
+    }
+    if shell {
+        if win_python_default(env) { env.push(win_var("PYTHONUTF8", "1")) }
+        if blood_bin is .Some(dir) && !win_add_bin(mut env, dir) { return .None }
+        env.sort_by(win_env_order)
+    }
+    let block: Vec<u16> = []
+    for entry in env {
+        std.utf16.wtf8_to_utf16_into(entry.key.view_of(), mut block) catch { std.Malformed { .. } => return .None }
+        block.push(61)
+        std.utf16.wtf8_to_utf16_into(entry.value.view_of(), mut block) catch { std.Malformed { .. } => return .None }
+        block.push(0)
+    }
+    if block.len() == 0 { block.push(0) }
+    block.push(0)
+    .Some(move block)
+}
+
+// blood_bin, when present, must already have passed the launcher's checks
+// for an adjacent, complete, non-link directory of bundled tools.
+// Env.vars_bytes() omits hidden drive slots (=C:=...) which the shell
+// filter also excludes. Model launchers use trusted_env() instead.
+priv fn win_environment(vars: [(str, str)], shell: bool, blood_bin: Option<str>) -> Option<Vec<u16>>
+    needs { std.sys.Env }
+{
+    win_env_block(std.sys.Env.vars_bytes(), vars, shell, blood_bin)
+}
+
+test "a quoted argument preserves trailing slashes and an empty operand" {
+    let .Some(cmd) = win_command("D:\\My Test\\cl.exe", ["", "a b\\", "a\"b", "я"]) else { assert false; return }
+    let expected = std.sys.utf8_to_utf16_nul("\"D:\\My Test\\cl.exe\" \"\" \"a b\\\\\" \"a\\\"b\" я")
+    assert cmd == expected
+    assert win_command("tool", ["first\x00second"]) is .None
+}
+
+test "the shell receives only permitted keys and trusted overrides" {
+    let inherited: Vec<std.sys.EnvEntryBytes> = [win_var("PATH", "old"), win_var("ZARYA_COMMAND", "spoof"), win_var("UNRELATED", "private")]
+    let .Some(block) = win_env_block(move inherited, [("Path", "new"), ("ZARYA_COMMAND", "pass")], true, .Some("B:\\bin"))
+        else { assert false; return }
+    let expected = std.sys.utf8_to_utf16_nul("PYTHONUTF8=1\x00Path=new;B:\\bin\x00ZARYA_COMMAND=pass\x00")
+    assert block == expected
+}

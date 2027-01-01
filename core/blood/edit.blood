@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: Apache-2.0
+// The host owns the original UTF-8 bytes and the proposed replacements. No
+// filesystem access occurs here. All searches see the same original text.
+@repr(C) @derive(Copy)
+pub struct EditResult {
+    pub index: u64 = 0
+    pub detail: u64 = 0
+    pub written: u64 = 0
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum EditStatus { Ok, Empty, Missing, Ambiguous, Overlap, Unchanged, Invalid }
+
+@derive(Copy)
+priv struct Replacement {
+    index: u64
+    start: u64
+    end: u64
+    fresh: u64
+    stop: u64
+}
+
+// A sparse map of the byte positions where normalization shrank the text.
+@derive(Copy)
+priv struct Gap {
+    after: u64
+    removed: u64
+}
+
+priv fn plain_char(c: std.text.Char) -> u8 {
+    if c >= 0x2018 && c <= 0x201b { return 39 }
+    if c >= 0x201c && c <= 0x201f { return 34 }
+    if (c >= 0x2010 && c <= 0x2015) || c == 0x2212 { return '-' }
+    if c == 0xa0 || (c >= 0x2002 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 { return ' ' }
+    0
+}
+
+priv fn normalize(src: [u8], mut out: std.bytes.Bytes, mut gaps: Vec<Gap>, record: bool) fails { std.Malformed } {
+    out.clear()
+    let at = 0u64
+    while at < src.len() {
+        let lf = std.bytes.find_byte(src, at, src.len(), 10)
+        let end = lf
+        while end > at {
+            let prev = end - 1
+            while prev > at && (src[prev] & 0xc0) == 0x80 { prev -= 1 }
+            let d = std.bytes.decode_utf8_at(src, prev)?
+            if !std.text.is_whitespace(d.c) { break }
+            end = prev
+        }
+        let run = at
+        while at < end {
+            if src[at] < 128 { at += 1; continue }
+            let d = std.bytes.decode_utf8_at(src, at)?
+            let mapped = plain_char(d.c)
+            if mapped != 0 {
+                out.push_bytes(src[run..at])
+                out.push_byte(mapped)
+                run = at + d.len
+                if record { gaps.push(Gap { after: out.len(), removed: run - out.len() }) }
+            }
+            at += d.len
+        }
+        out.push_bytes(src[run..end])
+        if lf == src.len() { break }
+        out.push_byte(10)
+        at = lf + 1
+        if record && end < lf { gaps.push(Gap { after: out.len(), removed: at - out.len() }) }
+    }
+}
+
+// For a match ending at LF, leave any trimmed spaces in place. For a match
+// starting at LF, locate the actual newline by looking one byte past it.
+priv fn original(gaps: Vec<Gap>, at: u64, newline: bool) -> u64 {
+    let key = if newline { at + 1 } else { at }
+    let lo = 0u64
+    let hi = gaps.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if gaps[mid].after <= key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { at } else { at + gaps[lo - 1].removed }
+}
+
+priv fn locate(text: [u8], needle: [u8]) -> (u64, u64) {
+    if needle.len() == 0 { return (0, 0) }
+    let first = std.bytes.find(text, 0, text.len(), needle)
+    if first == text.len() { return (0, 0) }
+    if needle.len() == 1 { return (first, std.bytes.count_byte(text, needle[0])) }
+    // Start after just the first scalar, catching overlapping matches. All
+    // further occurrences are counted non-overlapping, as in str::matches.
+    let at = first + 1
+    while at < text.len() && (text[at] & 0xc0) == 0x80 { at += 1 }
+    let count = 1u64
+    while at < text.len() {
+        let hit = std.bytes.find(text, at, text.len(), needle)
+        if hit == text.len() { break }
+        count += 1
+        at = hit + needle.len()
+    }
+    (first, count)
+}
+
+// Advance over n normalized bytes in a source with mixed line endings.
+priv fn physical(src: [u8], start: u64, n: u64) -> u64 {
+    let at = start
+    let end = start + n
+    while at < end {
+        let cr = std.bytes.find_byte(src, at, end, 13)
+        if cr == end { break }
+        at = cr + 1
+        if at < src.len() && src[at] == 10 { at += 1; end += 1 }
+    }
+    end
+}
+
+priv fn windows_line(src: [u8], start: u64) -> bool {
+    let end = std.bytes.find_byte(src, start, src.len(), 10)
+    if end == src.len() {
+        let .Some(prev) = std.bytes.rfind_byte(src[0..start], 10) else { return false }
+        end = prev
+    }
+    end > 0 && src[end - 1] == 13
+}
+
+priv fn append_edit(mut out: [u8], mut pos: u64, data: [u8]) {
+    let next = pos + data.len()
+    if next <= out.len() {
+        let _ = std.slice.copy_bytes(mut out[pos..next], data)
+    }
+    pos = next
+}
+
+priv fn splice(src: [u8], replacements: Vec<Replacement>, data: [u8], mixed: bool, mut out: [u8]) -> u64 {
+    let pos = 0u64
+    let at = 0u64
+    let logical = 0u64
+    for r in replacements {
+        let start = if mixed { physical(src, at, r.start - logical) } else { r.start }
+        append_edit(mut out, mut pos, src[at..start])
+        let fresh = data[r.fresh..r.stop]
+        let offset = 0u64
+        if mixed && windows_line(src, start) {
+            while offset < fresh.len() {
+                let lf = std.bytes.find_byte(fresh, offset, fresh.len(), 10)
+                if lf == fresh.len() { break }
+                append_edit(mut out, mut pos, fresh[offset..lf])
+                append_edit(mut out, mut pos, b"\r\n")
+                offset = lf + 1
+            }
+        }
+        append_edit(mut out, mut pos, fresh[offset..])
+        at = if mixed { physical(src, start, r.end - r.start) } else { r.end }
+        logical = r.end
+    }
+    append_edit(mut out, mut pos, src[at..])
+    pos
+}
+
+// Input triples are offsets (old, new, end) in data. On success they become
+// (edit index, start, end) in source order, for the host's numbered diff.
+@export("zarya_edit")
+pub fn edit_text(mut result: EditResult, src: [u8], text: [u8], data: [u8], mut rows: [u64], mut out: [u8]) -> EditStatus {
+    if rows.len() == 0 || rows.len() % 3 != 0 || src.len() < text.len() { return .Invalid }
+    let changes: Vec<Replacement> = Vec.with_capacity<Replacement>(rows.len() / 3)
+    let normalized = std.bytes.Bytes.new()
+    let query = std.bytes.Bytes.new()
+    let gaps: Vec<Gap> = []
+    let ready = false
+    for i in 0..rows.len() / 3 {
+        result.index = i
+        let old = rows[i * 3]
+        let fresh = rows[i * 3 + 1]
+        let stop = rows[i * 3 + 2]
+        if old > fresh || fresh > stop || stop > data.len() { return .Invalid }
+        if old == fresh { return .Empty }
+        let wanted = data[old..fresh]
+        let (start, found) = locate(text, wanted)
+        let end = start + wanted.len()
+        if found == 0 {
+            if !ready {
+                normalize(text, mut normalized, mut gaps, true) catch { std.Malformed { .. } => return .Invalid }
+                ready = true
+            }
+            normalize(wanted, mut query, mut gaps, false) catch { std.Malformed { .. } => return .Invalid }
+            let bare = normalized.view_of()
+            let (hit, count) = locate(bare, query.view_of())
+            if count == 0 { return .Missing }
+            start = original(gaps, hit, bare[hit] == 10)
+            end = original(gaps, hit + query.len(), false)
+            found = count
+        }
+        if found > 1 { result.detail = found; return .Ambiguous }
+        changes.push(Replacement { index: i, start, end, fresh, stop })
+    }
+    changes.sort_by(|a: Replacement, b: Replacement| -> std.Ordering { a.start.cmp(b.start).then(a.index.cmp(b.index)) })
+    for i in 0..changes.len() {
+        let r = changes[i]
+        if i > 0 && changes[i - 1].end > r.start {
+            result.index = changes[i - 1].index
+            result.detail = r.index
+            return .Overlap
+        }
+        rows[i * 3] = r.index
+        rows[i * 3 + 1] = r.start
+        rows[i * 3 + 2] = r.end
+    }
+    result.written = splice(text, changes, data, false, mut out)
+    if result.written > out.len() { return .Invalid }
+    if std.bytes.eq(out[0..result.written], text) { return .Unchanged }
+    if src.len() != text.len() { result.written = splice(src, changes, data, true, mut out) }
+    if result.written > out.len() { return .Invalid }
+    .Ok
+}
+
+test "all replacements use the original coordinates, even in reverse order" {
+    let result = EditResult {}
+    let rows: [u64; 6] = [0, 1, 2, 2, 3, 4]
+    let out: [u8; 4] = [0; 4]
+    assert edit_text(mut result, "a\r\nb", "a\nb", "baab", mut rows, mut out) == .Ok
+    assert rows == [1u64, 0, 1, 0, 2, 3] && out == b"b\r\na"
+}
+
+test "reject inconsistent data offsets and insufficient output capacity" {
+    let result = EditResult {}
+    let out: [u8; 1] = [0]
+    let rows: [u64; 3] = [0, 3, 2]
+    assert edit_text(mut result, "a", "a", "abc", mut rows, mut out) == .Invalid
+    rows = [0, 1, 3]
+    assert edit_text(mut result, "a", "a", "abc", mut rows, mut out) == .Invalid
+}

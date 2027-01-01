@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unicode chat draft and in-memory history; positions count Unicode scalars.
+// The screen adapter may read chars/at directly. Enter inserts a newline;
+// submission and history mutation remain explicit caller decisions.
+priv const CHAT_EDITOR_LIMIT: u64 = 1024 * 1024
+priv const CHAT_PAST_COUNT: u64 = 64
+priv const CHAT_PAST_BYTES: u64 = 128 * 1024
+
+priv struct ChatPast {
+    entries: Vec<str> = []
+    bytes: u64 = 0
+}
+priv struct ChatDraft {
+    chars: Vec<u32> = []
+    at: u64 = 0
+    bytes: u64 = 0
+    place: u64 = 0
+    looking: bool = false
+    saved: str = ""
+}
+
+priv fn chat_editor_start(past: ChatPast) -> ChatDraft {
+    ChatDraft { place: past.entries.len() }
+}
+
+priv fn chat_editor_scalar_len(c: u32) -> u64 {
+    if c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) { return 0 }
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+priv fn chat_editor_cell(c: u32) -> u8 {
+    let ch = std.text.Char(c)
+    let flags = std.text.char_width(ch).to_u8()
+    if std.text.is_whitespace(ch) { flags = flags | CELL_SPACE }
+    if std.text.is_alphanumeric(ch) { flags = flags | CELL_WORD }
+    if c == 10 { flags = flags | CELL_LF }
+    if c == 47 { flags = flags | CELL_SLASH }
+    flags
+}
+
+priv fn chat_editor_take(draft: ChatDraft) -> str {
+    let out = ""
+    for c in draft.chars { out.push_char(std.text.Char(c)) }
+    out
+}
+priv fn chat_editor_position(draft: ChatDraft) -> u64 { draft.at }
+
+priv fn chat_editor_remember(mut past: ChatPast, text: str) {
+    if text.len() > CHAT_PAST_BYTES { return }
+    let at = 0u64
+    let visible = false
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(c.c) { visible = true; break }
+        at += c.len
+    }
+    if !visible || (past.entries.len() > 0 && past.entries[past.entries.len() - 1] == text) { return }
+    while past.entries.len() >= CHAT_PAST_COUNT || past.bytes > CHAT_PAST_BYTES - text.len() {
+        let old = past.entries.try_remove(0) ?? return
+        past.bytes -= old.len()
+    }
+    past.entries.push(text.clone())
+    past.bytes += text.len()
+}
+
+priv fn chat_editor_set(mut draft: ChatDraft, text: str) {
+    draft.chars.clear()
+    let at = 0u64
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let scalar: u32 = c.c
+        draft.chars.push(scalar)
+        at += c.len
+    }
+    draft.at = draft.chars.len()
+    draft.bytes = text.len()
+}
+
+// A contiguous scalar vector keeps repaint simple. Typing at the end is an
+// amortized O(1) push; edits before the end shift the suffix once.
+priv fn chat_editor_insert(mut draft: ChatDraft, c: u32) -> bool {
+    let size = chat_editor_scalar_len(c)
+    if size == 0 || draft.bytes > CHAT_EDITOR_LIMIT || size > CHAT_EDITOR_LIMIT - draft.bytes { return false }
+    let i = draft.chars.len()
+    draft.chars.push(c)
+    while i > draft.at { draft.chars[i] = draft.chars[i - 1]; i -= 1 }
+    draft.chars[draft.at] = c
+    draft.at += 1
+    draft.bytes += size
+    true
+}
+
+priv fn chat_editor_delete(mut draft: ChatDraft, from: u64, to: u64) {
+    for i in from..to { draft.bytes -= chat_editor_scalar_len(draft.chars[i]) }
+    let i = to
+    while i < draft.chars.len() { draft.chars[from + i - to] = draft.chars[i]; i += 1 }
+    draft.chars.truncate(draft.chars.len() - (to - from))
+    draft.at = from
+}
+
+priv fn chat_editor_step(mut draft: ChatDraft, past: ChatPast, input: EditorInput, c: u32,
+                         ctrl: bool, alt: bool, room: u64) -> bool {
+    if input == .Type {
+        if ctrl || alt { return true }
+        return chat_editor_insert(mut draft, c)
+    }
+    if input == .Enter { return chat_editor_insert(mut draft, 10) }
+    if input == .Left && !ctrl { draft.at = draft.at.saturating_sub(1); return true }
+    if input == .Right && !ctrl { draft.at = std.num.min(draft.at + 1, draft.chars.len()); return true }
+    if input == .Back && !ctrl {
+        if draft.at > 0 { chat_editor_delete(mut draft, draft.at - 1, draft.at) }
+        return true
+    }
+    if input == .Delete && !ctrl {
+        if draft.at < draft.chars.len() { chat_editor_delete(mut draft, draft.at, draft.at + 1) }
+        return true
+    }
+    // The caller owns submission and multi-character paste. These operations
+    // need additional arguments and are intentionally not inferred from c.
+    if input != .Left && input != .Right && input != .Home && input != .End &&
+       input != .Up && input != .Down && input != .Back && input != .Delete { return true }
+    let cells: Vec<u8> = []
+    for ch in draft.chars { cells.push(chat_editor_cell(ch)) }
+    let rows: Vec<u64> = []
+    if input == .Up || input == .Down {
+        rows = Vec.filled((cells.len() + 1) * 2, 0u64)
+        let capacity = rows.len()
+        let count = editor_rows(cells.view_linear(), room, mut rows.slice_mut(0, capacity))
+        rows.truncate(count * 2)
+    }
+    let position = if draft.looking { std.num.min(draft.place, past.entries.len()) } else { past.entries.len() }
+    let step = EditorStep { at: draft.at, history: past.entries.len(), place: position, ctrl, alt }
+    let effect = editor(mut step, input, cells.view_linear(), rows.view_linear())
+    if effect == .Stay { draft.at = step.at }
+    else if effect == .Splice { chat_editor_delete(mut draft, step.from, step.to) }
+    else if effect == .Recall {
+        if step.place >= past.entries.len() { return true }
+        if !draft.looking { draft.saved = chat_editor_take(draft); draft.looking = true }
+        draft.place = step.place
+        chat_editor_set(mut draft, past.entries[step.place])
+    } else if effect == .Restore && draft.looking {
+        let saved = draft.saved.clone()
+        chat_editor_set(mut draft, saved)
+        draft.saved = ""
+        draft.looking = false
+        draft.place = past.entries.len()
+    }
+    true
+}
+
+test "chat editor inserts Unicode and moves by scalar and word" {
+    let past = ChatPast {}
+    let draft = chat_editor_start(past)
+    assert chat_editor_step(mut draft, past, .Type, 0x732b, false, false, 80)
+    assert chat_editor_step(mut draft, past, .Type, 'a', false, false, 80)
+    assert chat_editor_step(mut draft, past, .Type, 0x301, false, false, 80)
+    assert chat_editor_position(draft) == 3 && chat_editor_take(draft) == "猫a\u{301}"
+    assert chat_editor_step(mut draft, past, .Left, 0, false, false, 80)
+    assert chat_editor_step(mut draft, past, .Back, 0, false, false, 80)
+    assert chat_editor_take(draft) == "猫\u{301}" && chat_editor_position(draft) == 1
+    assert chat_editor_step(mut draft, past, .Enter, 0, true, true, 80)
+    assert chat_editor_take(draft) == "猫\n\u{301}"
+    assert chat_editor_step(mut draft, past, .Type, 'x', true, false, 80)
+    assert chat_editor_take(draft) == "猫\n\u{301}"
+}
+
+test "chat history recall restores original draft after edits" {
+    let past = ChatPast {}
+    chat_editor_remember(mut past, "first")
+    chat_editor_remember(mut past, "猫")
+    chat_editor_remember(mut past, "猫")
+    chat_editor_remember(mut past, " \t\n")
+    assert past.entries.len() == 2
+    let draft = chat_editor_start(past)
+    assert chat_editor_step(mut draft, past, .Type, 'x', false, false, 80)
+    assert chat_editor_step(mut draft, past, .Up, 0, false, false, 80)
+    assert chat_editor_take(draft) == "猫" && draft.looking
+    assert chat_editor_step(mut draft, past, .Type, '!', false, false, 80)
+    assert chat_editor_step(mut draft, past, .Up, 0, false, false, 80)
+    assert chat_editor_take(draft) == "first"
+    assert chat_editor_step(mut draft, past, .Down, 0, false, false, 80)
+    assert chat_editor_take(draft) == "猫"
+    assert chat_editor_step(mut draft, past, .Down, 0, false, false, 80)
+    assert chat_editor_take(draft) == "x" && !draft.looking && draft.at == 1
+}
+
+test "chat history bounds and draft overflow do not truncate input" {
+    let past = ChatPast {}
+    for i in 0..70 { chat_editor_remember(mut past, "$i") }
+    assert past.entries.len() == CHAT_PAST_COUNT && past.entries[0] == "6" && past.entries[63] == "69"
+    let huge = std.bytes.Bytes.new()
+    huge.resize(CHAT_PAST_BYTES + 1, 'x')
+    chat_editor_remember(mut past, huge.to_str() ?? "")
+    assert past.entries.len() == CHAT_PAST_COUNT && past.entries[63] == "69"
+    let draft = ChatDraft { chars: Vec.filled(CHAT_EDITOR_LIMIT, 97u32), at: CHAT_EDITOR_LIMIT, bytes: CHAT_EDITOR_LIMIT }
+    assert !chat_editor_step(mut draft, past, .Type, 'z', false, false, 80)
+    assert draft.at == CHAT_EDITOR_LIMIT && draft.bytes == CHAT_EDITOR_LIMIT && draft.chars[draft.at - 1] == 'a'
+    assert chat_editor_step(mut draft, past, .Back, 0, false, false, 80)
+    assert chat_editor_step(mut draft, past, .Type, 'z', false, false, 80)
+    assert draft.bytes == CHAT_EDITOR_LIMIT && draft.chars[draft.at - 1] == 'z'
+    assert !chat_editor_step(mut draft, past, .Type, 0xd800, false, false, 80)
+}
+
+
+test "chat vertical navigation uses wrapped display rows before history" {
+    let past = ChatPast {}
+    chat_editor_remember(mut past, "older")
+    let draft = chat_editor_start(past)
+    for ch in [97u32, 0x732bu32, 98u32] { assert chat_editor_step(mut draft, past, .Type, ch, false, false, 2) }
+    assert chat_editor_step(mut draft, past, .Up, 0, false, false, 2)
+    assert !draft.looking && draft.at == 1
+    assert chat_editor_step(mut draft, past, .Up, 0, false, false, 2)
+    assert !draft.looking && draft.at == 0
+    assert chat_editor_step(mut draft, past, .Up, 0, false, false, 2)
+    assert draft.looking && chat_editor_take(draft) == "older"
+}
+
+test "chat history evicts by bytes without saving oversized submissions" {
+    let past = ChatPast {}
+    let a = std.bytes.Bytes.new()
+    a.resize(CHAT_PAST_BYTES - 1, 'a')
+    chat_editor_remember(mut past, a.to_str() ?? "")
+    chat_editor_remember(mut past, "猫")
+    assert past.entries.len() == 1 && past.entries[0] == "猫" && past.bytes == 3
+}

@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: Apache-2.0
+// Operator configuration is outside the project. Never rewrite a legacy
+// settings object or read it when opening an isolated private session.
+@derive(Copy, Eq)
+priv enum InterfaceKey { Language, Theme, Motion, Effect, Scene, Text, Tube, Juice, Orbit }
+
+priv fn interface_names(key: InterfaceKey) -> (str, str) {
+    match key {
+        .Language => ("interface.lang", "lang"),
+        .Theme => ("interface.theme", "theme"),
+        .Motion => ("interface.fx", "fx"),
+        .Effect => ("interface.effect", "effect"),
+        .Scene => ("interface.scene", "last_scene"),
+        .Text => ("interface.text", "fx_text"),
+        .Tube => ("interface.crt", "crt"),
+        .Juice => ("interface.juice", "fx_juice"),
+        .Orbit => ("interface.orbit", "orbit_cell_aspect"),
+    }
+}
+
+priv fn interface_tube(data: [u8]) -> bool {
+    if data.len != 35 || data[0] < 48 || data[0] > 55 || data[1] < 48 || data[1] > 49 ||
+       data[2] < 48 || data[2] > 50 { return false }
+    for i in 3..35 {
+        let c = data[i]
+        if i % 2 == 1 {
+            if c < 48 || c > 55 || (i == 19 && c != 48 && c != 52) { return false }
+        } else if (c < 48 || c > 57) && (c < 97 || c > 102) { return false }
+        if i == 20 && c > 52 { return false }
+    }
+    true
+}
+
+// Only built-ins belong in native settings.
+priv fn interface_valid(key: InterfaceKey, value: str) -> bool {
+    if value.len() == 0 || value.len() >= 64 { return false }
+    match key {
+        .Language => value == "ru" || value == "en",
+        .Theme => value != "default" && theme_find(value, false) is .Some(_),
+        .Motion => value == "full" || value == "calm",
+        .Tube => interface_tube(value),
+        .Juice => value == "full" || value == "soft" || value == "off",
+        .Orbit => {
+            if value == "auto" { return true }
+            if value.len() > 40 { return false }
+            let ratio = std.num.parse_f64(value) catch { std.Malformed {} => return false }
+            ratio.is_finite() && ratio >= 0.5 && ratio <= 4.0
+        },
+        .Effect => value == "random" || value == "decrypt" || value == "matrix" || value == "beams"
+            || value == "vhstape" || value == "synthgrid" || value == "burn" || value == "laseretch"
+            || value == "blackhole" || value == "unstable" || value == "slice" || value == "spotlights" || value == "pour",
+        .Scene => value == "orbit" || value == "highway" || value == "train" || value == "city"
+            || value == "abyss" || value == "demo" || value == "camp" || value == "auto",
+        .Text => value == "random" || value == "ember" || value == "laser" || value == "decrypt"
+            || value == "rain" || value == "beams" || value == "wave" || value == "tape"
+            || value == "smoke" || value == "repair" || value == "slide" || value == "fade" || value == "plain",
+    }
+}
+
+priv fn interface_value(data: [u8], key: InterfaceKey) -> Option<str> {
+    if data.len > 64 { return .None }
+    let text = std.bytes.to_str(data) ?? return .None
+    if !text.ends_with("\n") { return .None }
+    let value = text[..text.len() - 1].clone()
+    if !interface_valid(key, value) { return .None }
+    .Some(value)
+}
+
+priv fn interface_saved(key: InterfaceKey) -> str
+    needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
+{
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let (_, root) = store_roots(mut pins) ?? return ""
+    if open_store_folder(root, false, mut pins) != .Present { return "" }
+    let (file, legacy) = interface_names(key)
+    let data = std.bytes.Bytes.new()
+    match store_read(secret_join(root, file), 64, mut data) {
+        .Present => return interface_value(data.view_of(), key) ?? "",
+        .Failed => return "",
+        .Missing => {},
+    }
+    if store_read(secret_join(root, "settings.json"), 65536, mut data) != .Present { return "" }
+    let doc = std.json.Doc.new()
+    if decode(mut doc, data.view_of(), detached_sink()) != .Ok || !doc.root().is_object() { return "" }
+    let node = doc.root().get(legacy) ?? return ""
+    let value = if key == .Orbit && node.is_number() { std.bytes.to_str(node.raw_bytes()) ?? return "" }
+        else { node.as_str() ?? return "" }
+    if key == .Language && ui_language(value) is .Some(lang) {
+        return if lang == .Russian { "ru" } else { "en" }
+    }
+    if interface_valid(key, value) { value } else { "" }
+}
+
+priv fn interface_save(key: InterfaceKey, value: str) -> bool
+    needs { ProjectFs, ProjectWrite, std.sys.Env, ChildPipe, std.sys.Clock }
+{
+    if !interface_valid(key, value) { return false }
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let (_, root) = store_roots(mut pins) ?? return false
+    if !store_folder(root, true, mut pins) { return false }
+    let lock = store_lock(secret_join(root, "interface.lock")) ?? return false
+    defer { let _ = ProjectFs.close(lock) }
+    let (file, _) = interface_names(key)
+    let path = secret_join(root, file)
+    let code = "$value\n"
+    let old = std.bytes.Bytes.new()
+    let exists = store_read(path, 64, mut old)
+    if exists == .Failed { return false }
+    if exists == .Present {
+        if std.bytes.eq(old.view_of(), code) { return true }
+        if interface_value(old.view_of(), key) is .None { return false }
+    }
+    store_publish_checked(path, code, exists == .Present, old.view_of())
+}
+
+test "interface settings require one canonical line for their own key" {
+    assert interface_value("en\n", .Language) is .Some(_)
+    assert interface_value("dawn\n", .Theme) is .Some(_)
+    assert interface_value("default\n", .Theme) is .None
+    assert interface_value("calm\n", .Motion) is .Some(_)
+    assert interface_value("full\n", .Motion) is .Some(_)
+    for bad in ["full", "full\r\n", "full\n\n", " calm\n", "FULL\n", "full\ncalm\n", "on\n"] {
+        assert interface_value(bad, .Motion) is .None
+    }
+}
+
+test "interface settings keep effect and scene names separate" {
+    assert interface_value("random\n", .Effect) is .Some(_)
+    assert interface_value("laseretch\n", .Effect) is .Some(_)
+    assert interface_value("auto\n", .Scene) is .Some(_)
+    assert interface_value("camp\n", .Scene) is .Some(_)
+    assert interface_value("auto\n", .Effect) is .None
+    assert interface_value("random\n", .Scene) is .None
+    assert interface_value("external\n", .Effect) is .None
+    let (file, legacy) = interface_names(.Scene)
+    assert file == "interface.scene" && legacy == "last_scene"
+}
+
+test "tube preferences bound the preset, flags, strengths and color index" {
+    assert interface_valid(.Tube, "7127f7f7f7f7f7f7f7f447f7f7f7f7f7f7f")
+    assert !interface_valid(.Tube, "8127f7f7f7f7f7f7f7f447f7f7f7f7f7f7f")
+    assert !interface_valid(.Tube, "7127f7f7f7f7f7f7f7f457f7f7f7f7f7f7f")
+    assert !interface_valid(.Tube, "712807f7f7f7f7f7f7f447f7f7f7f7f7f7f")
+    assert !interface_valid(.Tube, "green")
+}
+
+priv fn language_header(settings: Options, screen: bool) -> str {
+    let lang = settings.language
+    let name = ui_word(lang, "ZARYA")
+    let access = if settings.read_only { ui_word(lang, "read only") }
+        else if settings.writable.len() != 0 { ui_word(lang, "assigned files") }
+        else if screen && settings.sandbox { ui_word(lang, "sandbox") } else { ui_word(lang, "project edits") }
+    let saved = if settings.save { ui_word(lang, "local history") } else { ui_word(lang, "in memory") }
+    if screen { "$name   $access   /   $saved" } else { "$name   $access  /  $saved" }
+}
+
+priv fn language_screen(mut ui: TuiScreen, settings: Options, motion: bool) {
+    ui.language = settings.language
+    ui.title = language_header(settings, true)
+    ui.hint = if motion { ui_word(ui.language, "/intent   /build   /spec   /private   /theme   F8 scenes   /exit") }
+        else { "/intent   /build   /spec   /private   /theme   /exit" }
+}

@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+// There is no Windows console adapter or terminal capability in this build.
+priv struct WatchState {
+    language: UiLanguage = .English
+    last_draw: u64 = 0
+    visible: bool = false
+    progress: bool = false
+}
+
+priv struct ModelLink {
+    address: str
+    limit: u64
+    pid: u32 = 0
+    defaults: str = ""
+    extra: str = ""
+}
+
+priv layer ExternalAccess: ModelAccess, PeerCheck {
+    fn accepted(server: u32, client: u32, pid: u32) -> bool { false }
+    fn prepare(mut link: ModelLink, model: str, effort: str, private_chat: bool) -> str {
+        if link.address == "" { return "Set ZARYA_URL." }
+        ""
+    }
+    fn close(mut link: ModelLink) {}
+}

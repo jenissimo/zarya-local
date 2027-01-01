@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: Apache-2.0
+// Windows x64. The trusted caller supplies exactly the approved absolute
+// paths, including every exclusion. This module never changes filesystem
+// ACLs, creates directories, starts processes or retries without isolation.
+priv struct SandboxRules {
+    write: Vec<str> = []
+    read: Vec<str> = []
+    deny: Vec<str> = []
+    list: Vec<str> = []
+}
+
+priv const PSEC_LIMIT: u64 = 16 * 1024 * 1024
+priv const PSEC_INVALID: i32 = -2147024809
+priv const PSEC_UNAVAILABLE: i32 = -2147467263
+
+// FlatBuffers stores UTF-8 strings and forward offsets relative to each
+// field. The four fixed vtables below match the existing wall.rs schema.
+priv fn psec_align(mut out: std.bytes.Bytes, alignment: u64) {
+    while out.len() % alignment != 0 { out.push_byte(0) }
+}
+
+priv fn psec_point(mut out: std.bytes.Bytes, field: u64, target: u64) {
+    out.put_u32_le(field, (target - field).to_u32())
+}
+
+priv fn psec_table(mut out: std.bytes.Bytes, size: u16, places: [u16]) -> u64 {
+    psec_align(mut out, 2)
+    let about = out.len()
+    out.push_u16_le((4 + 2 * places.len()).to_u16())
+    out.push_u16_le(size)
+    for offset in places { out.push_u16_le(offset) }
+    psec_align(mut out, 8)
+    let at = out.len()
+    out.push_u32_le((at - about).to_u32())
+    out.resize(at + size.to_u64(), 0)
+    at
+}
+
+priv fn psec_string(mut out: std.bytes.Bytes, text: str) -> u64 {
+    psec_align(mut out, 4)
+    let at = out.len()
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+    out.push_byte(0)
+    at
+}
+
+priv fn psec_path(path: str, list_only: bool) -> bool {
+    if path.len() < 3 || path.byte(1) != ':' || (path.byte(2) != '\\' && path.byte(2) != '/') { return false }
+    let drive = path.byte(0)
+    if !(drive >= 'A' && drive <= 'Z') && !(drive >= 'a' && drive <= 'z') { return false }
+    if list_only { return path.len() == 3 }
+    if path.len() == 3 { return false }
+    let part = 3u64
+    for i in 3u64..path.len() {
+        let c = path.byte(i)
+        if c < 32 || c == 127 { return false }
+        match c {
+            ':' | '*' | '?' | '"' | '<' | '>' | '|' => return false,
+            '\\' | '/' => {
+                if i == part || path.byte(i - 1) == '.' || path.byte(i - 1) == ' ' { return false }
+                part = i + 1
+            },
+            _ => {},
+        }
+    }
+    part < path.len() && !path.ends_with(".") && !path.ends_with(" ")
+}
+
+priv fn psec_paths(mut out: std.bytes.Bytes, slot: u64, paths: [str], list_only: bool) -> bool {
+    if paths.len() > PSEC_LIMIT / 4 { return false }
+    psec_align(mut out, 4)
+    let at = out.len()
+    let end = at + 4 + 4 * paths.len()
+    if end > PSEC_LIMIT { return false }
+    out.push_u32_le(paths.len().to_u32())
+    out.resize(end, 0)
+    for i in 0..paths.len() {
+        let path = paths[i]
+        if path.len() > PSEC_LIMIT || path.len() + 8 + out.len() > PSEC_LIMIT || !psec_path(path, list_only) {
+            return false
+        }
+        let text = psec_string(mut out, path)
+        psec_point(mut out, at + 4 + 4 * i, text)
+    }
+    psec_point(mut out, slot, at)
+    true
+}
+
+priv fn sandbox_policy(rules: SandboxRules) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0)
+    out.push_str("PSEC")
+    let root = psec_table(mut out, 32, [4, 8, 0, 0, 12, 16, 20, 24, 28])
+    psec_point(mut out, 0, root)
+    out.put_u32_le(root + 4, 0x0001_0001)
+    let empty = psec_string(mut out, "")
+    psec_point(mut out, root + 8, empty)
+    if !psec_paths(mut out, root + 12, rules.write, false)
+        || !psec_paths(mut out, root + 16, rules.read, false)
+        || !psec_paths(mut out, root + 20, rules.deny, false)
+        || !psec_paths(mut out, root + 28, rules.list, true) { return .None }
+
+    // Both FilterAction values are Deny (zero). The last byte of the
+    // inbound rule retains host loopback, exactly as in the Rust policy.
+    let net = psec_table(mut out, 12, [0, 4, 0, 8])
+    psec_point(mut out, root + 24, net)
+    let outward = psec_table(mut out, 5, [4])
+    psec_point(mut out, net + 4, outward)
+    let inward = psec_table(mut out, 6, [4, 5])
+    psec_point(mut out, net + 8, inward)
+    let flag = out.slice_mut(inward + 5, inward + 6)
+    flag[0] = 1
+    if out.len() > PSEC_LIMIT { return .None }
+    .Some(out)
+}
+
+@repr(transparent) @derive(Copy)
+priv struct PsecProc { priv address: u64 }
+
+// The worker closes only transferred environments. No handle is shared.
+shareable extern service Psec {
+    fn load(@ptr name: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn lookup(module: u64, name: std.ffi.CStr) -> Option<PsecProc> = "GetProcAddress"
+    fn unload(module: u64) -> i32 = "FreeLibrary"
+    @indirect fn supported(f: u64, major: u32, mut available: u8, mut minor: u32) -> i32
+    @indirect fn create(f: u64, @ptr data: [u8], size: u32, flags: u32, mut handle: u64) -> i32
+    @indirect fn close(f: u64, handle: u64)
+}
+
+// The C caller owns one non-copyable logical resource. Its storage starts
+// zeroed, retains the DLL while the environment is alive, and is cleared
+// during close. Native Blood enforces single ownership with a linear type.
+@repr(C)
+pub struct WinSandbox {
+    pub handle: u64 = 0
+    pub module: u64 = 0
+    pub release: u64 = 0
+}
+
+priv linear struct Sandbox { raw: WinSandbox }
+
+priv fn psec_attach(mut state: WinSandbox, policy: [u8]) -> i32 needs { Psec } {
+    let dll = std.sys.utf8_to_utf16_nul("processmodel.dll")
+    // LOAD_LIBRARY_SEARCH_SYSTEM32, never the program's working directory.
+    let module = Psec.load(dll, 0, 0x800)
+    if module == 0 { return PSEC_UNAVAILABLE }
+    let code = psec_create(module, mut state, policy)
+    if code < 0 { let _ = Psec.unload(module) }
+    code
+}
+
+priv fn psec_create(module: u64, mut state: WinSandbox, policy: [u8]) -> i32 needs { Psec } {
+    let version = Psec.lookup(module, c"IsProcessSecurityEnvironmentVersionSupported") ?? return PSEC_UNAVAILABLE
+    let create = Psec.lookup(module, c"CreateProcessSecurityEnvironment") ?? return PSEC_UNAVAILABLE
+    let close = Psec.lookup(module, c"CloseProcessSecurityEnvironment") ?? return PSEC_UNAVAILABLE
+    let available = 0u8
+    let minor = 0u32
+    let version_status = Psec.supported(version.address, 1, mut available, mut minor)
+    if version_status < 0 || available == 0 || minor < 1 { return PSEC_UNAVAILABLE }
+    let handle = 0u64
+    let code = Psec.create(create.address, policy, policy.len().to_u32(), 0, mut handle)
+    if code < 0 { return code }
+    if handle == 0 || handle == std.u64.MAX { return PSEC_UNAVAILABLE }
+    state = WinSandbox { handle, module, release: close.address }
+    0
+}
+
+priv fn psec_release(mut state: WinSandbox) needs { Psec } {
+    if state.handle == 0 { return }
+    Psec.close(state.release, state.handle)
+    let _ = Psec.unload(state.module)
+    state = WinSandbox {}
+}
+
+priv fn sandbox_open(rules: SandboxRules) -> Option<Sandbox> needs { Psec } {
+    let policy = sandbox_policy(rules) ?? return .None
+    let raw = WinSandbox {}
+    if psec_attach(mut raw, policy.view_of()) < 0 { return .None }
+    .Some(Sandbox { raw })
+}
+
+priv fn sandbox_handle(s: Sandbox) -> u64 { s.raw.handle }
+
+priv fn sandbox_close(move s: Sandbox) needs { Psec } {
+    let Sandbox { raw } = move s
+    psec_release(mut raw)
+}
+
+// A list is a sequence of UTF-8 Win32 paths, each followed by one NUL.
+// The empty list has zero bytes. No partial, invalid or empty entry may
+// be silently lost (especially an exclusion).
+priv fn psec_unpack(data: [u8], mut paths: Vec<str>) -> bool {
+    let start = 0u64
+    while start < data.len() {
+        let end = std.bytes.find_byte(data, start, data.len(), 0)
+        if end == start || end == data.len() || paths.len() >= PSEC_LIMIT / 12 { return false }
+        paths.push(std.bytes.to_str(data[start..end]) ?? return false)
+        start = end + 1
+    }
+    true
+}
+
+@export("zarya_win_sandbox_open")
+pub fn win_sandbox_open(write: [u8], read: [u8], deny: [u8], list: [u8], mut state: WinSandbox) -> i32 {
+    if state.handle != 0 || state.module != 0 || state.release != 0 { return PSEC_INVALID }
+    if write.len() > PSEC_LIMIT || read.len() > PSEC_LIMIT || deny.len() > PSEC_LIMIT || list.len() > PSEC_LIMIT
+        || write.len() + read.len() + deny.len() + list.len() > PSEC_LIMIT { return PSEC_INVALID }
+    let rules = SandboxRules {}
+    if !psec_unpack(write, mut rules.write) || !psec_unpack(read, mut rules.read)
+        || !psec_unpack(deny, mut rules.deny) || !psec_unpack(list, mut rules.list) { return PSEC_INVALID }
+    let policy = sandbox_policy(rules) ?? return PSEC_INVALID
+    provide { std.Unsafe } {
+        provide { Psec } { psec_attach(mut state, policy.view_of()) }
+    }
+}
+
+@export("zarya_win_sandbox_close")
+pub fn win_sandbox_close(mut state: WinSandbox) {
+    provide { std.Unsafe } {
+        provide { Psec } { psec_release(mut state) }
+    }
+}
+
+test "PSEC accepts Win32 separators without accepting ambiguous components" {
+    assert psec_path("D:/work\\folder/file", false)
+    assert psec_path("D:\\", true) && !psec_path("D:/", false)
+    assert !psec_path("D:/work\\../file", false)
+    assert !psec_path("D:/work/\\file", false)
+    assert !psec_path("D:folder", false)
+    assert !psec_path("\\\\host\\share", false)
+}
+
+test "PSEC rejects a malformed exclusion instead of dropping it" {
+    let state = WinSandbox {}
+    assert win_sandbox_open("", "", "D:\\private", "", mut state) == PSEC_INVALID
+    assert win_sandbox_open("", "", "D:\\valid\x00\x00", "", mut state) == PSEC_INVALID
+    assert win_sandbox_open("", "", "D:\\a\\..\\b\x00", "", mut state) == PSEC_INVALID
+    assert win_sandbox_open("", "", [255, 0], "", mut state) == PSEC_INVALID
+    assert state.handle == 0 && state.module == 0 && state.release == 0
+    win_sandbox_close(mut state)
+}

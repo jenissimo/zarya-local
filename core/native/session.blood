@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust-compatible conversation logs. A continuation holds one exclusive
+// writer from validation through the final record. No lock across projects.
+priv const SESSION_LIMIT: u64 = 32 * 1024 * 1024
+priv const SESSION_ERROR: str = "Cannot record this session. Check the project and the session file before continuing."
+
+priv struct SessionLog {
+    dir: str = ""
+    folder: str = ""
+    name: str = ""
+    handle: u64 = 0
+    path: Vec<u16> = []
+    size: u64 = 0
+    lines: u64 = 0
+    replay_work: u64 = 0
+    crew: CrewMemory = CrewMemory {}
+}
+
+priv fn session_home(mut log: SessionLog, create: bool, mut pins: Vec<u64>) -> StoreState
+    needs { ProjectFs, ProjectWrite, std.sys.Env }
+{
+    let (project, state) = store_roots(mut pins) ?? return .Failed
+    let label = session_label(project)
+    if label == "" { return .Failed }
+    log.dir = secret_join(secret_join(state, "sessions"), label)
+    log.folder = move project
+    open_store_folder(log.dir, create, mut pins)
+}
+
+priv fn show_sessions() -> u8 needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost, std.sys.Stdio } {
+    if !project_scope() { return fail_chat("Choose an ordinary local project folder.") }
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let log = SessionLog {}
+    match session_home(mut log, false, mut pins) {
+        .Missing => return if say("[]", false) { 0 } else { 1 },
+        .Failed => return fail_chat("Cannot open the session directory."),
+        .Present => {},
+    }
+    let items = session_list(log.dir, log.folder) ?? return fail_chat("Cannot list project sessions.")
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i != 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        std.json.push_str_bytes(mut out, items[i].name)
+        out.push_str(",\"asked\":")
+        std.json.push_str_bytes(mut out, items[i].asked)
+        out.push_byte('}')
+        if out.len() > CHAT_INPUT_LIMIT { return fail_chat("The session list is too large.") }
+    }
+    out.push_byte(']')
+    let text = out.into_str() ?? return 1
+    if say(text, false) { 0 } else { 1 }
+}
+
+priv fn session_digits(mut data: std.bytes.Bytes, n: u64, digits: u64) {
+    let text = "$n"
+    if digits > text.len() {
+        for _ in 0..(digits - text.len()) { data.push_byte('0') }
+    }
+    data.push_str(text)
+}
+
+priv fn session_fresh() -> str needs { JournalClock } {
+    let stamp: [u16; 8] = [0; 8]
+    JournalClock.local(mut stamp)
+    let ticks = 0u64
+    JournalClock.time(mut ticks)
+    let data = std.bytes.Bytes.new()
+    session_digits(mut data, stamp[0].to_u64(), 4)
+    for i in [1u64, 3u64, 4u64, 5u64, 6u64] {
+        if i == 4 { data.push_byte(' ') } else { data.push_byte('-') }
+        session_digits(mut data, stamp[i].to_u64(), 2)
+    }
+    data.push_byte('-')
+    session_digits(mut data, (ticks / 10) % 1000000, 6)
+    data.push_byte('-')
+    data.push_u64(JournalClock.pid().to_u64())
+    data.push_str(".jsonl")
+    data.into_str() ?? ""
+}
+
+// A new transcript must never append to an older task or silently fork a
+// requested continuation. READ sharing permits listing while a task runs.
+priv fn session_acquire(mut log: SessionLog, name: str, create: bool, mut pins: Vec<u64>) -> bool needs { ProjectFs } {
+    if !session_name(name) { return false }
+    let path = store_name(secret_join(log.dir, name)) ?? return false
+    let how = if create { 1u32 } else { 3u32 }
+    // FILE_WRITE_DATA is confined to this exclusive session handle: the
+    // rollback path needs it for SetEndOfFile. No write/delete sharing.
+    let h = ProjectFs.open(path, 0x87, 1, 0, how, 0x00200080, 0)
+    if h == 0 || h == std.u64.MAX { return false }
+    pins.push(h)
+    let meta = store_metadata(h, path, false) ?? return false
+    if meta.readonly || meta.size > SESSION_LIMIT || (meta.size == 0) != create { return false }
+    log.handle = h
+    log.name = name.clone()
+    log.size = meta.size
+    log.path = move path
+    true
+}
+
+priv fn session_prepare(latest: bool, selected: str, mut log: SessionLog, mut pins: Vec<u64>,
+                        mut past: Vec<str>, mut aborted: Vec<str>) -> str
+    needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
+{
+    let unused: Vec<TuiVisible> = []
+    session_prepare_view(latest, selected, mut log, mut pins, mut past, mut aborted, false, mut unused)
+}
+
+priv fn session_prepare_ui(latest: bool, selected: str, mut log: SessionLog, mut pins: Vec<u64>,
+                           mut past: Vec<str>, mut aborted: Vec<str>, mut visible: Vec<TuiVisible>) -> str
+    needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
+{
+    if visible.len() != 0 { return "Invalid nonempty visible history." }
+    session_prepare_view(latest, selected, mut log, mut pins, mut past, mut aborted, true, mut visible)
+}
+
+priv fn session_prepare_view(latest: bool, selected: str, mut log: SessionLog, mut pins: Vec<u64>,
+                             mut past: Vec<str>, mut aborted: Vec<str>, collect: bool, mut visible: Vec<TuiVisible>) -> str
+    needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost }
+{
+    if session_home(mut log, false, mut pins) != .Present { return "Cannot find the session directory for this project." }
+    let name = selected.clone()
+    if latest {
+        let items = session_list(log.dir, log.folder) ?? return "Cannot list project sessions."
+        if items.len() == 0 { return "No project session to continue." }
+        name = items[0].name.clone()
+    }
+    if !session_acquire(mut log, name, false, mut pins) {
+        return "Cannot open that session. Check its name, permissions and whether another task is still using it."
+    }
+    let bytes = Vec.filled<u8>(log.size, 0)
+    let at = 0u64
+    while at < log.size {
+        let got = 0u32
+        if ProjectFs.read(log.handle, mut bytes.slice_mut(at, log.size), (log.size - at).to_u32(), mut got, 0) == 0
+            || got == 0 || got.to_u64() > log.size - at { return "Cannot read the project session." }
+        at += got.to_u64()
+    }
+    let lines = session_lines(bytes) ?? return "Session exceeds the transcript limits."
+    let crew = CrewMemory {}
+    if !replay_session_view_work(bytes, log.folder, mut past, mut aborted, collect, mut visible, mut log.replay_work, mut crew) {
+        return "Invalid, incomplete or incompatible project session. Original left unchanged."
+    }
+    log.crew = move crew
+    log.lines = lines
+    ""
+}
+
+// Never append a record too large to read back. The first message includes
+// both the original question and the user row so its size can nearly double.
+priv fn session_lines(data: [u8]) -> Option<u64> {
+    let start = 0u64
+    let n = 0u64
+    while start < data.len {
+        let end = std.bytes.find_byte(data, start, data.len, 10)
+        if end == data.len || end == start || end - start >= CHAT_INPUT_LIMIT { return .None }
+        n += 1
+        start = end + 1
+    }
+    .Some(n)
+}
+
+priv fn session_append(mut log: SessionLog, data: [u8]) -> bool needs { ProjectFs, ProjectWrite } {
+    if log.handle == 0 || data.len == 0 || data.len > SESSION_LIMIT - log.size { return false }
+    let count = session_lines(data) ?? return false
+    if log.lines + count > 65536 { return false }
+    let info = store_metadata(log.handle, log.path.view_linear(), false) ?? return false
+    if info.size != log.size || info.readonly { return false }
+    // Explicitly seek: this handle also has FILE_WRITE_DATA for rollback,
+    // so unlike an append-only handle WriteFile follows the file pointer.
+    if ProjectFs.seek(log.handle, log.size.to_i64(), 0, 0) == 0 { return false }
+    if !store_write_record(log.handle, data) {
+        let after = store_metadata(log.handle, log.path.view_linear(), false)
+        if after is .Some(meta) {
+            if session_rollback_size(log.size, meta.size, data.len) && !meta.readonly {
+                if ProjectFs.seek(log.handle, log.size.to_i64(), 0, 0) != 0 && ProjectWrite.set_end(log.handle) != 0 {
+                    let _ = ProjectWrite.flush(log.handle)
+                }
+            }
+        }
+        return false
+    }
+    log.size += data.len
+    log.lines += count
+    true
+}
+
+priv fn session_plain(mut data: std.bytes.Bytes, row: str) {
+    data.push_str("{\"m\":")
+    data.push_str(row)
+    data.push_str("}\n")
+}
+
+// Check the complete initial request before extending the log. A failed
+// restore, insufficient context or an unavailable sandbox leaves it intact.
+priv fn session_first(mut log: SessionLog, mut pins: Vec<u64>, task: str, pending: [str], row: str)
+    -> bool needs { ProjectFs, ProjectWrite, JournalClock }
+{
+    if log.dir == "" { return true }
+    let data = std.bytes.Bytes.new()
+    if log.handle == 0 {
+        data.push_str("{\"folder\":")
+        std.json.push_str_bytes(mut data, log.folder)
+        data.push_str("}\n")
+    }
+    for id in pending { session_plain(mut data, result_row(id, "Operation aborted")) }
+    data.push_str("{\"asked\":")
+    std.json.push_str_bytes(mut data, task)
+    data.push_str(",\"m\":")
+    data.push_str(row)
+    data.push_str("}\n")
+    if data.len() > SESSION_LIMIT - log.size || data.len() > CHAT_INPUT_LIMIT { return false }
+    if log.handle == 0 && !session_acquire(mut log, session_fresh(), true, mut pins) { return false }
+    session_append(mut log, data.view_of())
+}
+
+priv fn session_message(mut log: SessionLog, row: str) -> bool needs { ProjectFs, ProjectWrite } {
+    if log.handle == 0 { return true }
+    if row == "" { return false }
+    let data = std.bytes.Bytes.new()
+    session_plain(mut data, row)
+    session_append(mut log, data.view_of())
+}
+
+priv fn session_result(mut log: SessionLog, row: str, call: ProjectCall, bad: bool, seconds: str) -> bool
+    needs { ProjectFs, ProjectWrite }
+{
+    if log.handle == 0 { return true }
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"m\":")
+    data.push_str(row)
+    data.push_str(",\"seen\":{\"name\":")
+    std.json.push_str_bytes(mut data, call.name)
+    data.push_str(",\"args\":")
+    data.push_str(event_arguments(call))
+    data.push_str(",\"view\":")
+    if (call.name == "subagent" || call.extension) && log.crew.published.len() != 0 {
+        std.json.push_str_bytes(mut data, crew_view(log.crew.published.view_linear()))
+    } else { data.push_str("null") }
+    data.push_str(",\"bad\":")
+    data.push_str(if bad { "true" } else { "false" })
+    data.push_str(",\"seconds\":$seconds}}\n")
+    session_append(mut log, data.view_of())
+}

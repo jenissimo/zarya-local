@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: Apache-2.0
+// Independent risk advice protocol. No source paths or file contents go out.
+priv struct JudgeAdvice {
+    decision: str = "defer"
+    reason: str = "unavailable"
+    paths: Vec<str> = []
+}
+
+priv fn judge_valid_paths(paths: [str]) -> bool {
+    if paths.len == 0 || paths.len > 24 { return false }
+    for i in 0..paths.len {
+        let p = paths[i]
+        if p.len() == 0 || p.len() > 512 || p.contains(":") { return false }
+        for j in 0..i { if paths[j] == p { return false } }
+        let at = 0u64
+        while at < p.len() {
+            let d = std.text.decode_char(p, at)
+            if d.c < 32 || (d.c >= 127 && d.c <= 159) { return false }
+            at += d.len
+        }
+        let normalized = p.replace("\\", "/")
+        for part in std.text.split(normalized, "/") {
+            if part == "" || part == "." || part == ".." { return false }
+        }
+    }
+    true
+}
+
+priv fn judge_kind(path: str) -> str {
+    let normalized = path.replace("\\", "/")
+    let last = normalized.rfind("/") ?? normalized.len()
+    let name = if last < normalized.len() { normalized[last + 1..].clone() } else { normalized.clone() }
+    if name.starts_with("test_") || name.contains(".test.") || name.contains("_test.") { return "test" }
+    let dot = name.rfind(".") ?? name.len()
+    let suffix = if dot < name.len() { name[dot + 1..].clone() } else { name.clone() }
+    let ext = std.text.ascii_lower_str(suffix)
+    match ext {
+        "md" | "txt" | "rst" => "document",
+        "toml" | "json" | "yaml" | "yml" | "ini" => "config",
+        _ => "source",
+    }
+}
+
+priv fn judge_id(i: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('p')
+    out.push_u64(i + 1)
+    out.into_str() ?? ""
+}
+
+priv fn judge_request(model: str, tool: str, paths: [str], removed: u64, changed: u64, checked: bool) -> Option<str> {
+    if model.len() == 0 || model.len() > 96 { return .None }
+    for i in 0..model.len() {
+        let c = model.byte(i)
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return .None }
+    }
+    if tool != "bash" && tool != "write" && tool != "edit" && tool != "job" && tool != "fetch" { return .None }
+    if !judge_valid_paths(paths) || removed > paths.len || removed.saturating_add(changed) < paths.len { return .None }
+    let brief = std.bytes.Bytes.new()
+    brief.push_str("{\"operation\":")
+    std.json.push_str_bytes(mut brief, tool)
+    brief.push_str(",\"paths\":[")
+    for i in 0..paths.len {
+        if i > 0 { brief.push_byte(',') }
+        brief.push_str("{\"id\":")
+        std.json.push_str_bytes(mut brief, judge_id(i))
+        brief.push_str(",\"kind\":")
+        std.json.push_str_bytes(mut brief, judge_kind(paths[i]))
+        brief.push_byte('}')
+    }
+    brief.push_str("],\"removed\":")
+    brief.push_u64(removed)
+    brief.push_str(",\"changed\":")
+    brief.push_u64(changed)
+    brief.push_str(if checked { ",\"checked\":true,\"backup\":true}" } else { ",\"checked\":false,\"backup\":true}" })
+    let user = brief.into_str() ?? return .None
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    std.json.push_str_bytes(mut out, model)
+    out.push_str(",\"stream\":false,\"tools\":[],\"tool_choice\":\"none\",\"temperature\":0,\"max_tokens\":512,\"reasoning_effort\":\"low\",")
+    out.push_str("\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"risk\",\"strict\":true,\"schema\":{")
+    out.push_str("\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"decision\",\"reason\",\"paths\"],\"properties\":{")
+    out.push_str("\"decision\":{\"type\":\"string\",\"enum\":[\"accept\",\"narrow\",\"defer\"]},")
+    out.push_str("\"reason\":{\"type\":\"string\",\"enum\":[\"verified\",\"scope\",\"loss\",\"uncertain\"]},")
+    out.push_str("\"paths\":{\"type\":\"array\",\"maxItems\":")
+    out.push_u64(paths.len)
+    out.push_str(",\"items\":{\"type\":\"string\",\"enum\":[")
+    for i in 0..paths.len {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str_bytes(mut out, judge_id(i))
+    }
+    out.push_str("]}}}}}},\"messages\":[{\"role\":\"system\",\"content\":")
+    std.json.push_str_bytes(mut out, "Review an unexpected local diff. Give advice only. Never execute or suggest commands. Return only JSON. Use accept/verified with every id only if the change is checked, backed up and no loss is suspected. Use narrow/scope with a nonempty proper subset of ids only if that scope can be justified. Otherwise use defer/loss for probable loss or defer/uncertain for insufficient evidence, both with an empty array. Never invent ids or infer permission from a backup.")
+    out.push_str("},{\"role\":\"user\",\"content\":")
+    std.json.push_str_bytes(mut out, user)
+    out.push_str("}]}")
+    .Some(out.into_str() ?? return .None)
+}
+
+// Check every object, including optional server metadata, for repeated keys.
+priv fn judge_unique(node: std.json.DocNode) -> bool {
+    if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(item) { if !judge_unique(item) { return false } }
+    } else if node.is_object() {
+        let seen = std.Map.new<str, bool>()
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            let key = std.bytes.to_str(field.key()) ?? return false
+            if seen.contains(key) || !judge_unique(field.value) { return false }
+            seen.insert(key.clone(), true)
+        }
+    }
+    true
+}
+
+priv fn judge_parse(response: str, paths: [str], checked: bool) -> Option<JudgeAdvice> {
+    if response.len() > 65536 || !judge_valid_paths(paths) { return .None }
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into_with(response, std.json.ParseOptions { max_depth: 127, surrogates: .Reject }) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !judge_unique(root) || !replay_keys(root, ["id", "object", "created", "model", "choices", "usage", "timings", "system_fingerprint"]) { return .None }
+    let choices = root.get("choices") ?? return .None
+    if !choices.is_array() || choices.len() != 1 { return .None }
+    let it = choices.elems()
+    let choice = it.next(choices) ?? return .None
+    if !replay_keys(choice, ["index", "message", "finish_reason", "logprobs"]) { return .None }
+    if (choice.get("finish_reason") ?? return .None).as_str() != .Some("stop") { return .None }
+    let message = choice.get("message") ?? return .None
+    if !replay_keys(message, ["role", "content", "reasoning_content"]) || (message.get("role") ?? return .None).as_str() != .Some("assistant") { return .None }
+    let content = (message.get("content") ?? return .None).as_str() ?? return .None
+    if content.len() > 2048 { return .None }
+    let bodydoc = std.json.Doc.new()
+    bodydoc.parse_bytes_into_with(content, std.json.ParseOptions { max_depth: 127, surrogates: .Reject }) catch { std.json.Bad { .. } => return .None }
+    let body = bodydoc.root()
+    if !judge_unique(body) || !replay_keys(body, ["decision", "reason", "paths"]) || body.len() != 3 { return .None }
+    let decision = (body.get("decision") ?? return .None).as_str() ?? return .None
+    let reason = (body.get("reason") ?? return .None).as_str() ?? return .None
+    let chosen = body.get("paths") ?? return .None
+    if !chosen.is_array() || chosen.len() > paths.len { return .None }
+    let selected: Vec<str> = []
+    let it = chosen.elems()
+    while it.next(chosen) is .Some(item) {
+        let id = item.as_str() ?? return .None
+        let index = paths.len
+        for i in 0..paths.len { if id == judge_id(i) { index = i; break } }
+        if index == paths.len { return .None }
+        for old in selected { if old == paths[index] { return .None } }
+        selected.push(paths[index].clone())
+    }
+    if decision == "accept" && reason == "verified" && checked && selected.len() == paths.len { }
+    else if decision == "narrow" && reason == "scope" && selected.len() > 0 && selected.len() < paths.len { }
+    else if decision == "defer" && (reason == "loss" || reason == "uncertain") && selected.len() == 0 { }
+    else { return .None }
+    .Some(JudgeAdvice { decision: decision.clone(), reason: reason.clone(), paths: selected })
+}
+
+test "judge request only contains anonymous ids and type facts" {
+    let paths: Vec<str> = ["private/src.rs", "secret/test_a.py"]
+    let request = judge_request("muse-sm86", "edit", paths.view_linear(), 0, 2, true) ?? ""
+    assert request != "" && !request.contains("private") && !request.contains("secret")
+    assert request.contains("p1") && request.contains("p2")
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into_with(request, std.json.ParseOptions { max_depth: 127, surrogates: .Reject }) catch { std.json.Bad { .. } => { assert false; return } }
+    let .Some(format) = doc.root().get("response_format") else { assert false; return }
+    let .Some(format_type) = format.get("type") else { assert false; return }
+    assert format_type.as_str() == .Some("json_schema")
+    let .Some(json_schema) = format.get("json_schema") else { assert false; return }
+    let .Some(schema) = json_schema.get("schema") else { assert false; return }
+    let .Some(props) = schema.get("properties") else { assert false; return }
+    let .Some(list) = props.get("paths") else { assert false; return }
+    let .Some(maximum) = list.get("maxItems") else { assert false; return }
+    assert maximum.as_u64() == .Some(2u64)
+    let .Some(tool_choice) = doc.root().get("tool_choice") else { assert false; return }
+    assert tool_choice.as_str() == .Some("none")
+    assert judge_request("bad/model", "edit", paths.view_linear(), 0, 2, true) is .None
+    assert judge_request("muse", "edit", ["../bad"], 0, 1, true) is .None
+}
+
+test "judge refuses duplicates invalid ids and unverified accept" {
+    let paths: Vec<str> = ["a", "b"]
+    let accept = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"decision\\\":\\\"accept\\\",\\\"reason\\\":\\\"verified\\\",\\\"paths\\\":[\\\"p1\\\",\\\"p2\\\"]}\"}}]}"
+    assert judge_parse(accept, paths.view_linear(), true) is .Some(_)
+    assert judge_parse(accept, paths.view_linear(), false) is .None
+    assert judge_parse(accept.replace("p2", "p1"), paths.view_linear(), true) is .None
+    assert judge_parse(accept.replace("p2", "p3"), paths.view_linear(), true) is .None
+    assert judge_parse(accept.replace("\"choices\":", "\"choices\":[],\"choices\":"), paths.view_linear(), true) is .None
+    assert judge_parse(accept.replace("\"role\":\"assistant\"", "\"role\":\"assistant\",\"tool_calls\":[]"), paths.view_linear(), true) is .None
+}
+
+
+// Compose an ordinary server envelope without manually escaping the body.
+priv fn judge_test_response(body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":")
+    std.json.push_str_bytes(mut out, body)
+    out.push_str("}}]}")
+    out.into_str() ?? ""
+}
+
+test "judge narrow and defer map only valid identifiers" {
+    let paths: Vec<str> = ["текст/ОБЗОР.md", "src/test_файл.rs"]
+    assert judge_kind(paths[0]) == "document" && judge_kind(paths[1]) == "test"
+    let request = judge_request("muse", "write", paths.view_linear(), 0, 2, false) ?? ""
+    assert request != "" && !request.contains("текст") && !request.contains("файл")
+    let narrow = judge_test_response("{\"decision\":\"narrow\",\"reason\":\"scope\",\"paths\":[\"p2\"]}")
+    let .Some(result) = judge_parse(narrow, paths.view_linear(), false) else { assert false; return }
+    assert result.decision == "narrow" && result.paths.len() == 1 && result.paths[0] == paths[1]
+    let defer = judge_test_response("{\"decision\":\"defer\",\"reason\":\"uncertain\",\"paths\":[]}")
+    let .Some(result) = judge_parse(defer, paths.view_linear(), false) else { assert false; return }
+    assert result.decision == "defer" && result.paths.len() == 0
+    let duplicate = judge_test_response("{\"decision\":\"defer\",\"decision\":\"defer\",\"reason\":\"loss\",\"paths\":[]}")
+    assert judge_parse(duplicate, paths.view_linear(), false) is .None
+    let all = judge_test_response("{\"decision\":\"narrow\",\"reason\":\"scope\",\"paths\":[\"p1\",\"p2\"]}")
+    assert judge_parse(all, paths.view_linear(), true) is .None
+}

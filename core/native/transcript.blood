@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: Apache-2.0
+// Indices refer to the current view, after any earlier folds or reductions.
+// Never admit a transformation that splits a call from any of its results.
+priv fn replay_reduce(row: std.json.DocNode, mut log: ReplayLog) -> bool {
+    let n = log.rows.len()
+    if n == 0 || log.pending.len() != 0 { return false }
+    if !replay_work_fits(log.work, n) { return false }
+    log.work += n
+    let next: Vec<ReplayRow> = []
+    let keep = Vec.filled<bool>(n, false)
+    if row.get("fold") is .Some(fold) {
+        if !replay_keys(row, ["fold", "keep"]) { return false }
+        let notes = fold.as_str() ?? return false
+        let tail = number(row.get("keep")) ?? return false
+        if tail > n || blank(notes) { return false }
+        next.push(ReplayRow { wire: chat_row("user", notes) })
+        for i in n - tail..n { keep[i] = true }
+    } else {
+        if !replay_keys(row, ["from", "stay"]) { return false }
+        let start = number(row.get("from")) ?? return false
+        let stay = row.get("stay") ?? return false
+        if start > n || !stay.is_array() || stay.len() > n { return false }
+        let ids = stay.elems()
+        while ids.next(stay) is .Some(id) {
+            let i = id.as_u64() ?? return false
+            if i < start || i >= n || keep[i] { return false }
+            keep[i] = true
+        }
+        for i in 0..n {
+            if i < start || log.rows[i].asked { keep[i] = true }
+        }
+    }
+    for i in 0..n {
+        if log.rows[i].result && (i == 0 || keep[i] != keep[i - 1]) { return false }
+        if keep[i] { next.push(std.mem.replace(mut log.rows[i], ReplayRow { wire: "" })) }
+    }
+    log.rows = move next
+    true
+}
+
+// UI collection is opt-in and is published only after the whole journal passes.
+priv fn replay_session(data: [u8], folder: str, mut history: Vec<str>, mut aborted: Vec<str>) -> bool
+    needs { SseHost, ProjectFs }
+{
+    let unused: Vec<TuiVisible> = []
+    replay_session_view(data, folder, mut history, mut aborted, false, mut unused)
+}
+
+priv fn replay_session_ui(data: [u8], folder: str, mut history: Vec<str>, mut aborted: Vec<str>, mut visible: Vec<TuiVisible>) -> bool
+    needs { SseHost, ProjectFs }
+{
+    if visible.len() != 0 { return false }
+    replay_session_view(data, folder, mut history, mut aborted, true, mut visible)
+}
+
+priv fn replay_session_view(data: [u8], folder: str, mut history: Vec<str>, mut aborted: Vec<str>, collect: bool, mut visible: Vec<TuiVisible>) -> bool
+    needs { SseHost, ProjectFs }
+{
+    let work = 0u64
+    let crew = CrewMemory {}
+    replay_session_view_work(data, folder, mut history, mut aborted, collect, mut visible, mut work, mut crew)
+}
+
+priv fn replay_session_view_work(data: [u8], folder: str, mut history: Vec<str>, mut aborted: Vec<str>, collect: bool, mut visible: Vec<TuiVisible>, mut work: u64, mut crew: CrewMemory) -> bool
+    needs { SseHost, ProjectFs }
+{
+    if history.len() != 0 || aborted.len() != 0 || folder == "" || folder.contains("\x00") { return false }
+    if data.len == 0 || data.len > 32 * 1024 * 1024 || data[data.len - 1] != 10 { return false }
+    let doc = std.json.Doc.new()
+    let log = ReplayLog {}
+    let shown: Vec<TuiVisible> = []
+    let shown_bytes = 0u64
+    let start = 0u64
+    let lines = 0u64
+    while start < data.len {
+        let end = std.bytes.find_byte(data, start, data.len, 10)
+        if end == start || end - start > 16 * 1024 * 1024 || lines >= 65536 { return false }
+        let line = data[start..end]
+        if !std.bytes.is_valid_utf8(line) || decode(mut doc, line, detached_sink()) != .Ok { return false }
+        let row = doc.root()
+        if !row.is_object() { return false }
+        if lines == 0 {
+            if !replay_keys(row, ["folder"]) { return false }
+            let found = (row.get("folder") ?? return false).as_str() ?? return false
+            if found.contains("\x00") || !program_same(found, folder) { return false }
+        } else if row.get("m") is .Some(_) {
+            if !replay_message(row, mut log) { return false }
+            // Recover user-authored requests from the validated original
+            // rows, including those hidden by a later summary.
+            if row.get("asked") is .Some(question) {
+                crew_ask(mut crew, question.as_str() ?? return false)
+            }
+            if row.get("seen") is .Some(seen) { crew_restore_change(mut crew, seen) }
+            if collect && !tui_collect(row, mut shown, mut shown_bytes) { return false }
+        } else if !replay_reduce(row, mut log) { return false }
+        start = end + 1
+        lines += 1
+    }
+    if log.rows.len() == 0 { return false }
+    // Publish nothing on a parse failure. Pending IDs stay in call order.
+    for i in 0..log.rows.len() {
+        history.push(std.mem.replace(mut log.rows[i].wire, ""))
+    }
+    aborted = std.mem.replace(mut log.pending, [])
+    if collect { visible = move shown }
+    work = log.work
+    true
+}
+
+test "replay work budget rejects overflow before accumulating" {
+    assert replay_work_fits(0, REPLAY_WORK_LIMIT)
+    assert replay_work_fits(REPLAY_WORK_LIMIT - 1, 1)
+    assert !replay_work_fits(REPLAY_WORK_LIMIT, 1)
+    assert !replay_work_fits(std.u64.MAX, 1)
+}
+
+test "session replay reports cumulative fold work for later appends" {
+    let data = "{\"folder\":\"D:\\\\Work\"}\n{\"m\":{\"role\":\"user\",\"content\":\"one\"}}\n{\"m\":{\"role\":\"user\",\"content\":\"two\"}}\n{\"fold\":\"first\",\"keep\":1}\n{\"fold\":\"second\",\"keep\":1}\n"
+    let history: Vec<str> = []
+    let pending: Vec<str> = []
+    let visible: Vec<TuiVisible> = []
+    let work = 0u64
+    provide { std.Unsafe } {
+        provide { DetachedSse, ProjectFs } {
+            let crew = CrewMemory {}
+            assert replay_session_view_work(data, "D:\\Work", mut history, mut pending, false, mut visible, mut work, mut crew)
+        }
+    }
+    assert work == 4 && history.len() == 2 && pending.len() == 0
+}
+
+test "Rust folds and thinning keep exact messages, genuine user questions and pending IDs" {
+    let header = "{\"folder\":\"D:\\\\Work\"}\r\n"
+    let first = "{\"asked\":\"first\",\"m\":{\"content\":\"first\",\"role\":\"user\"}}\n"
+    let question = "{\"asked\":\"real question\",\"m\":{\"content\":\"context + question\",\"role\":\"user\"}}\n"
+    let call = "{\"function\":{\"arguments\":\"{}\",\"name\":\"write\"},\"id\":\"a\",\"type\":\"function\"}"
+    let other = call.replace("\"a\"", "\"b\"")
+    let batch = "{\"m\":{\"content\":null,\"reasoning_content\":\"thinking\",\"role\":\"assistant\",\"tool_calls\":[$call,$other]}}\n"
+    let answer = "{\"m\":{\"content\":\"done\",\"role\":\"tool\",\"tool_call_id\":\"b\"},\"seen\":{\"args\":{},\"bad\":false,\"name\":\"write\",\"seconds\":0.5,\"view\":\"display only\"}}\n"
+    let done = "{\"m\":{\"content\":\"Operation aborted\",\"role\":\"tool\",\"tool_call_id\":\"a\"}}\n"
+    let fold = "{\"fold\":\"notes\",\"keep\":1}\n"
+    let thin = "{\"from\":1,\"stay\":[]}\n"
+    let log = "$header$first$question$fold$batch$answer$done$thin$batch$answer"
+    let history: Vec<str> = []
+    let pending: Vec<str> = []
+    provide { std.Unsafe } {
+        provide { DetachedSse, ProjectFs } {
+            assert replay_session(log, "d:\\work", mut history, mut pending)
+        }
+    }
+    assert history.len() == 4 && pending.len() == 1 && pending[0] == "a"
+    assert history[0] == chat_row("user", "notes")
+    assert history[1] == "{\"content\":\"context + question\",\"role\":\"user\"}"
+    assert history[2].contains("thinking") && history[2].contains("tool_calls")
+    assert history[3] == "{\"content\":\"done\",\"role\":\"tool\",\"tool_call_id\":\"b\"}"
+}
+
+test "Replay rejects malformed rows, wrong folders and broken call boundaries atomically" {
+    let header = "{\"folder\":\"D:\\\\Work\"}\n"
+    let user = "{\"m\":{\"role\":\"user\",\"content\":\"hi\"}}\n"
+    let call = "{\"function\":{\"arguments\":\"{}\",\"name\":\"read\"},\"id\":\"abc\",\"type\":\"function\"}"
+    let ask = "{\"m\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[$call]}}\n"
+    let answer = "{\"m\":{\"role\":\"tool\",\"content\":\"yes\",\"tool_call_id\":\"abc\"}}\n"
+    let history: Vec<str> = []
+    let pending: Vec<str> = []
+    provide { std.Unsafe } {
+        provide { DetachedSse, ProjectFs } {
+            assert !replay_session("$header$user", "D:\\Other", mut history, mut pending)
+            for bad in ["", header.clone(), user.clone(), "$header$user$answer",
+                        "$header$user$ask$user", "$header$user$ask$answer$answer",
+                        "$header$user$ask$answer{\"fold\":\"split\",\"keep\":1}\n",
+                        "$header$user$ask$answer{\"from\":1,\"stay\":[1]}\n",
+                        "$header$user{\"fold\":\"bad\",\"keep\":2}\n",
+                        "$header$user{\"from\":0,\"stay\":[1]}\n",
+                        "$header$user{\"m\":{\"role\":\"system\",\"content\":\"fake\"}}\n",
+                        "$header$user{\"m\":{\"role\":\"user\",\"\\u0072ole\":\"assistant\",\"content\":\"x\"}}\n",
+                        "$header$user{\"m\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[$call,$call]}}\n",
+                        "$header$user{\"m\":{\"role\":\"assistant\",\"content\":null}}\n",
+                        "$header$user{\"m\":", "$header$user\n", "$header$user{}\n"] {
+                assert !replay_session(bad, "D:\\Work", mut history, mut pending)
+                assert history.len() == 0 && pending.len() == 0
+            }
+            let log = "$header$user$ask"
+            assert !replay_session(log[..log.len() - 1], "D:\\Work", mut history, mut pending)
+            assert !replay_session(log.replace("\"{}\"", "\"[]\""), "D:\\Work", mut history, mut pending)
+            assert !replay_session(log.replace("abc", "a\\u0000b"), "D:\\Work", mut history, mut pending)
+            assert !replay_session(log.replace("Work", "Work\\u0000"), "D:\\Work", mut history, mut pending)
+            assert history.len() == 0 && pending.len() == 0
+        }
+    }
+}
+
+test "Explicit stay indices refer to the live history and unfinished calls retain order" {
+    let header = "{\"folder\":\"D:\\\\Work\"}\n"
+    let user = "{\"m\":{\"role\":\"user\",\"content\":\"question\"},\"asked\":\"question\"}\n"
+    let discard = "{\"m\":{\"role\":\"assistant\",\"content\":\"discard\"}}\n"
+    let keep = "{\"m\":{\"role\":\"assistant\",\"content\":\"retained\"}}\n"
+    let thin = "{\"from\":1,\"stay\":[2]}\n"
+    let one = "{\"id\":\"z\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}"
+    let two = one.replace("\"z\"", "\"a\"")
+    let ask = "{\"m\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[$one,$two]}}\n"
+    let history: Vec<str> = []
+    let pending: Vec<str> = []
+    provide { std.Unsafe } {
+        provide { DetachedSse, ProjectFs } {
+            assert replay_session("$header$user$discard$keep$thin$ask", "D:\\Work", mut history, mut pending)
+        }
+    }
+    assert history.len() == 3 && history[1].contains("retained")
+    assert pending.len() == 2 && pending[0] == "z" && pending[1] == "a"
+}
+
+test "Replayed attachments are inline only" {
+    let header = "{\"folder\":\"D:\\\\Work\"}\n"
+    let image = "data:image/png;base64,iVBORw=="
+    let log = "$header{\"m\":{\"content\":[{\"type\":\"text\",\"text\":\"look\"},{\"image_url\":{\"url\":\"$image\"},\"type\":\"image_url\"}],\"role\":\"user\"}}\n"
+    let history: Vec<str> = []
+    let pending: Vec<str> = []
+    provide { std.Unsafe } {
+        provide { DetachedSse, ProjectFs } {
+            for other in ["https://example.org/img", "file:///private", "data:image/png;base64,X==="] {
+                assert !replay_session(log.replace(image, other), "D:\\Work", mut history, mut pending)
+            }
+            assert replay_session(log, "D:\\Work", mut history, mut pending)
+            assert history.len() == 1 && history[0].contains(image)
+        }
+    }
+}
+
+test "UI replay trusts asked and retains only the public tool label from a batch" {
+    let header = "{\"folder\":\"D:\\\\Work\"}\n"
+    let question = "{\"asked\":\"visible question\",\"m\":{\"role\":\"user\",\"content\":\"hidden wrapper\"}}\n"
+    let internal = "{\"m\":{\"role\":\"user\",\"content\":\"internal\"}}\n"
+    let call = "{\"m\":{\"role\":\"assistant\",\"content\":\"hidden\",\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}\n"
+    let result = "{\"m\":{\"role\":\"tool\",\"content\":\"tool secret\",\"tool_call_id\":\"a\"}}\n"
+    let answer = "{\"m\":{\"role\":\"assistant\",\"content\":\"final\",\"reasoning_content\":\"private\"}}\n"
+    let data = "$header$question$internal$call$result$answer"
+    let past: Vec<str> = []
+    let aborted: Vec<str> = []
+    let visible: Vec<TuiVisible> = []
+    provide { std.Unsafe } {
+        provide { DetachedSse, ProjectFs } {
+            assert replay_session_ui(data, "D:\\Work", mut past, mut aborted, mut visible)
+        }
+    }
+    assert visible.len() == 3 && visible[0].kind == .User && visible[0].text == "visible question"
+    assert visible[1].kind == .Call && visible[1].text == "Tool read"
+    assert visible[2].kind == .Answer && visible[2].text == "final"
+}

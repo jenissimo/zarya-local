@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: Apache-2.0
+// One environment per project task. Only plugin_start and plugin_close own
+// the handle. All calls run synchronously on the lead's execution path.
+priv extern service PluginApi {
+    fn open(@ptr source: [u8], size: u64) -> u64 = "zpl_open"
+    fn step(vm: u64, @ptr op: [u8], op_size: u64, @ptr name: [u8], name_size: u64,
+            @ptr data: [u8], size: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zpl_step"
+    fn close(vm: u64) = "zpl_close"
+}
+
+priv const PLUGIN_LOAD_ERROR: str = "Cannot load ZARYA_LUA. Use trusted external local directories with valid text-only tool profiles."
+priv struct ToolProfile {
+    handle: u64 = 0
+    schema: str = ""
+    prompt: str = ""
+    guide: str = ""
+    actions: u64 = 0
+    failed: bool = false
+}
+
+priv fn plugin_close(vm: u64) needs { PluginApi } {
+    if vm != 0 { PluginApi.close(vm) }
+}
+
+priv fn plugin_step(vm: u64, op: str, name: str, data: str, cap: u64) -> Option<str>
+    needs { PluginApi }
+{
+    let out = std.bytes.Bytes.new()
+    out.resize(cap, 0)
+    let n = PluginApi.step(vm, op, op.len(), name, name.len(), data, data.len(), mut out.slice_mut(0, cap), cap)
+    if n < 0 || n.to_u64() > cap { return .None }
+    out.resize(n.to_u64(), 0)
+    let text = out.into_str() ?? return .None
+    if text.contains("\x00") { return .None }
+    .Some(move text)
+}
+
+priv fn plugin_start() -> Option<ToolProfile>
+    needs { std.sys.Env, ProjectFs, PluginApi, SseHost }
+{
+    let .Some(dirs) = std.sys.Env.var("ZARYA_LUA") else { return .Some(ToolProfile {}) }
+    let sources = plugin_sources(dirs) ?? return .None
+    plugin_start_sources(sources.view_linear())
+}
+
+// Callers that keep a session may pin these validated source bytes and
+// construct a separate VM for each task without reopening profile files.
+priv fn plugin_start_sources(sources: [str]) -> Option<ToolProfile>
+    needs { PluginApi, SseHost }
+{
+    let vm = PluginApi.open(PLUGIN_ADAPTER, PLUGIN_ADAPTER.len())
+    if vm == 0 { return .None }
+    let keep = false
+    defer { if !keep { plugin_close(vm) } }
+    for source in sources {
+        if plugin_step(vm, "load", "", source, 1) != .Some("") { return .None }
+    }
+    let schema = plugin_step(vm, "schema", "", "", 131072) ?? return .None
+    let doc = std.json.Doc.new()
+    if decode(mut doc, schema, detached_sink()) != .Ok || !doc.root().is_array() ||
+       doc.root().len() == 0 || doc.root().len() > 32 { return .None }
+    let prompt = plugin_step(vm, "prompt", "", "", 65536) ?? return .None
+    keep = true
+    .Some(ToolProfile { handle: vm, schema, prompt })
+}
+
+priv fn plugin_bytes(mut out: std.bytes.Bytes, text: str) {
+    out.push_u64(text.len())
+    out.push_byte(':')
+    out.push_str(text)
+}
+
+// Use Blood's sole JSON parser and send only typed data to Lua. The adapter
+// rejects duplicate keys, unknown arguments and values outside the schema.
+priv fn plugin_pack(node: std.json.DocNode, mut out: std.bytes.Bytes, depth: u64, mut count: u64) -> bool {
+    if depth > 12 || count >= 2048 { return false }
+    count += 1
+    if node.is_object() {
+        out.push_byte('m')
+        out.push_u64(node.len())
+        out.push_byte(':')
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            let key = std.bytes.to_str(field.key()) ?? return false
+            plugin_bytes(mut out, key)
+            if !plugin_pack(field.value, mut out, depth + 1, mut count) { return false }
+        }
+    } else if node.is_array() {
+        out.push_byte('a')
+        out.push_u64(node.len())
+        out.push_byte(':')
+        let values = node.elems()
+        while values.next(node) is .Some(item) {
+            if !plugin_pack(item, mut out, depth + 1, mut count) { return false }
+        }
+    } else if node.as_str() is .Some(text) {
+        out.push_byte('s')
+        plugin_bytes(mut out, text)
+    } else if node.as_bool() is .Some(value) {
+        if value { out.push_byte('t') } else { out.push_byte('f') }
+    } else if node.is_number() {
+        let text = std.bytes.to_str(node.raw_bytes()) ?? return false
+        out.push_byte('n')
+        plugin_bytes(mut out, text)
+    } else { return false }
+    true
+}
+
+priv fn plugin_calls(vm: u64, a: Answer) -> Option<Vec<ProjectCall>> needs { SseHost, PluginApi } {
+    let doc = std.json.Doc.new()
+    let batch: Vec<ProjectCall> = []
+    for i in 0..a.calls.len() {
+        let c = a.calls[i]
+        let name = c.name.to_str() ?? return .None
+        if !replay_label(c.id, 512) || !replay_label(name, 64) || c.args.len() > 65536 { return .None }
+        for j in 0..i { if a.calls[j].id == c.id { return .None } }
+        let args = c.args.to_str() ?? return .None
+        if decode(mut doc, args, detached_sink()) != .Ok || !doc.root().is_object() { return .None }
+        let data = std.bytes.Bytes.new()
+        let count = 0u64
+        if !plugin_pack(doc.root(), mut data, 0, mut count) { return .None }
+        let packed = data.into_str() ?? return .None
+        if plugin_step(vm, "check", name, packed, 1) != .Some("") { return .None }
+        batch.push(profile_call(c.id, name, args))
+    }
+    .Some(move batch)
+}

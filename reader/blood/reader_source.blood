@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Read-only source preview. Lines are one-based, including the final empty
+// line after a newline; a zero count produces an empty view for a valid start.
+// Width is bounded to 12..240 cells. The caller handles terminal sanitizing.
+priv fn reader_source_line(mut out: str, text: str, number: u64, width: u64, mut first: bool) {
+    let digits = "$number"
+    let prefix = "$digits | "
+    let more = ""
+    for _ in 0..digits.len() + 1 { more.push(" ") }
+    more.push("| ")
+    let room = std.num.max(width.saturating_sub(prefix.len()), 2u64)
+    let rows = reader_rows(text, room, true)
+    let from = 0u64
+    for i in 0..rows.len() {
+        if !first { out.push("\n") }
+        first = false
+        out.push(if i == 0 { prefix.clone() } else { more.clone() })
+        // Adjacent ranges partition the original line. Include unrendered
+        // zero-width characters so combining marks are never dropped.
+        let to = if i + 1 == rows.len() { text.len() } else { rows[i].to }
+        let at = from
+        let column = 0u64
+        let rendered = false
+        while at < to {
+            let c = std.text.decode_char(text, at)
+            if c.c == 9 {
+                // flow measures a wrapping tab before moving it to the next
+                // row, retaining the old row's tab stop.
+                let basis = if !rendered && i > 0 { rows[i - 1].width } else { column }
+                let spaces = std.num.min(4 - basis % 4, room)
+                for _ in 0..spaces { out.push(" ") }
+                column += spaces
+                rendered = true
+            } else {
+                out.push_char(c.c)
+                let w = std.text.char_width(c.c)
+                column += w
+                if w > 0 { rendered = true }
+            }
+            at += c.len
+        }
+        from = to
+    }
+}
+
+priv fn reader_source_view(text: str, start: u64, count: u64, width: u64) -> Option<str> {
+    if start == 0 { return .None }
+    let at = 0u64
+    let line = 1u64
+    while line < start {
+        while at < text.len() && text.byte(at) != 10 { at += 1 }
+        if at == text.len() { return .None }
+        at += 1
+        line += 1
+    }
+    let result = ""
+    let first = true
+    let shown = 0u64
+    let limit = std.num.min(std.num.max(width, 12u64), 240u64)
+    while shown < count {
+        let end = at
+        while end < text.len() && text.byte(end) != 10 { end += 1 }
+        reader_source_line(mut result, text[at..end].clone(), line, limit, mut first)
+        shown += 1
+        if end == text.len() { break }
+        at = end + 1
+        line += 1
+    }
+    .Some(move result)
+}
+
+test "reader source view numbers lines and retains combining marks" {
+    let view = reader_source_view("a\u{301}猫x\tz\n", 1, 2, 12) ?? "missing"
+    assert view == "1 | a\u{301}猫x    \n  | z\n2 | "
+    assert reader_source_view("a\nb", 2, 20, 80) == .Some("2 | b")
+    assert reader_source_view("a\nb", 3, 1, 80) is .None
+    assert reader_source_view("a", 0, 1, 80) is .None
+}
+
+test "reader source view preserves controls and zero width at row edges" {
+    let view = reader_source_view("abcdefg\u{301}Z\t!\x1b", 1, 1, 12) ?? "missing"
+    assert view.contains("\u{301}") && view.contains("\x1b") && !view.contains("\t")
+    assert reader_source_view("\u{301}", 1, 1, 80) == .Some("1 | \u{301}")
+    assert reader_source_view("x", 1, 0, 80) == .Some("")
+}

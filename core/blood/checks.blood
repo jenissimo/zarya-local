@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: Apache-2.0
+// Recognize plain invocations without evaluating shell text. A suite key
+// correlates reruns. It grants no authority and is not a file digest.
+@repr(u8) @derive(Copy, Eq)
+pub enum Runner { Unknown, Pytest, Ctest, Unittest, Cargo, Test, Node, Make, Script, Program }
+
+@repr(C) @derive(Copy)
+pub struct Check {
+    pub key: u64 = 0
+    pub runner: Runner = .Unknown
+    pub direct: bool = false
+}
+
+// Rust trim() accepts all Unicode White_Space characters, unlike the
+// standard ASCII trim. Interior word separators remain space and tab only.
+priv fn check_trim(s: str) -> str {
+    let lo = 0u64
+    let hi = s.len()
+    while lo < hi {
+        let ch = std.text.decode_char(s, lo)
+        if !std.text.is_whitespace(ch.c) { break }
+        lo += ch.len
+    }
+    while hi > lo {
+        let prev = s.floor_char_boundary(hi - 1)
+        if !std.text.is_whitespace(std.text.decode_char(s, prev).c) { break }
+        hi = prev
+    }
+    s[lo..hi].clone()
+}
+
+priv fn command_words(command: str, mut args: Vec<str>, mut direct: bool) -> bool {
+    let text = check_trim(command)
+    let word = std.bytes.Bytes.new()
+    let quote = 0u8
+    let started = false
+    let quoted = false
+    direct = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            else if quote == '"' && (c == '$' || c == 96 || c == '\\') { return false }
+            else { word.push_byte(c) }
+            continue
+        }
+        match c {
+            ' ' | '\t' => {
+                if started {
+                    args.push(word.to_str() ?? return false)
+                    word.clear()
+                    started = false
+                    quoted = false
+                }
+            },
+            '\'' | '"' => { started = true; quoted = true; quote = c },
+            '|' | '&' | ';' | '\n' | '<' | '>' => {
+                // An unquoted descriptor belongs to the redirection.
+                if (c == '<' || c == '>') && !quoted && word.len() == 1 {
+                    let b = word.view_of()[0]
+                    if b >= '0' && b <= '2' { started = false }
+                }
+                direct = false
+                break
+            },
+            '$' | 96 | '\\' | '*' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '~' | '#' | '\r' => return false,
+            _ => { started = true; word.push_byte(c) },
+        }
+    }
+    if quote != 0 { return false }
+    if started { args.push(word.to_str() ?? return false) }
+    true
+}
+
+priv fn check_basename(path: str, windows: bool) -> str {
+    let i = path.len()
+    while i > 0 {
+        let c = path.byte(i - 1)
+        if c == '/' || (windows && c == '\\') { break }
+        i -= 1
+    }
+    path[i..].clone()
+}
+
+priv fn check_script(path: str) -> bool {
+    if path.starts_with("-") { return false }
+    let name = check_basename(path, true)
+    let i = 0u64
+    while i < name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) { i += 1; continue }
+        let start = i
+        while i < name.len() && std.text.is_ascii_alnum(name.byte(i)) { i += 1 }
+        let part = name[start..i].clone()
+        if part.ends_with("Test") || part.ends_with("Tests") || part.ends_with("Spec") { return true }
+        match std.text.ascii_lower_str(part) {
+            "check" | "checks" | "test" | "tests" | "verify" | "validate" | "smoke" | "spec" | "pytest" => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn check_interpreter(name: str, arg: str) -> bool {
+    if arg == "" || arg.starts_with("-") { return false }
+    match name {
+        "python" | "python3" | "py" | "bash" | "sh" | "node" => return true,
+        "cat" | "echo" | "head" | "tail" | "grep" | "printf" => return false,
+        _ => {},
+    }
+    let dot = arg.rfind(".") ?? return false
+    arg[dot + 1..] == name
+}
+
+priv fn check_assignment(word: str) -> bool {
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c == '=' { return i != 0 }
+        if c != '_' && !std.text.is_ascii_alnum(c) { return false }
+    }
+    false
+}
+
+priv fn python_runner(name: str) -> bool {
+    if name == "python" || name == "python3" || name == "py" { return true }
+    if !name.starts_with("python3.") || name.len() <= 8 { return false }
+    for i in 8..name.len() {
+        if !std.text.is_ascii_digit(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn python_switch(arg: str) -> bool {
+    if !arg.starts_with("-") || arg.len() <= 1 { return false }
+    for i in 1..arg.len() {
+        match arg.byte(i) {
+            'b' | 'B' | 'd' | 'E' | 'I' | 'O' | 'P' | 'q' | 's' | 'S' | 'u' | 'v' => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn command_runner(args: [str]) -> Runner {
+    let i = 0u64
+    if i < args.len && args[i] == "env" { i += 1 }
+    while i < args.len && check_assignment(args[i]) { i += 1 }
+    if i == args.len { return .Unknown }
+    let path = args[i].clone()
+    let base = check_basename(path, true)
+    let end = base.len()
+    while end >= 4 && base[..end].ends_with(".exe") { end -= 4 }
+    let name = base[..end].clone()
+    i += 1
+    let python = python_runner(name)
+    if python {
+        while i < args.len {
+            if args[i] == "-W" || args[i] == "-X" {
+                if i + 1 == args.len { return .Unknown }
+                i += 2
+            } else if python_switch(args[i]) { i += 1 }
+            else { break }
+        }
+    }
+    let arg = if i < args.len { args[i].clone() } else { "" }
+    if name == "pytest" || name == "py.test" { return .Pytest }
+    if name == "ctest" { return .Ctest }
+    if python && arg == "-m" {
+        if i + 1 == args.len { return .Unknown }
+        match args[i + 1] {
+            "pytest" => return .Pytest,
+            "unittest" => return .Unittest,
+            _ => return .Unknown,
+        }
+    }
+    if name == "cargo" && arg == "test" { return .Cargo }
+    let package = name == "npm" || name == "pnpm" || name == "yarn" || name == "bun"
+    if (package || name == "go" || name == "dotnet") && arg == "test" { return .Test }
+    if package && arg == "run" && i + 1 < args.len && args[i + 1] == "test" { return .Test }
+    if name == "node" && arg == "--test" { return .Node }
+    if name == "make" && (arg == "test" || arg == "check" || arg == "tests") { return .Make }
+    if (path.contains("/") || path.contains("\\")) && check_script(path) { return .Script }
+    if check_interpreter(if python { "python" } else { name }, arg) {
+        if check_script(arg) { return .Script }
+        return .Program
+    }
+    if path.starts_with("./") || path.starts_with(".\\") { return .Program }
+    .Unknown
+}
+
+priv fn duration_arg(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    if i == 0 { return false }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let start = i
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+        if i == start { return false }
+    }
+    if i == s.len() { return true }
+    if i + 1 != s.len() { return false }
+    match s.byte(i) { 's' | 'm' | 'h' | 'd' => true, _ => false }
+}
+
+@overflow(wrap)
+priv fn check_key(args: [str]) -> u64 {
+    let key = 0xcbf29ce484222325u64
+    for word in args {
+        for i in 0..word.len() { key = (key ^ word.byte(i).to_u64()) * 0x100000001b3u64 }
+        key *= 0x100000001b3u64
+    }
+    key
+}
+
+priv fn build_prefix(part: str) -> bool {
+    let args: Vec<str> = []
+    let direct = false
+    if !command_words(part, mut args, mut direct) || !direct || args.len() == 0 { return false }
+    match check_basename(args[0], false) {
+        "python" | "python3" | "node" | "bash" | "sh" | "make" | "cmake" |
+        "cargo" | "go" | "gcc" | "cc" | "clang" | "rustc" | "npm" | "pnpm" | "yarn" => true,
+        _ => false,
+    }
+}
+
+@export("zarya_check")
+pub fn identify_check(mut out: Check, command: [u8], tail: bool) {
+    out = Check {}
+    let raw = std.bytes.to_str(command) ?? return
+    let start = 0u64
+    if tail {
+        // A simple build && test chain is only a hint for a direct rerun.
+        let split = raw.rfind("&&") ?? return
+        for part in std.text.split(raw[..split].clone(), "&&") {
+            if !build_prefix(part) { return }
+        }
+        start = split + 2
+    }
+    let text = check_trim(raw[start..])
+    let merge = text.ends_with(" 2>&1") || text.ends_with("\t2>&1")
+    let end = if merge { text.len() - 4 } else { text.len() }
+    let args: Vec<str> = []
+    let direct = false
+    if !command_words(text[..end], mut args, mut direct) { return }
+    let i = 0u64
+    if i < args.len() && args[i] == "time" { i += 1 }
+    if i < args.len() && args[i] == "timeout" {
+        if i + 1 >= args.len() || !duration_arg(args[i + 1]) { return }
+        i += 2
+    }
+    for j in i..args.len() {
+        match args[j] {
+            "--help" | "-h" | "--version" | "--collect-only" | "--co" | "--no-run" | "--list" | "--dry-run" => return,
+            _ => {},
+        }
+    }
+    let runner = command_runner(args[i..])
+    if runner == .Unknown { return }
+    out = Check { runner, direct, key: check_key(args[i..]) }
+}
+
+test "masked commands retain the suite key but never a passing status" {
+    let cmd = Check {}
+    identify_check(mut cmd, "time timeout 3.5m pytest -q 2>&1", false)
+    assert cmd.runner == .Pytest && cmd.direct
+    let key = cmd.key
+    identify_check(mut cmd, "pytest -q 2>&1 | tail", false)
+    assert cmd.runner == .Pytest && !cmd.direct && cmd.key == key
+    identify_check(mut cmd, "pytest --collect-only", false)
+    assert cmd.runner == .Unknown
+    identify_check(mut cmd, "make && pytest -q", true)
+    assert cmd.runner == .Pytest && cmd.key == key
+}
+
+// The host's Unicode regular expressions identify lines. Keep the exact
+// first name (at most 65 Unicode scalars), never a hash or a clipped label.
+@repr(C)
+pub struct Report {
+    pub ran: u64 = 0
+    pub named_len: u64 = 0
+    pub named: [u8; 260] = [0; 260]
+    pub explicit_only: bool = false
+    pub go_verbose: bool = false
+    pub go_case: bool = false
+    pub positive: bool = false
+    pub negative: bool = false
+    pub passed_case: bool = false
+    pub reported_pass: bool = false
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum Finding {
+    Finish, Bad, GoCase, GoSummary, Ran, Ok, Skipped, NodeCase, NodeSummary,
+    Fraction, Good, Count, Named,
+}
+
+priv fn report_number(digits: [u8], fallback: u64) -> u64 {
+    if digits.len == 0 { return fallback }
+    let n = 0u64
+    for c in digits {
+        if !std.text.is_ascii_digit(c) { return fallback }
+        let digit = (c - '0').to_u64()
+        if n > (std.u64.MAX - digit) / 10 { return fallback }
+        n = n * 10 + digit
+    }
+    n
+}
+
+priv fn same_nonzero(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let nonzero = false
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+        if a[i] != '0' { nonzero = true }
+    }
+    nonzero
+}
+
+priv fn named_check(mut r: Report, bytes: [u8]) {
+    if r.explicit_only || r.positive { return }
+    let name = std.text.ascii_lower_str(std.bytes.to_str(bytes) ?? return)
+    match name {
+        "all" | "build" | "check" | "tests" | "test" => return,
+        _ => {},
+    }
+    assert name.len() <= r.named.len()
+    if r.named_len != 0 {
+        if r.named_len != name.len() { r.positive = true }
+        else {
+            for i in 0..name.len() {
+                if r.named[i] != name.byte(i) { r.positive = true; break }
+            }
+        }
+    }
+    r.named_len = name.len()
+    let _ = std.slice.copy_bytes(mut r.named, name)
+}
+
+@export("zarya_evidence")
+pub fn evidence(mut r: Report, kind: Finding, a: [u8], b: [u8]) -> bool {
+    if r.negative { return false }
+    match kind {
+        .Finish => {},
+        .Bad => { r.negative = true },
+        .GoCase => { if r.go_verbose { r.go_case = true } },
+        .GoSummary => { if r.go_verbose && r.go_case { r.positive = true } },
+        .Ran => {
+            let n = report_number(a, 0)
+            if n == 0 || r.ran != 0 { r.negative = true }
+            r.ran = n
+        },
+        .Ok | .Skipped => {
+            let skipped = if kind == .Ok { 0u64 } else { report_number(a, std.u64.MAX) }
+            if skipped < r.ran { r.positive = true } else { r.negative = true }
+            r.ran = 0
+        },
+        .NodeCase => {
+            let name = std.bytes.to_str(a) ?? return false
+            if !name.contains(" # SKIP") && !name.contains(" # TODO") { r.passed_case = true }
+        },
+        .NodeSummary => { r.reported_pass = true },
+        .Fraction => {
+            if same_nonzero(a, b) { r.positive = true } else { r.negative = true }
+        },
+        .Good => { r.positive = true },
+        .Count => { if !r.explicit_only { r.positive = true } },
+        .Named => { named_check(mut r, a) },
+    }
+    !r.negative && r.ran == 0 && (r.positive || (r.passed_case && r.reported_pass))
+}
+
+test "explicit failures survive all later output and skipped tests do not run" {
+    let r = Report {}
+    assert !evidence(mut r, .Ran, "23", "")
+    assert !evidence(mut r, .Skipped, "23", "")
+    assert !evidence(mut r, .Good, "", "")
+    let p = Report { explicit_only: true }
+    assert !evidence(mut p, .Count, "", "")
+    assert evidence(mut p, .Fraction, "02", "02")
+    assert !evidence(mut p, .Fraction, "02", "2")
+    assert !evidence(mut p, .Finish, "", "")
+}

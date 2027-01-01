@@ -14,7 +14,10 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "SOURCE_FILES.txt"
 PINS = {
+    "LICENSES/LuaJIT-COPYRIGHT.txt": "5b79fb4754728487cf43d55b213bb68369912484f2dd7ab68380435e994bce39",
+    "LICENSES/Blood-Unicode-3.0.txt": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96",
     "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "LICENSES/Blood-MIT.txt": "b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021",
     "LICENSES/Pi-MIT.txt": "0567286d50b2c4b4afae9b98caa0824e38e68ea3bb9382782232e0af372cd1ef",
     "reader/vendor/pele/LICENSE": "311bccc30de6f7b9cbfb64232bb0c911ccb2191abe316550813ae25b2c7925b9",
     "reader/vendor/pele/ascii.js": "e7bc54b0ffb2ae9307cd0f85104df185387d8f9f25ec79a13d46c3dcb26d595b",
@@ -26,9 +29,22 @@ REQUIRED = set(PINS) | {
     MANIFEST, "THIRD_PARTY.md", "SECURITY.md",
     "engine/THIRD_PARTY.md", "engine/LICENSE", "engine/native/ORIGINS.md",
     "engine/licenses/QEngine.txt", "engine/licenses/Strata-ggml.txt", "engine/licenses/ggml.txt",
-    "tools/models.json", "engine/ze/models.json", "zarya.py", "core/Cargo.lock", "reader/Cargo.lock",
+    "tools/models.json", "engine/ze/models.json", "zarya.py", "tools/build_luajit.py",
+    "tools/launcher/main.blood", "core/native/main.blood", "core/standalone/main.blood",
+    "core/posix/main.blood", "core/posix/files.c", "core/posix/guide.blood", "core/posix/session_store.c",
+    "core/posix/interrupt.blood", "core/posix/interrupt.c", "core/posix/input.blood",
+    "core/posix/reader_tty.blood", "core/posix/reader_tty.c", "core/native/reader_view.blood",
+    "core/native/reader_project.blood", "core/native/reader_cli.blood",
+    "core/posix/build.blood", "core/posix/build.c", "core/posix/build_cgroup.h", "core/posix/build_seccomp.h",
+    "core/posix/filter.blood", "core/posix/filter.c", "core/posix/sandbox_linux.c",
+    "core/posix/sandbox_linux.h", "core/posix/supervise_linux.c", "core/posix/supervise_linux.h",
+    "core/native/image_attach.blood", "core/native/image_paste.blood", "core/native/clipboard_win.c",
+    "tools/posix_setup.py", "core/posix/profiles.blood", "core/native/plugin.blood",
+    "core/native/plugin_vm.c", "core/native/plugin.lua",
+    "core/posix/create.blood", "core/posix/replace.blood", "core/posix/project_publish.c",
+    "core/posix/session.blood", "core/native/replay_rows.blood", "reader/blood/reader_blocks.blood",
 }
-SUFFIXES = set(".md .txt .lua .py .rs .toml .lock .h .c .cpp .cu .cuh .inc .css .html .js "
+SUFFIXES = set(".md .txt .lua .py .rs .blood .toml .lock .h .c .cpp .cu .cuh .inc .css .html .js "
                ".mmd .cmd .ps1 .json .sha256 .yml .yaml .QEngine".split())
 DOTFILES = {".gitignore", ".gitattributes"}
 LOCAL = {"target", "build", "cache", "out", "dist", "venv", "__pycache__", "node_modules"}
@@ -47,7 +63,7 @@ def review_path(name):
                     and name != "core/.cargo/config.toml") or
                    re.match(r"(?i)^(?:aux|prn|con|nul|lpt\d|com\d)(?:\.|$)", p)
                    for p in parts)
-            or (name not in PINS and parts[-1] not in DOTFILES | {"LICENSE"}
+            or (name != "core/shader/zarya.hlsl" and name not in PINS and parts[-1] not in DOTFILES | {"LICENSE"}
                 and PurePosixPath(name).suffix not in SUFFIXES)):
         raise ValueError(f"Unexpected source path {name!r}")
 
@@ -111,10 +127,42 @@ def check_index(root, files):
             raise ValueError(f"Staged content differs from reviewed source {name}")
 
 
-def check(root=ROOT, *, index=False):
+# These paths require the legacy Rust session archive or Cargo even though
+# their file extensions are shared with the standalone build.
+REFERENCE_ONLY = {"tools/blood_client.py", "tools/project.py", "tools/test_reference.py",
+                  "core/blood/reference.md"}
+
+
+def rust_input(name):
+    path = PurePosixPath(name.casefold())
+    return (path.as_posix() in REFERENCE_ONLY or path.parts[:2] in {("core", "client"), ("core", "host")}
+            or path.suffix in {".rs", ".rlib", ".rmeta"} or ".cargo" in path.parts
+            or path.name in {"cargo.lock", "cargo.toml", "rust-toolchain", "rust-toolchain.toml"})
+
+
+def blood_sources(files):
+    """Filter only after the *whole* input inventory has passed review."""
+    selected = {name: data for name, data in files.items() if not rust_input(name)}
+    selected[MANIFEST] = ("\n".join(sorted(selected)) + "\n").encode("ascii")
+    return selected
+
+
+def write_sources(destination, files):
+    destination.mkdir(parents=True, exist_ok=False)
+    for name, content in files.items():
+        review_path(name)
+        path = destination / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(content)
+
+
+def reviewed_sources(root=ROOT, *, index=False):
     names = source(root, MANIFEST).decode("ascii").splitlines()
     if names != sorted(names) or len(set(n.casefold() for n in names)) != len(names):
         raise ValueError("Sort the inventory and remove duplicate or case-colliding paths")
+    if legacy := [name for name in names if rust_input(name)]:
+        raise ValueError(f"Legacy Rust inputs belong in the reference tree: {legacy}")
     if missing := REQUIRED.difference(names):
         raise ValueError(f"Required sources missing {sorted(missing)}")
     files = {name: source(root, name) for name in names}
@@ -124,14 +172,25 @@ def check(root=ROOT, *, index=False):
         raise ValueError("Client and engine license files differ")
     if index:
         check_index(root, files)
-    return len(files)
+    return files
+
+
+def check(root=ROOT, *, index=False):
+    return len(reviewed_sources(root, index=index))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index", action="store_true", help="Check staged files and contents too")
+    parser.add_argument("--export-blood", type=Path, metavar="NEW_DIRECTORY",
+                        help="Export reviewed build inputs without the Rust and Cargo sources")
     args = parser.parse_args()
     try:
-        print(f"{check(index=args.index)} reviewed source files checked")
+        files = reviewed_sources(index=args.index)
+        print(f"{len(files)} reviewed source files checked")
+        if args.export_blood:
+            selected = blood_sources(files)
+            write_sources(args.export_blood, selected)
+            print(f"Exported {len(selected)} Blood build inputs to {args.export_blood}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

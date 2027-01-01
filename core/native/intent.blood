@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+// This state belongs to one task. Never reconstruct permissions from history,
+// a tool name, a slash command in model output or a previous operator answer.
+priv struct TaskReview {
+    roles: Vec<CrewProfile> = []
+    image: str = ""
+    // Borrowed only by the lead for a single, operator-initiated task.
+    goal_vm: u64 = 0
+    goal_case: str = ""
+    goal_met: bool = false
+    plugin: ToolProfile = ToolProfile {}
+    documents: GlossTask = GlossTask {}
+    spec: SpecState = SpecState {}
+    draft: DraftFile = DraftFile {}
+    reminders: u64 = 0
+    title: str = ""
+    started: bool = false
+    cancelled: bool = false
+    leave: bool = false
+    private_chat: bool = false
+    stats_ok: bool = true
+    verified: bool = false
+}
+
+// Check all operations first, including any read ahead of the first write.
+// A denied batch never acquires read coverage and is never replayed.
+priv fn intent_blocked(mut review: TaskReview, batch: [ProjectCall]) -> bool {
+    if review.spec.mode != .Auto && review.spec.mode != .Intent { return false }
+    for call in batch {
+        if call.error != "" { continue }
+        // A delegated writer has the same review barrier as a direct edit.
+        let action = if call.name == "subagent" && !crew_inspector(call.crew) { "agent" } else { call.name.clone() }
+        let permit = spec_step(mut review.spec, .Permit, action, false)
+        if permit == .BeginIntent || permit == .Pending { return true }
+    }
+    false
+}
+
+priv fn review_input_ready(mut reader: std.io.StdinLineReader) -> bool
+    needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
+{
+    // On a console, discard pasted or buffered answers from before the
+    // proposal. Explicit --interactive pipes use one trusted script instead.
+    if std.sys.Stdio.is_tty(0) {
+        let input = ApprovalOS.handle(-10) ?? return false
+        reader = chat_reader()
+        if ApprovalOS.flush(input.address) == 0 { return false }
+    }
+    true
+}

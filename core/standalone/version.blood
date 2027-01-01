@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: Apache-2.0
+// Shared by the standalone chat and the project client.
+priv const VERSION: str = "0.1.0"

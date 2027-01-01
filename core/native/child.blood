@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: Apache-2.0
+// Protected Windows x64 tools. The caller has pinned the executable,
+// approved the paths and environment, and retains the PSEC handle. Never
+// detach a process or release its resources while descendants are running.
+priv shareable extern service ChildPipe {
+    fn create(mut reader: u64, mut writer: u64, security: u64, size: u32) -> i32 = "CreatePipe"
+    fn peek(pipe: u64, data: u64, capacity: u32, read: u64, mut available: u32, left: u64) -> i32 = "PeekNamedPipe"
+    fn pause(ms: u32) = "Sleep"
+    fn wake_event(security: u64, manual: i32, signalled: i32, name: u64) -> u64 = "CreateEventW"
+    fn wake(event: u64) -> i32 = "SetEvent"
+}
+
+priv const CHILD_TAIL: u64 = 50 * 1024
+priv const CHILD_FLOOD: u64 = 50 * 1024 * 1024
+
+@derive(Copy, Eq)
+priv enum ChildStop { None, Timeout, Flood, Descendants, Cancelled, Console, Unconfirmed }
+
+priv struct ChildReport {
+    output: std.bytes.Bytes
+    log: TrialLog = TrialLog {}
+    // A process can return any DWORD. Only inspect code when error is zero.
+    code: u32 = 0
+    error: u32 = 0
+    launch_error: bool = false
+    awaiting_shell: bool = false
+    drained: bool = false
+    stop: ChildStop = .None
+    truncated: bool = false
+    cancelled: bool = false
+}
+
+priv fn child_valid(program: str, cwd: str, psec: u64, timeout_ms: u64) -> bool {
+    win_owned(psec) && timeout_ms > 0 && timeout_ms <= 3600000 &&
+        psec_path(program, false) && psec_path(cwd, false)
+}
+
+// Compact by batches to avoid copying the whole window on each small write.
+// Keep an exact byte suffix on return, including data before a timeout.
+priv fn child_trim(mut report: ChildReport) {
+    let n = report.output.len()
+    if n <= CHILD_TAIL { return }
+    let tail = std.bytes.Bytes.with_capacity(CHILD_TAIL * 2)
+    tail.push_bytes(report.output.view_of()[n - CHILD_TAIL..])
+    report.output = move tail
+    report.truncated = true
+}
+
+priv fn child_payload(mut report: ChildReport, mut received: u64, data: [u8]) -> bool {
+    // Bash acknowledges startup before evaluating the payload. Remove only
+    // the first NUL, preserving even warnings printed before the marker.
+    if report.awaiting_shell {
+        let marker = std.bytes.find_byte(data, 0, data.len, 0)
+        if marker != data.len {
+            report.awaiting_shell = false
+            return child_bytes(mut report, mut received, data[..marker])
+                && child_bytes(mut report, mut received, data[marker + 1..])
+        }
+    }
+    child_bytes(mut report, mut received, data)
+}
+
+priv fn child_bytes(mut report: ChildReport, mut received: u64, data: [u8]) -> bool {
+    trial_bytes(mut report.log, data)
+    report.output.push_bytes(data)
+    if report.output.len() >= CHILD_TAIL * 2 { child_trim(mut report) }
+    received += data.len()
+    received <= CHILD_FLOOD
+}
+
+// A direct program has no handshake. Its exit status can never establish
+// that the program did no work, even if it returned no visible output.
+priv fn shell_not_started(report: ChildReport) -> bool {
+    report.awaiting_shell && report.drained && report.error == 0 && report.stop == .None
+        && report.code == 0xc0000142 && report.output.len() == 0 && !report.truncated
+}
+
+// WinLaunch duplicates only the two endpoints handed to win_start. Closing
+// the write side of stdin before launch gives the child immediate EOF.
+priv fn child_launch(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
+                     writer: u64, psec: u64, mut child: WinChild) -> u32
+    needs { ChildPipe, WinJobs, WinLaunch, std.Unsafe }
+{
+    let input = 0u64
+    let empty = 0u64
+    if ChildPipe.create(mut input, mut empty, 0, 0) == 0 { return win_failure() }
+    defer { let _ = WinLaunch.close(input) }
+    if WinLaunch.close(empty) == 0 { return win_failure() }
+    win_start(.Protected, true, exe, mut command, env, folder, input, writer, psec, mut child)
+}
+
+priv fn child_console_error(mut report: ChildReport) -> u32 {
+    report.stop = .Console
+    31
+}
+
+priv fn child_cancel(mut report: ChildReport) -> u32 {
+    report.cancelled = true
+    report.stop = .Cancelled
+    995 // ERROR_OPERATION_ABORTED
+}
+
+// A lifecycle owns its pipe and its kill-on-close job/process handles. Its
+// caller must retain the existing PSEC handle, input pins and output grants
+// until child_life_finish has completed. Polling alone does not create a
+// background worker and does not make it safe to leave the owning scope.
+
+priv struct ChildLife {
+    child: WinChild = WinChild {}
+    reader: u64 = 0
+    writer: u64 = 0
+    began: u64 = 0
+    deadline: u64 = 0
+    received: u64 = 0
+    ended: bool = false
+    eof: bool = false
+    linger: u64 = 0
+    kill_until: u64 = 0
+    done: bool = false
+    result: u32 = 0
+    started: bool = false
+    finished: bool = false
+}
+
+// Allocate the output pipe independently of terminal setup, as in the
+// original synchronous path. Even a failed prepare needs finish.
+priv fn child_life_prepare(mut life: ChildLife) -> bool needs { ChildPipe, WinLaunch } {
+    if life.started || life.finished || life.done || life.reader != 0 || life.writer != 0 {
+        life.done = true
+        life.result = 87
+        return false
+    }
+    if ChildPipe.create(mut life.reader, mut life.writer, 0, 65536) == 0 {
+        life.result = win_failure()
+        life.done = true
+        return false
+    }
+    true
+}
+
+// On every outcome, including an error, the caller owns life until finish.
+// No partial child result can become a successful completion.
+priv fn child_life_start(mut life: ChildLife, exe: [u16], mut command: [u16], env: [u16], folder: [u16],
+                         psec: u64, timeout_ms: u64, mut report: ChildReport)
+    needs { ChildPipe, WinJobs, WinLaunch, std.Unsafe, std.sys.Clock }
+{
+    if life.started || life.finished || life.done || !win_owned(life.reader) || !win_owned(life.writer) {
+        life.done = true
+        life.result = 87
+        return
+    }
+    if !win_owned(psec) || timeout_ms == 0 || timeout_ms > 3600000 {
+        life.done = true
+        life.result = 87
+        return
+    }
+    life.began = std.sys.Clock.now()
+    life.deadline = life.began.saturating_add(timeout_ms * 1000000)
+    let started = child_launch(exe, mut command, env, folder, life.writer, psec, mut life.child)
+    let closed = WinLaunch.close(life.writer)
+    if closed != 0 { life.writer = 0 }
+    if started != 0 {
+        report.launch_error = true
+        life.result = started
+        life.done = true
+        return
+    }
+    life.started = true
+    if !win_owned(life.child.job) || !win_owned(life.child.process) {
+        if win_owned(life.child.process) { let _ = WinLaunch.stop(life.child.process, 1) }
+        report.stop = .Unconfirmed
+        life.result = 6
+        life.done = true
+        return
+    }
+    if closed == 0 {
+        life.result = win_failure()
+        life.done = true
+    }
+}
+
+// One bounded, nonblocking observation: check deadline and process before
+// consuming at most 16 KiB. Call repeatedly even while another component is
+// busy. EOF alone and an exited parent alone never imply a completed job.
+priv fn child_life_poll(mut life: ChildLife, mut report: ChildReport) -> bool
+    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.sys.Clock, std.Unsafe }
+{
+    if life.done { return true }
+    if !life.started || life.finished {
+        life.result = 87
+        life.done = true
+        return true
+    }
+    let now = std.sys.Clock.now()
+    if now >= life.deadline {
+        report.stop = .Timeout
+        life.result = 1460
+        life.done = true
+        return true
+    }
+    if !life.ended {
+        let status = process_wait(life.child.process, 0, mut report.code)
+        if status == 0 {
+            life.ended = true
+            life.linger = std.sys.Clock.now().saturating_add(100000000)
+        } else if status != 258 {
+            life.result = win_failure()
+            life.done = true
+            return true
+        }
+    } else if now >= life.linger && job_active(life.child.job) {
+        report.stop = .Descendants
+        life.result = 128
+        life.done = true
+        return true
+    }
+    if !life.eof {
+        let available = 0u32
+        if ChildPipe.peek(life.reader, 0, 0, 0, mut available, 0) == 0 {
+            let reason = win_failure()
+            if reason != 109 {
+                life.result = reason
+                life.done = true
+                return true
+            }
+            life.eof = true
+        } else if available != 0 {
+            let data: [u8; 16384] = [0; 16384]
+            let got = 0u32
+            let take = std.num.min(available.to_u64(), data.len())
+            if ProjectFs.read(life.reader, mut data, take.to_u32(), mut got, 0) == 0 {
+                life.result = win_failure()
+                life.done = true
+                return true
+            }
+            if got == 0 || got.to_u64() > take {
+                life.result = 30
+                life.done = true
+                return true
+            }
+            if !child_payload(mut report, mut life.received, data[..got.to_u64()]) {
+                report.stop = .Flood
+                life.result = 223
+                life.done = true
+                return true
+            }
+            return false
+        }
+    }
+    if life.ended {
+        if life.eof && !job_active(life.child.job) {
+            report.drained = true
+            life.done = true
+            return true
+        }
+        if now >= life.linger {
+            report.stop = .Descendants
+            life.result = 128
+            life.done = true
+            return true
+        }
+    }
+    false
+}
+
+// Explicit interruption is always an error, even at a successful-completion
+// boundary. A terminal failure takes precedence over a previous cancel.
+priv fn child_life_abort(mut life: ChildLife, mut report: ChildReport, console_error: bool) {
+    if life.finished { return }
+    report.drained = false
+    life.result = if console_error { child_console_error(mut report) } else { child_cancel(mut report) }
+    life.done = true
+}
+
+// Finish is mandatory and idempotent. A still-running job is cancelled;
+// query failure counts as active. Never release kill-on-close. Retain every
+// handle until the kill and bounded confirmation attempt have completed.
+priv fn child_life_finish(mut life: ChildLife, mut report: ChildReport) -> u32
+    needs { ChildPipe, WinJobs, WinLaunch, std.sys.Clock }
+{
+    while !child_life_reap(mut life, mut report) { std.sys.Clock.sleep(std.time.millis(2)) }
+    life.result
+}
+
+// Issue termination once. Allow the multi-job pump to visit the other
+// processes while this process group is still exiting.
+priv fn child_life_reap(mut life: ChildLife, mut report: ChildReport) -> bool
+    needs { WinJobs, WinLaunch, std.sys.Clock }
+{
+    if life.finished { return true }
+    if !life.done {
+        if life.started { child_life_abort(mut life, mut report, false) }
+        else { life.result = 87; life.done = true }
+    }
+    if life.result != 0 && win_owned(life.child.job) {
+        if life.kill_until == 0 {
+            let _ = job_kill(life.child.job)
+            life.kill_until = std.sys.Clock.now().saturating_add(2000000000)
+        }
+        if job_active(life.child.job) {
+            if std.sys.Clock.now() < life.kill_until { return false }
+            report.stop = .Unconfirmed
+            life.result = 1067
+        }
+    }
+    if win_owned(life.writer) { let _ = WinLaunch.close(life.writer); life.writer = 0 }
+    if win_owned(life.reader) { let _ = WinLaunch.close(life.reader); life.reader = 0 }
+    if win_owned(life.child.job) { let _ = WinLaunch.close(life.child.job); life.child.job = 0 }
+    if win_owned(life.child.process) { let _ = WinLaunch.close(life.child.process); life.child.process = 0 }
+    life.finished = true
+    true
+}
+
+// Transfer only after Bash acknowledges startup and the terminal is restored.
+priv fn child_run(exe: [u16], mut command: [u16], env: [u16], folder: [u16],
+                  psec: u64, timeout_ms: u64, mut report: ChildReport, interactive: bool, mut handoff: JobTransfer, ui: TuiScreen) -> u32
+    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.Unsafe, std.sys.Clock, ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
+{
+    let life = ChildLife {}
+    let prepared = child_life_prepare(mut life)
+    // Also guard unexpected early returns during future changes.
+    defer { let _ = child_life_finish(mut life, mut report) }
+    if !prepared { return child_life_finish(mut life, mut report) }
+    let watch = WatchState {}
+    let showing = interactive && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+    if showing && !wait_open(mut watch) {
+        child_life_abort(mut life, mut report, true)
+        return child_life_finish(mut life, mut report)
+    }
+    let live_opened = showing
+    defer { if live_opened { let _ = wait_finish(mut watch, ui) } }
+    child_life_start(mut life, exe, mut command, env, folder, psec, timeout_ms, mut report)
+    let heard = life.began
+    let poll_at = life.began
+    while !life.done {
+        let now = std.sys.Clock.now()
+        if showing && now >= poll_at {
+            let choice = wait_control(mut watch, ui, "Running bash", life.began, now, false)
+            if choice is .None { child_life_abort(mut life, mut report, true); break }
+            if choice == .Some(true) { child_life_abort(mut life, mut report, false); break }
+            poll_at = now.saturating_add(50000000)
+        }
+        let before = life.received
+        if child_life_poll(mut life, mut report) { break }
+        if before != life.received { heard = now }
+        if handoff.quiet != 0 && !report.awaiting_shell && !life.ended &&
+           (now.saturating_sub(heard) >= handoff.quiet || now.saturating_sub(life.began) >= handoff.patience) {
+            if live_opened {
+                let key = wait_control(mut watch, ui, "Running bash", life.began, std.sys.Clock.now(), true)
+                if key is .None { child_life_abort(mut life, mut report, true); break }
+                if key == .Some(true) { child_life_abort(mut life, mut report, false); break }
+                if !wait_finish(mut watch, ui) {
+                    child_life_abort(mut life, mut report, true)
+                    break
+                }
+                live_opened = false
+            }
+            handoff.pending = .Some(std.mem.replace(mut life, ChildLife { finished: true }))
+            return 0
+        }
+        // Drain actively without an extra PeekNamedPipe. When quiet, wake
+        // immediately on process exit instead of sleeping through completion.
+        if before != life.received { continue }
+        if life.ended { std.sys.Clock.sleep(std.time.millis(2)); continue }
+        let wait = WinJobs.wait(life.child.process, 4)
+        if wait != 0 && wait != 258 {
+            life.result = win_failure()
+            life.done = true
+        }
+    }
+    if live_opened {
+        let choice = wait_control(mut watch, ui, "Running bash", life.began, std.sys.Clock.now(), true)
+        if report.stop != .Unconfirmed {
+            if choice is .None { child_life_abort(mut life, mut report, true) }
+            else if choice == .Some(true) { child_life_abort(mut life, mut report, false) }
+        }
+    }
+    let result = child_life_finish(mut life, mut report)
+    if live_opened {
+        if !wait_finish(mut watch, ui) {
+            // Never hide failure to confirm termination behind a UI error.
+            if report.stop == .Unconfirmed { return result }
+            return child_console_error(mut report)
+        }
+        live_opened = false
+    }
+    result
+}
+
+test "child lifecycle aborts are errors and finished states are immutable" {
+    let life = ChildLife { started: true }
+    let report = ChildReport { output: std.bytes.Bytes.new() }
+    child_life_abort(mut life, mut report, false)
+    assert life.done && life.result == 995 && report.cancelled && report.stop == .Cancelled
+    life.finished = true
+    child_life_abort(mut life, mut report, true)
+    assert life.result == 995 && report.stop == .Cancelled
+}
+
+test "child lifecycle console failure suppresses success" {
+    let life = ChildLife { started: true, done: true }
+    let report = ChildReport { output: std.bytes.Bytes.new(), drained: true }
+    child_life_abort(mut life, mut report, true)
+    assert life.result == 31 && report.stop == .Console && !report.drained
+}
+
+test "child lifecycle stops on deadline before reading and finish is idempotent" {
+    provide { std.Unsafe } {
+        provide { std.sys.Clock.Live, ChildPipe, ProjectFs, WinJobs, WinLaunch } {
+            // No real handles. A poll that touches the process before the
+            // already-expired deadline would return a handle error instead.
+            let life = ChildLife { started: true, deadline: 0 }
+            let report = ChildReport { output: std.bytes.Bytes.new() }
+            assert child_life_poll(mut life, mut report)
+            assert report.stop == .Timeout && life.result == 1460 && !report.drained
+            assert child_life_finish(mut life, mut report) == 1460
+            assert child_life_finish(mut life, mut report) == 1460
+            assert life.finished && life.done && !report.cancelled
+
+            let other = ChildLife {}
+            assert child_life_poll(mut other, mut report) && other.result == 87
+            assert child_life_finish(mut other, mut report) == 87
+        }
+    }
+}
+
+priv fn protected_child(program: str, args: [str], cwd: str, vars: [(str, str)], psec: u64, timeout_ms: u64,
+                        trial: Trial, handshake: bool, interactive: bool, mut handoff: JobTransfer, ui: TuiScreen)
+    -> ChildReport needs { std.sys.Clock, std.Unsafe, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
+{
+    let bad = ChildReport { output: std.bytes.Bytes.new(), error: 87 }
+    if !child_valid(program, cwd, psec, timeout_ms) { return bad }
+    let exe = win_wide(program) ?? return bad
+    let folder = win_wide(cwd) ?? return bad
+    let command = win_command(program, args) ?? return bad
+    // Inherit nothing from the user. The caller supplies the complete set of
+    // trusted overrides. Keep the default tool UTF-8 convention.
+    let inherited: Vec<std.sys.EnvEntryBytes> = []
+    let env = win_env_block(move inherited, vars, true, .None) ?? return bad
+    let result = ChildReport { output: std.bytes.Bytes.new() }
+    result.awaiting_shell = handshake
+    result.log.watch = trial.build != "" || (trial.direct && trial.suite != "")
+    result.log.report.explicit_only = trial.reporter
+    result.log.report.go_verbose = trial.verbose
+    let n = command.len()
+    let status = child_run(exe, mut command.slice_mut(0, n), env, folder, psec, timeout_ms, mut result, interactive, mut handoff, ui)
+    result.error = status
+    child_trim(mut result)
+    result
+}
+
+test "protected tools require an absolute path, a PSEC handle and a finite deadline" {
+    assert child_valid("C:\\tools\\run.exe", "D:\\app", 44, 3600000)
+    assert !child_valid("run.exe", "D:\\app", 44, 60)
+    assert !child_valid("C:\\run.exe", "D:\\app\\..\\x", 44, 60)
+    assert !child_valid("C:\\run.exe", "D:\\app", 0, 60)
+    assert !child_valid("C:\\run.exe", "D:\\app", std.u64.MAX, 60)
+    assert !child_valid("C:\\run.exe", "D:\\app", 44, 0)
+    assert !child_valid("C:\\run.exe", "D:\\app", 44, std.u64.MAX)
+}
+
+test "invalid protected requests fail before creating a child" {
+    provide { std.Unsafe } {
+        provide { std.sys.Clock.Live, ChildPipe, WinJobs, WinLaunch, ProjectFs, ReaderOS, ApprovalOS, std.sys.SystemStdio, QuietActivity } {
+            let args: Vec<str> = []
+            let vars: Vec<(str, str)> = []
+            let handoff = JobTransfer {}
+            let result = protected_child("X:\\tools\\test.exe", args, "X:\\fixture", vars, 0, 500, Trial {}, false, false, mut handoff, TuiScreen {})
+            assert result.error == 87 && result.output.len() == 0
+            let malformed = protected_child("X:\\tools\\test.exe", ["a\x00b"], "X:\\fixture", vars, 44, 500, Trial {}, false, false, mut handoff, TuiScreen {})
+            assert malformed.error == 87 && malformed.output.len() == 0
+        }
+    }
+}
+
+test "protected output keeps only the final raw bytes and stops at the flood bound" {
+    let report = ChildReport { output: std.bytes.Bytes.new() }
+    let data = std.bytes.Bytes.new()
+    data.resize(CHILD_TAIL, 'a')
+    let n = 0u64
+    assert child_payload(mut report, mut n, data.view_of())
+    child_trim(mut report)
+    assert !report.truncated && n == CHILD_TAIL
+    assert child_payload(mut report, mut n, data.view_of())
+    assert report.truncated && report.output.len() == CHILD_TAIL
+    n = CHILD_FLOOD - 2
+    assert child_payload(mut report, mut n, b"\xff\x00")
+    assert !child_payload(mut report, mut n, "z")
+    child_trim(mut report)
+    assert report.output.len() == CHILD_TAIL
+    assert report.output.view_of()[CHILD_TAIL - 4..] == b"a\xff\x00z"
+}
+
+test "only a silent pre-acknowledgement failure after EOF permits another Bash launch" {
+    let r = ChildReport { output: std.bytes.Bytes.new(), code: 0xc0000142 }
+    r.drained = true
+    assert !shell_not_started(r)
+    r.awaiting_shell = true
+    r.drained = false
+    assert !shell_not_started(r)
+    r.drained = true
+    assert shell_not_started(r)
+    r.stop = .Timeout
+    assert !shell_not_started(r)
+    r.stop = .None
+    r.error = 5
+    assert !shell_not_started(r)
+    r.error = 0
+    r.code = 1
+    assert !shell_not_started(r)
+    r.code = 0xc0000142
+    let n = 0u64
+    assert child_payload(mut r, mut n, b"\x00")
+    assert !r.awaiting_shell && !shell_not_started(r) && n == 0 && r.output.len() == 0
+}
+
+test "a shell marker is removed before clipping and evidence, preserving all real bytes" {
+    let r = ChildReport { output: std.bytes.Bytes.new(), awaiting_shell: true, code: 0xc0000142, drained: true }
+    r.log.watch = true
+    let n = 0u64
+    assert child_payload(mut r, mut n, "warn")
+    assert !shell_not_started(r) && r.awaiting_shell
+    assert child_payload(mut r, mut n, b"ing\n\x001 test passed\n")
+    assert !r.awaiting_shell && trial_result(mut r.log)
+    assert child_payload(mut r, mut n, b"\x00data")
+    assert r.output.view_of() == b"warning\n1 test passed\n\x00data" && n == r.output.len()
+}
+
+test "child cancellation remains a failure and cannot retry the shell" {
+    let report = ChildReport { output: std.bytes.Bytes.new(), awaiting_shell: true, drained: true, code: 0xc0000142 }
+    assert child_cancel(mut report) == 995
+    assert report.cancelled && report.stop == .Cancelled && !shell_not_started(report)
+    // Failure to confirm termination must keep the caller's cancellation bit.
+    report.stop = .Unconfirmed
+    assert report.cancelled && !shell_not_started(report)
+}

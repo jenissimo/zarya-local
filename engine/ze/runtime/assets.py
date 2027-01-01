@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import hashlib
 from http.client import HTTPException, HTTPSConnection
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import shutil
 import stat
@@ -14,6 +14,14 @@ import tarfile
 import tempfile
 from urllib.parse import urljoin, urlsplit
 import zipfile
+
+try:
+    from ntpath import isreserved as windows_reserved
+except ImportError:  # Python 3.12 and earlier
+    from pathlib import PureWindowsPath
+
+    def windows_reserved(name):
+        return PureWindowsPath(name).is_reserved()
 
 
 @dataclass(frozen=True)
@@ -148,7 +156,7 @@ def _download(cache, asset):
 def _leaf(name):
     # Both release formats are flat after stripping the single macOS prefix.
     if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", name)
-            or name.endswith(".") or PureWindowsPath(name).is_reserved()):
+            or name.endswith(".") or windows_reserved(name)):
         raise ValueError(f"Unsafe runtime archive name {name!r}")
     return name
 

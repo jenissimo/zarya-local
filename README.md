@@ -2,19 +2,19 @@
 
 [Working with short contexts, project trust and test results](docs/HARNESS.md)
 
-Zarya is a terminal coding agent for a local model. It reads a project, edits files, runs commands, and checks its work. The Rust client owns file access, process tracking and recovery. LuaJIT extensions control the tools, prompts and reminders.
+Zarya is a terminal coding agent for a local model. The client uses Blood and LuaJIT on [Windows x64](core/native/README.md), [Linux x64 and Apple Silicon](core/posix/README.md). The [previous Rust client](https://github.com/jenissimo/zarya-local/tree/b126132da895cd5099b636d1fe01f167d1380665) is kept for compatibility comparisons.
 
-**Source preview.** One checkout contains the Rust and LuaJIT client, the document reader and [Zarya Engine](engine/README.md). The 16 GiB NVIDIA and Apple Silicon profiles are experimental. The first exercise runs without weights or credentials.
+**Source preview.** One checkout contains the client, the document reader and [Zarya Engine](engine/README.md). The 16 GiB profiles are experimental.
 
-Start with `python zarya.py setup` to test the client without a GPU. On macOS use `python3` and install the Xcode Command Line Tools for the client. On Apple Silicon try `python3 zarya.py app --check` for an offline inventory before setup. Read the [unified setup guide](docs/UNIFIED.md) before downloading models or starting an agent in a trusted project.
+Check the [Windows build prerequisites](docs/WINDOWS.md#developer-build) before running setup. On macOS use python3 and install the Xcode Command Line Tools. On Apple Silicon try `python3 zarya.py app --check` for an offline inventory before setup. Read the [unified setup guide](docs/UNIFIED.md) before downloading models or starting a project session.
 
-On Windows x64 with NVIDIA, try `python zarya.py app` after setup. The [first-run wizard](docs/WINDOWS.md) shows the proposed profile, asks where to work and requests permission to download missing files. The repository includes the source for a Rust launcher and a portable build with an embedded Python runtime. No prebuilt app is published yet.
+With NVIDIA on Windows x64, try `python zarya.py app` after setup. The [first-run wizard](docs/WINDOWS.md) shows the profile and asks before downloading files. The portable build includes a Blood launcher and an embedded Python runtime.
 
 [Русская инструкция](README.ru.md) · [Security boundaries](SECURITY.md) · [Recovery](docs/RECOVERY.md) · [Model setup](docs/MODELS.md) · [Hardware](docs/HARDWARE.md) · [Evaluation](docs/EVALUATION.md)
 
 ## Try the client in a temporary project
 
-Install Python 3.11 or newer, Rust 1.88 or newer with Cargo, Git and Bash. For Windows use the MSVC Rust toolchain and Visual Studio C++ build tools with the Windows SDK. On Linux install a C compiler and Make. LuaJIT builds with the Rust dependencies. The first build needs the crates in `core/Cargo.lock`, either in the Cargo cache or available for download.
+Use Python 3.11+ and Git. Windows x64 requires a compatible Blood compiler, LuaJIT sources, LLVM, MSVC and the Windows SDK. On Linux x64 and Apple Silicon, [prepare local Blood objects or supply a native compiler](core/posix/README.md#build) and the pinned LuaJIT archive before setup. On Linux install GCC, binutils and Make.
 
 Run from the top of this checkout.
 
@@ -22,11 +22,11 @@ Run from the top of this checkout.
 python zarya.py setup
 ~~~
 
-Setup builds a **new** directory at `out/zarya`, reports hardware resources and runs a scripted demo. Repeating setup on this installation runs the checks again. Use `--prefix PATH` to choose another location. You can move that directory as a unit. Use `setup --offline` if the dependencies are cached. On systems with only `python3` use that executable throughout.
+Setup builds a new directory at out/zarya and runs a scripted loopback demo. Use `--prefix PATH` for another location. Use `python zarya.py demo` to test an existing installation.
 
 For a hardware report without compilation, run `python tools/hardware.py`. The [16 GiB profiles](docs/HARDWARE.md) are experimental. No model is downloaded by default. The [optional model cache](docs/CACHE.md) can check existing files or fetch missing files where available. The native engine requires a local build.
 
-The demo runs the installed client against a scripted loopback server. It writes and reads a greeting, then extracts a saved version to another folder and compares the bytes. It reports whether Windows process isolation is active and removes the disposable workspace on exit. The demo does not measure a model's ability to solve tasks.
+The Windows demo checks a private reply from a scripted server. Run `python zarya.py check --offline` for the wider client tests. Add `--wall` for protected shell tests. The Blood client includes the scene gallery, Windows radio, trusted Lua tool profiles and interactive undo and redo. For [upgrade and rollback checks](docs/WINDOWS.md#testing-an-upgrade-and-returning-to-the-previous-client) keep the previous client in its own directory.
 
 ## Run Glimmer locally
 
@@ -34,7 +34,7 @@ On Windows x64 with NVIDIA or on Apple Silicon, run `python zarya.py plan` from 
 
 **Apple Silicon.** Local inference requires macOS 26.2+ and native arm64 Python 3.11.1+. Choose either the default CPU profile below or [experimental TCQ2 with DFlash2 on Metal](docs/UNIFIED.md#tcq2-и-dflash2-на-metal). Each uses separate weights. The CPU profile uses MLX, mlx-kquant's ARM NEON kernels and Accelerate. It memory-maps IQ2_XS, uses a 4096-token window and runs without a draft model. Generation can be very slow if macOS has to keep reading evicted pages from disk.
 
-From the repository root, use the [local Python environment](docs/UNIFIED.md) to check the CPU profile and ask one question. The `ask` command works without building the Rust client. If weights are missing, add `--download` to `prepare` to fetch them at up to 8,000,000 bytes/s.
+From the repository root, use the [local Python environment](docs/UNIFIED.md) to check the CPU profile and ask one question. The `ask` command works without building the client. If weights are missing, add `--download` to `prepare` to fetch them at up to 8,000,000 bytes/s.
 
 ~~~sh
 .venv/bin/python zarya.py app --check
@@ -48,11 +48,11 @@ To try [hybrid inference](engine/docs/METAL.md), add `--gpu-layers N` to `plan`,
 
 [LayerFit TCQ2](engine/docs/METAL.md) streams packed weights to Metal one layer at a time. The weights and tokenizer require a separate 7.53 GB download. Select `--backend tcq` for `plan`, `prepare`, `ask`, `serve` and `run`. Images use the same Q8_0 projector on the CPU. For text, `--backend tcq --tcq-mapped` gives Metal direct read-only access to all 52 layers. The aligned cache needs an additional 6.29 GB of disk space. Under tighter memory limits, try `--tcq-cache-layers 20` without `--tcq-mapped`.
 
-On macOS the Rust client needs a task after the separator. From a trusted project after setup, replace the checkout path and run
+On macOS pass the project task after the separator. From a trusted project after setup, replace the checkout path and run
 
 ~~~sh
 ROOT=/path/to/zarya-local
-"$ROOT/.venv/bin/python" "$ROOT/zarya.py" run --backend cpu -- --protect -p "List the test commands for this project."
+"$ROOT/.venv/bin/python" "$ROOT/zarya.py" run --backend cpu -- --read-only -p "List the test commands for this project."
 ~~~
 
 All GPU modes on Mac are experimental, including full `--backend metal`. Short hybrid tests with 4, 12 and 20 GPU layers completed on an M1 Pro. An earlier GPU test with a draft model coincided with a kernel panic. Save your work before testing.
@@ -60,7 +60,7 @@ All GPU modes on Mac are experimental, including full `--backend metal`. Short h
 **Windows with NVIDIA.** If the plan fits, run `python zarya.py prepare --download` after setup. To build and provision in one step, use `python zarya.py setup --download`. From a trusted, disposable project, substitute the absolute path to your checkout and run
 
 ~~~sh
-python /path/to/zarya-local/zarya.py run -- --protect -p "List the test commands for this project."
+python /path/to/zarya-local/zarya.py run -- --read-only -p "List the test commands for this project."
 ~~~
 
 This launches the engine on loopback and stops it when the client exits. The agent can run commands with your permissions. [Recovery](docs/RECOVERY.md) provides limited undo and does not isolate processes.
@@ -89,7 +89,7 @@ City uses file activity from the read, edit, write and fetch tools. Directories 
 
 If the globe looks tall, press **→** in Orbit to widen it. **←** narrows it. The setting persists. You can also specify a terminal cell's pixel dimensions with `/orbit 10x23` or its height divided by its width with `/orbit 2.3`. Use `/orbit auto` to return to the console's reported proportions. When the terminal hides its font metrics, Orbit assumes a cell twice as tall as it is wide.
 
-The optional Windows [radio](plugins/radio/README.md) composes music in 16 live styles. With `/radio` on, the instruments display eight frequency bands from the audio stream. In `/fx full` each scene also reacts to the music. Build and install the radio plugin separately.
+The optional Windows [radio](plugins/radio/README.md) composes music in 16 live styles. With `/radio` on, the instruments display eight frequency bands from the audio stream. In `/fx full` each scene also reacts to the music. The Windows Blood project build embeds the synthesizer.
 
 ### Charts
 
@@ -166,7 +166,7 @@ Private chats start in the blue and teal `polar` theme. A **PRIVATE** badge stay
 
 Start a trusted local server that supports the [streaming tool protocol](docs/MODELS.md). Set its address and model ID explicitly. Use a throwaway project first. The examples below assume a running server at `127.0.0.1:18089`. Substitute your settings.
 
-For a loopback server with `/v1/models` use `python tools/project.py setup --connect 18089`. From a disposable project run the installed `start.py` with Python and your task. The script rechecks the server and applies the saved model ID and context cap to the client process. The following manual examples also work without a saved profile.
+Windows Blood reads the endpoint and model from the environment. If you installed in a custom directory, use that path below or pass it to `python zarya.py app --prefix DIR` for the Windows wizard. For Linux x64 and Apple Silicon, see the [POSIX Blood preview](core/posix/README.md) for installation and offline checks.
 
 **PowerShell**
 
@@ -175,17 +175,17 @@ $client = (Resolve-Path .\out\zarya\zarya.exe).Path
 $env:ZARYA_URL = 'http://127.0.0.1:18089/v1'
 $env:ZARYA_MODEL = 'muse-sm86'
 Set-Location C:\path\to\disposable-project
-& $client --protect --effort xhigh -p 'Find a boundary case, add a regression test, fix the bug and run the tests.'
+& $client --protect --sandbox --effort xhigh -p 'Find a boundary case, add a regression test, fix the bug and run the tests.'
 ~~~
 
 **Linux inside an isolated workspace**
 
 ~~~sh
-client="$(pwd)/out/zarya/zarya"
+client="$(pwd)/out/zarya/zarya-posix"
 export ZARYA_URL=http://127.0.0.1:18089/v1
 export ZARYA_MODEL=muse-sm86
 cd /path/to/disposable-project
-"$client" --protect --effort xhigh -p 'Find a boundary case, add a regression test, fix the bug and run the tests.'
+"$client" --read-only --effort xhigh -p 'Inspect the project and explain how to run its tests.'
 ~~~
 
 On Windows, omit `-p` for interactive mode. Use `--help` to list options. Headless mode takes a single task and supports `--json` for event output. Review the actual diff and test evidence before accepting a change. Use `--iterations` in the same directory to list recovery points.
@@ -194,12 +194,12 @@ If the demo reports missing Windows process isolation, see [Security](SECURITY.m
 
 ## Where the boundaries are
 
-* A model can execute shell commands. Use trusted tools and an isolated account or container for unfamiliar code. On Windows a compatible Git Bash and OS are required for process isolation. If unavailable, commands may still run. Linux relies on the surrounding environment.
+* Use trusted tools and an isolated account or container for unfamiliar code. On Windows Blood, shell commands require `--sandbox`, compatible Git Bash and Windows PSEC. If isolation fails, the task stops. Shell access to the project starts read-only. The agent can still edit files through its file tools. See [command checks](core/native/README.md#windows-command-checks) for output permissions.
 * The client uses plaintext HTTP. The endpoint receives the conversation and tool content. Keep it local and see [security guidance](SECURITY.md) before working with sensitive files.
 * `--protect` is opt-in and stores copies of eligible project files outside the project. A check is tied to a particular version. An unrecognized test report may require manual review. Keep an independent backup.
 
 ## Develop
 
-Run `python tools/project.py check` after building. Use `--lua lua` to include the standalone Lua rule tests. On a Windows machine with compatible Git Bash, add `--wall` to require the native isolation test. See [Contributing](CONTRIBUTING.md) for the release checklist.
+Run `python zarya.py check --offline` after building. On Windows add `--wall` to exercise native isolation with compatible Git Bash. For a clean Windows rebuild see [Contributing](CONTRIBUTING.md).
 
 Original Zarya code is licensed under [Apache-2.0](LICENSE). The [third-party inventory](THIRD_PARTY.md) describes included components and their separate terms.

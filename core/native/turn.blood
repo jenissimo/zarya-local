@@ -1,0 +1,911 @@
+// SPDX-License-Identifier: Apache-2.0
+// One user task. Store only valid OpenAI message rows. Never insert a bare
+// argument fragment, tool result, file name or model delta into a JSON string.
+priv struct ProjectCall {
+    external: bool = false
+    extension: bool = false
+    id: str
+    name: str
+    args: str
+    valid: bool
+    input: ToolInput
+    change: FileChange
+    check: ShellCheck
+    job: JobRequest = JobRequest {}
+    fetch: FetchArgs = FetchArgs {}
+    crew: CrewRequest = CrewRequest {}
+    question: InterviewQuestion
+    error: str
+}
+
+priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str], outputs: [str], ask_output: bool, network: bool, mode: SpecMode, delegate: bool, allowed: [str], protect: bool, profiles: [CrewProfile]) -> Option<Vec<ProjectCall>> needs { SseHost, ProjectFs } {
+    let batch: Vec<ProjectCall> = []
+    let doc = std.json.Doc.new()
+    for i in 0..a.calls.len() {
+        let c = a.calls[i]
+        let name = c.name.to_str() ?? return .None
+        if !replay_label(c.id, 512) || !replay_label(name, 128) { return .None }
+        let changing = name == "edit" || name == "write"
+        if c.args.len() > (if changing { CHANGE_ARGS } else { 65536u64 }) { return .None }
+        let args = c.args.to_str() ?? return .None
+        let valid = decode(mut doc, args, detached_sink()) == .Ok && doc.root().is_object()
+        let input = ToolInput {}
+        let change = FileChange {}
+        let check = ShellCheck {}
+        let job = JobRequest {}
+        let crew = CrewRequest {}
+        let question = InterviewQuestion {}
+        let fetch = FetchArgs {}
+        if (name == "fetch" || name == "subagent") && a.calls.len() != 1 { return .None }
+        let error = if !valid { "error: expected a JSON argument object" }
+            else if name == "subagent" {
+                if !delegate { "error: subagents are unavailable in this context." }
+                else {
+                    let why = crew_args_with(doc.root(), mut crew, profiles)
+                    if why == "" { "" } else { "error: $why" }
+                }
+            }
+            else if name == "ask_user" && !read_only && (mode == .Interview || mode == .Auto || mode == .Direct) {
+                interview_args(doc.root(), mut question)
+            } else if workflow_requested(name) && !read_only && mode == .Auto { workflow_args(name, doc.root()) }
+            else if name == "fetch" {
+                if network && !read_only && writable.len == 0 && fetch_mode(mode) {
+                    fetch_args(doc.root(), mut fetch)
+                } else { "error: downloads require the interactive lead agent after review" }
+            }
+            else if changing && read_only { "error: read-only project access" }
+            else if changing { change_arguments(name, doc.root(), mut change) }
+            else if name == "bash" && sandbox && !read_only { check_args(doc.root(), mut check) }
+            else if name == "job" && sandbox && !read_only { job_args(doc.root(), mut job) }
+            else { tool_arguments(name, doc.root(), mut input) }
+        if name == "fetch" && error == "" { change.path = fetch.path.clone() }
+        let path = if changing { change.path } else { input.path }
+        let external = (changing || inspecting(name)) && project_drive(path)
+        if error == "" && external {
+            let folder = !changing && name != "read"
+            if writable.len != 0 || access_roots_resolve(allowed, path, folder) is .None {
+                error = "error: outside granted folders. Only the operator can grant access."
+            } else if changing && protect {
+                error = "error: --protect snapshots cover only the project. External folders are read-only."
+            } else if changing && (mode == .Spec || mode == .Interview) {
+                error = "error: only the project's SPEC.md may be changed while drafting."
+            }
+        } else if changing && error == "" && project_parts(change.path, false) is .None {
+            error = "error: expected an ordinary project-relative file path"
+        }
+        if changing && error == "" && !may_change(writable, change.path) {
+            error = "error: file outside assigned write scope"
+        }
+        if error == "" && check.output != "" {
+            if writable.len != 0 || (!ask_output && !output_allowed(outputs, check.output)) {
+                error = "error: no permission for this output directory"
+            } else if ask_output && a.calls.len() > 1 {
+                return .None
+            }
+        }
+        // Check search syntax before a batch can publish earlier writes.
+        // Drop each matcher here to bound peak memory across up to 32 calls.
+        if a.calls.len() > 1 && error == "" && (name == "grep" || name == "find") {
+            let plan = PathGlob {}
+            let query = GrepQuery {}
+            error = search_prepare(name, input, mut plan, mut query)
+        }
+        // A UI decision must not change the interpretation of other calls
+        // decoded in the same answer, even when it is the last call.
+        if a.calls.len() > 1 && (error != "" || name == "ask_user" || workflow_requested(name)) { return .None }
+        batch.push(ProjectCall { id: c.id.clone(), name, args, valid, input, change, check, job, fetch, crew, question, error, external })
+    }
+    .Some(move batch)
+}
+
+priv fn initial_checkpoint(mut state: Recovery, mut pins: Vec<u64>, sandbox: bool) -> str
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
+{
+    let dir = journal_folder(mut pins) ?? return "Cannot open a separate local recovery store."
+    if !recovery_start(mut state, dir, sandbox) { return "Cannot save the initial recovery point or audit record." }
+    ""
+}
+
+// Only a protected one-shot task can carry the drained startup probe.
+// Close it while opening the recovery store and publishing the first snapshot.
+// Even a failed checkpoint must join the closer before returning to the caller.
+priv fn start_recovery(mut state: Recovery, mut pins: Vec<u64>, sandbox: bool, mut startup: WinSandbox) -> str
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock, Psec, std.tasks.Tasks }
+{
+    if startup.handle == 0 || std.tasks.Tasks.width() <= 1 {
+        psec_release(mut startup)
+        return initial_checkpoint(mut state, mut pins, sandbox)
+    }
+    let pending = std.sync.Mutex.new(std.mem.replace(mut startup, WinSandbox {}))
+    let result = scope(max_concurrency = 2) {
+        let closer = fork {
+            let wall = pending.with { mut slot => std.mem.replace(mut slot, WinSandbox {}) }
+            psec_release(mut wall)
+            true
+        }
+        let problem = initial_checkpoint(mut state, mut pins, sandbox)
+        let _ = std.tasks.Task.join_ok(move closer)
+        problem
+    }
+    let rest = std.sync.Mutex.into_inner(move pending)
+    psec_release(mut rest)
+    result
+}
+
+priv fn project_task(settings: Options, config: ChatConfig, task: str, mut history: Vec<str>,
+                     mut log: SessionLog, mut session_pins: Vec<u64>, aborted: [str], mut space: OutputSpace, mut network: FetchGrants, mut last_job: u32, mut startup: WinSandbox,
+                     mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen) -> u8
+    needs { ChatLua, PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity, std.tasks.Tasks }
+{
+    space.declined.clear()
+    fetch_reset(mut network)
+    let head = Head { events: settings.flags.events }
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    if settings.save && log.dir == "" && session_home(mut log, true, mut session_pins) != .Present {
+        return project_end(mut head, "Cannot open the project session directory.")
+    }
+    let profile = review.plugin.handle
+    if profile != 0 && plugin_step(profile, "task", "", task, 1) != .Some("") {
+        return project_end(mut head, PLUGIN_RUN_ERROR)
+    }
+    history.push(image_history_row(task, review.image))
+    let state = Recovery {}
+    if settings.protect {
+        // Tool-free private chat never enters this function.
+        state.advice.enabled = !settings.flags.private_chat && !settings.flags.chat && !settings.read_only &&
+            (std.sys.Env.var("ZARYA_RISK_JUDGE") ?? "") == "1"
+        let problem = start_recovery(mut state, mut pins, settings.sandbox, mut startup)
+        if problem != "" { return project_end(mut head, problem) }
+    }
+    let answer = FinalAnswer {}
+    let book = job_book()
+    book.count = last_job
+    let wake = if settings.sandbox { ChildPipe.wake_event(0, 0, 0, 0) } else { 0u64 }
+    defer { if win_owned(wake) { let _ = WinLaunch.close(wake) } }
+    let bus = std.sync.Mutex.new(JobQueue { wake })
+    let error = if settings.sandbox {
+        scope(max_concurrency = 2) {
+            let enabled = win_owned(wake) && std.tasks.Tasks.width() > 1
+            let task_pump = fork {
+                if enabled { pump_run(bus, wake) }
+                true
+            }
+            let problem = project_loop(settings, config, task, mut head, mut state, mut answer, mut history,
+                         mut log, mut session_pins, aborted, mut space, mut network, mut review, mut reader, mut ui, bus, mut book)
+            bus.with { mut queue => queue.closing = true }
+            if enabled { let _ = ChildPipe.wake(wake) }
+            let _ = std.tasks.Task.join_ok(move task_pump)
+            problem
+        }
+    } else {
+        project_loop(settings, config, task, mut head, mut state, mut answer, mut history,
+                             mut log, mut session_pins, aborted, mut space, mut network, mut review, mut reader, mut ui, bus, mut book)
+    }
+    state.advice.enabled = false
+    let unused = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: false }
+    let clean = job_collect(bus, mut book, mut state, unused, settings.model)
+    let queue = std.sync.Mutex.into_inner(move bus)
+    if !clean || queue.failed || queue.slots.len() != 0 || book.leases.len_linear() != 0 {
+        error = "Cannot confirm sandbox job shutdown and recovery."
+    }
+    last_job = book.count
+    job_release(move book)
+    // A failed collection can leave other finished jobs in the queue.
+    // Their walls have now closed, so the remaining pins can be released.
+    for slot in queue.slots { project_release(slot.pins) }
+    if profile != 0 && !review.plugin.failed {
+        let phase = if error != "" { "error" } else if review.cancelled { "cancelled" } else { "done" }
+        if plugin_step(profile, "settled", "", phase, 1) != .Some("") && error == "" { error = PLUGIN_RUN_ERROR }
+    }
+    if !recovery_finish(mut state, false) || !recovery_close(mut state, error != "", review.cancelled) {
+        return project_end(mut head, "Cannot save the final recovery point. Check the project before proceeding.")
+    }
+    review.verified = state.verified
+    if error != "" || review.cancelled || state.notice != "" || state.incident || state.warned || state.lost.len() > 0 {
+        review.goal_met = false
+    }
+    if state.notice != "" && state.notice != state.announced {
+        if head.events {
+            if !event_line(mut head, .Note, Fields {}, state.notice, "", "") { return 1 }
+        } else if !tui_message(mut ui, .Note, state.notice) { return 1 }
+    }
+    if error != "" { return project_end(mut head, error) }
+    if review.cancelled {
+        // Before the first model request only engine startup can be
+        // cancelled. Retain its specific message across the next repaint.
+        if !tui_add(mut ui, .Note, if review.started { ui_word(settings.language, "Task cancelled") } else { ENGINE_CANCELLED }) { return 1 }
+        return 0
+    }
+    if !head.events { return if tui_message(mut ui, .Answer, answer.text) { 0 } else { 1 } }
+    if !event_line(mut head, .Answer, answer.fields, answer.text, answer.finish, "") { return 1 }
+    project_end(mut head, "")
+}
+
+priv struct FinalAnswer {
+    fields: Fields = Fields {}
+    text: str = ""
+    finish: str = ""
+}
+
+priv fn fetch_mode(mode: SpecMode) -> bool {
+    mode != .Spec && mode != .Interview && mode != .Intent
+}
+
+priv fn can_delegate(settings: Options, review: TaskReview) -> bool {
+    settings.task is .None && !settings.flags.private_chat && !settings.flags.chat && fetch_mode(review.spec.mode)
+}
+
+priv fn project_schema(settings: Options, review: TaskReview) -> str {
+    if review.plugin.handle != 0 {
+        let schema = review.plugin.schema
+        if !plugin_interview(review) { return schema.clone() }
+        let tools = schema[..schema.len() - 1].clone()
+        tools.push(",")
+        tools.push(INTERVIEW_TOOL)
+        tools.push("]")
+        return tools
+    }
+    let base = base_schema(settings, review)
+    if settings.allowed.len() > 0 {
+        base = base.replace("Project-relative ", "Project-relative or explicitly granted absolute ")
+    }
+    if !can_delegate(settings, review) { return base }
+    let tools = base[..base.len() - 1].clone()
+    tools.push(",")
+    tools.push(role_lead_tool(review.roles.view_linear()))
+    tools.push("]")
+    tools
+}
+
+priv fn base_schema(settings: Options, review: TaskReview) -> str {
+    if settings.read_only || review.spec.mode == .Intent { return INSPECT_SCHEMA }
+    let output = settings.ask_output || settings.outputs.len() > 0
+    if settings.network && fetch_mode(review.spec.mode) {
+        match review.spec.mode {
+            .Auto => return if output { AUTO_WEB_OUTPUT_SCHEMA } else if settings.sandbox { AUTO_WEB_SANDBOX_SCHEMA } else { AUTO_WEB_AGENT_SCHEMA },
+            .Direct => return if output { DIRECT_WEB_OUTPUT_SCHEMA } else if settings.sandbox { DIRECT_WEB_SANDBOX_SCHEMA } else { DIRECT_WEB_AGENT_SCHEMA },
+            _ => return if output { WEB_OUTPUT_SCHEMA } else if settings.sandbox { WEB_SANDBOX_SCHEMA } else { WEB_AGENT_SCHEMA },
+        }
+    }
+    match review.spec.mode {
+        .Spec => AGENT_SCHEMA,
+        .Interview => if review.spec.wrote || review.spec.answers >= 4 { AGENT_SCHEMA } else { DIRECT_AGENT_SCHEMA },
+        .Auto => if output { AUTO_OUTPUT_SCHEMA } else if settings.sandbox { AUTO_SANDBOX_SCHEMA } else { AUTO_AGENT_SCHEMA },
+        .Direct => if output { DIRECT_OUTPUT_SCHEMA } else if settings.sandbox { DIRECT_SANDBOX_SCHEMA } else { DIRECT_AGENT_SCHEMA },
+        _ => if output { OUTPUT_SCHEMA } else if settings.sandbox { SANDBOX_SCHEMA } else { AGENT_SCHEMA },
+    }
+}
+
+// Keep the current dialog alive if a pasted question cannot fit. Do this
+// before appending the user row or reserving a project recovery point.
+priv fn dialog_room(settings: Options, history: [str], question: str, review: TaskReview) -> bool {
+    let schema = project_schema(settings, review)
+    let bytes = schema.len()
+    for row in history { bytes += row.len() }
+    let turn = Budget {}
+    let edits: Vec<ContextReplacement> = []
+    let extra = image_history_row(question, review.image).len()
+    if !context_budget(history, schema, bytes, extra + image_budget(review.image), 1, settings.limit, mut turn, mut edits) { return false }
+    if review.image == "" { return true }
+    for edit in edits { bytes -= history[edit.index].len() - edit.wire.len() }
+    bytes + extra + review.image.len() + 4096 <= CHAT_BODY_LIMIT
+}
+
+// Only the immutable policy crosses into the worker. No command runs
+// until the foreground checkpoint and authorization have both succeeded.
+// The pump occupies a separate worker, so use the serial path at width <= 2.
+priv fn check_checkpoint(mut state: Recovery, risk: RiskClass, mut preview: CheckPreview) -> Option<Refusal>
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock, Psec, std.tasks.Tasks }
+{
+    let policy = std.mem.replace(mut preview.policy, std.bytes.Bytes.new())
+    let (decision, wall) = scope(max_concurrency = 2) {
+        let worker = fork {
+            let raw = WinSandbox {}
+            let _ = psec_attach(mut raw, policy.view_of())
+            move raw
+        }
+        let saved = recovery_begin(mut state, "bash", risk, false, "")
+        (saved, std.tasks.Task.join_ok(move worker))
+    }
+    preview.wall = move wall
+    preview.policy = move policy
+    decision
+}
+
+// Shared execution path for the lead and the one active role. A role cannot
+// enter the delegation branch, ask for grants, or hand a command to a job.
+priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: ModelLink, result_index: u64,
+                       child: bool, live: bool, draft: bool, overlap: bool, mut versions: Versions,
+                       mut state: Recovery, mut space: OutputSpace, mut network: FetchGrants,
+                       mut review: TaskReview, mut reader: std.io.StdinLineReader, ui: TuiScreen,
+                       bus: std.sync.Mutex<JobQueue>, mut book: JobBook, mut memory: CrewMemory,
+                       mut status: Fields, mut stop: bool, mut cancelled: bool, mut result: str) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, PeerCheck, EngineOS, Activity, std.tasks.Tasks }
+{
+    let tracked = settings.protect && issue == "" && (c.name == "edit" || c.name == "write" || c.name == "bash" || (c.name == "fetch" && c.fetch.path != ""))
+    let preview = CheckPreview {}
+    defer discard_preview(mut preview)
+    let proof = PublishProof { enabled: tracked && c.name != "bash" }
+    let accepted = true
+    let risk = RiskClass.Ordinary
+    let trial = Trial {}
+    if tracked {
+        if c.name == "bash" {
+            trial = trial_command(c.check)
+            if c.check.output != "" { trial.direct = false }
+        }
+        risk = recovery_risk(c)
+        let parallel = c.name == "bash" && settings.sandbox && !settings.read_only && !overlap &&
+            c.check.output == "" && !state.incident && risk != .Destructive && risk != .External &&
+            state.last.entries <= PREVIEW_ENTRIES && std.tasks.Tasks.width() > 2 &&
+            (std.sys.Env.var("ZARYA_WALL") ?? "") != "0"
+        let decision = if parallel && check_preview(c.check, mut preview) {
+            pump_retire_wait(bus)
+            check_checkpoint(mut state, risk, mut preview)
+        } else {
+            discard_preview(mut preview)
+            recovery_begin(mut state, c.name, risk, overlap, c.change.path)
+        }
+        let refusal = decision ?? return "Cannot save the recovery point. Tool not run."
+        accepted = refusal == .Allow
+        if accepted && overlap {
+            for j in 0..book.leases.len_linear() { book.leases[j].overlap = true }
+        }
+    }
+    result = if !accepted { "error: recovery policy refused this action. Use a focused project edit or a read-only inspection." }
+        else if issue != "" { issue.clone() }
+        else if c.name == "fetch" {
+            fetch_tool(c.fetch, mut network, state, mut versions, mut status.bad, live, mut cancelled, mut stop, mut proof, ui)
+        }
+        else if workflow_requested(c.name) {
+            workflow_decision(mut review, c.name, settings, mut reader, mut status.bad) ?? return "Cannot read the workflow selection."
+        }
+        else if c.name == "ask_user" {
+            let value = interview_ask(c.question, mut review, mut reader, ui.language) ?? return "Unable to collect the interview answer."
+            status.bad = review.cancelled
+            value
+        }
+        else if c.name == "bash" && settings.sandbox && !settings.read_only {
+            if !child && book.quiet == 0 && (bus.with { mut queue => queue.ready }) {
+                book.quiet = job_seconds("ZARYA_QUIET", 10000000000)
+                book.patience = job_seconds("ZARYA_PATIENCE", 20000000000)
+            }
+            let quiet = book.quiet
+            if child { book.quiet = 0 }
+            let checked = run_check(c.check, false, mut status, mut stop, mut trial, mut space, live, mut cancelled, bus, mut book, risk, ui, mut preview)
+            discard_preview(mut preview)
+            book.quiet = quiet
+            checked
+        }
+        else if c.name == "job" && settings.sandbox && !settings.read_only {
+            job_tool(c.job, bus, mut book, mut state, link, settings.model, mut status, mut stop, live, mut cancelled, ui)
+        }
+        else {
+            let ok = false
+            versions.result_index = result_index
+            let text = project_tool(c, settings, state, mut versions, mut ok, draft, child, mut proof)
+            status.bad = !ok
+            text
+        }
+    // Always audit partial changes, but never start a new model
+    // exchange on behalf of an interrupted command.
+    if cancelled || stop { state.advice.enabled = false }
+    if tracked && accepted && status.has_running {
+        let j = book.leases.len_linear() - 1
+        book.leases[j].before = state.last.clone()
+        book.leases[j].overlap = overlap
+    }
+    if tracked && accepted && !status.has_running {
+        let note = recovery_after(mut state, c.name, risk, !status.bad, trial, link, settings.model, c.check.output, overlap, c.change.path, proof) ?? {
+            state.warned = true
+            return "Recovery tracking is incomplete after the last tool. Check the project before proceeding."
+        }
+        if !status.bad && c.name != "bash" && !recovery_written(state.last, c.change.path, versions) {
+            state.warned = true
+            return "The recovery point does not contain the expected change. Check the project before proceeding."
+        }
+        result.push(note)
+    }
+    if live && !status.bad && !draft && !c.external && (c.name == "write" || c.name == "edit") {
+        gloss_record(mut review.documents, c.name, c.change.path)
+    }
+    if !c.external && !status.bad && (c.name == "write" || c.name == "edit" || (c.name == "fetch" && c.change.path != "")) {
+        crew_change(mut memory, c.change.path)
+    }
+    ""
+}
+
+priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head: Head, mut state: Recovery,
+                     mut answer: FinalAnswer, mut history: Vec<str>, mut log: SessionLog, mut pins: Vec<u64>,
+                     aborted: [str], mut space: OutputSpace, mut network: FetchGrants,
+                     mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen,
+                     bus: std.sync.Mutex<JobQueue>, mut book: JobBook) -> str
+    needs { ChatLua, PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity, std.tasks.Tasks }
+{
+    let image_index = history.len() - 1
+    let image_wire = if review.image == "" { "" } else { image_user_row(task, review.image) }
+    let bytes = image_budget(review.image)
+    for i in 1..history.len() { bytes += history[i].len() }
+    let first = true
+    let versions = Versions {}
+    let trail: Vec<u64> = []
+    let calls = 0u64
+    let interactive = settings.task is .None
+    let live = interactive && !head.events && watch_console()
+    // Keep one verified PID and model lease from delegation through delivery
+    // of its report to the lead. An ordinary turn still releases its lease
+    // before any user interaction. The outer defer covers every error exit.
+    let link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: live }
+    defer ModelAccess.close(mut link)
+    let continuing = false
+    let retried_format = false
+    let revisions = 0u64
+    loop {
+        if !continuing && !first {
+            ModelAccess.close(mut link)
+            link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: live }
+        }
+        if interactive { activity_mark(.Wait) }
+        let problem = if continuing { "" } else { engine_project_prepare(mut link, settings.model, config.effort, ui) }
+        continuing = false
+        if link.cancelled {
+            if first {
+                // No row was journalled and no model request was sent.
+                history.truncate(history.len() - 1)
+                review.cancelled = true
+                if !ui.enabled && !say(ENGINE_CANCELLED, true) { return "Cannot report cancellation." }
+                return ""
+            }
+            return cancel_task(mut review, mut log, mut history, [], "QEngine loading")
+        }
+        if problem != "" { return problem }
+        let turn = Budget {}
+        let schema = project_schema(settings, review)
+        let custom = review.plugin.handle != 0
+        if custom {
+            history[0] = chat_row("system", plugin_system(review, settings))
+        } else if interactive && !settings.read_only {
+            history[0] = chat_row("system", workflow_system(config.system, review.spec.mode))
+        }
+        if live && !first && Activity.pending() {
+            // A correction after a verdict requires another independent look.
+            if review.goal_vm != 0 && plugin_step(review.goal_vm, "result", "mutation", "", 1) != .Some("") { return GOAL_ERROR }
+            let issue = steer_deliver(mut history, mut log, mut ui, mut bytes, schema, link.limit)
+            if issue != "" { return issue }
+            trail.clear()
+            if ui.enabled && !tui_paint(mut ui) { return "Cannot update the project screen." }
+        }
+        let total = bytes + schema.len() + history[0].len()
+        let edits: Vec<ContextReplacement> = []
+        if !context_budget(history.view_linear(), schema, total, 0, 0, link.limit, mut turn, mut edits) {
+            return "Project task exceeds the configured context."
+        }
+        if interactive && edits.len() > 0 { activity_mark(.Fold) }
+        versions_fold(mut versions, edits.view_linear())
+        if first {
+            let title = if review.title == "" { task.clone() } else { review.title.clone() }
+            if !session_first(mut log, mut pins, title, aborted, history[history.len() - 1]) { return SESSION_ERROR }
+            crew_ask(mut log.crew, title)
+            review.started = true
+            first = false
+        }
+        let body = image_request(history.view_linear(), RequestOptions {
+            model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
+            effort: config.effort.clone(), tools: schema.clone(),
+            defaults: link.defaults.clone(),
+        }, edits.view_linear(), image_index, image_wire)
+        if body.len() > CHAT_BODY_LIMIT { return "Project request exceeds the local server body limit." }
+        let stream = chat_stream(turn.thoughts)
+        if live && ui.enabled && ui.active && !ui.tiny {
+            stream.preview = if ui.history.thoughts_open { .Expanded } else { .Text }
+        }
+        stream.allow_tools = true
+        stream.events = head.events
+        if !settings.read_only { stream.argument_limit = CHANGE_ARGS }
+        if interactive && !live && !say("  Thinking ...", true) { return "Cannot write the task status." }
+        let start = if head.events { std.sys.Clock.now() } else { 0u64 }
+        let lost = false
+        let received = if live { watch_post_checked(link, body.view_of(), mut stream, ui, mut lost) }
+            else { post_chat(link, body.view_of(), mut stream) }
+        if lost { return "Cannot restore the project terminal." }
+        // Keep the peer lease for an advisory exchange during a tool batch.
+        // Release it before a human review or a turn with no tool calls.
+        let hire = stream.answer.calls.len() == 1 && stream.answer.calls[0].name.view_of() == b"subagent"
+        if !received || (!state.advice.enabled && !hire) || stream.answer.calls.len() == 0 { ModelAccess.close(mut link) }
+        if stream.pulse.cancelled {
+            return cancel_task(mut review, mut log, mut history, [], "Generation")
+        }
+        // An explicit second Enter abandons *only* this generation. No
+        // partial assistant message, tool ID or cancellation is committed.
+        if live && Activity.urgent() { continue }
+        let complete = received && finish_stream(mut stream)
+        if live && complete {
+            let label = pulse_localized(stream.pulse, std.sys.Clock.now(), 96, true, ui.language)
+            if ui.enabled { ui.status = label.clone() }
+            else if !say("  $label", true) { return "Cannot write the task status." }
+        } else if interactive && complete && stream.answer.now.has_completion {
+            let tokens = stream.answer.now.completion
+            if !say("  $tokens tokens", true) { return "Cannot write the task status." }
+        }
+        if head.events {
+            let reason = inference_error(stream, received, complete)
+            if !inference_event(mut head, stream, start, std.sys.Clock.now(), reason) { return "Cannot write the task output." }
+        }
+        if !complete {
+            if retry_generation(stream, retried_format) && book.leases.len_linear() == 0 {
+                let reminder = chat_row("user", FORMAT_REMINDER)
+                let check = Budget {}
+                let changes: Vec<ContextReplacement> = []
+                if context_budget(history.view_linear(), schema, total, reminder.len(), 1, link.limit, mut check, mut changes) {
+                    if !session_message(mut log, reminder) { return SESSION_ERROR }
+                    bytes += reminder.len()
+                    history.push(move reminder)
+                    retried_format = true
+                    continue
+                }
+            }
+            return "Local model request failed or returned an incomplete response."
+        }
+        if ui.enabled && !tui_thoughts_add(mut ui, stream.answer.think.to_str() ?? "") {
+            return "Cannot display the completed thoughts."
+        }
+        if book.leases.len_linear() != 0 && !job_collect(bus, mut book, mut state, link, settings.model) {
+            return "Cannot confirm background job termination and recovery."
+        }
+        let fields = Fields { first: stream.answer.stream.context, second: stream.answer.stream.previous.completion }
+        if stream.answer.calls.len() == 0 {
+            if book.leases.len_linear() != 0 {
+                // No running process crosses the final checkpoint or a private
+                // transition. Shutdown at the scope boundary also covers errors.
+                bus.with { mut queue =>
+                    for j in 0..queue.slots.len() { queue.slots[j].stop = true }
+                    let _ = ChildPipe.wake(queue.wake)
+                }
+                for lease in book.leases.view_linear() {
+                    while pump_pending(bus, lease.id, false) { ChildPipe.pause(5) }
+                }
+                if !job_collect(bus, mut book, mut state, link, settings.model) {
+                    return "Cannot confirm the last background job."
+                }
+            }
+            if book.done.len() > 0 && !blank(stream.answer.text.view_of()) {
+                // Include the terminal status in the archived assistant row,
+                // never leave a stale running command in resumed context.
+                stream.answer.text.push_str(job_summary(book.done.view_linear()))
+                book.done.clear()
+            }
+            let empty: Vec<ProjectCall> = []
+            let saved = if settings.save || settings.task is .None { assistant_row(stream.answer, empty) } else { "" }
+            let text = chat_reply(mut stream) ?? return "Expected a final response."
+            if live && Activity.pending() {
+                if !session_message(mut log, saved) { return SESSION_ERROR }
+                bytes += saved.len()
+                history.push(move saved)
+                if !tui_message(mut ui, .Answer, text) { return "Cannot display the previous answer." }
+                continue
+            }
+            if review.spec.mode == .Intent || drafting(review) {
+                if !session_message(mut log, saved) { return SESSION_ERROR }
+                bytes += saved.len()
+                history.push(move saved)
+                if !tui_add(mut ui, .Answer, text) { return "Cannot display the proposal." }
+                if !tui_close(mut ui) { return "Cannot release the screen for review." }
+                activity_mark(.Hold)
+                let choice = if drafting(review) {
+                    draft_response(mut review, text, mut reader, ui.language) ?? return "Spec review ended without a decision."
+                } else {
+                    if !say(text, false) { return "Cannot show the proposal." }
+                    intent_decision(mut review, mut reader, ui.language) ?? return "Intent ended without a decision."
+                }
+                if !tui_open(mut ui) { return "Cannot reopen the project screen." }
+                let decision = chat_row("user", choice)
+                if !session_message(mut log, decision) { return SESSION_ERROR }
+                bytes += decision.len()
+                history.push(move decision)
+                if review.cancelled { return "" }
+                trail.clear()
+                continue
+            }
+            if custom && !review.plugin.failed {
+                let note = plugin_step(review.plugin.handle, "final", stream.answer.finish, text, 4096) ?? return PLUGIN_RUN_ERROR
+                if note != "" {
+                    if revisions >= 3 { return "The Lua profile reached its final review limit." }
+                    revisions += 1
+                    let draft = chat_row("assistant", text)
+                    let feedback = chat_row("user", "[Lua profile review] $note")
+                    let extra = draft.len() + feedback.len()
+                    let check = Budget {}
+                    let changes: Vec<ContextReplacement> = []
+                    if !context_budget(history.view_linear(), schema, total, extra, 2, link.limit, mut check, mut changes) {
+                        return "Insufficient context for the Lua profile review."
+                    }
+                    if !session_message(mut log, draft) || !session_message(mut log, feedback) { return SESSION_ERROR }
+                    history.push(move draft)
+                    history.push(move feedback)
+                    bytes += extra
+                    continue
+                }
+            }
+            // Do not seal the recovery journal until the goal loop is done.
+            // An approved intent, a spec review and a queued user correction
+            // always take precedence over a goal continuation.
+            if review.goal_vm != 0 {
+                let verdict = plugin_step(review.goal_vm, "finish", "", "", 4096) ?? return GOAL_ERROR
+                review.goal_met = verdict == "confirmed"
+                if verdict.starts_with("continue\n") {
+                    let reminder = chat_row("user", verdict[9..].clone())
+                    let check = Budget {}
+                    let changes: Vec<ContextReplacement> = []
+                    let extra = saved.len() + reminder.len()
+                    if context_budget(history.view_linear(), schema, total, extra, 2, link.limit, mut check, mut changes) {
+                        if !session_message(mut log, saved) || !session_message(mut log, reminder) { return SESSION_ERROR }
+                        history.push(move saved)
+                        history.push(move reminder)
+                        bytes += extra
+                        if !tui_message(mut ui, .Note, "Waiting for independent goal verification.") { return GOAL_ERROR }
+                        continue
+                    }
+                } else if !review.goal_met && verdict != "unconfirmed" { return GOAL_ERROR }
+            }
+            if settings.protect && settings.sandbox && !state.reminded && state.suites.len() > 0 {
+                if !recovery_finish(mut state, true) {
+                    return "Cannot save the recovery point for the current project. Check the project before proceeding."
+                }
+                if !state.concluded {
+                    let why = state.notice
+                    let follow_up = "$why Run only the affected check directly if appropriate and permitted. If verification is unavailable, report the limitation and finish. Do not start unrelated work."
+                    let draft = chat_row("assistant", text)
+                    let review = chat_row("user", follow_up)
+                    let extra = draft.len() + review.len()
+                    let check = Budget {}
+                    let changes: Vec<ContextReplacement> = []
+                    if !context_budget(history.view_linear(), schema, total, extra, 2, link.limit, mut check, mut changes) {
+                        return "Insufficient context for the final verification. Review the project."
+                    }
+                    if head.events && !event_line(mut head, .Note, Fields {}, why, "", "") { return "Cannot write the task output." }
+                    if head.events { state.announced = why.clone() }
+                    if !session_message(mut log, draft) || !session_message(mut log, review) { return SESSION_ERROR }
+                    history.push(move draft)
+                    history.push(move review)
+                    bytes += extra
+                    continue
+                }
+            }
+            if !session_message(mut log, saved) { return SESSION_ERROR }
+            if settings.task is .None { history.push(move saved) }
+            answer = FinalAnswer { text, fields, finish: stream.answer.finish.clone() }
+            return ""
+        }
+        // An interview decision always travels alone, directly to the host.
+        if custom && drafting(review) && stream.answer.calls.len() > 1 {
+            return "Call one Lua tool per turn while drafting. No calls ran."
+        }
+        let question = custom && plugin_interview(review) && stream.answer.calls.len() == 1 &&
+            (stream.answer.calls[0].name.to_str() ?? "") == "ask_user"
+        let batch = if custom && !question {
+            plugin_calls(review.plugin.handle, stream.answer) ?? return "Invalid calls for the selected Lua profile."
+        } else {
+            instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear(),
+                         settings.outputs.view_linear(), settings.ask_output, settings.network, review.spec.mode, can_delegate(settings, review),
+                         settings.allowed.view_linear(), settings.protect, review.roles.view_linear())
+                ?? return "Invalid tool call batch."
+        }
+        if state.advice.enabled {
+            let action = custom
+            for call in batch {
+                if call.name == "write" || call.name == "edit" || call.name == "bash" || (call.name == "fetch" && call.fetch.path != "") { action = true }
+            }
+            if !action && !hire { ModelAccess.close(mut link) }
+        }
+        let draft = drafting(review)
+        let refusal = if (!custom || question) && draft { draft_batch(mut review, batch.view_linear()) } else { "" }
+        let intent = !custom && intent_blocked(mut review, batch.view_linear())
+        let blocked = intent || refusal != ""
+        calls += batch.len()
+        if calls > 128 { return "Project tool call limit reached." }
+        if intent && !say("  Intent review required. No calls in this batch ran.", true) {
+            return "Cannot write the task status."
+        }
+        if head.events && !event_line(mut head, .Answer, fields, stream.answer.text.view_of(), stream.answer.finish, "") { return "Cannot write the task output." }
+        let row = assistant_row(stream.answer, batch.view_linear())
+        if !session_message(mut log, row) { return SESSION_ERROR }
+        bytes += row.len()
+        history.push(move row)
+        versions.turn += 1
+        let hook_failed = false
+        for i in 0..batch.len() {
+            let c = batch[i]
+            if head.events && !event_line(mut head, .Call, Fields {}, c.id, c.name, event_arguments(c)) { return "Cannot write the task output." }
+            let index = calls - batch.len() + i + 1
+            if interactive && !blocked && !dialog_tool(c.name, index, false, false, 0, 0, mut ui) { return "Cannot write the task status." }
+            let began = if interactive || head.events || settings.save || c.extension { std.sys.Clock.now() } else { 0u64 }
+            let status = Fields { bad: true }
+            let stop = false
+            let cancelled = false
+            if book.leases.len_linear() != 0 && !job_collect(bus, mut book, mut state, link, settings.model) {
+                return "Cannot confirm background check completion."
+            }
+            let overlap = book.leases.len_linear() != 0
+            let ask = c.name == "ask_user" || workflow_requested(c.name)
+            let approval = settings.ask_output && c.name == "bash" && c.check.output != ""
+            if interactive && !blocked { activity_mark(if ask || approval { .Hold } else { .Tool }) }
+            if live && !blocked {
+                let tool = match c.name { "bash" => 1u64, "job" => 2u64, "edit" => 3u64, "write" => 4u64, _ => 0u64 }
+                let _ = Activity.metric("call", tool)
+            }
+            // Once corrected, let a read-only batch finish, but do not
+            // apply stale effects or present stale permission questions.
+            let issue = if live && Activity.pending() && (c.extension || !inspecting(c.name)) {
+                STEER_SKIPPED
+            } else if refusal != "" {
+                "error: No calls in this batch ran. $refusal"
+            } else if intent {
+                "error: No calls in this batch ran. $INTENT_REQUEST"
+            } else if c.error == "" && job_conflict(book, c) {
+                "error: wait for or stop the running job before changing files or starting this command."
+            } else if c.error == "" && c.name == "bash" && c.check.output != "" {
+                output_permission(settings, c.check, mut space)
+            } else { c.error.clone() }
+            let judging = review.goal_vm != 0 && c.name == "subagent" && c.crew.agent == "judge"
+            if judging && issue == "" && !overlap {
+                if state.incident || state.warned || state.lost.len() > 0 {
+                    issue = "error: Data preservation remains unresolved. Resolve it or report the blocker."
+                } else {
+                    let refused = plugin_step(review.goal_vm, "allow", "", "", 4096) ?? return GOAL_ERROR
+                    if refused != "" { issue = "error: $refused" }
+                    else {
+                        review.goal_case = plugin_step(review.goal_vm, "case", "", "", 131072) ?? return GOAL_ERROR
+                        if review.goal_case == "" { return GOAL_ERROR }
+                    }
+                }
+            }
+            if interactive && !blocked && approval && issue == "" { activity_mark(.Tool) }
+            let result = ""
+            if c.name == "subagent" || c.extension { log.crew.published.clear() }
+            // Multi-line decisions own the normal scrollback, even in a
+            // small console. Never accept input on top of a clipped frame.
+            let question = ui.active && ask && issue == ""
+            if question && !tui_close(mut ui) { return "Cannot release the screen for the question." }
+            let observed = c.extension && issue == "" && !review.plugin.failed
+            if observed {
+                let veto = plugin_step(review.plugin.handle, "before", c.name, "", 4096)
+                if veto is .None { hook_failed = true; review.plugin.failed = true }
+                else {
+                    let reason = veto ?? ""
+                    if reason != "" { issue = "error: $reason" }
+                }
+            }
+            let failure = if c.extension && review.plugin.failed {
+                PLUGIN_RUN_ERROR
+            } else if c.extension && issue != "" {
+                if plugin_step(review.plugin.handle, "skip", c.name, "", 1) != .Some("") { return PLUGIN_RUN_ERROR }
+                result = issue.clone()
+                ""
+            } else if c.extension {
+                plugin_action(c, settings, link, history.len(), live, draft, overlap, mut versions, mut state,
+                              mut space, mut network, mut review, mut reader, ui, bus, mut book, mut log.crew,
+                              mut status, mut stop, mut cancelled, mut result)
+            } else if c.name == "subagent" && issue == "" {
+                if overlap {
+                    result = "error: wait for or stop active jobs before starting a subagent."
+                    ""
+                } else {
+                    crew_run(c.crew, settings, config, link, live, mut state, mut space, mut network, mut review,
+                             mut reader, mut ui, bus, mut book, mut log.crew, mut status, mut stop, mut cancelled, mut result)
+                }
+            } else {
+                project_action(c, issue, settings, link, history.len(), false, live, draft, overlap, mut versions,
+                              mut state, mut space, mut network, mut review, mut reader, ui, bus, mut book, mut log.crew,
+                              mut status, mut stop, mut cancelled, mut result)
+            }
+            if question && !tui_open(mut ui) { return "Cannot restore the screen after the question." }
+            if observed && failure == "" && !stop && !cancelled {
+                let seconds = event_seconds(began, std.sys.Clock.now())
+                let flag = if status.bad { "1" } else { "0" }
+                let note = plugin_step(review.plugin.handle, "outcome", seconds, "$flag$result", 4096)
+                if note is .None { hook_failed = true; failure = PLUGIN_RUN_ERROR }
+                else {
+                    let detail = note ?? ""
+                    if detail != "" { result.push("\n[Lua profile] "); result.push(detail) }
+                }
+            }
+            // A profile can fail after a committed write. Keep the normal
+            // result, session and recovery path, including published files.
+            if c.extension && failure == PLUGIN_RUN_ERROR {
+                review.plugin.failed = true
+                status.bad = true
+                result = "error: $PLUGIN_RUN_ERROR"
+                for j in 0..versions.files.len() {
+                    if versions.files[j].proof == history.len() { versions.files[j].whole = false }
+                }
+            } else if failure != "" { return failure }
+            if review.goal_vm != 0 && !cancelled && !stop && issue == "" {
+                if judging && !overlap {
+                    let ok = if status.bad { "bad" } else { "ok" }
+                    let note = plugin_step(review.goal_vm, "report", ok, result, 4096) ?? return GOAL_ERROR
+                    review.goal_case = ""
+                    if note != "" { result.push("\n"); result.push(note) }
+                } else if !judging {
+                    let writer = c.name == "write" || c.name == "edit" ||
+                        (c.name == "subagent" && !crew_inspector(c.crew)) ||
+                        (c.name == "fetch" && c.fetch.path != "")
+                    let action = if writer { "mutation" } else { c.name.clone() }
+                    let bad = if status.bad { "bad" } else { "" }
+                    if plugin_step(review.goal_vm, "result", action, bad, 1) != .Some("") { return GOAL_ERROR }
+                }
+            }
+            if !c.extension && !status.bad && (draft || (review.spec.mode == .Auto && inspecting(c.name))) {
+                draft_complete(mut review, c, versions, result)
+            }
+            let reply = result_row(c.id, result)
+            if interactive || head.events || settings.save {
+                let end = std.sys.Clock.now()
+                let seconds = event_seconds(began, end)
+                if interactive && !blocked {
+                    activity_mark(.Wait)
+                    if !Activity.result(status.bad, end.saturating_sub(began) / 1000000) { review.stats_ok = false }
+                }
+                if !session_result(mut log, reply, c, status.bad, seconds) { return SESSION_ERROR }
+                if interactive && !blocked && !dialog_tool(c.name, index, true, status.bad, end.saturating_sub(began), status.running, mut ui) {
+                    return "Cannot write the task status."
+                }
+                if head.events && !event_line(mut head, .Result, status, result, "", seconds) { return "Cannot write the task output." }
+            }
+            if stop {
+                return if c.name == "fetch" { "Cannot confirm that the download stopped and the console was restored." }
+                    else { "Cannot confirm that the sandbox stopped and the console was restored." }
+            }
+            bytes += reply.len()
+            history.push(move reply)
+            if cancelled {
+                return cancel_task(mut review, mut log, mut history, batch.view_linear()[i + 1..],
+                                   if c.name == "fetch" { "Download" } else if c.name == "subagent" { "Generation" } else { "Command" })
+            }
+            if review.cancelled { return "" }
+            if c.name == "subagent" && issue == "" && !overlap { continuing = true }
+            if status.has_running { trail.clear(); continue }
+            // IDs change on every retry. A committed change breaks a cycle.
+            if (c.name == "edit" || c.name == "write" || (c.extension && log.crew.published.len() > 0)) && !status.bad {
+                trail.clear()
+                continue
+            }
+            let name = c.name
+            let args = c.args
+            let key = "$name\x00$args\x00$result"
+            trail.push(key.hash())
+            trail.push(1)
+            if stalled(trail.view_linear(), 0) && !(live && Activity.pending()) { return "Repeated tool results. Stopped project task." }
+        }
+        // Pair every call with a journal result, including the disabled
+        // remainder of the batch. Do not let the model mask a broken hook.
+        if hook_failed { return PLUGIN_RUN_ERROR }
+    }
+}
+
+test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs" {
+    provide { std.Unsafe } {
+        provide { DetachedSse, ProjectFs } {
+            let a = new_answer()
+            a.text.push_str("test\"")
+            a.think.push_str("x\n")
+            let name = std.bytes.Bytes.new()
+            name.push_str("read")
+            let args = std.bytes.Bytes.new()
+            args.push_str("{\"path\":\"я\"}")
+            a.calls.push(SseCall { id: "\"x", name, args })
+            let writable: Vec<str> = []
+            let .Some(batch) = instructions(a, true, false, writable, writable, false, false, .Open, false, writable, false, []) else { assert false; return }
+            assert batch[0].valid
+            let row = assistant_row(a, batch.view_linear())
+            let doc = std.json.Doc.new()
+            assert decode(mut doc, row, detached_sink()) == .Ok
+            assert row.contains("\"reasoning_content\":\"x\\n\"")
+            assert row.contains("\"arguments\":\"{\\\"path\\\":\\\"я\\\"}\"")
+            assert result_row("\"x", "\n") == "{\"role\":\"tool\",\"tool_call_id\":\"\\\"x\",\"content\":\"\\n\"}"
+        }
+    }
+}

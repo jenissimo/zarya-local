@@ -1,14 +1,13 @@
 """First run and local profile tests. Mock server binds only to loopback."""
-from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
-import project
 import start
 
 
@@ -66,6 +65,9 @@ class Setup(unittest.TestCase):
     def test_saved_profile(self):
         with tempfile.TemporaryDirectory() as folder:
             prefix=Path(folder)
+            (prefix / ("zarya.exe" if os.name == "nt" else "zarya")).touch()
+            if os.name != "nt":
+                (prefix / "zarya-posix").touch()
             row={"model":"test","port":18089,"context":65536}
             start.save(prefix,row)
             start.save(prefix,row)
@@ -74,9 +76,10 @@ class Setup(unittest.TestCase):
             self.assertEqual(json.loads((prefix/start.NAME).read_bytes()),row)
             with patch.object(start,"BASE",prefix),patch.object(start,"discover",return_value={**row,"context":8192}),\
                  patch.dict("os.environ",{"ZARYA_WALL":"0","ZARYA_LUA":"local","ZARYA_LANG":"ru","ZARYA_PROTECT":"1",
-                                          "ZARYA_REQUIRE_SANDBOX":"1","ZARYA_STREAM_TIMEOUT":"30"}),\
+                                          "ZARYA_REQUIRE_SANDBOX":"1","ZARYA_STREAM_TIMEOUT":"30",
+                                          "ZARYA_NO_SESSION":"1"}),\
                  patch("sys.argv",["start.py","--protect"]),patch("subprocess.call",return_value=0) as run:
-                self.assertEqual(start.launch(),0)
+                self.assertEqual(start.launch(reference=True),0)
                 env=run.call_args.kwargs["env"]
                 self.assertEqual(env["ZARYA_CONTEXT"],"8192")
                 self.assertEqual(env["ZARYA_URL"],"http://127.0.0.1:18089/v1")
@@ -84,31 +87,45 @@ class Setup(unittest.TestCase):
                 self.assertEqual(env["ZARYA_PROTECT"],"1")
                 self.assertEqual(env["ZARYA_REQUIRE_SANDBOX"],"1")
                 self.assertEqual(env["ZARYA_STREAM_TIMEOUT"],"30")
+                self.assertEqual(env["ZARYA_NO_SESSION"],"1")
                 self.assertNotIn("ZARYA_WALL",env)
                 self.assertNotIn("ZARYA_LUA",env)
+            (prefix / "native-blood.txt").write_bytes(b"zarya-blood-v1\n")
+            for value, expected in ((None, "1"), ("0", "0"), ("1", "1"), ("2", "1"), ("00", "1")):
+                incoming = {"ZARYA_LUA": "untrusted"}
+                if value is not None:
+                    incoming["ZARYA_TUI"] = value
+                with self.subTest(value=value), patch.object(start,"BASE",prefix), \
+                     patch.object(start,"discover",return_value={**row,"context":8192}), \
+                     patch.dict("os.environ",incoming,clear=True), patch("sys.argv",["start.py"]), \
+                     patch("subprocess.call",return_value=0) as run:
+                    self.assertEqual(start.launch(),0)
+                    env = run.call_args.kwargs["env"]
+                    self.assertEqual(env.get("ZARYA_TUI"),expected if os.name == "nt" else None)
+                    self.assertNotIn("ZARYA_LUA",env)
+            (prefix / "native-blood.txt").unlink()
+            with patch.object(start,"BASE",prefix), patch.object(start,"discover",return_value=row), \
+                 patch.dict("os.environ",{"ZARYA_TUI":"0"},clear=True), patch("sys.argv",["start.py"]), \
+                 patch("subprocess.call",return_value=0) as run:
+                self.assertEqual(start.launch(reference=True),0)
+                self.assertNotIn("ZARYA_TUI",run.call_args.kwargs["env"])
             with patch("sys.argv",["start.py","--model","different"]),self.assertRaises(ValueError):
                 start.launch()
 
-    @patch("builtins.print")
-    def test_download_policy(self, _print):
-        with tempfile.TemporaryDirectory() as folder,patch.object(project,"build"),\
-             patch.object(project,"doctor"),patch.object(project,"demo"),\
-             patch.object(project.hardware,"detect") as detect,patch.object(project.model_cache,"ensure") as fetch:
-            args=Namespace(prefix=Path(folder)/"new",offline=False,model=None,connect=None,context=None,
-                           download_models=True,cache=None)
-            for profile in ("nvidia-16gb","apple-silicon-16gb","external"):
-                detect.return_value={"profile":{"id":profile}}
-                with self.assertRaises(ValueError):
-                    project.setup(args)
-            args.offline=True
-            with self.assertRaises(ValueError):
-                project.setup(args)
-            fetch.assert_not_called()
-            args.offline=False
-            detect.return_value={"profile":{"id":"nvidia-24gb"}}
-            project.setup(args)
-            fetch.assert_called_once_with(project.model_cache.DEFAULT_CACHE,download=True)
-
+    def test_missing_blood_does_not_launch_reference(self):
+        with tempfile.TemporaryDirectory() as folder:
+            prefix = Path(folder)
+            legacy = prefix / ("zarya.exe" if os.name == "nt" else "zarya")
+            legacy.touch()
+            row = {"model": "test", "port": 18089, "context": 8192}
+            start.save(prefix, row)
+            with patch.object(start, "BASE", prefix), patch.object(start, "discover", return_value=row), \
+                 patch("sys.argv", ["start.py"]), patch("subprocess.call", return_value=0) as run:
+                with self.assertRaisesRegex(ValueError, "Blood"):
+                    start.launch()
+                run.assert_not_called()
+                self.assertEqual(start.launch(reference=True), 0)
+                self.assertEqual(run.call_args.args[0][0], legacy)
 
 if __name__=="__main__":
     unittest.main()

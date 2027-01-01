@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: Apache-2.0
+priv const CHAT_INPUT_LIMIT: u64 = 16 * 1024 * 1024
+
+@derive(Copy)
+priv struct ChatInputError {}
+
+// Keep unread bytes between prompts. The line limit excludes LF or CRLF.
+priv fn chat_reader() -> std.io.StdinLineReader {
+    std.io.StdinLineReader.new(std.io.Options.bounded(CHAT_INPUT_LIMIT))
+}
+
+priv fn read_prompt(mut reader: std.io.StdinLineReader) -> Option<str>
+    needs { std.sys.Stdio } fails { ChatInputError }
+{
+    reader.next_line() catch { _ => fail ChatInputError {} }
+}
+
+// -p - consumes the original UTF-8 text, including CRLF and any final newline.
+priv fn read_task() -> Option<str> needs { std.sys.Stdio } {
+    let input = std.sys.Stdio.read_all_bytes(CHAT_INPUT_LIMIT) catch { std.sys.IoError { .. } => return .None }
+    .Some(input.into_str() ?? return .None)
+}
+
+// Pasted Windows input can carry a BOM or invisible spacing at either
+// edge. Normalize only for command dispatch. Never rewrite ordinary input.
+priv fn command_edge(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || c == 0xfeff || c == 0x061c || (c >= 0x200b && c <= 0x200f)
+        || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x2069)
+}
+
+priv fn dialog_trim(text: str) -> str {
+    let lo = 0u64
+    let hi = text.len()
+    while lo < hi {
+        let d = std.text.decode_char(text, lo)
+        if !command_edge(d.c) { break }
+        lo += d.len
+    }
+    while hi > lo {
+        let start = text.floor_char_boundary(hi - 1)
+        if !command_edge(std.text.decode_char(text, start).c) { break }
+        hi = start
+    }
+    text[lo..hi].clone()
+}
+
+// Render controls as visible Unicode escapes, including 8-bit CSI/OSC and
+// bidi overrides. Only LF may move the terminal cursor. CRLF becomes LF.
+priv fn console_line(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let c = d.c
+        if (c < 32 && c != 10) || (c >= 127 && c <= 159) ||
+           c == 0x061c || c == 0x200e || c == 0x200f ||
+           (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) {
+            out.push_str_range(text, start, i - start)
+            start = i + d.len
+            if c != 13 || start == text.len() || text.byte(start) != '\n' {
+                out.push_str("\\u")
+                out.push_hex(c.to_u64(), 4, .Lower)
+            }
+        }
+        i += d.len
+    }
+    out.push_str_range(text, start, text.len() - start)
+    out.push_byte('\n')
+    out
+}
+
+priv fn say(text: str, error: bool) -> bool needs { std.sys.Stdio } {
+    let line = console_line(text)
+    if error {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(line.view_of()) catch { std.sys.IoError { .. } => return false }
+    } else {
+        std.sys.Stdio.write_out_no_sigpipe(line.view_of()) catch { std.sys.IoError { .. } => return false }
+    }
+    true
+}
+
+test "console escapes terminal controls without confusing them with UTF-8 continuation bytes" {
+    let line = console_line("Заря 🐈\r\n\x1b]52;c;data\x07\rX\u{009b}2J\u{202e}")
+    assert line.to_str()? == "Заря 🐈\n\\u001b]52;c;data\\u0007\\u000dX\\u009b2J\\u202e\n"
+}

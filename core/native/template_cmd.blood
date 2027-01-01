@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only an explicit command at the project prompt can load a template. The
+// expansion is a single ordinary user message, never parsed as a new command.
+priv const TEMPLATE_UNKNOWN: str = "Unknown command. Use // to send a literal slash."
+priv const TEMPLATE_ERROR: str = "Cannot read or expand this template safely. Check its path, encoding and length."
+
+// Reserve host controls even when they are disabled or take no arguments.
+priv fn template_reserved(name: str) -> bool {
+    match name {
+        "help" | "quit" | "exit" | "new" | "clear" | "private" | "incognito" | "back" |
+        "start" | "intent" | "spec" | "interview" | "build" | "cancel-spec" | "approve" |
+        "note" | "send" | "resume" | "compact" | "diff" | "undo" | "redo" | "access" |
+        "network" | "theme" | "reader" | "gloss" | "stats" | "orbit" | "radio" | "vibe" |
+        "effort" | "thoughts" | "lang" | "model" | "goal" | "next" | "crt" | "fx" | "matrix" => true,
+        _ => false,
+    }
+}
+
+priv fn template_command(input: str, mut question: str) -> str needs { ProjectFs, std.sys.Env } {
+    if !input.starts_with("/") || input.starts_with("//") { return TEMPLATE_UNKNOWN }
+    let end = 1u64
+    while end < input.len() {
+        let d = std.text.decode_char(input, end)
+        if std.text.is_whitespace(d.c) { break }
+        end += d.len
+        if end > 71 { return TEMPLATE_UNKNOWN }
+    }
+    let name = input[1..end].clone()
+    let skill = std.text.ascii_lower_str(name).starts_with("skill:")
+    if skill { name = name[6..].clone() }
+    let key = std.text.ascii_lower_str(name)
+    if !template_valid(name) || (!skill && template_reserved(key)) { return TEMPLATE_UNKNOWN }
+    // Preserve case for user paths on case-sensitive Windows directories.
+    // Built-ins follow the host's case-insensitive command vocabulary.
+    let file = template_home(name, skill) ?? return TEMPLATE_ERROR
+    if !file.found {
+        name = move key
+        file.source = template_builtin(name, skill) ?? return TEMPLATE_UNKNOWN
+        if skill { file.folder = "builtin:skills/$name" }
+    }
+    let args = chat_control_trim(input[end..].clone())
+    let folder = if skill { file.folder.clone() } else { "" }
+    let expanded = template_expand(name, file.source, folder, args, skill) ?? return TEMPLATE_ERROR
+    if blank(expanded) { return TEMPLATE_ERROR }
+    question = move expanded
+    ""
+}
+
+test "bundled prompts and skills are separate from controls" {
+    for name in ["plan", "spec-review", "check", "implement", "implement-and-review", "scout-and-plan"] {
+        assert !template_reserved(name)
+        let source = template_builtin(name, false) ?? { assert false; return }
+        let message = template_expand(name, source, "", "Test-71", false) ?? { assert false; return }
+        assert message.contains("Test-71") && !message.starts_with("---")
+        assert template_builtin(name, true) is .None
+    }
+    for name in ["fix-bug", "review-code"] {
+        assert template_builtin(name, true) is .Some(_)
+        assert template_builtin(name, false) is .None
+    }
+    assert template_reserved("resume") && template_reserved("private") && template_reserved("spec")
+}

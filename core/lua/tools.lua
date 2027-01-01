@@ -44,6 +44,9 @@ local function tool(t)
       arg[3] = nil
     end
   end
+  if t.name == "bash" and zarya.blood_tools and zarya.blood_tools() then
+    t.description = t.description .. " Optional native commands for large inputs: bjq (JSONL), bgrep, bfd, bwc, bsort, bsed and bdiff. Check flags and exit codes. Use edit for changes."
+  end
   zarya.tool(t)
 end
 if focus then

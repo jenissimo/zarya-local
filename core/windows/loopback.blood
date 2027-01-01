@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: Apache-2.0
+// Windows x64. Blood initializes WinSock once. The host owns the socket on
+// success. Only the three canonical loopback forms bypass the host resolver.
+// No DNS, proxy, redirect or remote connection is attempted here.
+@repr(C) @derive(Copy)
+priv struct LoopSet {
+    count: u32 = 1
+    sockets: [u64; 64] = [0; 64]
+}
+
+@repr(C) @derive(Copy)
+priv struct LoopTimeout {
+    seconds: i32 = 0
+    micros: i32 = 100000
+}
+
+priv extern service WinLoop {
+    fn open(family: i32, kind: i32, protocol: i32, info: u64, group: u32, flags: u32) -> u64 = "WSASocketW"
+    fn close(socket: u64) -> i32 = "closesocket"
+    fn error() -> i32 = "WSAGetLastError"
+    fn ioctl(socket: u64, command: u32, mut value: u32) -> i32 = "ioctlsocket"
+    fn connect(socket: u64, address: std.os.SockAddrIn, length: i32) -> i32 = "connect"
+    fn select(n: i32, read: u64, mut write: LoopSet, mut errors: LoopSet, timeout: LoopTimeout) -> i32 = "select"
+    fn get(socket: u64, level: i32, name: i32, mut value: i32, mut length: i32) -> i32 = "getsockopt"
+    fn set(socket: u64, level: i32, name: i32, value: std.os.SockOpt, length: i32) -> i32 = "setsockopt"
+    fn send(socket: u64, @ptr bytes: [u8], length: i32, flags: i32) -> i32 = "send"
+    fn recv(socket: u64, @ptr mut bytes: [u8], length: i32, flags: i32) -> i32 = "recv"
+}
+
+@derive(Copy)
+priv enum LoopHost { V4, V6, Local }
+
+priv fn loop_endpoint(host: [u8]) -> Option<(LoopHost, u16)> {
+    if host.len < 7 || host.len > 15 { return .None }
+    let (name, start) = if host[..6] == b"[::1]:" {
+        (LoopHost.V6, 6u64)
+    } else if host.len > 10 && host[..10] == b"127.0.0.1:" {
+        (LoopHost.V4, 10u64)
+    } else if host.len > 10 && host[..10] == b"localhost:" {
+        (LoopHost.Local, 10u64)
+    } else { return .None }
+    if host.len - start > 5 || host[start] == '0' { return .None }
+    let port = 0u32
+    for c in host[start..] {
+        if c < '0' || c > '9' { return .None }
+        port = port * 10 + (c - '0').to_u32()
+    }
+    if port > 65535 { return .None }
+    .Some((name, port.to_u16()))
+}
+
+priv fn loop_error() -> u32 needs { WinLoop } {
+    let code = WinLoop.error()
+    if code > 0 { code.to_u32() } else { 10022 }
+}
+
+// Only connect is non-blocking. WinSock select reports successful connection
+// in writefds and failed connection in exceptfds. A redundant SO_ERROR query
+// on a successful socket can stall a local request for a Windows timer tick.
+priv fn loop_join(socket: u64, address: std.sys.SocketAddr) -> u32 needs { WinLoop } {
+    let (addr, size) = std.os.sockaddr_encode(address)
+    let on = 1u32
+    if WinLoop.ioctl(socket, std.os.FIONBIO.to_u32(), mut on) != 0 { return loop_error() }
+    if WinLoop.connect(socket, addr, size.to_i32()) != 0 {
+        let error = loop_error()
+        if error != 10035 && error != 10036 && error != 10037 { return error }
+        let write = LoopSet {}
+        let errors = LoopSet {}
+        write.sockets[0] = socket
+        errors.sockets[0] = socket
+        let ready = WinLoop.select(0, 0, mut write, mut errors, LoopTimeout {})
+        if ready < 0 { return loop_error() }
+        if ready == 0 { return 10060 }
+        if errors.count != 0 {
+            let pending = 0i32
+            let length = 4i32
+            if WinLoop.get(socket, std.os.SOL_SOCKET, std.os.SO_ERROR, mut pending, mut length) != 0 { return loop_error() }
+            if length != 4 || pending <= 0 { return 10057 }
+            return pending.to_u32()
+        }
+        if write.count != 1 || write.sockets[0] != socket { return 10057 }
+    }
+    let off = 0u32
+    if WinLoop.ioctl(socket, std.os.FIONBIO.to_u32(), mut off) != 0 { return loop_error() }
+    let enabled = std.os.SockOpt { value: 1 }
+    if WinLoop.set(socket, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, enabled, 4) != 0 { return loop_error() }
+    0
+}
+
+priv fn loop_dial(port: u16, ipv6: bool, mut result: u64) -> u32 needs { WinLoop } {
+    let family = if ipv6 { std.os.AF_INET6 } else { std.os.AF_INET }
+    let address = if ipv6 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
+    // WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT from creation.
+    let socket = WinLoop.open(family, std.os.SOCK_STREAM, std.os.IPPROTO_TCP, 0, 0, std.sys.WIN_WSA_SOCKET_FLAGS)
+    if socket == std.u64.MAX { return loop_error() }
+    let code = loop_join(socket, address)
+    if code != 0 {
+        let _ = WinLoop.close(socket)
+        return code
+    }
+    result = socket
+    0
+}
+
+@export("zarya_win_connect")
+pub fn win_connect(host: [u8], mut socket: u64) -> u32 {
+    socket = std.u64.MAX
+    let (name, port) = loop_endpoint(host) ?? return std.u32.MAX
+    // Initialization failures have already been converted to errno in std.
+    // Report WSANOTINITIALISED to the WinSock caller.
+    std.sys.wsa_ensure() catch { std.os.Errno { .. } => return 10093 }
+    provide { std.Unsafe } {
+        provide { WinLoop } {
+            if !(name is .V6) {
+                let code = loop_dial(port, false, mut socket)
+                if code == 0 || name is .V4 { return code }
+            }
+            loop_dial(port, true, mut socket)
+        }
+    }
+}
+
+priv fn loop_write(socket: u64, bytes: [u8]) -> u32 needs { WinLoop } {
+    let at = 0u64
+    while at < bytes.len {
+        let n = std.sys.wsa_chunk_len(bytes.len - at)
+        let sent = WinLoop.send(socket, bytes[at..], n, 0)
+        if sent < 0 {
+            let error = loop_error()
+            if error == 10004 { continue }
+            return error
+        }
+        if sent == 0 || sent > n { return 10054 }
+        at += sent.to_u64()
+    }
+    0
+}
+
+@export("zarya_win_send")
+pub fn win_send(socket: u64, head: [u8], body: [u8]) -> u32 {
+    provide { std.Unsafe } {
+        provide { WinLoop } {
+            let code = loop_write(socket, head)
+            if code != 0 { return code }
+            loop_write(socket, body)
+        }
+    }
+}
+
+// One recv preserves the host's read timeout and incremental SSE delivery.
+// A successful zero-byte read of a non-empty buffer denotes orderly EOF.
+@export("zarya_win_recv")
+pub fn win_recv(socket: u64, mut data: [u8], mut count: u64) -> u32 {
+    count = 0
+    if data.len == 0 { return 0 }
+    provide { std.Unsafe } {
+        provide { WinLoop } {
+            let n = std.sys.wsa_chunk_len(data.len)
+            let got = WinLoop.recv(socket, mut data, n, 0)
+            if got < 0 { return loop_error() }
+            if got > n { return 10022 }
+            count = got.to_u64()
+            0
+        }
+    }
+}
+
+test "WinSock accepts exactly the canonical loopback authorities" {
+    let (v4, low) = loop_endpoint("127.0.0.1:1") ?? return assert false
+    let (v6, high) = loop_endpoint("[::1]:65535") ?? return assert false
+    let (local, port) = loop_endpoint("localhost:8080") ?? return assert false
+    assert v4 is .V4 && low == 1
+    assert v6 is .V6 && high == 65535
+    assert local is .Local && port == 8080
+}
+
+test "WinSock leaves all other forms to the host without opening a socket" {
+    let socket = 0u64
+    for host in ["", "127.0.0.1", "localhost:", "[::1]:", "[::1]:0", "localhost:01",
+                 "127.0.0.1:65536", "[::1]:100000", "localhost:-1", "localhost:+1",
+                 "localhost:8 ", "localhost:9\x00", "localhost:1/abc", "LOCALHOST:80",
+                 "localhost.:80", "127.1:80", "127.0.0.2:1", "::1:80", "[::1%1]:1", "example.com:80"] {
+        assert win_connect(host, mut socket) == std.u32.MAX && socket == std.u64.MAX
+    }
+}

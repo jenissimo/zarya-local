@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: Apache-2.0
+// Policy only. The OS access check, project lock, bytes, permissions,
+// journal and the operator's actual decisions are private to the host.
+@repr(u8) @derive(Copy, Eq)
+pub enum RiskClass { Ordinary, Check, Ambiguous, External, Destructive }
+
+@repr(u8) @derive(Copy, Eq)
+pub enum Refusal { Allow, EarlierJob, Discard, External, Busy, Partial, Access }
+
+@repr(C) @derive(Copy)
+pub struct Before {
+    pub carried: bool = false
+    pub pending: bool = false
+    pub incident: bool = false
+    pub incomplete: bool = false
+    pub new_access: bool = false
+}
+
+@export("zarya_authorize")
+pub fn authorize(risk: RiskClass, b: Before) -> Refusal {
+    if b.carried { return .EarlierJob }
+    if risk == .Destructive { return .Discard }
+    if risk == .External { return .External }
+    if risk == .Ambiguous {
+        if b.pending || b.incident { return .Busy }
+        if b.incomplete { return .Partial }
+    }
+    if b.new_access { return .Access }
+    .Allow
+}
+
+@repr(C) @derive(Copy)
+pub struct Change {
+    pub removed: u64 = 0
+    pub replaced: u64 = 0
+    pub carried: bool = false
+    pub shrunk: bool = false
+    pub lost_input: bool = false
+    pub lost_checked: bool = false
+    pub trustworthy: bool = false
+    pub stable: bool = false
+    pub evidence: bool = false
+    pub ok: bool = false
+    pub suspect: bool = false
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum EvidenceAction { Unconfirmed, Failed, Recheck }
+
+// Recheck never grants a verified result. A fresh byte-for-byte snapshot,
+// modes and grant generation have to match before the host can accept it.
+@export("zarya_assess")
+pub fn assess(risk: RiskClass, mut c: Change) -> EvidenceAction {
+    c.suspect = c.shrunk || c.lost_input || c.lost_checked || c.removed >= 2 || c.replaced >= 3
+        || (c.carried && (c.removed != 0 || c.replaced != 0))
+        || (risk == .Ambiguous && c.removed != 0)
+    if !c.trustworthy { return .Unconfirmed }
+    if !c.ok { return .Failed }
+    if c.stable && c.evidence { return .Recheck }
+    .Unconfirmed
+}
+
+@repr(C) @derive(Copy)
+pub struct Handoff {
+    pub checked: bool = false
+    pub warned: bool = false
+    pub skipped: bool = false
+    pub pending: bool = false
+    pub unconfirmed: bool = false
+    pub failed: bool = false
+    pub incident: bool = false
+    pub changed: bool = false
+    pub missing: bool = false
+    pub reminded: bool = false
+    pub verified: bool = false
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum HandoffGap { Quiet, Missing, Changed, Failed, Incident, Unconfirmed, Pending }
+
+@export("zarya_conclude")
+pub fn conclude(mut h: Handoff) -> HandoffGap {
+    h.verified = h.checked && !h.warned && !h.skipped && !h.pending && !h.unconfirmed
+        && !h.failed && !h.incident && !h.changed && !h.missing
+    if h.reminded { return .Quiet }
+    if h.missing { return .Missing }
+    if h.changed { return .Changed }
+    if h.failed { return .Failed }
+    if h.incident { return .Incident }
+    if h.unconfirmed || h.warned { return .Unconfirmed }
+    if h.pending { return .Pending }
+    .Quiet
+}
+
+test "refusals and reminders are independent of a previous green check" {
+    assert authorize(.External, Before {}) == .External
+    assert authorize(.Destructive, Before {}) == .Discard
+    assert authorize(.Ambiguous, Before { incomplete: true }) == .Partial
+    let c = Change { removed: 1, trustworthy: true, evidence: true, ok: true }
+    assert assess(.Ambiguous, mut c) == .Unconfirmed
+    assert c.suspect
+    let h = Handoff { checked: true, missing: true, failed: true }
+    assert conclude(mut h) == .Missing && !h.verified
+    h.reminded = true
+    assert conclude(mut h) == .Quiet && !h.verified
+}

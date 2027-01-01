@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only the three action tools get tickets. The read tools cannot publish or
+// launch anything. PSEC commands have no write access to the project.
+priv struct Recovery {
+    journal: Journal = Journal {}
+    initial_id: str = ""
+    final_row: str = ""
+    last: Snapshot = Snapshot {}
+    initial: Map<str, PublishId> = Map.new()
+    published: Map<str, PublicationSpan> = Map.new()
+    foreign: Map<str, bool> = Map.new()
+    lost: Vec<str> = []
+    serial: u64 = 0
+    incident: bool = false
+    advice: IncidentReview = IncidentReview {}
+    warned: bool = false
+    notice: str = ""
+    reminded: bool = false
+    announced: str = ""
+    concluded: bool = false
+    verified: bool = false
+    checked: Snapshot = Snapshot {}
+    suites: Vec<CheckHistory> = []
+    reporters: Map<str, bool> = Map.new()
+}
+
+priv fn audit_bool(value: bool) -> str { if value { "true" } else { "false" } }
+
+priv fn audit_names(names: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..names.len {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str_bytes(mut out, names[i])
+    }
+    out.push_byte(']')
+    out.into_str() ?? ""
+}
+
+priv fn recovery_start(mut state: Recovery, dir: str, sandbox: bool) -> bool
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
+{
+    state.journal.dir = dir.clone()
+    let token = Vec.filled<u8>(16, 0)
+    if ProjectWrite.random(0, mut token.slice_mut(0, 16), 16, 2) != 0 { return false }
+    state.journal.task_id = std.text.to_hex(token)
+    let psec = audit_bool(sandbox)
+    let requested = audit_bool(state.advice.enabled)
+    state.journal.session_row = "{\"event\":\"session\",\"psec\":$psec,\"private\":false,\"scope\":\"project\",\"host_ack\":false,\"judge_requested\":$requested}"
+    state.last = journal_capture(mut state.journal, "initial") ?? return false
+    state.initial_id = state.last.id.clone()
+    for name in state.last.names {
+        let file = state.last.files.get_cloned(name) ?? return false
+        state.initial.insert(name.clone(), file.identity ?? return false)
+    }
+    true
+}
+
+// A final snapshot may have been taken while deciding whether to request
+// another check. Only the outer host knows how the task actually ended.
+priv fn recovery_close(mut state: Recovery, failed: bool, cancelled: bool) -> bool
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, SseHost }
+{
+    if state.journal.dir == "" { return true }
+    if !state.concluded || state.final_row == "" { return false }
+    let outcome = if failed { "error" } else if cancelled { "cancel" } else { "success" }
+    // Keep ordinary recovery available for exceptionally long legacy-style
+    // audit records. A row without task fields cannot authorize an undo.
+    let row = undo_history_end(state.final_row, state.journal.task_id, state.initial_id, false, outcome)
+        ?? state.final_row.clone()
+    if !journal_event(state.journal, row) { return false }
+    state.final_row = ""
+    true
+}
+
+priv fn snapshot_omitted(saved: Snapshot, path: str) -> bool needs { ProjectFs } {
+    // Skipped directories are prefixes. On Windows another spelling of the
+    // same directory must not turn an uncaptured path into a new destination.
+    let name = path.replace("/", "\\")
+    for dir in saved.generated {
+        if under_scope(name, dir.replace("/", "\\")) { return true }
+    }
+    if saved.files.contains(path) { return false }
+    for dir in saved.skipped {
+        if dir == "." || under_scope(name, dir.replace("/", "\\")) { return true }
+    }
+    false
+}
+
+priv fn recovery_name(saved: Snapshot, path: str) -> str needs { ProjectFs } {
+    let relative = path.replace("\\", "/")
+    let name = std.text.strip_prefix(relative, "./") ?? relative.clone()
+    if saved.files.contains(name) { return name }
+    for stored in saved.names {
+        if program_same(name, stored) { return stored.clone() }
+    }
+    name
+}
+
+priv fn recovery_matches(state: Recovery, path: str, old: Option<str>, content: str, seen: bool)
+    -> bool needs { ProjectFs }
+{
+    if state.journal.dir == "" { return true }
+    let name = recovery_name(state.last, path)
+    let parts = extract_parts(name) ?? return false
+    if snapshot_omitted(state.last, name) || content.starts_with("\x7fELF") { return false }
+    if state.last.files.get_cloned(name) is .Some(file) {
+        // Publication requires a writable handle with matching bytes, file
+        // identity and mode. An outside edit needs its own fresh read first.
+        if file.mode != 0 || (!seen && state.foreign.contains(name)) { return false }
+        let data = old ?? return false
+        return file.digest == journal_hash(data) && state.last.bytes - file.size + content.len() <= INVENTORY_BYTES
+    }
+    // Allow for all parents that publication may have to create.
+    old is .None && state.last.entries + parts.len() <= INVENTORY_ENTRIES && state.last.bytes + content.len() <= INVENTORY_BYTES
+}
+
+priv fn recovery_written(saved: Snapshot, path: str, versions: Versions) -> bool needs { ProjectFs } {
+    let at = seen_index(versions, seen_name(path)) ?? return false
+    if at >= versions.files.len() || versions.files[at].turn != versions.turn { return false }
+    let key = recovery_name(saved, path)
+    let file = saved.files.get_cloned(key) ?? return false
+    versions.files[at].has_digest && file.mode == 0 && file.digest == std.enc.hex_str_in(versions.files[at].digest, .Lower)
+}
+
+priv fn recovery_risk(c: ProjectCall) -> RiskClass needs { LocalMode } {
+    if c.name != "bash" { return .Ordinary }
+    match check_intent(c.check) {
+        .Normal => .Ordinary,
+        .Check => .Check,
+        .Ambiguous => .Ambiguous,
+        .External => .External,
+        .Destructive => .Destructive,
+    }
+}
+
+// Notice changes on both sides of a tool, including edits to unrelated
+// files during its execution. Our own writes already have a matching digest
+// in Versions. Other changed inputs require a fresh read before the next edit.
+priv fn recovery_track(mut state: Recovery, before: Snapshot) {
+    let foreign = Map.new<str, bool>()
+    for name in before.names {
+        let now = before.files.get_cloned(name)
+        let same = same_version(now, state.last.files.get_cloned(name))
+        if !same || state.foreign.contains(name) { foreign.insert(name.clone(), true) }
+    }
+    state.foreign = move foreign
+}
+
+priv fn recovery_begin(mut state: Recovery, tool: str, risk: RiskClass, pending: bool, path: str) -> Option<Refusal>
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
+{
+    let before = journal_capture(mut state.journal, "before") ?? return .None
+    recovery_track(mut state, before)
+    state.serial += 1
+    let refusal = authorize(risk, Before { pending, incident: state.incident, incomplete: before.skipped.len() != 0 })
+    let label = match risk {
+        .Ordinary => "Normal", .Check => "Check", .Ambiguous => "Ambiguous",
+        .External => "External", .Destructive => "Destructive",
+    }
+    let id = before.id
+    let refused = audit_bool(refusal != .Allow)
+    let serial = state.serial
+    let skipped = before.skipped.len()
+    let target = if tool == "bash" || refusal != .Allow { "" } else {
+        let hash = journal_hash(recovery_name(before, path))
+        ",\"target_hash\":\"$hash\""
+    }
+    if !journal_event(state.journal, "{\"event\":\"before\",\"serial\":$serial,\"tool\":\"$tool\",\"risk\":\"$label\",\"id\":\"$id\",\"skipped\":$skipped,\"version\":0,\"refused\":$refused$target}") {
+        return .None
+    }
+    state.last = move before
+    .Some(refusal)
+}
+
+priv fn recovery_equal(first: Snapshot, last: Snapshot) -> bool {
+    if first.names.len() != last.names.len() { return false }
+    for name in first.names {
+        if !same_version(first.files.get_cloned(name), last.files.get_cloned(name)) { return false }
+    }
+    true
+}
+
+priv fn recovery_after(mut state: Recovery, tool: str, risk: RiskClass, ok: bool, trial: Trial,
+                       link: ModelLink, model: str, output: str, overlap: bool, path: str, proof: PublishProof) -> Option<str>
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock,
+            std.sys.Net, std.sys.Poll, PeerCheck }
+{
+    let after = journal_capture(mut state.journal, "after") ?? return .None
+    // A verified check promotes a separate capture to the effective 'after'
+    // point. Keep the original ID too so neither point becomes an orphan.
+    let captured = after.id.clone()
+    let change = Change { ok }
+    let paths: Vec<str> = []
+    let changed = 0u64
+    for name in state.last.names {
+        let old = state.last.files.get_cloned(name) ?? return .None
+        if after.files.get_cloned(name) is .Some(now) {
+            if old.digest == now.digest { continue }
+            change.replaced += 1
+            if (old.size > 0 && now.size == 0) || (old.size >= 128 && now.size * 10 < old.size) {
+                change.shrunk = true
+            }
+        } else {
+            change.removed += 1
+            if state.initial.contains(name) { change.lost_input = true }
+            if state.checked.files.contains(name) { change.lost_checked = true }
+        }
+        paths.push(name.clone())
+    }
+    changed = change.replaced
+    for name in after.names {
+        if !state.last.files.contains(name) { changed += 1 }
+    }
+    // Successful exit alone is not independent evidence of a passing test.
+    if trial.reporter && trial.evidence { state.reporters.insert(trial.suite.clone(), true) }
+    let suite = trial_suite(state, trial)
+    change.trustworthy = trial.direct && suite != ""
+    change.stable = !overlap && state.last.skipped.len() == 0 && after.skipped.len() == 0 && recovery_equal(state.last, after)
+    change.evidence = trial.evidence
+    let action = assess(risk, mut change)
+    let status = "observed"
+    if risk == .Check && suite == "" && trial.build != "" {
+        status = build_result(mut state, trial.build, ok)
+    } else if suite != "" || risk == .Check {
+        if action == .Recheck {
+            let verified = journal_capture(mut state.journal, "checked") ?? return .None
+            if verified.skipped.len() == 0 && recovery_equal(after, verified) {
+                state.checked = verified.clone()
+                after = move verified
+                status = "checked"
+            } else { status = "changed" }
+        } else if action == .Failed { status = "failed" }
+        else { status = "unconfirmed" }
+        trial_record(mut state, suite, status)
+    }
+    let concurrent = audit_bool(overlap)
+    let old = state.last.id.clone()
+    let note = ""
+    if status == "checked" && state.incident {
+        note = follow_incident(mut state, after, link, model) ?? return .None
+    }
+    if change.suspect {
+        let saved = journal_capture(mut state.journal, "incident") ?? return .None
+        let same = !overlap && saved.skipped.len() == 0 && state.last.skipped.len() == 0 &&
+            after.skipped.len() == 0 && recovery_equal(saved, after)
+        let complete = audit_bool(same)
+        let names = audit_names(paths.view_linear())
+        let id = saved.id
+        let opinion = record_incident(mut state, saved, same, tool, risk, change, changed, paths.view_linear(), link, model, output) ?? return .None
+        let fields = advice_fields(opinion, true)
+        if !journal_event(state.journal, "{\"event\":\"incident\",\"before\":\"$old\",\"after\":\"$id\",\"paths\":$names,\"complete\":$complete,\"overlap\":$concurrent,$fields}") {
+            return .None
+        }
+        state.incident = true
+        for name in paths {
+            if !after.files.contains(name) { state.lost.push(name.clone()) }
+        }
+        note = "\nProject files changed unexpectedly. Check the change before proceeding. Before $old and after $id. Do not overwrite concurrent edits."
+        if opinion is .Some(value) {
+            if value.decision == "narrow" { note.push(" Independent review recommends checking the files listed in the incident record first.") }
+            else { note.push(" Independent review could not confirm this change.") }
+        }
+        after = move saved
+    }
+    let id = after.id
+    let success = audit_bool(ok)
+    let removed = change.removed
+    let label = if suite == "" { "null" } else { "\"$suite\"" }
+    let found = if tool == "bash" { audit_bool(trial.evidence) } else { "null" }
+    let receipt = ""
+    if proof.conflict { state.warned = true }
+    if proof.enabled && (proof.installed || ok) {
+        if publication_receipt(mut state, after, path, proof) is .Some(value) { receipt = move value }
+        else { state.warned = true }
+    }
+    let extra = if id == captured { "" } else { ",\"captured\":\"$captured\"" }
+    if !journal_event(state.journal, "{\"event\":\"after\",\"tool\":\"$tool\",\"before\":\"$old\",\"after\":\"$id\"$extra,\"ok\":$success,\"status\":\"$status\",\"changed\":$changed,\"removed\":$removed,\"overlap\":$concurrent,\"suite\":$label,\"evidence\":$found$receipt}") {
+        return .None
+    }
+    recovery_track(mut state, after)
+    state.last = move after
+    .Some(note)
+}
+
+priv fn recovery_finish(mut state: Recovery, may_recheck: bool) -> bool
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
+{
+    if state.journal.dir == "" || state.concluded { return true }
+    state.concluded = true
+    state.notice = ""
+    let saved = journal_capture(mut state.journal, "final") ?? return false
+    let missing: Vec<str> = []
+    for name in state.lost {
+        if !saved.files.contains(name) { missing.push(name.clone()) }
+    }
+    for name in state.initial.keys() {
+        if !saved.files.contains(name) { missing.push(name.clone()) }
+    }
+    missing.sort()
+    missing.dedup()
+    let failures = 0u64
+    let unconfirmed = 0u64
+    for run in state.suites {
+        if run.failed { failures += 1 }
+        if run.unconfirmed { unconfirmed += 1 }
+    }
+    let checked = state.checked.id
+    let h = Handoff { checked: checked != "", changed: checked != "" && !recovery_equal(state.checked, saved),
+                      warned: state.warned, skipped: saved.skipped.len() != 0, unconfirmed: unconfirmed > 0, failed: failures > 0,
+                      incident: state.incident, missing: missing.len() > 0 }
+    let gap = conclude(mut h)
+    if gap == .Missing { state.notice = "Recovery warning: files are missing from the project. Review the saved iterations before further changes." }
+    else if gap == .Incident { state.notice = "Recovery warning: review unexpected changes in the saved iterations." }
+    else if gap == .Changed { state.notice = "The project changed after the last confirmed test. Rerun the affected checks." }
+    else if gap == .Failed { state.notice = "A build or test command failed. The current project has not been verified." }
+    else if gap == .Unconfirmed { state.notice = "The test output did not confirm a complete run on this project version." }
+    let id = saved.id
+    let incomplete = audit_bool(h.skipped)
+    let uncertain = audit_bool(!h.verified)
+    state.verified = h.verified
+    let verified = audit_bool(h.verified)
+    let unresolved = audit_bool(h.incident)
+    let warned = audit_bool(h.warned)
+    let checkpoint = if checked == "" { "null" } else { "\"$checked\"" }
+    let changed = audit_bool(h.changed)
+    let names = audit_names(missing.view_linear())
+    // Ask once about a specific gap. No automatic shell retries, no extra
+    // permissions, and no second task when the model reports a limitation.
+    let retry = may_recheck && !state.reminded && state.suites.len() != 0 &&
+        (gap == .Changed || gap == .Failed || gap == .Unconfirmed)
+    let event = if retry { "review" } else { "final" }
+    let serials = publication_confirmed(state, saved)
+    let row = "{\"event\":\"$event\",\"id\":\"$id\",\"checked\":$checkpoint,\"verified\":$verified,\"incomplete\":$incomplete,\"warned\":$warned,\"changed\":$changed,\"missing\":$names,\"pending\":0,\"failures\":$failures,\"unconfirmed\":$unconfirmed,\"unresolved\":$unresolved,\"uncertain\":$uncertain,\"confirmed_writes\":$serials}"
+    if !retry { state.final_row = move row; return true }
+    if !journal_event(state.journal, row) { return false }
+    state.reminded = true
+    state.concluded = false
+    recovery_track(mut state, saved)
+    state.last = move saved
+    true
+}
+
+test "concurrent changes during an action require a fresh read even after the next capture" {
+    provide { std.Unsafe } {
+        provide { ProjectFs } {
+            let state = Recovery {}
+            state.journal.dir = "active"
+            let before = Snapshot { names: ["a", "b"], bytes: 6, entries: 2 }
+            let after = Snapshot { names: ["a", "b"], bytes: 6, entries: 2 }
+            for name in before.names {
+                before.files.insert(name.clone(), FileMark { digest: journal_hash("old"), mode: 0, size: 3 })
+                after.files.insert(name.clone(), FileMark { digest: journal_hash("new"), mode: 0, size: 3 })
+            }
+            state.last = move before
+            recovery_track(mut state, after)
+            state.last = after.clone()
+            recovery_track(mut state, after)
+            assert !recovery_matches(state, "B", .Some("new"), "ok", false)
+            assert recovery_matches(state, "b", .Some("new"), "ok", true)
+            assert !recovery_matches(state, "b", .Some("old"), "ok", true)
+            assert !recovery_matches(state, "dep/file", .None, "\x7fELF", false)
+            state.last.entries = INVENTORY_ENTRIES
+            assert !recovery_matches(state, "x", .None, "ok", false)
+            state.last.bytes = INVENTORY_BYTES
+            assert !recovery_matches(state, "a", .Some("new"), "longer", true)
+        }
+    }
+}

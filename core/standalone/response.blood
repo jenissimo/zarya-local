@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: Apache-2.0
+// Native parsing uses local buffers. Fail closed on any attempt to invoke
+// a foreign callback instead of declaring arbitrary host pointers shareable.
+priv layer DetachedSse: SseHost {
+    fn line(f: u64, context: u64, refresh: bool, mut out: [u8]) -> i64 { -1 }
+    fn send(f: u64, context: u64, packet: SsePacket, a: [u8], b: [u8], c: [u8]) -> SseStatus { .Broken }
+}
+// Decode as the socket delivers bytes. No second copy of the entire wire
+// response. The caller publishes a reply only after HTTP and SSE both finish.
+priv const CHAT_EVENT_LIMIT: u64 = 256 * 1024
+
+// A request must opt in at its call site. Private, background and health
+// requests keep the default, including those sharing a terminal monitor.
+priv enum StreamPreview { Off, Text, Expanded }
+
+priv struct ChatStream {
+    language: UiLanguage = .English
+    interactive: bool = false
+    preview: StreamPreview = .Off
+    answer: Answer
+    line: std.bytes.Bytes
+    thoughts: u64
+    allow_tools: bool = false
+    argument_limit: u64 = 65536
+    status: SseStatus = .More
+    events: bool = false
+    first_delta: Option<u64> = .None
+    timings: Vec<ChatTiming> = []
+    pulse: Pulse = Pulse {}
+    observed_at: u64 = 0
+}
+
+priv struct ChatTiming {
+    key: str
+    json: str
+}
+
+// Never forward complete server objects, prompts, token arrays or arbitrary
+// strings. Keep a bounded map of the most recent scalar value for each key.
+priv fn collect_timings(mut stream: ChatStream, values: std.json.DocNode) {
+    if !values.is_object() { return }
+    let fields = values.fields()
+    while fields.next(values) is .Some(field) {
+        let key = std.bytes.to_str(field.key()) ?? continue
+        let v = field.value
+        if key.len() > 128 || v.raw_bytes().len() > 256 { continue }
+        if !v.is_number() && v.as_bool() is .None && !(key == "mode" && v.is_str()) { continue }
+        let json = std.bytes.to_str(v.raw_bytes()) ?? continue
+        let at = stream.timings.len()
+        for i in 0..stream.timings.len() {
+            if stream.timings[i].key == key { at = i; break }
+        }
+        let record = ChatTiming { key, json }
+        if at < stream.timings.len() { stream.timings[at] = move record }
+        else if at < 128 { stream.timings.push(move record) }
+    }
+}
+
+priv fn chat_stream(thoughts: u64) -> ChatStream {
+    ChatStream {
+        answer: new_answer(), line: std.bytes.Bytes.new(),
+        thoughts,
+    }
+}
+
+priv fn detached_sink() -> Transport {
+    Transport { detached: true, context: 0, line: 0, send: 0 }
+}
+
+priv fn chat_event(mut stream: ChatStream, line: [u8]) -> bool needs { SseHost } {
+    if !std.bytes.is_valid_utf8(line) { stream.answer.failure = .InvalidEvent; return false }
+    if stream.status == .Ok {
+        if blank(line) { return true }
+        stream.answer.failure = .InvalidFinish
+        return false
+    }
+    let end = line.len
+    if end > 0 && line[end - 1] == 13 { end -= 1 }
+    let missing = std.json.Doc.new()
+    let doc = std.json.Doc.new()
+    let thoughts = stream.thoughts
+    let sink = detached_sink()
+    sink.argument_limit = stream.argument_limit
+    let status = sse_line(mut stream.answer, sink, mut doc, missing.root(), thoughts, line[..end])
+    stream.status = status
+    if status != .More && status != .Ok { return false }
+    if stream.pulse.active {
+        // Only counts cross the UI boundary. One socket receive can hold
+        // several SSE events, including a progress hint followed by usage.
+        stream.pulse.code_draft = stream.answer.code_draft
+        pulse_observe(mut stream.pulse, stream.observed_at, stream.answer.stream.tokens,
+                      stream.answer.think.len(), stream.answer.text.len(), stream.answer.args,
+                      stream.answer.draft.len(), stream.answer.now)
+    }
+    if stream.events && doc.root().get("timings") is .Some(values) { collect_timings(mut stream, values) }
+    if stream.allow_tools {
+        let finish = stream.answer.finish
+        return (finish == "" || finish == "stop" || finish == "tool_calls") && stream.answer.calls.len() <= 32
+    }
+    if stream.answer.finish != "" && stream.answer.finish != "stop" { return false }
+    stream.answer.calls.len() == 0 && stream.answer.draft.len() == 0
+}
+
+priv fn chat_chunk(mut stream: ChatStream, part: [u8]) -> bool needs { SseHost } {
+    let i = 0u64
+    while i < part.len {
+        let end = std.bytes.find_byte(part, i, part.len, 10)
+        if stream.line.len() + end - i > CHAT_EVENT_LIMIT { stream.answer.failure = .EventLimit; return false }
+        if end == part.len {
+            stream.line.push_bytes(part[i..])
+            break
+        }
+        if stream.line.len() == 0 {
+            if !chat_event(mut stream, part[i..end]) { return false }
+        } else {
+            stream.line.push_bytes(part[i..end])
+            let line = std.mem.replace(mut stream.line, std.bytes.Bytes.new())
+            if !chat_event(mut stream, line.view_of()) { return false }
+        }
+        i = end + 1
+    }
+    true
+}
+
+// At most once per project task, ask for a new generation after a local
+// format rejection. A partial call, cancellation or transport failure is
+// terminal. No content from the failed turn enters the next request.
+priv const FORMAT_REMINDER: str = "The previous response could not be decoded. No action from it ran. Continue from the last confirmed result. Do not repeat completed actions. Use the available tool schemas or plain text."
+
+priv fn retry_generation(stream: ChatStream, retried: bool) -> bool {
+    !retried && stream.status == .Unread && stream.answer.rejected_generation &&
+    stream.answer.finish == "" && stream.answer.calls.len() == 0 &&
+    stream.answer.draft.len() == 0 && !stream.pulse.cancelled &&
+    (stream.answer.text.len() > 0 || stream.answer.think.len() > 0)
+}
+
+priv fn finish_stream(mut stream: ChatStream) -> bool needs { SseHost } {
+    if stream.line.len() != 0 {
+        let last = std.mem.replace(mut stream.line, std.bytes.Bytes.new())
+        if !chat_event(mut stream, last.view_of()) { return false }
+    }
+    // An EOF after a finish event may complete text, never a tool call.
+    if stream.status == .More && stream.answer.calls.len() == 0 {
+        stream.status = complete_answer(mut stream.answer, detached_sink())
+    }
+    stream.status == .Ok && stream.answer.draft.len() == 0
+}
+
+priv fn chat_reply(mut stream: ChatStream) -> Option<str> needs { SseHost } {
+    if !finish_stream(mut stream) || stream.answer.calls.len() != 0 ||
+       stream.answer.finish != "stop" || blank(stream.answer.text.view_of()) { return .None }
+    let full = std.mem.replace(mut stream.answer.text, std.bytes.Bytes.new())
+    let text = full.into_str() ?? return .None
+    .Some(text)
+}
+
+priv fn chat_response(payload: [u8], thoughts: u64) -> Option<str> needs { SseHost } {
+    let stream = chat_stream(thoughts)
+    for i in 0..payload.len {
+        if !chat_chunk(mut stream, payload[i..i + 1]) { return .None }
+    }
+    chat_reply(mut stream)
+}
+
+test "sparse tool progress keeps the right draft class for each index" {
+    provide { std.Unsafe } {
+        provide { DetachedSse } {
+            let s = chat_stream(0)
+            s.allow_tools = true
+            s.pulse.active = true
+            let samples = [
+                r#"{"tool_progress":{"index":0,"name":"write","bytes":1}}"#,
+                r#"{"tool_progress":{"index":0,"bytes":2}}"#,
+                r#"{"tool_progress":{"index":1,"bytes":3}}"#,
+                r#"{"tool_draft":{"index":0,"text":"fragment"}}"#,
+                r#"{"tool_draft":{"text":"without an index"}}"#,
+                r#"{"tool_progress":{"index":32,"name":"write","bytes":4}}"#,
+                r#"{"tool_progress":{"index":1,"name":"edit","bytes":5}}"#,
+                r#"{"tool_progress":{"index":0,"name":"read","bytes":6}}"#,
+                r#"{"tool_progress":{"index":1,"bytes":7}}"#,
+            ]
+            let expected = [true, true, false, true, true, false, true, false, true]
+            for i in 0u64..9 {
+                let delta = samples[i]
+                assert chat_event(mut s, "data: {\"choices\":[{\"delta\":$delta}]}")
+                assert s.pulse.code_draft == expected[i]
+                assert s.pulse.pieces == i + 1
+            }
+            assert s.answer.calls.len() == 0
+        }
+    }
+}
+
+test "private client commits only complete text without a call or a draft" {
+    provide { std.Unsafe } {
+        provide { DetachedSse } {
+            let start = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret\",\"content\":\"Привет\"}}]}\r\n"
+            let stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n"
+            let done = "data: [DONE]\r\n"
+            let answer = chat_response("$start$stop$done", 0)
+            assert answer == .Some("Привет")
+            assert chat_response("$start$done", 0) is .None
+            assert chat_response("$start$stop$done$start", 0) is .None
+            assert chat_response("data: {\"x\":1e9999}\n$start$stop$done", 0) is .None
+            assert chat_response("data: {\"t\":1e-7}\n$start$stop", 0) == .Some("Привет")
+            let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"x\",\"function\":{\"name\":\"read\"}}]}}]}\n"
+            assert chat_response("$start$call$stop$done", 0) is .None
+        }
+    }
+}

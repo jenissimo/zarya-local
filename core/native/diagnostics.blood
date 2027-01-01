@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: Apache-2.0
+// Advisory text for PSEC only. Neither the command nor its output is trusted.
+// Select fixed wording without changing the process result or retrying work.
+priv const PSEC_START_HINT: str = "A permission error occurred during launch in the Windows PSEC sandbox. The tool did not run. Check executable access and policy before diagnosing the tool."
+priv const PSEC_LOADER_HINT: str = "Windows status 0xC0000142 with no output can mean DLL initialization failed. This has occurred intermittently under PSEC. The exit code alone cannot prove whether the program ran. Check for partial work before repeating anything. Retry only an operation known to be safe to repeat."
+priv const PSEC_PERMISSION_HINT: str = "The Windows PSEC sandbox was active. Output suggests a permission error. Shell commands have read-only project access outside explicitly granted output directories. Policy can restrict staging, linking or execution. ACLs and locks are also possible. A tool bug is unproven. Check for partial work, verify the affected step separately if safe, and report any remaining limit."
+priv const PSEC_NETWORK_HINT: str = "The Windows PSEC sandbox was active. Output suggests a network error. Shell programs cannot reach external hosts. Check the host and DNS as well. This alone does not establish a tool bug. Respect any access refusal."
+
+// An echo can mask a failure. Require both a status expression and a final
+// nonzero integer, optionally prefixed by a short status label.
+priv fn hint_reported_failure(command: str, text: str) -> bool {
+    if !command.contains("$$?") && !command.contains("$$LASTEXITCODE") && !command.contains("%ERRORLEVEL%") {
+        return false
+    }
+    let tail = check_trim(text)
+    let at = tail.rfind("\n") ?? tail.len()
+    let line = if at < tail.len() { check_trim(tail[at + 1..].clone()) } else { tail }
+    if line == "" { return false }
+    let i = 0u64
+    if std.text.is_ascii_alpha(line.byte(0)) || line.byte(0) == '_' {
+        while i < line.len() {
+            let b = line.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { break }
+            i += 1
+        }
+        if i > 32 { return false }
+        i = summary_spaces(line, i)
+        if i == line.len() || (line.byte(i) != ':' && line.byte(i) != '=') { return false }
+        i = summary_spaces(line, i + 1)
+    }
+    if i < line.len() && line.byte(i) == '-' { i += 1 }
+    summary_nonzero(line, i) && line.len() - i <= 10 && summary_digits(line, i) == line.len()
+}
+
+// Return the first occurrence at a word boundary. All needles are fixed
+// nonempty UTF-8 literals and all offsets refer to the normalized line.
+priv fn hint_find(line: str, start: u64, needle: str) -> u64 {
+    let i = start
+    while i < line.len() {
+        i = std.bytes.find(line, i, line.len(), needle)
+        if i == line.len() || summary_start(line, i) { return i }
+        i += needle.len()
+    }
+    line.len()
+}
+
+priv fn hint_has(line: str, needle: str) -> bool {
+    let i = 0u64
+    loop {
+        let at = hint_find(line, i, needle)
+        if at == line.len() { return false }
+        i = at + needle.len()
+        if !summary_word(line, i) { return true }
+    }
+}
+
+priv fn hint_error_code(line: str, label: str, code: str) -> bool {
+    let i = 0u64
+    loop {
+        let at = hint_find(line, i, label)
+        if at == line.len() { return false }
+        i = summary_spaces(line, at + label.len())
+        if i < line.len() && (line.byte(i) == ':' || line.byte(i) == '=') { i = summary_spaces(line, i + 1) }
+        if summary_token(line, i, code) { return true }
+    }
+}
+
+priv fn hint_denied(line: str) -> bool {
+    for phrase in ["eacces", "eperm", "permission denied", "operation not permitted", "access is denied",
+                   "unauthorizedaccessexception", "error_access_denied", "отказано в доступе",
+                   "доступ запрещен", "доступ запрещён"] {
+        if hint_has(line, phrase) { return true }
+    }
+    if hint_error_code(line, "errno", "13") { return true }
+    for label in ["winerror", "os error", "windows error"] {
+        if hint_error_code(line, label, "5") { return true }
+    }
+    let prefix = "access to the path "
+    let at = hint_find(line, 0, prefix)
+    if at == line.len() { return false }
+    let i = at + prefix.len() + 1
+    while i < line.len() {
+        let end = std.bytes.find(line, i, line.len(), " is denied")
+        if end == line.len() { break }
+        if summary_token(line, end, " is denied") { return true }
+        i = end + 1
+    }
+    false
+}
+
+priv fn hint_network(line: str) -> bool {
+    for phrase in ["could not resolve host", "could not resolve hostname", "failed to connect to",
+                   "getaddrinfo failed", "getaddrinfo enotfound", "getaddrinfo eai_again",
+                   "temporary failure in name resolution", "network is unreachable", "connect eacces",
+                   "wsaeacces", "winerror 10013"] {
+        if hint_has(line, phrase) { return true }
+    }
+    false
+}
+
+priv fn hint_local(line: str) -> bool {
+    if hint_has(line, "localhost") || hint_has(line, "0.0.0.0") { return true }
+    let i = 0u64
+    while i < line.len() {
+        let at = std.bytes.find(line, i, line.len(), "::1")
+        if at == line.len() { break }
+        if !summary_word(line, at + 3) { return true }
+        i = at + 3
+    }
+    i = 0
+    while i < line.len() {
+        let at = hint_find(line, i, "127.")
+        if at == line.len() { break }
+        i = at + 4
+        let end = summary_digits(line, i)
+        // A dot is itself a word boundary, so 127.1 and 127.0.0.1 both match.
+        if end > i && !summary_word(line, end) { return true }
+    }
+    false
+}
+
+priv fn hint_auth(line: str) -> bool {
+    for prefix in ["permission denied (publickey", "permission denied (keyboard-interactive",
+                   "permission denied (password"] {
+        if hint_find(line, 0, prefix) < line.len() { return true }
+    }
+    let i = 0u64
+    while i < line.len() {
+        let at = hint_find(line, i, "http")
+        if at == line.len() { break }
+        i = at + 4
+        if i < line.len() && line.byte(i) == '/' {
+            i += 1
+            if i == line.len() || !std.text.is_ascii_digit(line.byte(i)) { continue }
+            i += 1
+            if i < line.len() && line.byte(i) == '.' {
+                i += 1
+                if i == line.len() || !std.text.is_ascii_digit(line.byte(i)) { continue }
+                i += 1
+            }
+        }
+        let code = summary_spaces(line, i)
+        if code > i && (summary_token(line, code, "401") || summary_token(line, code, "403")) { return true }
+    }
+    false
+}
+
+priv fn command_hint(command: str, code: u32, text: str) -> str {
+    if code == 0 && !hint_reported_failure(command, text) { return "" }
+    if text == "" { return if code == 0xc0000142 { PSEC_LOADER_HINT } else { "" } }
+    // Prefer the most recent diagnostic. A remote authentication refusal
+    // anywhere in the last 16 lines overrides even a later permission line.
+    let end = text.len()
+    if text.ends_with("\n") { end -= 1 }
+    let found = false
+    let hint = ""
+    for _ in 0..16 {
+        let at = if std.bytes.rfind_byte(text[..end], 10) is .Some(pos) { pos + 1 } else { 0u64 }
+        let line = std.text.lower(text[at..end].clone())
+        if hint_auth(line) { return "" }
+        if !found && hint_network(line) {
+            if hint_local(line) { return "" }
+            hint = PSEC_NETWORK_HINT
+            found = true
+        } else if !found && hint_denied(line) {
+            hint = PSEC_PERMISSION_HINT
+            found = true
+        }
+        if at == 0 { break }
+        end = at - 1
+    }
+    hint
+}
+
+test "The PSEC loader advisory requires the exact status and empty output" {
+    assert command_hint("tool", 0xc0000142, "") == PSEC_LOADER_HINT
+    assert command_hint("tool", 0xc0000142, "partial work") == ""
+    assert command_hint("tool", 0xc0000142, " ") == ""
+    assert command_hint("tool", 1, "0xC0000142") == ""
+    assert command_hint("tool", 5, "") == ""
+    assert command_hint("tool", 0, "") == ""
+    for hint in [PSEC_START_HINT, PSEC_LOADER_HINT, PSEC_PERMISSION_HINT, PSEC_NETWORK_HINT] {
+        assert !hint.contains("\n") && !hint.contains("\r")
+    }
+}
+
+test "Permission diagnostics never quote the command, output or file name" {
+    for line in ["cannot stage file (errno 13)", "PermissionError: [WinError 5]", "EACCES: link",
+                 "EPERM: unlink", "failed (os error 5)", "Windows error: 5", "errno=13",
+                 "Operation not permitted", "Access is denied.", "Access to the path 'fixture_tag' is denied.",
+                 "System.UnauthorizedAccessException", "Отказано в доступе.", "ДОСТУП ЗАПРЕЩЁН"] {
+        assert command_hint("fixture_tag", 2, line) == PSEC_PERMISSION_HINT
+        assert command_hint("tool", 0, line) == ""
+    }
+    for line in ["syntax error", "errno 130", "WinError 50", "bad option: --EPERMISSION", "ЯEPERM",
+                 "permission denied (publickey).", "permission denied (password)", "Permission denied (keyboard-interactive)",
+                 "HTTP 403 Forbidden\nPermission denied", "http/2 401\r\nAccess is denied", "HTTP/1.1 403 EPERM"] {
+        assert command_hint("tool", 13, line) == ""
+    }
+}
+
+test "Only an explicit nonzero status can reveal an earlier failure on exit zero" {
+    let failure = "cannot stage file (errno 13)\nrun_exit:2\n"
+    assert command_hint("tool; echo run_exit:$$?", 0, failure) == PSEC_PERMISSION_HINT
+    assert command_hint("tool; echo $$LASTEXITCODE", 0, "EPERM\n -1\r\n") == PSEC_PERMISSION_HINT
+    assert command_hint("tool & echo %ERRORLEVEL%", 0, "EPERM\nexit_code = 5") == PSEC_PERMISSION_HINT
+    assert command_hint("cat log", 0, failure) == ""
+    for tail in ["0", "run_exit:0", "+1", "-0", "13 files", "12345678901", "EXIT", "code:001"] {
+        assert command_hint("echo $$?", 0, "EPERM\n$tail") == ""
+    }
+}
+
+test "Network diagnostics respect loopback, remote authentication and the last sixteen lines" {
+    for line in ["Could not resolve host: docs.example", "Could not resolve hostname git.example",
+                 "getaddrinfo ENOTFOUND docs.example", "Failed to connect to example.com port 443",
+                 "Temporary failure in name resolution", "connect EACCES", "WSAEACCES", "WinError 10013"] {
+        assert command_hint("tool", 1, line) == PSEC_NETWORK_HINT
+    }
+    for host in ["localhost:8181", "127.0.0.1", "127.1", "0.0.0.0", "[::1]:1234"] {
+        assert command_hint("tool", 1, "Failed to connect to $host") == ""
+    }
+    assert command_hint("tool", 1, "EPERM\nFailed to connect to localhost") == ""
+    assert command_hint("tool", 1, "getaddrinfo failed\nEPERM") == PSEC_PERMISSION_HINT
+    let log = "HTTP/1.1 403\n"
+    for _ in 0..14 { log.push("other\n") }
+    log.push("Permission denied\n")
+    assert command_hint("tool", 1, log) == ""
+    log.push("other\n")
+    assert command_hint("tool", 1, log) == PSEC_PERMISSION_HINT
+}

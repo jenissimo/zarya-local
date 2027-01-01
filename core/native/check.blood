@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: Apache-2.0
+// One checked request. Neither the executable search nor the policy sees a
+// partially decoded object. The classic argv form never goes through Bash.
+priv struct ShellCheck {
+    command: str = ""
+    words: Vec<str> = []
+    output: str = ""
+    timeout: u64 = 30000
+}
+
+priv const CHECK_FORM: str = "error: provide either command or a nonempty argv array"
+
+priv fn check_args(args: std.json.DocNode, mut check: ShellCheck) -> str {
+    let fields = args.fields()
+    let seen = 0u64
+    while fields.next(args) is .Some(field) {
+        let key = std.bytes.to_str(field.key()) ?? return CHECK_FORM
+        let bit = match key {
+            "command" => 1u64, "argv" => 2u64, "timeout" => 4u64, "output" => 8u64,
+            _ => return "error: unsupported bash argument",
+        }
+        if (seen & bit) != 0 { return "error: duplicate bash argument" }
+        seen = seen | bit
+    }
+    if args.get("timeout") is .Some(v) {
+        let seconds = v.as_f64() ?? return "error: expected timeout in seconds"
+        if !seconds.is_finite() || seconds <= 0.0 || seconds > 300.0 {
+            return "error: timeout must be positive and at most 300 seconds"
+        }
+        check.timeout = std.num.max(1u64, (seconds * 1000.0).to_u64())
+    }
+    if args.get("output") is .Some(v) {
+        let path = v.as_str() ?? return "error: output must be a project-relative directory"
+        check.output = output_name(path) ?? return "error: invalid output directory"
+    }
+    if (seen & 3) == 1 {
+        let command = (args.get("command") ?? return CHECK_FORM).as_str() ?? return CHECK_FORM
+        if blank(command) || command.contains("\x00") { return CHECK_FORM }
+        check.command = move command
+    } else if (seen & 3) == 2 {
+        let words = args.get("argv") ?? return CHECK_FORM
+        if !words.is_array() || words.len() == 0 || words.len() > 256 { return CHECK_FORM }
+        let it = words.elems()
+        while it.next(words) is .Some(word) {
+            let text = word.as_str() ?? return CHECK_FORM
+            if text.contains("\x00") { return CHECK_FORM }
+            check.words.push(move text)
+        }
+        if program_request(check.words[0]) is .None { return "error: expected an executable name or absolute .exe path" }
+    } else { return CHECK_FORM }
+    ""
+}
+
+priv fn check_intent(check: ShellCheck) -> Intent needs { LocalMode } {
+    let host = ModeCheck { context: 0, callback: 0 }
+    if check.words.len() > 0 { return invocation(check.words, 0, false, true, host) }
+    shell_intent(check.command, 0, host)
+}
+
+priv fn check_text(report: ChildReport, command: str, mut fields: Fields) -> str needs { LogText } {
+    if report.cancelled || report.stop == .Cancelled || report.stop == .Unconfirmed { fields.bad = true }
+    if report.stop == .Console { fields.bad = true; return "error: lost control of the interactive console." }
+    let raw = report.output.view_of()
+    let first = 0u64
+    if report.truncated {
+        while first < raw.len() && (raw[first] & 192) == 128 { first += 1 }
+    }
+    let log = decode_command_log(raw[first..])
+    let buffer = std.bytes.Bytes.new()
+    buffer.resize(log.len(), 0)
+    let span = OutputSpan {}
+    if !output_span(mut span, log, mut buffer.slice_mut(0, log.len()), TOOL_BYTES, 2000) {
+        return "error: unable to process command output"
+    }
+    let text = std.bytes.to_str(buffer.view_of()[span.first..span.end]) ?? return "error: invalid command output"
+    if report.truncated || span.first > 0 { text = "[Output truncated to the final lines]\n$text" }
+    let error = report.error
+    if report.stop == .Cancelled { fields.bad = true; return "error: command cancelled. The sandbox job was stopped.\n$text" }
+    if report.stop == .Timeout { return "error: command timeout. The sandbox job was stopped.\n$text" }
+    if report.stop == .Flood { return "error: command exceeded the output limit.\n$text" }
+    if report.stop == .Descendants { return "error: command left background processes. The sandbox job was stopped.\n$text" }
+    if report.stop == .Unconfirmed { return "error: unable to confirm sandbox job termination." }
+    if error == 5 && report.launch_error { return "error: PSEC launch failed (Windows error 5).\n$PSEC_START_HINT" }
+    if error != 0 { return "error: PSEC command failed (Windows error $error).\n$text" }
+    let code = report.code
+    fields.has_exit = true
+    fields.exit = if code <= 0x7fff_ffff { code.to_i32() } else { (code.to_i64() - 4294967296).to_i32() }
+    fields.bad = code != 0
+    let hint = command_hint(command, code, text)
+    if hint != "" { text.push("\n[PSEC] $hint") }
+    if code != 0 { return "$text\n[Command exited with code $code]" }
+    if text == "" { "(no output)" } else { text }
+}
+
+test "commands accept one exact invocation and a finite timeout" {
+    let doc = std.json.Doc.new()
+    provide { std.Unsafe } {
+        provide { DetachedSse } {
+            let call = ShellCheck {}
+            assert decode(mut doc, "{\"timeout\":0.75,\"argv\":[\"x\",\"\",\"a b\"]}", detached_sink()) == .Ok
+            assert check_args(doc.root(), mut call) == ""
+            assert call.timeout == 750 && call.words.len() == 3 && call.words[1] == ""
+            for bad in ["{}", "{\"command\":\"a\",\"command\":\"a\"}", "{\"command\":\"a\",\"argv\":[\"b\"]}",
+                        "{\"command\":\"a\",\"timeout\":0}", "{\"command\":\"a\",\"timeout\":301}",
+                        "{\"argv\":[\"cmd.exe\"]}", "{\"argv\":[\"tool\",\"a\\u0000b\"]}"] {
+                let item = ShellCheck {}
+                assert decode(mut doc, bad, detached_sink()) == .Ok
+                assert check_args(doc.root(), mut item) != ""
+            }
+        }
+    }
+}
+
+test "command status remains distinct from the output text" {
+    let report = ChildReport { output: std.bytes.Bytes.new(), code: 0xffff_ffff }
+    let fields = Fields { bad: true }
+    report.output.push_str("message")
+    let text = provide { std.Unsafe } { provide { LogText } { check_text(report, "", mut fields) } }
+    assert text.starts_with("message") && fields.bad && fields.has_exit && fields.exit == -1
+}
+
+test "loader and start diagnostics never change process status or infer launch failure from exit five" {
+    provide { std.Unsafe } {
+        provide { LogText } {
+            let report = ChildReport { output: std.bytes.Bytes.new(), code: 0xc0000142 }
+            let fields = Fields { bad: true }
+            let result = check_text(report, "", mut fields)
+            assert result.contains("0xC0000142") && fields.exit == -1073741502 && fields.bad && fields.has_exit
+            report.code = 5
+            fields = Fields { bad: true }
+            assert !check_text(report, "", mut fields).contains(PSEC_START_HINT)
+            assert fields.has_exit && fields.exit == 5
+            report.launch_error = true
+            report.error = 5
+            fields = Fields { bad: true }
+            assert check_text(report, "", mut fields).contains(PSEC_START_HINT)
+            assert fields.bad && !fields.has_exit
+        }
+    }
+}
+
+test "cancelled command cannot be reported as successful" {
+    provide { std.Unsafe } {
+        provide { LogText } {
+            let report = ChildReport { output: std.bytes.Bytes.new(), stop: .Cancelled, cancelled: true }
+            let fields = Fields { bad: false }
+            let text = check_text(report, "", mut fields)
+            assert fields.bad && !fields.has_exit && text.starts_with("error: command cancelled")
+        }
+    }
+}

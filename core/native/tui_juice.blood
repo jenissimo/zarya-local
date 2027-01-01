@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+// A burst borrows the normal editor poller. Keys, including split VT
+// sequences and repeats, return through the same path as an idle editor.
+priv struct TuiReaction {
+    kind: u64 = 0
+    x: u64 = 0
+    y: u64 = 0
+}
+
+priv fn tui_edge(ui: TuiScreen, down: bool) -> TuiReaction {
+    if down && ui.history.top == tui_history_bottom(ui.history) { return TuiReaction { kind: 3 } }
+    if !down && ui.history.top == 0 { return TuiReaction { kind: 2 } }
+    TuiReaction {}
+}
+
+priv fn tui_juice(mut term: ChatTerminal, ui: TuiScreen, event: TuiReaction, prompt: str) -> Option<ChatPoll>
+    needs { Activity, ReaderOS, ApprovalOS, WinJobs, std.sys.Clock, std.sys.Stdio, std.Unsafe }
+{
+    let w = ui.history.width
+    let h = ui.history.height + 2
+    if !ui.active || ui.tiny || ui.selection.active || w < 8 || w > 256 || h < 6 || h > 202 ||
+       event.kind == 0 || event.kind > 8 { return .Some(.Timeout) }
+    let kind = event.kind
+    let x = std.num.min(event.x, if kind >= 7 { w - 4 } else { w - 1 })
+    let y = std.num.min(event.y, if kind >= 7 { w - 4 } else { h - 1 })
+    let limit = match kind {
+        1 => 540u64, 2 | 3 => 360u64, 4 => 2400u64, 5 => 650u64, 6 => 420u64, _ => 520u64,
+    }
+    let pending = chat_terminal_poll(mut term, 0) ?? return .None
+    if pending is .Key(key) { return .Some(.Key(key)) }
+    let widths = ui.widths.view_linear()
+    let status = if ui.status == "" { ui.hint.clone() } else { ui.status.clone() }
+    let target = tui_grid(ui.history, widths, ui.colors, ui.title, status) ?? return .Some(.Timeout)
+    let mask = tui_arrival_mask(target.view_linear(), w, widths)
+    let start = std.sys.Clock.now()
+    let due = 0u64
+    loop {
+        let now = std.sys.Clock.now().saturating_sub(start) / 1000000
+        let next = chat_terminal_poll(mut term, due.saturating_sub(now).to_u32()) ?? return .None
+        if next is .Key(key) { return .Some(.Key(key)) }
+        let elapsed = if due == 0 { 0u64 } else { std.sys.Clock.now().saturating_sub(start) / 1000000 }
+        if elapsed >= limit { return .Some(.Timeout) }
+        let size = if elapsed == 0 { mask.len() } else { 0u64 }
+        let data = Activity.juice("$w $h $elapsed $kind $x $y", mask.view_of()[..size], w*h) ?? return .Some(.Timeout)
+        let grid = target.clone()
+        if !tui_arrival_frame(target.view_linear(), mut grid.slice_mut(0, w*h), w, widths, data.view_of()) {
+            return .Some(.Timeout)
+        }
+        tui_stamp(mut grid.slice_mut(0, w), w, ui.header.view_of())
+        let frame = tui_encode(grid.view_linear(), w, widths) ?? return .Some(.Timeout)
+        if !tui_write_frame(frame, ui.history.height) || !reader_write(prompt) { return .None }
+        due = std.num.min(limit, elapsed + 33)
+    }
+}

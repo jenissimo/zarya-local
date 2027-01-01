@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure selection state. The host supplies the unhighlighted frame shown on
+// press and invalidates selection on resize or a context switch. No I/O.
+// Requires core/blood/screen.blood for TerminalCell.
+priv const TUI_SELECTION_WIDTH: u64 = 256
+priv const TUI_SELECTION_HEIGHT: u64 = 203
+priv const TUI_SELECTION_BYTES: u64 = 64 * 1024
+
+@derive(Copy, Eq)
+priv enum TuiSelectionMode { Linear, Rectangle }
+@derive(Copy, Eq)
+priv enum TuiSelectionRelease { Ignored, Click, Selection, Cleared }
+priv enum TuiSelectionText { None, Text { text: str }, TooLarge }
+
+priv struct TuiSelection {
+    cells: Vec<TerminalCell> = []
+    width: u64 = 0
+    height: u64 = 0
+    origin: u64 = 0
+    tip: u64 = 0
+    active: bool = false
+    held: bool = false
+    moved: bool = false
+    closing: bool = false
+    mode: TuiSelectionMode = .Linear
+}
+
+priv fn tui_selection_clear(mut s: TuiSelection) -> bool {
+    let had = s.active && s.moved
+    s = TuiSelection {}
+    had
+}
+
+// Snapshot the original visible grid, not an already-highlighted or animated
+// overlay. Coordinates outside the viewport clamp to its nearest cell.
+priv fn tui_selection_press(mut s: TuiSelection, cells: [TerminalCell], width: u64, height: u64,
+                            x: u64, y: u64, mode: TuiSelectionMode) -> bool {
+    if width == 0 || height == 0 || width > TUI_SELECTION_WIDTH || height > TUI_SELECTION_HEIGHT ||
+       cells.len != width * height { return false }
+    let saved: Vec<TerminalCell> = []
+    for cell in cells { saved.push(cell) }
+    let at = std.num.min(y, height - 1) * width + std.num.min(x, width - 1)
+    let closing = s.active && s.moved
+    s = TuiSelection { cells: move saved, width, height, origin: at, tip: at,
+                       active: true, held: true, closing, mode }
+    true
+}
+
+priv fn tui_selection_move(mut s: TuiSelection, x: u64, y: u64) -> bool {
+    if !s.active || !s.held { return false }
+    let at = std.num.min(y, s.height - 1) * s.width + std.num.min(x, s.width - 1)
+    s.tip = at
+    if at != s.origin { s.moved = true }
+    true
+}
+
+priv fn tui_selection_release(mut s: TuiSelection, x: u64, y: u64) -> TuiSelectionRelease {
+    if !tui_selection_move(mut s, x, y) { return .Ignored }
+    s.held = false
+    if s.moved { return .Selection }
+    let closing = s.closing
+    let _ = tui_selection_clear(mut s)
+    if closing { .Cleared } else { .Click }
+}
+
+// Returns an expanded half-open interval in this row. A selected wide glyph
+// includes both cells, including when either endpoint lands on continuation.
+priv fn tui_selection_row(s: TuiSelection, y: u64) -> Option<(u64, u64)> {
+    if !s.active || !s.moved || y >= s.height { return .None }
+    let first = std.num.min(s.origin, s.tip)
+    let last = std.num.max(s.origin, s.tip)
+    let origin_y = s.origin / s.width
+    let tip_y = s.tip / s.width
+    let low_y = std.num.min(origin_y, tip_y)
+    let high_y = std.num.max(origin_y, tip_y)
+    if y < low_y || y > high_y { return .None }
+    let row = y * s.width
+    let start = row
+    let end = row + s.width
+    if s.mode == .Linear {
+        start = std.num.max(row, first)
+        end = std.num.min(row + s.width, last + 1)
+    } else {
+        let x1 = s.origin % s.width
+        let x2 = s.tip % s.width
+        start += std.num.min(x1, x2)
+        end = row + std.num.max(x1, x2) + 1
+    }
+    if start > row && s.cells[start].ch == 0 { start -= 1 }
+    if end < row + s.width && s.cells[end].ch == 0 { end += 1 }
+    .Some((start, end))
+}
+
+// Rust-compatible row joining: preserve leading/interior spaces and trim
+// trailing spaces, then join selected screen rows using LF. Continuations are
+// emitted once with the preceding glyph. Reject over-budget output entirely.
+priv fn tui_selection_text(s: TuiSelection) -> TuiSelectionText {
+    if !s.active || !s.moved { return .None }
+    let output = ""
+    let first_row = std.num.min(s.origin / s.width, s.tip / s.width)
+    let last_row = std.num.max(s.origin / s.width, s.tip / s.width)
+    for y in first_row..last_row + 1 {
+        let (start, end) = tui_selection_row(s, y) ?? return .None
+        if y != first_row {
+            if output.len() >= TUI_SELECTION_BYTES { return .TooLarge }
+            output.push("\n")
+        }
+        let last = end
+        while last > start && s.cells[last - 1].ch <= 32 { last -= 1 }
+        for i in start..last {
+            let c = s.cells[i].ch
+            if c < 32 || (c >= 127 && c <= 159) || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) { continue }
+            let size = if c < 0x80 { 1u64 } else if c < 0x800 { 2u64 } else if c < 0x10000 { 3u64 } else { 4u64 }
+            if size > TUI_SELECTION_BYTES - output.len() { return .TooLarge }
+            output.push_char(std.text.Char(c))
+        }
+    }
+    .Text { text: output }
+}
+
+// Restore the exact frozen frame first, then highlight the same intervals
+// used by copy. Caller chooses colours and hides its own cursor if desired.
+priv fn tui_selection_highlight(s: TuiSelection, mut target: [TerminalCell], fg: u32, bg: u32) -> bool {
+    if !s.active || !s.moved || target.len != s.cells.len() { return false }
+    for i in 0..target.len { target[i] = s.cells[i] }
+    let first_row = std.num.min(s.origin / s.width, s.tip / s.width)
+    let last_row = std.num.max(s.origin / s.width, s.tip / s.width)
+    for y in first_row..last_row + 1 {
+        let (start, end) = tui_selection_row(s, y) ?? return false
+        for i in start..end { target[i].fg = fg; target[i].bg = bg }
+    }
+    true
+}
+
+priv fn tui_selection_equals(result: TuiSelectionText, expected: str) -> bool {
+    match result { .Text { text } => text == expected, _ => false }
+}
+
+test "selection freezes text and copies reverse multi-row drag" {
+    let blank = TerminalCell { ch: 32, fg: 1, bg: 2, attr: 0 }
+    let cells = Vec.filled<TerminalCell>(12, blank)
+    for i in 0..4 { cells[i].ch = (97 + i).to_u32() }
+    cells[5].ch = 120u32
+    cells[6].ch = 121u32
+    cells[8].ch = 122u32
+    let s = TuiSelection {}
+    assert tui_selection_press(mut s, cells, 4, 3, 0, 2, .Linear)
+    assert tui_selection_release(mut s, 1, 0) == .Selection
+    assert tui_selection_equals(tui_selection_text(s), "bcd\n xy\nz")
+    cells[1].ch = 33u32
+    assert tui_selection_highlight(s, mut cells.slice_mut(0, 12), 9, 10)
+    assert cells[1].ch == 98u32 && cells[1].bg == 10 && cells[0].bg == 2
+}
+
+test "wide continuation endpoints and rectangular selection" {
+    let blank = TerminalCell { ch: 32, fg: 1, bg: 2, attr: 0 }
+    let cells = Vec.filled<TerminalCell>(8, blank)
+    cells[0].ch = 97u32
+    cells[1].ch = 0x732b
+    cells[2].ch = 0
+    cells[3].ch = 98u32
+    cells[4].ch = 99u32
+    cells[5].ch = 100u32
+    cells[6].ch = 101u32
+    cells[7].ch = 102u32
+    let s = TuiSelection {}
+    assert tui_selection_press(mut s, cells, 4, 2, 2, 0, .Rectangle)
+    assert tui_selection_release(mut s, 2, 1) == .Selection
+    assert tui_selection_equals(tui_selection_text(s), "猫\ne")
+    assert tui_selection_highlight(s, mut cells.slice_mut(0, 8), 9, 10)
+    assert cells[1].bg == 10 && cells[2].bg == 10 && cells[0].bg == 2
+}
+
+test "click clearing, invalid dimensions and copy limit" {
+    let blank = TerminalCell { ch: 0x1f41d, fg: 1, bg: 2, attr: 0 }
+    let cells = Vec.filled<TerminalCell>(256 * 80, blank)
+    let s = TuiSelection {}
+    assert !tui_selection_press(mut s, cells, 0, 80, 0, 0, .Linear)
+    assert tui_selection_press(mut s, cells, 256, 80, 0, 0, .Linear)
+    assert tui_selection_release(mut s, 0, 0) == .Click
+    assert tui_selection_text(s) is .None
+    assert tui_selection_press(mut s, cells, 256, 80, 0, 0, .Linear)
+    assert tui_selection_release(mut s, 255, 79) == .Selection
+    assert tui_selection_text(s) is .TooLarge
+    assert tui_selection_press(mut s, cells, 256, 80, 2, 2, .Linear)
+    assert tui_selection_release(mut s, 2, 2) == .Cleared
+}

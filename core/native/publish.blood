@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: Apache-2.0
+// Windows x64. Only the staging file receives data writes. Directory
+// handles stay open from the project root through publication and cleanup.
+priv extern service ProjectWrite {
+    fn random(provider: u64, @ptr mut data: [u8], n: u32, flags: u32) -> i32 = "BCryptGenRandom"
+    fn mkdir(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW"
+    fn write(h: u64, @ptr data: [u8], n: u32, mut done: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn flush(h: u64) -> i32 = "FlushFileBuffers"
+    fn set_end(h: u64) -> i32 = "SetEndOfFile"
+    fn set_info(h: u64, kind: u32, @ptr data: [u16], size: u32) -> i32 = "SetFileInformationByHandle"
+    fn rename(@ptr source: [u16], @ptr target: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn replace(@ptr target: [u16], @ptr source: [u16], @ptr backup: [u16], flags: u32,
+               exclude: u64, reserved: u64) -> i32 = "ReplaceFileW"
+}
+
+@derive(Copy, Eq)
+priv struct PublishId {
+    volume: u32
+    high: u32
+    low: u32
+}
+
+priv struct PublishProof {
+    enabled: bool = false
+    installed: bool = false
+    conflict: bool = false
+    restored: bool = false
+    verified: bool = false
+    previous: Option<PublishId> = .None
+    current: Option<PublishId> = .None
+    old_hash: str = ""
+    new_hash: str = ""
+    old_mode: u32 = 0
+    new_mode: u32 = 0
+}
+
+priv fn publish_proof_reset(mut proof: PublishProof) {
+    proof.installed = false
+    proof.conflict = false
+    proof.restored = false
+    proof.verified = false
+    proof.previous = .None
+    proof.current = .None
+    proof.old_hash = ""
+    proof.new_hash = ""
+    proof.old_mode = 0
+    proof.new_mode = 0
+}
+
+priv fn publish_id(h: u64) -> Option<PublishId> needs { ProjectFs } {
+    let info: [u32; 13] = [0; 13]
+    if ProjectFs.info(h, mut info) == 0 || !project_attrs(info[0], false)
+        || (info[0] & 1) != 0 || info[10] != 1 { return .None }
+    .Some(PublishId { volume: info[7], high: info[11], low: info[12] })
+}
+
+priv fn publish_path(project: ProjectRoot, path: str) -> Option<Vec<u16>> needs { ProjectFs } {
+    let plain = std.sys.utf8_to_utf16_nul(path)
+    if plain.len() > 32763 || !project_allowed(plain, project.closed.view_linear()) { return .None }
+    .Some(std.sys.utf8_to_utf16_nul("\\\\?\\$path"))
+}
+
+priv fn publish_sibling(project: ProjectRoot, folder: str) -> Option<Vec<u16>> needs { ProjectFs, ProjectWrite } {
+    let random = Vec.filled<u8>(16, 0)
+    if ProjectWrite.random(0, mut random.slice_mut(0, 16), 16, 2) != 0 { return .None }
+    let nonce = std.text.to_hex(random)
+    publish_path(project, secret_join(folder, ".zarya-$nonce.tmp"))
+}
+
+priv fn publish_absent(path: [u16]) -> bool needs { ProjectFs } {
+    let h = ProjectFs.open(path, 0x80, 7, 0, 3, 0x02200000, 0)
+    if h == std.u64.MAX { return ProjectFs.error() == 2 }
+    if h != 0 { let _ = ProjectFs.close(h) }
+    false
+}
+
+// A missing parent is created only for create-new. Opening it again with
+// OPEN_REPARSE_POINT rejects any link at that name, including a racing one.
+priv fn publish_parent(project: ProjectRoot, mut view: ProjectView, names: [str], create: bool) -> bool
+    needs { ProjectFs, ProjectWrite }
+{
+    if !project_enter(project, mut view, names[..0], true) { return false }
+    for name in names {
+        view.path.push("\\")
+        view.path.push(name)
+        let wide = publish_path(project, view.path) ?? return false
+        if create && publish_absent(wide) && ProjectWrite.mkdir(wide, 0) == 0 { return false }
+        let child = project_open(view.path, project.closed.view_linear(), true, mut view.size) ?? return false
+        view.handles.push(child)
+        if project.exact && !(project_final(child) ?? return false).ends_with("\\$name") { return false }
+    }
+    true
+}
+
+// Win32 renames need FILE_ADD_FILE on the containing directory. Only after
+// the sibling exists, switch that one directory to read/write sharing while
+// keeping it pinned against rename. All other ancestors stay read-shared.
+priv fn publish_directory(project: ProjectRoot, mut view: ProjectView) -> bool needs { ProjectFs } {
+    let name = publish_path(project, view.path) ?? return false
+    let slot = view.handles.len() - 1
+    let prior = view.handles[slot]
+    let h = ProjectFs.open(name, 0x81, 3, 0, 3, 0x02200000, 0)
+    if h == 0 || h == std.u64.MAX { return false }
+    let before: [u32; 13] = [0; 13]
+    let after: [u32; 13] = [0; 13]
+    if ProjectFs.info(prior, mut before) == 0 || ProjectFs.info(h, mut after) == 0
+        || !project_attrs(after[0], true) || before[7] != after[7]
+        || before[11] != after[11] || before[12] != after[12] {
+        let _ = ProjectFs.close(h)
+        return false
+    }
+    view.handles[slot] = h
+    ProjectFs.close(prior) != 0
+}
+
+// Metadata-only pins allow the exclusive replacement open performed by
+// ReplaceFileW. The held handle prevents file-ID reuse if a name is swapped.
+priv fn publish_pin(path: [u16], id: PublishId) -> Option<u64> needs { ProjectFs } {
+    let h = ProjectFs.open(path, 0x80, 7, 0, 3, 0x00200000, 0)
+    if h == 0 || h == std.u64.MAX { return .None }
+    if publish_id(h) is .Some(now) && now == id { return .Some(h) }
+    let _ = ProjectFs.close(h)
+    .None
+}
+
+priv fn publish_matches(h: u64, expected: [u8]) -> bool needs { ProjectFs } {
+    let buf: [u8; 8192] = [0; 8192]
+    publish_compare(h, expected, mut buf)
+}
+
+priv fn publish_compare(h: u64, expected: [u8], mut buf: [u8]) -> bool needs { ProjectFs } {
+    if buf.len == 0 || buf.len > 0xffffffff { return false }
+    let capacity = buf.len.to_u32()
+    let at = 0u64
+    loop {
+        let n = 0u32
+        if ProjectFs.read(h, mut buf, capacity, mut n, 0) == 0 { return false }
+        if n == 0 { return at == expected.len }
+        let end = at + n.to_u64()
+        if n > capacity || end > expected.len || !std.bytes.eq(buf[..n.to_u64()], expected[at..end]) { return false }
+        at = end
+    }
+}
+
+// Hold the original with read and delete sharing, excluding concurrent
+// writers. The original is never opened with write permissions.
+priv fn publish_original(path: [u16], expected: [u8]) -> Option<(u64, PublishId)> needs { ProjectFs } {
+    let h = ProjectFs.open(path, 0x81, 5, 0, 3, 0x00200000, 0)
+    if h == 0 || h == std.u64.MAX { return .None }
+    let keep = false
+    defer { if !keep { let _ = ProjectFs.close(h) } }
+    let id = publish_id(h) ?? return .None
+    let actual = Vec.filled<u16>(path.len, 0)
+    let n = ProjectFs.final_path(h, mut actual.slice_mut(0, path.len), path.len.to_u32(), 0)
+    if n.to_u64() + 1 != path.len || ProjectFs.compare(path, -1, actual, -1, 1) != 2 { return .None }
+    if !publish_matches(h, expected) { return .None }
+    keep = true
+    .Some((h, id))
+}
+
+priv fn publish_discard(h: u64) needs { ProjectWrite } {
+    // FileDispositionInfoEx: unlink this handle's name even with readers.
+    // Older filesystems may support only ordinary FileDispositionInfo.
+    let flags: [u16; 2] = [3, 0]
+    if ProjectWrite.set_info(h, 21, flags, 4) == 0 {
+        flags[0] = 1
+        let _ = ProjectWrite.set_info(h, 4, flags, 4)
+    }
+}
+
+// Never issue DeleteFileW for a path. Reopen without following links,
+// exclude replacement during the check and delete only that exact file.
+priv fn publish_cleanup(path: [u16], id: PublishId) needs { ProjectFs, ProjectWrite } {
+    let h = ProjectFs.open(path, 0x10080, 1, 0, 3, 0x00200000, 0)
+    if h == 0 || h == std.u64.MAX { return }
+    defer { let _ = ProjectFs.close(h) }
+    if publish_id(h) is .Some(now) && now == id { publish_discard(h) }
+}
+
+priv fn publish_stage(path: [u16], data: [u8]) -> Option<(u64, PublishId)> needs { ProjectFs, ProjectWrite } {
+    // CREATE_NEW, exclusive, GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES.
+    let h = ProjectFs.open(path, 0x40010080, 0, 0, 1, 0x00200080, 0)
+    if h == 0 || h == std.u64.MAX { return .None }
+    let keep = false
+    defer {
+        if !keep { publish_discard(h) }
+        let _ = ProjectFs.close(h)
+    }
+    let id = publish_id(h) ?? return .None
+    let at = 0u64
+    while at < data.len {
+        let n = 0u32
+        if ProjectWrite.write(h, data[at..], (data.len - at).to_u32(), mut n, 0) == 0
+            || n == 0 || n.to_u64() > data.len - at { return .None }
+        at += n.to_u64()
+    }
+    if ProjectWrite.flush(h) == 0 { return .None }
+    let pin = publish_pin(path, id) ?? return .None
+    keep = true
+    .Some((pin, id))
+}
+
+// Reject a changed staging file even if an intervening writer modified its
+// contents in place. Check the name again while the read handle is held.
+priv fn publish_verified(path: [u16], fresh: PublishId, content: [u8]) -> Option<u64> needs { ProjectFs } {
+    let (h, now) = publish_original(path, content) ?? return .None
+    if now == fresh && publish_pin(path, fresh) is .Some(pin) {
+        let _ = ProjectFs.close(pin)
+        return .Some(h)
+    }
+    let _ = ProjectFs.close(h)
+    .None
+}
+
+// Deny both write and delete sharing while checking the installed name and
+// bytes. The caller holds this handle until publication returns.
+priv fn publish_proof_file(path: [u16], expected: PublishId, content: [u8], mut mode: u32, discard: bool) -> Option<u64> needs { ProjectFs } {
+    let access = if discard { 0x10081u32 } else { 0x81u32 }
+    let h = ProjectFs.open(path, access, 1, 0, 3, 0x00200000, 0)
+    if h == 0 || h == std.u64.MAX { return .None }
+    let keep = false
+    defer { if !keep { let _ = ProjectFs.close(h) } }
+    let id = publish_id(h) ?? return .None
+    if id != expected { return .None }
+    let actual = Vec.filled<u16>(path.len, 0)
+    let n = ProjectFs.final_path(h, mut actual.slice_mut(0, path.len), path.len.to_u32(), 0)
+    if n.to_u64() + 1 != path.len || ProjectFs.compare(path, -1, actual, -1, 1) != 2 { return .None }
+    let info: [u32; 13] = [0; 13]
+    if ProjectFs.info(h, mut info) == 0 || !publish_matches(h, content) { return .None }
+    mode = info[0] & 1
+    keep = true
+    .Some(h)
+}
+
+// ReplaceFileW can displace a different object after the last name check.
+// Keep that object locked, unlink only our exact, unmodified installation
+// and put the displaced file back by handle, never replacing a later arrival.
+priv fn publish_restore_competitor(dest: [u16], backup: [u16], old: PublishId,
+                                   fresh: PublishId, content: [u8]) -> bool
+    needs { ProjectFs, ProjectWrite }
+{
+    if dest.len < 2 || dest.len > 32767 || dest[dest.len - 1] != 0 { return false }
+    let saved = ProjectFs.open(backup, 0x10080, 1, 0, 3, 0x00200000, 0)
+    if saved == 0 || saved == std.u64.MAX { return false }
+    defer { let _ = ProjectFs.close(saved) }
+    let displaced = publish_id(saved) ?? return false
+    if displaced == old || displaced == fresh { return false }
+    // x64 FILE_RENAME_INFO. ReplaceIfExists and RootDirectory remain zero.
+    let data = Vec.filled<u16>(10 + dest.len, 0)
+    data[8] = ((dest.len - 1) * 2).to_u16()
+    for i in 0..dest.len { data[10 + i] = dest[i] }
+    let mode = 0u32
+    let ours = publish_proof_file(dest, fresh, content, mut mode, true) ?? return false
+    publish_discard(ours)
+    if ProjectFs.close(ours) == 0 { return false }
+    ProjectWrite.set_info(saved, 3, data, (data.len() * 2).to_u32()) != 0
+}
+
+priv fn publish_install(dest: [u16], stage: [u16], backup: [u16], old: PublishId,
+                        fresh: PublishId, content: [u8]) -> bool
+    needs { ProjectFs, ProjectWrite }
+{
+    let proof = PublishProof {}
+    publish_install_checked(dest, stage, backup, old, fresh, content, mut proof)
+}
+
+priv fn publish_install_checked(dest: [u16], stage: [u16], backup: [u16], old: PublishId,
+                        fresh: PublishId, content: [u8], mut proof: PublishProof) -> bool
+    needs { ProjectFs, ProjectWrite }
+{
+    if !publish_absent(backup) { return false }
+    let reader = publish_verified(stage, fresh, content) ?? return false
+    let current = publish_pin(dest, old)
+    // ReplaceFileW requires exclusive access to the replacement. Retain the
+    // metadata pin, relinquishing the data read handle only at the last step.
+    let closed = ProjectFs.close(reader)
+    let pin = current ?? return false
+    defer { let _ = ProjectFs.close(pin) }
+    if closed == 0 { return false }
+    // No IGNORE_MERGE_ERRORS or IGNORE_ACL_ERRORS. Keep a recoverable name
+    // for the original even if Windows cannot move the replacement.
+    if ProjectWrite.replace(dest, stage, backup, 0, 0, 0) != 0 {
+        let saved = publish_pin(backup, old)
+        if saved is .Some(confirmed) { let _ = ProjectFs.close(confirmed) }
+        else {
+            proof.conflict = true
+            proof.restored = publish_restore_competitor(dest, backup, old, fresh, content)
+            return false
+        }
+        publish_cleanup(backup, old)
+        return true
+    }
+    // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 can leave the original renamed.
+    // Restore only to an empty slot, otherwise retain the original backup.
+    if ProjectFs.error() == 1177 && publish_pin(backup, old) is .Some(saved) {
+        let _ = ProjectWrite.rename(backup, dest, 0)
+        let _ = ProjectFs.close(saved)
+    }
+    false
+}
+
+priv fn project_publish(project: ProjectRoot, path: str, old: Option<str>, content: str, mut proof: PublishProof) -> bool
+    needs { ProjectFs, ProjectWrite }
+{
+    if proof.enabled { publish_proof_reset(mut proof) }
+    if content.len() > PROJECT_BYTES { return false }
+    publish_content(project, path, old, content, true, mut proof)
+}
+
+// Only create-new downloads may exceed the editor's byte limit.
+priv fn publish_content(project: ProjectRoot, path: str, old: Option<str>, content: [u8], parents: bool, mut proof: PublishProof) -> bool
+    needs { ProjectFs, ProjectWrite }
+{
+    if old is .Some(text) {
+        return publish_content_checked(project, path, true, text, .None, content, parents, mut proof)
+    }
+    publish_content_checked(project, path, false, b"", .None, content, parents, mut proof)
+}
+
+// The optional identity is checked against the very handle whose bytes were
+// read, not a prior open of the name. The original handle stays pinned until
+// the install and the second name/identity check have completed.
+priv fn publish_content_checked(project: ProjectRoot, path: str, present: bool, old: [u8], expected: Option<PublishId>,
+                               content: [u8], parents: bool, mut proof: PublishProof) -> bool
+    needs { ProjectFs, ProjectWrite }
+{
+    if proof.enabled { publish_proof_reset(mut proof) }
+    if (!present && expected is .Some(_)) || content.len > FETCH_FILE_LIMIT || (present && content.len > PROJECT_BYTES) { return false }
+    let parts = project_parts(path, false) ?? return false
+    if parts.len() == 0 { return false }
+    let relative = path.replace("/", "\\")
+    let clean = std.text.strip_prefix(relative, ".\\") ?? relative.clone()
+    let dest = publish_path(project, secret_join(project.path, clean)) ?? return false
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !publish_parent(project, mut view, parts.view_linear()[..parts.len() - 1], parents && !present) { return false }
+    let original = 0u64
+    let previous: Option<PublishId> = .None
+    if present {
+        if old.len > PROJECT_BYTES { return false }
+        let (handle, id) = publish_original(dest, old) ?? return false
+        original = handle
+        if expected is .Some(wanted) && id != wanted {
+            let _ = ProjectFs.close(handle)
+            return false
+        }
+        previous = .Some(id)
+    } else if !publish_absent(dest) { return false }
+    defer { if original != 0 { let _ = ProjectFs.close(original) } }
+    if project.exact && original != 0 && !(project_final(original) ?? return false).ends_with("\\$clean") { return false }
+    let stage = publish_sibling(project, view.path) ?? return false
+    let (pin, fresh) = publish_stage(stage, content) ?? return false
+    let installed = false
+    defer {
+        if !installed { publish_cleanup(stage, fresh) }
+        let _ = ProjectFs.close(pin)
+    }
+    if !publish_directory(project, mut view) { return false }
+    if present && previous is .Some(id) {
+        let backup = publish_sibling(project, view.path) ?? return false
+        let (current, now) = publish_original(dest, old) ?? return false
+        defer { let _ = ProjectFs.close(current) }
+        if now != id { return false }
+        installed = publish_install_checked(dest, stage, backup, id, fresh, content, mut proof)
+    } else {
+        let verified = publish_verified(stage, fresh, content) ?? return false
+        defer { let _ = ProjectFs.close(verified) }
+        // MoveFileExW without MOVEFILE_REPLACE_EXISTING makes a late arrival win.
+        installed = ProjectWrite.rename(stage, dest, 0) != 0
+    }
+    if installed && proof.enabled {
+        proof.installed = true
+        let mode = 0u32
+        if publish_proof_file(dest, fresh, content, mut mode, false) is .Some(checked) {
+            defer { let _ = ProjectFs.close(checked) }
+            proof.previous = previous
+            proof.current = .Some(fresh)
+            if present { proof.old_hash = journal_hash(old) }
+            proof.new_hash = journal_hash(content)
+            // publish_id rejects read-only originals; its accepted mode is 0.
+            proof.old_mode = 0
+            proof.new_mode = mode
+            proof.verified = true
+        }
+    }
+    installed
+}

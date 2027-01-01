@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: Apache-2.0
+// One bounded HTTP exchange for the standalone client. No DNS, proxy,
+// credentials, redirects or protocol upgrades. Only literal loopback sockets.
+priv const CHAT_BODY_LIMIT: u64 = 16 * 1024 * 1024
+priv const CHAT_HEAD_LIMIT: u64 = 64 * 1024
+priv const CHAT_LINE_LIMIT: u64 = 8192
+priv const CHAT_TIMEOUT_NS: u64 = 600_000_000_000
+
+priv struct ChatEndpoint {
+    host: str
+    route: str
+    socket: std.sys.SocketAddr
+}
+
+priv fn chat_endpoint(address: str) -> Option<ChatEndpoint> {
+    if address.len() == 0 || address.len() > 2048 { return .None }
+    let slash = address.find("/") ?? address.len()
+    let host = address[..slash].clone()
+    let colon = host.rfind(":") ?? return .None
+    let name = host[..colon]
+    let port = host[colon + 1..]
+    for i in 0..port.len() {
+        if port.byte(i) < '0' || port.byte(i) > '9' { return .None }
+    }
+    let n = http_uint(port, 10) ?? return .None
+    if n == 0 || n > 65535 { return .None }
+    let socket = if name == "127.0.0.1" || std.text.eq_ignore_ascii_case(name, "localhost") {
+        std.sys.SocketAddr.localhost(n.to_u16())
+    } else if name == "[::1]" {
+        std.sys.SocketAddr.localhost_v6(n.to_u16())
+    } else { return .None }
+    let end = address.len()
+    while end > slash && address.byte(end - 1) == '/' { end -= 1 }
+    let route = if end == slash { "v1" } else { address[slash + 1..end].clone() }
+    for segment in std.text.split(route, "/") {
+        if segment == "" || segment == "." || segment == ".." { return .None }
+        for i in 0..segment.len() {
+            let c = segment.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' && c != '~' { return .None }
+        }
+    }
+    route.push("/chat/completions")
+    .Some(ChatEndpoint { host, route, socket })
+}
+
+@derive(Copy)
+priv struct ChatFrame {
+    http: HttpResponse = HttpResponse {}
+    head_bytes: u64 = 0
+    wire_bytes: u64 = 0
+    body_bytes: u64 = 0
+    has_length: bool = false
+    complete: bool = false
+}
+
+priv fn chat_field_name(name: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    for c in name {
+        if std.text.is_ascii_alnum(c) { continue }
+        match c {
+            '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | 96 | '|' | '~' => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+// Unlike the legacy permissive parser, refuse conflicting lengths or
+// unsupported transfer codings before accepting a response for inference.
+priv fn chat_field(mut frame: ChatFrame, line: [u8], trailer: bool) -> bool {
+    let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+    if colon == line.len() || !chat_field_name(line[..colon]) { return false }
+    let value = std.bytes.trim_ascii(line[colon + 1..])
+    if std.bytes.eq_ignore_ascii_case(line, 0, colon, "content-length") {
+        if trailer || frame.has_length || frame.http.chunked || value.len() == 0 { return false }
+        for c in value { if c < '0' || c > '9' { return false } }
+        http_response_step(mut frame.http, line, 0)
+        if frame.http.left > CHAT_BODY_LIMIT { return false }
+        frame.has_length = true
+    } else if std.bytes.eq_ignore_ascii_case(line, 0, colon, "transfer-encoding") {
+        if trailer || frame.has_length || frame.http.chunked { return false }
+        if !std.bytes.eq_ignore_ascii_case(value, 0, value.len(), "chunked") { return false }
+        http_response_step(mut frame.http, "transfer-encoding: chunked", 0)
+    } else if std.bytes.eq_ignore_ascii_case(line, 0, colon, "content-encoding") {
+        if trailer || !std.bytes.eq_ignore_ascii_case(value, 0, value.len(), "identity") { return false }
+    }
+    true
+}
+
+// Input excludes CRLF. End of the initial headers and the end of trailers
+// are separate events. TCP close is a delimiter only for unframed payloads.
+priv fn chat_control(mut frame: ChatFrame, line: [u8], room: u64) -> bool {
+    if !std.bytes.is_valid_utf8(line) { return false }
+    for c in line { if (c < 32 && c != '\t') || c == 127 { return false } }
+    if frame.http.phase == .Status || frame.http.phase == .Header || frame.http.phase == .Done {
+        frame.head_bytes += line.len() + 2
+        if frame.head_bytes > CHAT_HEAD_LIMIT { return false }
+    }
+    match frame.http.phase {
+        .Status => {
+            if line.len() < 12 || (line.len() > 12 && line[12] != ' ') { return false }
+            if !std.bytes.eq(line[..12], "HTTP/1.1 200") && !std.bytes.eq(line[..12], "HTTP/1.0 200") {
+                return false
+            }
+            http_response_step(mut frame.http, line, 0)
+            return frame.http.status == 200
+        },
+        .Header => {
+            if line.len() > 0 { return chat_field(mut frame, line, false) }
+            http_response_step(mut frame.http, line, 0)
+            frame.complete = frame.http.phase == .Done
+        },
+        .Size => {
+            let end = std.bytes.find_byte(line, 0, line.len(), ';')
+            if end == 0 || end > 16 { return false }
+            for c in line[..end] {
+                if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') { return false }
+            }
+            http_response_step(mut frame.http, line, 0)
+            if frame.http.left > room { return false }
+        },
+        .Separator => {
+            if line.len() != 0 { return false }
+            http_response_step(mut frame.http, line, 0)
+        },
+        .Done => {
+            if line.len() != 0 { return chat_field(mut frame, line, true) }
+            frame.complete = true
+        },
+        .Payload => return false,
+    }
+    true
+}
+
+// Return a borrowed payload range, an empty range when this block has
+// no further data, or None for invalid framing. Only a partial HTTP control
+// line survives a receive. The SSE consumer owns UTF-8 and line reassembly.
+priv fn chat_part(mut frame: ChatFrame, mut line: std.bytes.Bytes, input: [u8], mut at: u64) -> Option<[u8]> from { input } {
+    if at == 0 {
+        frame.wire_bytes += input.len()
+        if frame.wire_bytes > 2 * CHAT_BODY_LIMIT { return .None }
+    }
+    while at < input.len() && !frame.complete {
+        let start = at
+        if frame.http.phase == .Payload {
+            let n = std.num.min(input.len() - at, frame.http.left)
+            if n == 0 || n > CHAT_BODY_LIMIT - frame.body_bytes { return .None }
+            frame.body_bytes += n
+            at += n
+            http_response_step(mut frame.http, "", n)
+            frame.complete = frame.http.phase == .Done
+            return .Some(input[start..at])
+        }
+        let lf = std.bytes.find_byte(input, at, input.len(), '\n')
+        if lf - at > CHAT_LINE_LIMIT - line.len() { return .None }
+        line.push_bytes(input[at..lf])
+        at = lf
+        if lf == input.len() { break }
+        let end = line.len()
+        if end == 0 || line.view_of()[end - 1] != '\r' { return .None }
+        if !chat_control(mut frame, line.view_of()[..end - 1], CHAT_BODY_LIMIT - frame.body_bytes) { return .None }
+        line.clear()
+        at += 1
+    }
+    .Some(input[..0])
+}
+
+// Even a complete SSE event cannot end an unfinished HTTP body. Only a
+// close-delimited response accepts TCP EOF while still reading payload.
+priv fn chat_eof(mut frame: ChatFrame) -> bool {
+    if frame.complete { return true }
+    if frame.http.phase != .Payload || frame.http.chunked || frame.has_length { return false }
+    http_response_step(mut frame.http, "", 0)
+    frame.complete = true
+    true
+}
+
+// Use one absolute deadline. Partial reads and heartbeat bytes cannot
+// renew it. A nonblocking socket also bounds partial writes under pressure.
+priv fn chat_wait(mut poll: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>, deadline: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock }
+{
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        match (try std.sys.Poll.wait(mut poll, mut ready, .Some(deadline - now))) {
+            .Ok(n) => { if n > 0 { return true } },
+            .Err(e) => { if !e.is_interrupted() { return false } },
+        }
+    }
+}
+
+// A nonzero limit selects a bounded JSON GET instead of the chat SSE POST.
+// Only a refused connection indicates an unused port. Once connected, even
+// an empty or broken response belongs to a listener we must leave alone.
+priv service PeerCheck {
+    fn accepted(server: u32, client: u32, pid: u32) -> bool
+}
+
+// Health checks, CLI requests and the minimal chat build retain the same
+// deadline and require no terminal service. The project console supplies
+// its own observer only for the duration of an interactive POST.
+priv service ChatMonitor {
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64, think: [u8], text: [u8]) -> bool
+}
+
+priv layer QuietMonitor: ChatMonitor {
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64, think: [u8], text: [u8]) -> bool { true }
+}
+
+// The monitor borrows only the visible decoded channels. Tool arguments,
+// raw SSE, request messages and incomplete UTF-8 stay in the transport.
+priv fn chat_tick(mut state: WatchState, mut stream: ChatStream, now: u64) -> bool needs { ChatMonitor } {
+    if !stream.pulse.active { return true }
+    match stream.preview {
+        .Off => ChatMonitor.tick(mut state, mut stream.pulse, now, "", ""),
+        .Text => ChatMonitor.tick(mut state, mut stream.pulse, now, "", stream.answer.text.view_of()),
+        .Expanded => ChatMonitor.tick(mut state, mut stream.pulse, now, stream.answer.think.view_of(), stream.answer.text.view_of()),
+    }
+}
+
+priv fn chat_ready(mut poll: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>, deadline: u64,
+                   mut state: WatchState, mut stream: ChatStream) -> bool
+    needs { std.sys.Poll, std.sys.Clock, ChatMonitor }
+{
+    if !stream.pulse.active { return chat_wait(mut poll, mut ready, deadline) }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || !chat_tick(mut state, mut stream, now) { return false }
+        let wait = std.num.min(40_000_000u64, deadline - now)
+        match (try std.sys.Poll.wait(mut poll, mut ready, .Some(wait))) {
+            .Ok(n) => { if n > 0 { return true } },
+            .Err(e) => { if !e.is_interrupted() { return false } },
+        }
+    }
+}
+
+priv struct ChatDocument {
+    pid: u32 = 0
+    limit: u64 = 0
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    refused: bool = false
+}
+
+priv fn chat_exchange(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
+    mut stream: ChatStream, mut document: ChatDocument) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck }
+{
+    let state = WatchState {}
+    provide { QuietMonitor } {
+        chat_transfer(endpoint, body, timeout_ns, mut stream, mut document, mut state)
+    }
+}
+
+priv fn chat_transfer(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
+    mut stream: ChatStream, mut document: ChatDocument, mut state: WatchState) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck, ChatMonitor }
+{
+    if body.len() > CHAT_BODY_LIMIT || timeout_ns == 0 { return false }
+    let post = document.limit == 0
+    let head: [u8; 4096] = [0; 4096]
+    let size = http_request_head(endpoint.host, endpoint.route, post, body.len(), post, mut head)
+    if size == 0 || size > head.len() { return false }
+    let began = std.sys.Clock.now()
+    let deadline = began.saturating_add(timeout_ns)
+    let dial = if post { std.num.min(timeout_ns, 3_000_000_000u64) } else { timeout_ns }
+    let pending = false
+    let fd: std.os.Fd = match (try std.sys.Net.connect_start(endpoint.socket)) {
+        .Ok(result) => match result {
+            .Connected { fd } => move fd,
+            .InProgress { fd } => { pending = true; move fd },
+        },
+        .Err(err) => {
+            document.refused = err.kind is .Other { code } && code == std.os.ECONNREFUSED
+            return false
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    // Keep the nonblocking socket and reuse the writable registration for
+    // sending the request. Writability alone does not prove connect success.
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let token = std.sys.Token { raw: 1 }
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Writable)) catch { std.sys.IoError { .. } => return false }
+    if pending {
+        if !chat_ready(mut poll, mut ready, began.saturating_add(dial), mut state, mut stream) { return false }
+        match (try std.sys.Net.connect_finish(fd)) {
+            .Ok(_) => {},
+            .Err(err) => {
+                document.refused = err.kind is .Other { code } && code == std.os.ECONNREFUSED
+                return false
+            },
+        }
+    }
+    // Check the actual server-side connection before exposing any prompt
+    // bytes. A successful /health request used a different socket.
+    if document.pid != 0 {
+        let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => return false }
+        if !PeerCheck.accepted(endpoint.socket.port().to_u32(), port.to_u32(), document.pid) { return false }
+    }
+    let sent = 0u64
+    while sent < size + body.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline || !chat_tick(mut state, mut stream, now) { return false }
+        let header_at = std.num.min(sent, size)
+        let body_at = sent - header_at
+        match (try std.sys.Net.send_vectored2(fd, head[header_at..size], body[body_at..])) {
+            .Ok(n) => { if n == 0 { return false }; sent += n },
+            .Err(e) => {
+                if e.is_interrupted() { continue }
+                if !(e.kind is .WouldBlock) || !chat_ready(mut poll, mut ready, deadline, mut state, mut stream) { return false }
+            },
+        }
+    }
+    std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return false }
+    let frame = ChatFrame {}
+    let line = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.new()
+    while !frame.complete {
+        let now = std.sys.Clock.now()
+        if now >= deadline || !chat_tick(mut state, mut stream, now) { return false }
+        part.clear()
+        match (try std.sys.Net.recv_upto(fd, mut part, 32 * 1024)) {
+            .Ok(n) => {
+                if n == 0 { return chat_eof(mut frame) }
+                if stream.pulse.active { stream.observed_at = std.sys.Clock.now() }
+                let at = 0u64
+                while at < n && !frame.complete {
+                    let data = chat_part(mut frame, mut line, part.view_of(), mut at) ?? return false
+                    if !post {
+                        if frame.body_bytes > document.limit || frame.wire_bytes > CHAT_HEAD_LIMIT + 2 * document.limit { return false }
+                        document.data.push_bytes(data)
+                        continue
+                    }
+                    if data.len() > 0 && !chat_chunk(mut stream, data) { return false }
+                    if stream.events && stream.first_delta is .None &&
+                       (stream.answer.now.size != 0 || stream.answer.calls.len() != 0) {
+                        stream.first_delta = .Some(std.sys.Clock.now())
+                    }
+                    // Require HTTP completion even after a valid [DONE].
+                    // A stalled peer cannot hold the terminal for ten minutes.
+                    if stream.status == .Ok {
+                        deadline = std.num.min(deadline, std.sys.Clock.now().saturating_add(3_000_000_000u64))
+                    }
+                }
+                if at != n { return false }
+            },
+            .Err(e) => {
+                if e.is_interrupted() { continue }
+                if !(e.kind is .WouldBlock) || !chat_ready(mut poll, mut ready, deadline, mut state, mut stream) { return false }
+            },
+        }
+    }
+    true
+}
+
+priv fn post_chat(link: ModelLink, body: [u8], mut stream: ChatStream) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck }
+{
+    let endpoint = chat_endpoint(link.address) ?? return false
+    let document = ChatDocument { pid: link.pid }
+    chat_exchange(endpoint, body, CHAT_TIMEOUT_NS, mut stream, mut document)
+}
+
+test "chat endpoints route only to literal loopback sockets" {
+    for name in ["localhost:80", "127.0.0.1:65535/v1", "[::1]:3000/v1/"] {
+        let .Some(endpoint) = chat_endpoint(name) else { assert false; return }
+        assert endpoint.route == "v1/chat/completions"
+    }
+    for bad in ["localhost", "127.0.0.1:0", "localhost:65536", "localhost:+80", "http://localhost:80",
+        "localhost:80/v1?key", "localhost:80/v1#tag", "localhost:80/\r\nHost:x", "localhost:80/../v1",
+        "localhost:80/path with space", "localhost:80/%0a", "localhost:80\\v1", "user@localhost:80/v1",
+        "localhost.invalid:80", "127.0.0.2:80", "0.0.0.0:80", "[::2]:80"] {
+        assert chat_endpoint(bad) is .None
+    }
+}
+
+test "chat decoding survives every byte boundary and requires the last trailer line" {
+    let wire: [u8] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n3;id=b\r\n猫\r\n0\r\nX-Trace: 1\r\n\r\n"
+    let frame = ChatFrame {}
+    let line = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    for i in 0..wire.len() {
+        assert !frame.complete
+        let at = 0u64
+        let .Some(data) = chat_part(mut frame, mut line, wire[i..i + 1], mut at) else { assert false; return }
+        body.push_bytes(data)
+        assert at == 1
+    }
+    assert frame.complete && std.bytes.eq(body.view_of(), "a猫")
+}
+
+test "chat rejects redirects, conflicting lengths, malformed chunks and overlarge payloads" {
+    for bad in ["HTTP/1.1 302 Found\r\nLocation: /other\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\naX\r\n"] {
+        let frame = ChatFrame {}
+        let line = std.bytes.Bytes.new()
+        let at = 0u64
+        while at < bad.len() {
+            if chat_part(mut frame, mut line, bad, mut at) is .None { break }
+            assert !frame.complete
+        }
+        assert at < bad.len()
+    }
+}
+
+test "SSE done cannot turn a truncated HTTP response into a success" {
+    for wire in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\ndata: [DONE]\n\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ne\r\ndata: [DONE]\n\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ne\r\ndata: [DONE]\n\n\r\n0\r\n",
+    ] {
+        let frame = ChatFrame {}
+        let line = std.bytes.Bytes.new()
+        let at = 0u64
+        while at < wire.len() {
+            let .Some(data) = chat_part(mut frame, mut line, wire, mut at) else { assert false; return }
+            if data.len() != 0 { assert std.bytes.eq(data, "data: [DONE]\n\n") }
+        }
+        assert !chat_eof(mut frame)
+    }
+}

@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: Apache-2.0
+// Win32 console substrate for the full-screen reader. The caller owns the
+// rendered frame and must call reader_close after every successful open.
+priv extern service ReaderOS {
+    fn peek(h: u64, @ptr mut data: [u32], n: u32, mut got: u32) -> i32 = "PeekConsoleInputW"
+    fn set_mode(h: u64, bits: u32) -> i32 = "SetConsoleMode"
+    fn cursor(h: u64, @ptr mut info: [u32]) -> i32 = "GetConsoleCursorInfo"
+    fn set_cursor(h: u64, @ptr info: [u32]) -> i32 = "SetConsoleCursorInfo"
+}
+
+// Outside Unicode's scalar range, so these cannot collide with typed text.
+priv const READER_UP: u32 = 0x110000
+priv const READER_DOWN: u32 = 0x110001
+priv const READER_PGUP: u32 = 0x110002
+priv const READER_PGDN: u32 = 0x110003
+priv const READER_HOME: u32 = 0x110004
+priv const READER_END: u32 = 0x110005
+priv const READER_LEFT: u32 = 0x110006
+priv const READER_RIGHT: u32 = 0x110007
+priv const READER_RESIZE: u32 = 0x110008
+
+priv struct ReaderTerminal {
+    width: u64 = 0
+    height: u64 = 0
+    input: u64 = 0
+    output: u64 = 0
+    input_mode: u32 = 0
+    output_mode: u32 = 0
+    input_changed: bool = false
+    output_changed: bool = false
+    screen: bool = false
+    cursor_info: [u32; 2] = [0; 2]
+    cursor_changed: bool = false
+    repeated: u32 = 0
+    remaining: u32 = 0
+}
+
+// srWindow is a SMALL_RECT in WORD slots 5..8, inclusive, independent of
+// scrollback buffer size. A resize event tells the caller to query again.
+priv fn reader_dimensions(info: [u16]) -> Option<(u64, u64)> {
+    if info.len < 11 || info[5] > info[7] || info[6] > info[8] ||
+       info[7] >= info[0] || info[8] >= info[1] { return .None }
+    .Some(((info[7] - info[5]).to_u64() + 1, (info[8] - info[6]).to_u64() + 1))
+}
+
+priv fn reader_size(mut term: ReaderTerminal) -> bool needs { ApprovalOS } {
+    if term.output == 0 { return false }
+    let info: [u16; 11] = [0; 11]
+    if ApprovalOS.info(term.output, mut info) == 0 { return false }
+    let (width, height) = reader_dimensions(info) ?? return false
+    term.width = width
+    term.height = height
+    true
+}
+
+priv fn reader_write(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out_no_sigpipe(text) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+// Restore every component even if one step fails; flags remain set for
+// components whose restoration failed so the caller can try close again.
+priv fn reader_close(mut term: ReaderTerminal) -> bool needs { ReaderOS, ApprovalOS, std.sys.Stdio } {
+    let ok = true
+    if term.screen {
+        if reader_write("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l") { term.screen = false }
+        else { ok = false }
+    }
+    if term.cursor_changed {
+        if ReaderOS.set_cursor(term.output, term.cursor_info) != 0 { term.cursor_changed = false }
+        else { ok = false }
+    }
+    if term.output_changed {
+        if ReaderOS.set_mode(term.output, term.output_mode) != 0 { term.output_changed = false }
+        else { ok = false }
+    }
+    if term.input_changed {
+        if ReaderOS.set_mode(term.input, term.input_mode) != 0 { term.input_changed = false }
+        else { ok = false }
+    }
+    if term.input != 0 && ApprovalOS.flush(term.input) == 0 { ok = false }
+    ok
+}
+
+priv fn reader_open(mut term: ReaderTerminal) -> bool needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } {
+    if term.input_changed || term.output_changed || term.screen || term.cursor_changed { return false }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return false }
+    let input = ApprovalOS.handle(-10) ?? return false
+    let output = ApprovalOS.handle(-11) ?? return false
+    let error = ApprovalOS.handle(-12) ?? return false
+    let input_mode = 0u32
+    let output_mode = 0u32
+    let error_mode = 0u32
+    if input.address == 0 || output.address == 0 || error.address == 0 ||
+       ApprovalOS.mode(input.address, mut input_mode) == 0 ||
+       ApprovalOS.mode(output.address, mut output_mode) == 0 ||
+       ApprovalOS.mode(error.address, mut error_mode) == 0 { return false }
+    term.input = input.address
+    term.output = output.address
+    term.input_mode = input_mode
+    term.output_mode = output_mode
+    if !reader_size(mut term) || ReaderOS.cursor(term.output, mut term.cursor_info) == 0 ||
+       ApprovalOS.flush(term.input) == 0 { return false }
+    // ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT;
+    // disable quick edit, processed Ctrl+C, line input and echo.
+    let raw = (input_mode | 0x98u32) & 0xfffffdb8u32
+    if ReaderOS.set_mode(term.input, raw) == 0 { return false }
+    term.input_changed = true
+    // ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING, with
+    // ENABLE_WRAP_AT_EOL_OUTPUT disabled to protect the bottom-right cell.
+    let vt = (output_mode | 5u32) & 0xfffffffdu32
+    if ReaderOS.set_mode(term.output, vt) == 0 { let _ = reader_close(mut term); return false }
+    term.output_changed = true
+    // Mark before writing because a failing write may already have emitted a
+    // prefix of the alternate-screen sequence.
+    term.screen = true
+    term.cursor_changed = true
+    if !reader_write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J\x1b[H") {
+        let _ = reader_close(mut term)
+        return false
+    }
+    true
+}
+
+// Clear the prior frame, reset rendition and paint the caller's complete,
+// already sanitized UTF-8 frame without adding a newline.
+priv fn reader_paint(frame: str) -> bool needs { std.sys.Stdio } {
+    if !reader_write("\x1b[0m\x1b[2J\x1b[H") { return false }
+    reader_write(frame)
+}
+
+priv fn reader_special(vk: u32, control: u32) -> Option<u32> {
+    if (control & 0x0cu32) != 0 && (control & 3u32) == 0 && vk == 67 { return .Some(3) }
+    match vk {
+        27 => .Some(27), 13 => .Some(13), 8 => .Some(8),
+        38 => .Some(READER_UP), 40 => .Some(READER_DOWN),
+        33 => .Some(READER_PGUP), 34 => .Some(READER_PGDN),
+        36 => .Some(READER_HOME), 35 => .Some(READER_END),
+        37 => .Some(READER_LEFT), 39 => .Some(READER_RIGHT),
+        _ => .None,
+    }
+}
+
+priv fn reader_surrogate(high: u32, low: u32) -> Option<u32> {
+    if high < 0xd800 || high > 0xdbff || low < 0xdc00 || low > 0xdfff { return .None }
+    .Some(0x10000u32 + ((high - 0xd800) << 10) + low - 0xdc00)
+}
+
+// On a non-US layout ConPTY can synthesize the Alt+numpad sequence for
+// punctuation. Only the Alt *release* carries its actual Unicode value.
+priv fn reader_key_event(down: u32, vk: u32, c: u32) -> bool {
+    down != 0 || (vk == 18 && c >= 32 && c != 127)
+}
+
+priv fn reader_repeat(mut term: ReaderTerminal, key: u32, count: u32) -> Option<u32> {
+    if count > 1 && key != 13 && key != 3 && key != 27 {
+        term.repeated = key
+        term.remaining = std.num.min(count, 128u32) - 1
+    }
+    .Some(key)
+}
+
+// INPUT_RECORD is 20 bytes on Win64. ReadConsoleInputW returns UTF-16 code
+// units, so hold a leading surrogate until the next text input event.
+priv fn reader_key(mut term: ReaderTerminal) -> Option<u32> needs { ApprovalOS, std.Unsafe } {
+    if term.input == 0 || !term.input_changed { return .None }
+    if term.remaining > 0 {
+        term.remaining -= 1
+        return .Some(term.repeated)
+    }
+    let high = 0u32
+    let event: [u32; 5] = [0; 5]
+    loop {
+        let got = 0u32
+        if ApprovalOS.read(term.input, mut event, 1, mut got) == 0 || got != 1 { return .None }
+        let kind = event[0] & 65535
+        if kind == 4 { return .Some(READER_RESIZE) }
+        if kind == 2 && event[4] == 4 {
+            // Vertical wheel delta is a signed SHORT in the high word.
+            let delta = event[2] >> 16
+            if delta != 0 { return .Some(if (delta & 0x8000) != 0 { READER_DOWN } else { READER_UP }) }
+            continue
+        }
+        if kind != 1 { continue }
+        let vk = event[2] >> 16
+        let c = event[3] >> 16
+        if !reader_key_event(event[1], vk, c) { continue }
+        let count = event[2] & 65535
+        if reader_special(vk, event[4]) is .Some(key) { return reader_repeat(mut term, key, count) }
+        if c == 0 { continue }
+        if c >= 0xd800 && c <= 0xdbff { high = c; continue }
+        if c >= 0xdc00 && c <= 0xdfff {
+            if reader_surrogate(high, c) is .Some(scalar) { return reader_repeat(mut term, scalar, count) }
+            high = 0
+            continue
+        }
+        return reader_repeat(mut term, c, count)
+    }
+}
+
+test "reader dimensions use the visible inclusive window" {
+    let info: [u16; 11] = [120, 60, 0, 0, 0, 4, 7, 83, 30, 0, 0]
+    assert reader_dimensions(info) == .Some((80, 24))
+    info[7] = 120
+    assert reader_dimensions(info) is .None
+    info[7] = 3
+    assert reader_dimensions(info) is .None
+}
+
+test "reader maps special keys and combines only valid surrogate pairs" {
+    assert reader_key_event(0, 18, 91) && reader_key_event(0, 18, 93)
+    assert !reader_key_event(0, 0, 118) && !reader_key_event(0, 18, 0)
+    let t = ReaderTerminal {}
+    assert reader_repeat(mut t, 120, 5) == .Some(120)
+    assert t.remaining == 4 && t.repeated == 120
+    assert reader_special(38, 0) == .Some(READER_UP)
+    assert reader_special(34, 0) == .Some(READER_PGDN)
+    assert reader_special(67, 8) == .Some(3)
+    assert reader_special(67, 0) is .None
+    assert reader_special(67, 10) is .None
+    assert reader_special(27, 0) == .Some(27)
+    assert reader_surrogate(0xd83d, 0xdc08) == .Some(0x1f408)
+    assert reader_surrogate(0xdc08, 0xd83d) is .None
+    assert reader_surrogate(0xd83d, 65) is .None
+}

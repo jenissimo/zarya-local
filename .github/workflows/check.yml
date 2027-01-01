@@ -3,6 +3,20 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
+  linux-sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Exercise the Linux child process policy without a model
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fsyntax-only core/posix/filter.c core/posix/build.c core/test/posix_filter_vm.c
+          python3 -B core/test/posix_sandbox.py --require-landlock
+      - name: Check offline POSIX setup and cross-build tooling
+        working-directory: tools
+        run: python3 -B -m unittest test_posix_chat test_posix_luajit test_macos_chat test_posix_setup
   offline-tests:
     strategy:
       fail-fast: false
@@ -14,26 +28,17 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Show toolchain
+      - name: Verify and test the Blood source distribution
         run: |
-          rustc --version
-          cargo --version
-          python --version
-      - name: Check source inventory and engine notices
-        run: |
-          python -B tools/check_sources.py --index
-          python -B engine/tools/release.py
-      - name: Build locked client
-        run: python tools/project.py build --prefix "out/test install"
-      - name: Test launcher, client and recovery without a GPU
-        run: python tools/project.py check --offline --prefix "out/test install"
-      - name: Test engine and run the Rust client against a scripted model
+          python -B tools/check_sources.py --index --export-blood out/blood
+          python -B out/blood/tools/check_sources.py
+          python -B out/blood/engine/tools/release.py
+      - name: Test installation and launch without Rust sources
+        working-directory: out/blood
+        run: python -B -X utf8 -m unittest discover -s tools
+      - name: Test engine without a GPU
         working-directory: engine
-        env:
-          ZE_BENCH_PREFIX: ../out/test install
         run: python -B -m unittest discover -s tests
-      - name: Test document reader
-        run: cargo test --locked --manifest-path reader/Cargo.toml -- --test-threads=2
       - name: Test standalone Lua hooks
         if: runner.os == 'Linux'
         run: |

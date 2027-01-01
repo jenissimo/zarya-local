@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: Apache-2.0
+// Short-lived raw console input for the project prompt. No alternate screen,
+// rendering, input flush or history ownership belongs to this adapter.
+priv const CHAT_DELETE: u32 = 0x110009
+priv const CHAT_MOUSE: u32 = 0x11000a
+priv const CHAT_F8: u32 = 0x11000b
+priv const CHAT_PASTE: u32 = 0x11000c
+priv const CHAT_F7: u32 = 0x11000d
+
+@derive(Copy, Eq)
+priv struct ChatKey {
+    key: u32
+    ctrl: bool = false
+    alt: bool = false
+    shift: bool = false
+    x: u64 = 0
+    y: u64 = 0
+    buttons: u32 = 0
+    flags: u32 = 0
+}
+
+priv struct ChatTerminal {
+    width: u64 = 0
+    left: u64 = 0
+    top: u64 = 0
+    mouse: bool = false
+    input: u64 = 0
+    output: u64 = 0
+    input_mode: u32 = 0
+    output_mode: u32 = 0
+    input_changed: bool = false
+    output_changed: bool = false
+    repeated: ChatKey = ChatKey { key: 0 }
+    remaining: u32 = 0
+    events: [u32; 320] = [0; 320]
+    next: u64 = 0
+    count: u64 = 0
+    last_text: u64 = 0
+    high: u32 = 0
+    // Only the timed poller interprets split VT sequences. Ordinary input is
+    // replayed in order when an Esc prefix is not a recognised key.
+    poll_escape: bool = false
+    quick_keys: bool = false
+    poll_since: u64 = 0
+    poll_seq: Vec<ChatKey> = []
+    poll_queue: Vec<ChatKey> = []
+}
+
+priv fn chat_terminal_width(mut term: ChatTerminal) -> bool needs { ApprovalOS, ReaderOS } {
+    if term.output == 0 { let _ = chat_terminal_close(mut term); return false }
+    let info: [u16; 11] = [0; 11]
+    if ApprovalOS.info(term.output, mut info) == 0 { let _ = chat_terminal_close(mut term); return false }
+    let (width, _) = reader_dimensions(info) ?? { let _ = chat_terminal_close(mut term); return false }
+    term.width = width
+    term.left = info[5].to_u64()
+    term.top = info[6].to_u64()
+    true
+}
+
+// The caller owns submit and approval boundaries.
+priv fn chat_terminal_close(mut term: ChatTerminal) -> bool needs { ReaderOS } {
+    let ok = true
+    if term.output_changed {
+        if ReaderOS.set_mode(term.output, term.output_mode) != 0 { term.output_changed = false }
+        else { ok = false }
+    }
+    if term.input_changed {
+        if ReaderOS.set_mode(term.input, term.input_mode) != 0 { term.input_changed = false }
+        else { ok = false }
+    }
+    term.remaining = 0
+    term.next = 0
+    term.count = 0
+    term.last_text = 0
+    term.high = 0
+    term.poll_escape = false
+    term.poll_seq.clear()
+    term.poll_queue.clear()
+    ok
+}
+
+priv fn chat_terminal_open(mut term: ChatTerminal) -> bool needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } {
+    if term.input_changed || term.output_changed { return false }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return false }
+    let input = ApprovalOS.handle(-10) ?? return false
+    let output = ApprovalOS.handle(-11) ?? return false
+    let error = ApprovalOS.handle(-12) ?? return false
+    let in_mode = 0u32
+    let out_mode = 0u32
+    let error_mode = 0u32
+    if input.address == 0 || output.address == 0 || error.address == 0 ||
+       ApprovalOS.mode(input.address, mut in_mode) == 0 ||
+       ApprovalOS.mode(output.address, mut out_mode) == 0 ||
+       ApprovalOS.mode(error.address, mut error_mode) == 0 { return false }
+    term.input = input.address
+    term.output = output.address
+    term.input_mode = in_mode
+    term.output_mode = out_mode
+    term.remaining = 0
+    if !chat_terminal_width(mut term) { return false }
+    // Capture mouse events only while the full-screen editor owns input.
+    // Commands, approval prompts and line mode retain their own modes.
+    let raw = if term.mouse { (in_mode | 0x98u32) & 0xfffffdb8u32 }
+        else { (in_mode | 0x08u32) & 0xfffffde8u32 }
+    if ReaderOS.set_mode(term.input, raw) == 0 { return false }
+    term.input_changed = true
+    // The renderer uses VT, but owns wrap, cursor and display contents.
+    if ReaderOS.set_mode(term.output, out_mode | 5u32) == 0 {
+        let _ = chat_terminal_close(mut term)
+        return false
+    }
+    term.output_changed = true
+    true
+}
+
+// KEY_EVENT_RECORD flags: right/left Alt 1/2, right/left Ctrl 4/8,
+// Shift 16. AltGr-generated printable characters are text, not shortcuts.
+priv fn chat_terminal_event(down: u32, vk: u32, scalar: u32, control: u32) -> Option<ChatKey> {
+    if !reader_key_event(down, vk, scalar) { return .None }
+    let ctrl = (control & 0x0cu32) != 0
+    let alt = (control & 3u32) != 0
+    let shift = (control & 0x10u32) != 0
+    // Only an explicit Alt modifier. Keep AltGr printable input intact.
+    if down != 0 && alt && !ctrl && !shift && (vk == 86 || scalar == 'v' || scalar == 'V') {
+        return .Some(ChatKey { key: CHAT_PASTE })
+    }
+    let special: Option<u32> = if vk == 119 && down != 0 { .Some(CHAT_F8) }
+        else if vk == 118 && down != 0 { .Some(CHAT_F7) }
+        else if vk == 9 && down != 0 { .Some(9) }
+        else if vk == 46 && down != 0 { .Some(CHAT_DELETE) } else { reader_special(vk, control) }
+    if special is .Some(key) { return .Some(ChatKey { key, ctrl, alt, shift }) }
+    if scalar == 0 || scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff) { return .None }
+    let text = scalar >= 32 && scalar != 127
+    if text && ((ctrl && alt) || (down == 0 && vk == 18)) {
+        return .Some(ChatKey { key: scalar, shift })
+    }
+    .Some(ChatKey { key: scalar, ctrl, alt, shift })
+}
+
+priv fn chat_terminal_repeat(mut term: ChatTerminal, key: ChatKey, count: u32) -> Option<ChatKey> {
+    // Never replay decisions or termination keys from a single record.
+    if count > 1 && key.key != 13 && key.key != 3 && key.key != 27 &&
+       key.key != CHAT_F7 && key.key != CHAT_F8 && key.key != CHAT_PASTE {
+        term.repeated = key
+        term.remaining = std.num.min(count, 128u32) - 1
+    }
+    .Some(key)
+}
+
+// Drain bursts up to the first decision key. ReadConsoleInputW may return
+// fewer events than requested. Never interpret the preview as typed input.
+priv fn chat_terminal_chunk(events: [u32]) -> u64 {
+    for i in 0..events.len / 5 {
+        let p = i * 5
+        if (events[p] & 65535) != 1 || events[p + 1] == 0 { continue }
+        let vk = events[p + 2] >> 16
+        let c = events[p + 3] >> 16
+        if vk == 13 || vk == 27 || c == 13 || c == 27 || c == 3 || (vk == 67 && (events[p + 4] & 12) != 0) { return i + 1 }
+    }
+    events.len / 5
+}
+
+// Identify the last printable key so the prompt redraws once per burst.
+// Key releases alone (including the ordinary Enter release) don't count.
+priv fn chat_last_text(events: [u32], any_key: bool) -> u64 {
+    let i = events.len / 5
+    while i > 0 {
+        let p = (i - 1) * 5
+        if (events[p] & 65535) == 1 {
+            let vk = events[p + 2] >> 16
+            let scalar = events[p + 3] >> 16
+            if reader_key_event(events[p + 1], vk, scalar) {
+                if any_key && (scalar != 0 || vk == 13) { return i }
+                if scalar >= 32 && scalar != 127 && !(scalar >= 0xd800 && scalar <= 0xdbff) { return i }
+            }
+        }
+        i -= 1
+    }
+    0
+}
+
+priv fn chat_terminal_fill(mut term: ChatTerminal) -> bool needs { ApprovalOS, ReaderOS } {
+    let got = 0u32
+    if ReaderOS.peek(term.input, mut term.events, 64, mut got) == 0 || got > 64 { return false }
+    let want = if got == 0 { 1u32 } else { chat_terminal_chunk(term.events[..got.to_u64() * 5]).to_u32() }
+    if ApprovalOS.read(term.input, mut term.events, want, mut got) == 0 || got == 0 || got > want { return false }
+    term.next = 0
+    term.count = got.to_u64()
+    term.last_text = chat_last_text(term.events[..term.count * 5], false)
+    true
+}
+
+// A terminal paste may include an entire second task or an approval. Keep
+// the first submitted line only and surface this to the operator. Explicit
+// --interactive scripts use the separate line reader and keep every line.
+priv fn chat_terminal_submit(mut term: ChatTerminal) -> bool needs { ApprovalOS, ReaderOS, std.sys.Stdio } {
+    let got = 0u32
+    if ReaderOS.peek(term.input, mut term.events, 64, mut got) == 0 || got > 64 { return false }
+    if chat_last_text(term.events[..got.to_u64() * 5], true) > 0 || got == 64 {
+        if ApprovalOS.flush(term.input) == 0 { return false }
+        return reader_write("\r\nQueued input discarded. Use Shift+Enter for a multiline prompt.")
+    }
+    true
+}
+
+// Some ConPTY layouts synthesize each UTF-16 unit as an Alt release
+// separated by a sequence of zero-valued numpad events. Preserve the high
+// unit across these non-text events, but never across an editing decision.
+priv fn chat_text_key(mut high: u32, down: u32, vk: u32, scalar: u32, control: u32) -> Option<ChatKey> {
+    if !reader_key_event(down, vk, scalar) { return .None }
+    if scalar >= 0xd800 && scalar <= 0xdbff { high = scalar; return .None }
+    if scalar >= 0xdc00 && scalar <= 0xdfff {
+        let c = reader_surrogate(high, scalar)
+        high = 0
+        return chat_terminal_event(down, vk, c ?? return .None, control)
+    }
+    let key = chat_terminal_event(down, vk, scalar, control)
+    if scalar != 0 || key is .Some(_) { high = 0 }
+    key
+}
+
+priv fn chat_terminal_key(mut term: ChatTerminal) -> Option<ChatKey> needs { ApprovalOS, ReaderOS, std.Unsafe } {
+    if term.input == 0 || !term.input_changed { let _ = chat_terminal_close(mut term); return .None }
+    loop {
+        if chat_terminal_buffered(mut term) is .Some(key) { return .Some(key) }
+        if !chat_terminal_fill(mut term) {
+            let _ = chat_terminal_close(mut term)
+            return .None
+        }
+    }
+}
+
+// Consume only previously read events. Ignored key-up and focus events must
+// not turn a timed animation tick into a blocking read.
+priv fn chat_terminal_buffered(mut term: ChatTerminal) -> Option<ChatKey> {
+    if term.remaining > 0 {
+        term.remaining -= 1
+        return .Some(term.repeated)
+    }
+    while term.next < term.count {
+        let p = term.next * 5
+        term.next += 1
+        let event = term.events[p..p + 5]
+        let kind = event[0] & 65535
+        if kind == 4 { return .Some(ChatKey { key: READER_RESIZE }) }
+        if kind == 2 && term.mouse {
+            let x = (event[1] & 65535).to_u64().saturating_sub(term.left)
+            let y = (event[1] >> 16).to_u64().saturating_sub(term.top)
+            return .Some(ChatKey { key: CHAT_MOUSE, x, y, buttons: event[2], flags: event[4], alt: (event[3] & 3) != 0 })
+        }
+        if kind != 1 { continue }
+        let down = event[1]
+        let vk = event[2] >> 16
+        let count = event[2] & 65535
+        let scalar = event[3] >> 16
+        let control = event[4]
+        let key = chat_text_key(mut term.high, down, vk, scalar, control) ?? continue
+        return chat_terminal_repeat(mut term, key, count)
+    }
+    .None
+}
+
+// Timed polling is opt-in; None means an input/console failure, whereas a
+// timeout is an ordinary animation tick. No input is flushed or discarded.
+priv enum ChatPoll { Key(ChatKey), Timeout }
+
+priv fn chat_poll_release(mut term: ChatTerminal) -> ChatKey {
+    term.poll_escape = false
+    let pending = std.mem.replace(mut term.poll_seq, [])
+    for key in pending { term.poll_queue.push(key) }
+    ChatKey { key: 27 }
+}
+
+// Recognise the VT encodings most commonly delivered through ConPTY. An
+// unknown sequence is replayed as Esc followed by its original characters.
+priv fn chat_poll_sequence(keys: [ChatKey]) -> Option<ChatKey> {
+    if keys.len < 2 || keys[0].key != '[' { return .None }
+    let end = keys[keys.len - 1].key
+    if keys.len == 2 {
+        return match end {
+            'Z' => .Some(ChatKey { key: 9, shift: true }),
+            'A' => .Some(ChatKey { key: READER_UP }),
+            'B' => .Some(ChatKey { key: READER_DOWN }),
+            'C' => .Some(ChatKey { key: READER_RIGHT }),
+            'D' => .Some(ChatKey { key: READER_LEFT }),
+            'H' => .Some(ChatKey { key: READER_HOME }),
+            'F' => .Some(ChatKey { key: READER_END }),
+            _ => .None,
+        }
+    }
+    if end == '~' {
+        if keys.len >= 4 && keys[1].key == '1' && (keys.len == 4 || keys[3].key == ';') {
+            if keys[2].key == '8' { return .Some(ChatKey { key: CHAT_F7 }) }
+            if keys[2].key == '9' { return .Some(ChatKey { key: CHAT_F8 }) }
+        }
+        if keys.len == 3 {
+            return match keys[1].key {
+                '1' | '7' => .Some(ChatKey { key: READER_HOME }),
+                '4' | '8' => .Some(ChatKey { key: READER_END }),
+                '3' => .Some(ChatKey { key: CHAT_DELETE }),
+                '5' => .Some(ChatKey { key: READER_PGUP }),
+                '6' => .Some(ChatKey { key: READER_PGDN }),
+                _ => .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn chat_poll_feed(mut term: ChatTerminal, key: ChatKey, now: u64) -> Option<ChatKey> {
+    if !term.poll_escape {
+        if key.key != 27 { return .Some(key) }
+        term.poll_escape = true
+        term.poll_since = now
+        term.poll_seq.clear()
+        return .None
+    }
+    if term.poll_seq.len() == 0 && key.key != '[' {
+        if term.quick_keys && key.key >= '1' && key.key <= '3' && !key.ctrl && !key.shift {
+            term.poll_escape = false
+            return .Some(ChatKey { key: key.key, alt: true })
+        }
+        term.poll_queue.push(key)
+        return .Some(chat_poll_release(mut term))
+    }
+    term.poll_seq.push(key)
+    if term.poll_seq.len() > 32 { return .Some(chat_poll_release(mut term)) }
+    if term.poll_seq.len() >= 2 && key.key >= 0x40 && key.key <= 0x7e {
+        let found = chat_poll_sequence(term.poll_seq.view_linear())
+        if found is .Some(result) {
+            term.poll_seq.clear()
+            term.poll_escape = false
+            return .Some(result)
+        }
+        return .Some(chat_poll_release(mut term))
+    }
+    .None
+}
+
+// Peek first: a wait can be satisfied by irrelevant key-up/focus events and
+// chat_terminal_fill would otherwise block after they have been consumed.
+priv fn chat_terminal_ready(mut term: ChatTerminal) -> Option<bool> needs { ApprovalOS, ReaderOS } {
+    let got = 0u32
+    if ReaderOS.peek(term.input, mut term.events, 64, mut got) == 0 || got > 64 { return .None }
+    if got == 0 { return .Some(false) }
+    let want = chat_terminal_chunk(term.events[..got.to_u64() * 5]).to_u32()
+    if ApprovalOS.read(term.input, mut term.events, want, mut got) == 0 || got == 0 || got > want { return .None }
+    term.next = 0
+    term.count = got.to_u64()
+    term.last_text = chat_last_text(term.events[..term.count * 5], false)
+    .Some(true)
+}
+
+priv fn chat_terminal_poll(mut term: ChatTerminal, timeout_ms: u32) -> Option<ChatPoll>
+    needs { ApprovalOS, ReaderOS, WinJobs, std.sys.Clock, std.Unsafe }
+{
+    if term.input == 0 || !term.input_changed { return .None }
+    let start = std.sys.Clock.now()
+    let deadline = start.saturating_add(timeout_ms.to_u64() * 1000000)
+    let attempted = false
+    loop {
+        if term.poll_queue.len() > 0 {
+            let key = term.poll_queue.try_remove(0) ?? return .None
+            return .Some(.Key(key))
+        }
+        if chat_terminal_buffered(mut term) is .Some(key) {
+            if chat_poll_feed(mut term, key, std.sys.Clock.now()) is .Some(result) { return .Some(.Key(result)) }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if term.poll_escape && now.saturating_sub(term.poll_since) >= 40000000 {
+            return .Some(.Key(chat_poll_release(mut term)))
+        }
+        if attempted && now >= deadline { return .Some(.Timeout) }
+        let until = if term.poll_escape { std.num.min(deadline, term.poll_since.saturating_add(40000000)) } else { deadline }
+        let remaining = until.saturating_sub(now)
+        let wait_ms = std.num.min((remaining + 999999) / 1000000, 0xffffffffu64).to_u32()
+        let status = WinJobs.wait(term.input, wait_ms)
+        attempted = true
+        if status == 258 { continue }
+        if status != 0 { return .None }
+        let _ = chat_terminal_ready(mut term) ?? return .None
+    }
+}
+
+test "ConPTY Alt numpad pairs survive intervening zero records but not editing keys" {
+    let high = 0u32
+    assert chat_text_key(mut high, 0, 18, 0xd83d, 0) is .None
+    for vk in [18u32, 102, 99] {
+        assert chat_text_key(mut high, 1, vk, 0, 2) is .None
+    }
+    let .Some(pair) = chat_text_key(mut high, 0, 18, 0xdc3e, 0) else { assert false; return }
+    assert pair.key == 0x1f43e && high == 0 && !pair.alt
+    assert chat_text_key(mut high, 1, 0, 0xd83d, 0) is .None
+    assert chat_text_key(mut high, 1, 37, 0, 0) is .Some(_)
+    assert chat_text_key(mut high, 1, 0, 0xdc3e, 0) is .None
+}
+
+test "chat event bursts stop at a decision and distinguish up events from queued text" {
+    let events: [u32; 20] = [1, 1, 0, 65 << 16, 0, 1, 1, 13 << 16, 13 << 16, 0,
+                              1, 0, 13 << 16, 13 << 16, 0, 1, 1, 0, 47 << 16, 0]
+    assert chat_terminal_chunk(events) == 2 && chat_last_text(events[..10], false) == 1
+    assert chat_last_text(events[10..15], true) == 0 && chat_last_text(events[10..], true) == 2
+}
+
+test "chat key mapping keeps modifiers, AltGr text and control keys" {
+    let .Some(enter) = chat_terminal_event(1, 13, 13, 16) else { assert false; return }
+    assert enter.key == 13 && enter.shift && !enter.ctrl && !enter.alt
+    let .Some(back) = chat_terminal_event(1, 8, 127, 8) else { assert false; return }
+    assert back.key == 8 && back.ctrl
+    let .Some(left) = chat_terminal_event(1, 37, 0, 8) else { assert false; return }
+    assert left.key == READER_LEFT && left.ctrl
+    let .Some(delete) = chat_terminal_event(1, 46, 0, 0) else { assert false; return }
+    assert delete.key == CHAT_DELETE
+    let .Some(interrupt) = chat_terminal_event(1, 67, 3, 8) else { assert false; return }
+    assert interrupt.key == 3 && interrupt.ctrl
+    let .Some(altgr) = chat_terminal_event(1, 81, '@', 9) else { assert false; return }
+    assert altgr.key == '@' && !altgr.ctrl && !altgr.alt
+    let .Some(released) = chat_terminal_event(0, 18, '[', 0) else { assert false; return }
+    assert released.key == '[' && !released.ctrl && !released.alt
+    assert chat_terminal_event(0, 65, 'a', 0) is .None
+    assert chat_terminal_event(1, 0, 0xd800, 0) is .None
+}
+
+test "chat repeated keys exclude submit and preserve modifier state" {
+    let term = ChatTerminal {}
+    let key = ChatKey { key: READER_LEFT, ctrl: true }
+    assert (chat_terminal_repeat(mut term, key, 4) ?? ChatKey { key: 0 }).key == READER_LEFT
+    assert term.remaining == 3 && term.repeated.ctrl
+    term.remaining = 0
+    let enter = ChatKey { key: 13, shift: true }
+    let _ = chat_terminal_repeat(mut term, enter, 4)
+    assert term.remaining == 0
+    assert reader_surrogate(0xd83d, 0xdc08) == .Some(0x1f408)
+}
+
+test "native and split VT F7 produce a single Matrix toggle" {
+    let term = ChatTerminal {}
+    let .Some(f7) = chat_terminal_event(1, 118, 0, 0) else { assert false; return }
+    assert f7.key == CHAT_F7
+    assert chat_terminal_event(0, 118, 0, 0) is .None
+    let _ = chat_terminal_repeat(mut term, f7, 5)
+    assert term.remaining == 0
+    for c in [27u32, '[', '1', '8'] {
+        assert chat_poll_feed(mut term, ChatKey { key: c }, 100) is .None
+    }
+    let .Some(vt) = chat_poll_feed(mut term, ChatKey { key: '~' }, 100) else { assert false; return }
+    assert vt.key == CHAT_F7 && !term.poll_escape
+}
+
+test "native F8 and shifted Tab are explicit editor keys" {
+    let .Some(f8) = chat_terminal_event(1, 119, 0, 0) else { assert false; return }
+    assert f8.key == CHAT_F8
+    let .Some(tab) = chat_terminal_event(1, 9, 0, 16) else { assert false; return }
+    assert tab.key == 9 && tab.shift
+    let term = ChatTerminal {}
+    let _ = chat_terminal_repeat(mut term, f8, 5)
+    assert term.remaining == 0
+}
+
+test "timed VT decoder handles F8 backtab arrows and replays other input" {
+    let term = ChatTerminal {}
+    let now = 100u64
+    assert chat_poll_feed(mut term, ChatKey { key: 27 }, now) is .None
+    assert chat_poll_feed(mut term, ChatKey { key: '[' }, now) is .None
+    assert chat_poll_feed(mut term, ChatKey { key: '1' }, now) is .None
+    assert chat_poll_feed(mut term, ChatKey { key: '9' }, now) is .None
+    let .Some(f8) = chat_poll_feed(mut term, ChatKey { key: '~' }, now) else { assert false; return }
+    assert f8.key == CHAT_F8 && !term.poll_escape
+    assert chat_poll_feed(mut term, ChatKey { key: 27 }, now) is .None
+    assert chat_poll_feed(mut term, ChatKey { key: '[' }, now) is .None
+    let .Some(tab) = chat_poll_feed(mut term, ChatKey { key: 'Z' }, now) else { assert false; return }
+    assert tab.key == 9 && tab.shift
+    assert chat_poll_feed(mut term, ChatKey { key: 27 }, now) is .None
+    assert chat_poll_feed(mut term, ChatKey { key: '[' }, now) is .None
+    let .Some(up) = chat_poll_feed(mut term, ChatKey { key: 'A' }, now) else { assert false; return }
+    assert up.key == READER_UP
+    assert chat_poll_feed(mut term, ChatKey { key: 27 }, now) is .None
+    let .Some(esc) = chat_poll_feed(mut term, ChatKey { key: 3, ctrl: true }, now) else { assert false; return }
+    assert esc.key == 27 && term.poll_queue.len() == 1 && term.poll_queue[0].key == 3
+}

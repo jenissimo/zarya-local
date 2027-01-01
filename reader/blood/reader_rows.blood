@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+// Plain-text part of rows::flow. from..to bounds the source scalars that
+// produced cells; empty rows use an empty range at a UTF-8 boundary. Skipped
+// controls/combining marks and spaces trimmed at a wrap can create gaps, and
+// tabs expand to cells, so slicing the range is not a rendered row string.
+@derive(Copy)
+priv struct ReaderRow { from: u64, to: u64, width: u64 }
+@derive(Copy)
+priv struct ReaderRowCell { from: u64, to: u64, ch: u32 }
+
+priv fn reader_rows_emit(mut rows: Vec<ReaderRow>, cells: [ReaderRowCell], anchor: u64) {
+    if cells.len == 0 { rows.push(ReaderRow { from: anchor, to: anchor, width: 0 }) }
+    else { rows.push(ReaderRow { from: cells[0].from, to: cells[cells.len - 1].to, width: cells.len }) }
+}
+
+priv fn reader_rows(text: str, width: u64, code: bool) -> Vec<ReaderRow> {
+    let room = std.num.max(width, 2u64)
+    let rows: Vec<ReaderRow> = []
+    let cells: Vec<ReaderRowCell> = []
+    let anchor = 0u64
+    let pause = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let next = at + d.len
+        let c = d.c.to_u64().to_u32()
+        if c == 10 {
+            reader_rows_emit(mut rows, cells.view_linear(), anchor)
+            cells = []
+            anchor = next
+            pause = 0
+            at = next
+            continue
+        }
+        let w = if c == 9 { 4 - cells.len() % 4 } else { std.text.char_width(d.c) }
+        if w == 0 { at = next; continue }
+        if cells.len() + w > room {
+            if c == 32 && !code {
+                reader_rows_emit(mut rows, cells.view_linear(), anchor)
+                cells = []
+                anchor = next
+                pause = 0
+                at = next
+                continue
+            }
+            let cut = if !code && pause > 0 && pause <= cells.len() { pause } else { cells.len() }
+            let end = cut
+            if !code { while end > 0 && cells[end - 1].ch == 32 { end -= 1 } }
+            reader_rows_emit(mut rows, cells.view_linear()[..end], anchor)
+            let rest: Vec<ReaderRowCell> = []
+            for i in cut..cells.len() { rest.push(cells[i]) }
+            cells = move rest
+            anchor = if cells.len() > 0 { cells[0].from } else { at }
+            pause = 0
+        }
+        if !code && rows.len() > 0 && cells.len() == 0 && c == 32 {
+            anchor = next
+            at = next
+            continue
+        }
+        let drawn = if c == 9 { 32u32 } else { c }
+        let count = std.num.min(w, room)
+        for _ in 0..count { cells.push(ReaderRowCell { from: at, to: next, ch: drawn }) }
+        if drawn == 32 || drawn == 47 || drawn == 45 || drawn == 0x2014 { pause = cells.len() }
+        at = next
+    }
+    reader_rows_emit(mut rows, cells.view_linear(), anchor)
+    rows
+}
+
+// Input ranges are UTF-8 byte offsets into text. Invalid ranges and a zero
+// column count return None; the 16-bit index ceiling mirrors the packed
+// ordering used by the Rust implementation without aliasing columns.
+@derive(Copy)
+priv struct ReaderCellRange { from: u64, to: u64 }
+
+priv fn reader_columns(text: str, cells: [ReaderCellRange], n: u64, room: u64) -> Option<Vec<u64>> {
+    if n == 0 || n > 65536 { return .None }
+    let want: Vec<u64> = Vec.filled(n, 1u64)
+    for i in 0..cells.len {
+        let cell = cells[i]
+        if cell.from > cell.to || cell.to > text.len() || !text.is_char_boundary(cell.from) || !text.is_char_boundary(cell.to) { return .None }
+        let at = cell.from
+        let wide = 0u64
+        let maximum = 0u64
+        while at < cell.to {
+            let ch = std.text.decode_char(text, at)
+            if ch.c == 10 { maximum = std.num.max(maximum, wide); wide = 0 }
+            else { wide = wide.saturating_add(std.text.char_width(ch.c)) }
+            at += ch.len
+        }
+        maximum = std.num.max(maximum, wide)
+        let col = i % n
+        want[col] = std.num.max(want[col], maximum)
+    }
+    let sum = 0u64
+    for i in 0..n { sum = sum.saturating_add(want[i]) }
+    if sum <= room { return .Some(move want) }
+    let order: Vec<u64> = []
+    for i in 0..n { order.push((std.num.min(want[i], 65535u64) << 16) | i) }
+    order.sort()
+    let left = room
+    for k in 0..n {
+        let i = order[k] & 65535
+        let share = left / (n - k)
+        if share < std.num.min(want[i], 6u64) { return .None }
+        want[i] = std.num.min(want[i], share)
+        left -= want[i]
+    }
+    .Some(move want)
+}
+
+test "reader columns share width and reject malformed ranges" {
+    let cells: [ReaderCellRange; 2] = [ReaderCellRange { from: 0, to: 10 }, ReaderCellRange { from: 10, to: 12 }]
+    assert reader_columns("abcdefghijxy", cells, 2, 12) is .Some(_)
+    let full = reader_columns("abcdefghijxy", cells, 2, 12) ?? return
+    assert full.len() == 2 && full[0] == 10 && full[1] == 2
+    assert reader_columns("abcdefghijxy", cells, 2, 8) is .Some(_)
+    let shared = reader_columns("abcdefghijxy", cells, 2, 8) ?? return
+    assert shared[0] == 6 && shared[1] == 2
+    assert reader_columns("abcdefghijxy", cells, 2, 7) is .None
+    assert reader_columns("abcdefghijxy", cells, 0, 10) is .None
+    let invalid: [ReaderCellRange; 1] = [ReaderCellRange { from: 1, to: 3 }]
+    assert reader_columns("猫", invalid, 1, 10) is .None
+}
+
+test "reader columns measure widest line using scalar cell widths" {
+    let cells: [ReaderCellRange; 2] = [ReaderCellRange { from: 0, to: 7 }, ReaderCellRange { from: 7, to: 9 }]
+    assert reader_columns("猫\nabcxy", cells, 2, 5) is .Some(_)
+    let widths = reader_columns("猫\nabcxy", cells, 2, 5) ?? return
+    assert widths[0] == 3 && widths[1] == 2
+}
+
+test "reader rows wrap prose at separators and trim spaces" {
+    let rows = reader_rows("one two three", 7, false)
+    assert rows.len() == 2
+    assert rows[0].from == 0 && rows[0].to == 7 && rows[0].width == 7
+    assert rows[1].from == 8 && rows[1].to == 13 && rows[1].width == 5
+    let dash = reader_rows("abc-def", 5, false)
+    assert dash.len() == 2 && dash[0].from == 0 && dash[0].to == 4 && dash[0].width == 4
+    assert dash[1].from == 4 && dash[1].to == 7 && dash[1].width == 3
+}
+
+test "reader rows retain empty newlines and wide UTF-8 offsets" {
+    let rows = reader_rows("猫a\n\nё", 2, false)
+    assert rows.len() == 4
+    assert rows[0].from == 0 && rows[0].to == 3 && rows[0].width == 2
+    assert rows[1].from == 3 && rows[1].to == 4 && rows[1].width == 1
+    assert rows[2].from == 5 && rows[2].to == 5 && rows[2].width == 0
+    assert rows[3].from == 6 && rows[3].to == 8 && rows[3].width == 1
+    let blank = reader_rows("", 0, false)
+    assert blank.len() == 1 && blank[0].from == 0 && blank[0].to == 0 && blank[0].width == 0
+}
+
+test "reader rows preserve code tabs and code spaces" {
+    let rows = reader_rows("a\tb", 4, true)
+    assert rows.len() == 2
+    assert rows[0].from == 0 && rows[0].to == 2 && rows[0].width == 4
+    assert rows[1].from == 2 && rows[1].to == 3 && rows[1].width == 1
+    let wrapped = reader_rows("a  b", 2, true)
+    assert wrapped.len() == 2 && wrapped[0].width == 2 && wrapped[1].width == 2
+}

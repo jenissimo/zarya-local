@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+// Lua zarya_cell arrays contain four little-endian u32 values per cell.
+// Do not send caller-controlled terminal control characters to the console.
+priv fn scene_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) |
+        (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+priv fn scene_color(color: u32) -> bool {
+    color <= 0xffffff || color == 0xff000000
+}
+
+priv fn scene_cells(data: [u8], width: u64, height: u64, widths: [u8]) -> Option<Vec<TerminalCell>> {
+    if width == 0 || width > 256 || height == 0 || height > 200 || widths.len != TUI_WIDTH_TABLE_BYTES { return .None }
+    let count = width * height
+    if data.len != count * 16 { return .None }
+    let grid: Vec<TerminalCell> = []
+    for i in 0..count {
+        let at = i * 16
+        let raw = scene_u32(data, at)
+        let fg = scene_u32(data, at + 4)
+        let bg = scene_u32(data, at + 8)
+        let attr = scene_u32(data, at + 12)
+        if !scene_color(fg) || !scene_color(bg) || (attr & 0xfffffff0) != 0 { return .None }
+        let ch = if raw == 0 { 32u32 } else if raw >= 0x2066 && raw <= 0x206f { 63u32 } else { tui_frame_scalar(raw) }
+        // The source allocates exactly one cell per glyph. A wide glyph,
+        // combining mark or missing width must never shift following cells.
+        if tui_frame_width(ch, widths) != 1 { ch = 63 }
+        grid.push(TerminalCell { ch, fg, bg, attr })
+    }
+    .Some(move grid)
+}
+
+priv fn scene_frame(data: [u8], width: u64, height: u64, widths: [u8]) -> Option<str> {
+    let grid = scene_cells(data, width, height, widths) ?? return .None
+    tui_encode(grid.view_linear(), width, widths)
+}
+
+priv fn scene_test_u32(mut data: std.bytes.Bytes, n: u32) {
+    for i in 0..4 { data.push_byte((n >> (i * 8).to_u32()).to_u8()) }
+}
+
+priv fn scene_test_cell(mut data: std.bytes.Bytes, ch: u32, fg: u32, bg: u32, attr: u32) {
+    scene_test_u32(mut data, ch)
+    scene_test_u32(mut data, fg)
+    scene_test_u32(mut data, bg)
+    scene_test_u32(mut data, attr)
+}
+
+test "scene requires bounded dimensions exact bytes and valid cell styles" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let data = std.bytes.Bytes.new()
+    scene_test_cell(mut data, 65, 0x123456, 0xff000000, 15)
+    let .Some(cells) = scene_cells(data.view_of(), 1, 1, widths) else { assert false; return }
+    assert cells.len() == 1 && cells[0].ch == 65 && cells[0].fg == 0x123456
+    assert cells[0].bg == 0xff000000 && cells[0].attr == 15
+    assert scene_u32(b"\x78\x56\x34\x12", 0) == 0x12345678
+    assert scene_frame(data.view_of(), 0, 1, widths) is .None
+    assert scene_frame(data.view_of(), 257, 1, widths) is .None
+    assert scene_frame(data.view_of(), 1, 0, widths) is .None
+    assert scene_frame(data.view_of(), 1, 201, widths) is .None
+    assert scene_frame(data.view_of(), 1, 1, b"bad") is .None
+    assert scene_frame(data.view_of()[..15], 1, 1, widths) is .None
+    assert scene_frame(data.view_of(), 2, 1, widths) is .None
+    let bad = std.bytes.Bytes.new()
+    scene_test_cell(mut bad, 65, 0x1000000, 0, 0)
+    assert scene_frame(bad.view_of(), 1, 1, widths) is .None
+    let bad2 = std.bytes.Bytes.new()
+    scene_test_cell(mut bad2, 65, 0, 0, 16)
+    assert scene_frame(bad2.view_of(), 1, 1, widths) is .None
+}
+
+test "scene replaces unsafe missing wide and combining glyphs without losing neighbours" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let cat = 0x732bu64
+    let shift = ((cat % 4) * 2).to_u8()
+    widths[cat / 4] = (widths[cat / 4] & (255u8 ^ (3u8 << shift))) | (2u8 << shift)
+    let zero = 0x0301u64
+    let zshift = ((zero % 4) * 2).to_u8()
+    widths[zero / 4] = widths[zero / 4] & (255u8 ^ (3u8 << zshift))
+    let data = std.bytes.Bytes.new()
+    for ch in [0u32, 27u32, 0x202eu32, 0x110000u32, 0xd800u32, 0x732bu32, 0x0301u32, 0x206fu32, 65u32] {
+        scene_test_cell(mut data, ch, 0x010203, 0xff000000, 0)
+    }
+    let .Some(cells) = scene_cells(data.view_of(), 9, 1, widths) else { assert false; return }
+    assert cells[0].ch == 32 && cells[8].ch == 65
+    for i in 1..8 { assert cells[i].ch == 63 }
+    let .Some(frame) = scene_frame(data.view_of(), 9, 1, widths) else { assert false; return }
+    assert frame.contains(" ???????A") && !frame.contains("猫") && !frame.contains("\u{202e}")
+}
+
+
+test "scene accepts the largest complete frame and rejects extra bytes" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let data = Vec.filled<u8>(256 * 200 * 16, 0)
+    let .Some(frame) = scene_frame(data, 256, 200, widths) else { assert false; return }
+    assert frame.contains("\x1b[200;1H")
+    assert scene_frame(data, 255, 200, widths) is .None
+}

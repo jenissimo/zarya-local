@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only the project prompt can request clipboard data. Model actions,
+// dialogs, private prompts and background input never install this layer.
+priv service ImagePaste {
+    fn attach(mut images: str, mut draft: ChatDraft) -> Option<bool>
+}
+
+priv layer NoImagePaste: ImagePaste {
+    fn attach(mut images: str, mut draft: ChatDraft) -> Option<bool> { .None }
+}
+
+priv layer ProjectImagePaste: ImagePaste needs { ClipboardOS, ProjectFs, std.sys.Env } {
+    fn attach(mut images: str, mut draft: ChatDraft) -> Option<bool> {
+        let bytes = std.bytes.Bytes.new()
+        bytes.resize(IMAGE_LIMIT, 0)
+        let size = ClipboardOS.picture(mut bytes.slice_mut(0, IMAGE_LIMIT), IMAGE_LIMIT)
+        if size > 0 && size <= IMAGE_LIMIT.to_i64() {
+            let url = image_inline(bytes.view_of()[..size.to_u64()]) ?? return .Some(false)
+            return .Some(paste_append(mut images, url))
+        }
+        if size >= -100 || size < -8388708 { return .Some(false) }
+        bytes.resize((-100 - size).to_u64(), 0)
+        let paths = bytes.into_str() ?? return .Some(false)
+        .Some(paste_files(paths, mut images, mut draft))
+    }
+}
+
+priv fn paste_append(mut images: str, url: str) -> bool {
+    if image_count(images) >= 8 || url.len() > CHAT_BODY_LIMIT - 4096 ||
+       images.len() > CHAT_BODY_LIMIT - 4096 - url.len() { return false }
+    if images != "" { images.push("\n") }
+    images.push(url)
+    true
+}
+
+// Build the entire insertion independently. Keep the cursor at the end
+// of the insertion and move the old suffix once, even in a long prompt.
+priv fn paste_insert(mut draft: ChatDraft, text: str) -> bool {
+    if text == "" { return true }
+    if draft.at > draft.chars.len() || text.len() > CHAT_EDITOR_LIMIT ||
+       draft.bytes > CHAT_EDITOR_LIMIT - text.len() { return false }
+    let next: Vec<u32> = []
+    for i in 0..draft.at { next.push(draft.chars[i]) }
+    let at = 0u64
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c: u32 = d.c
+        if reader_unsafe(c) || c < 32 { return false }
+        next.push(c)
+        at += d.len
+    }
+    let cursor = next.len()
+    for i in draft.at..draft.chars.len() { next.push(draft.chars[i]) }
+    draft.chars = move next
+    draft.at = cursor
+    draft.bytes += text.len()
+    true
+}
+
+priv fn paste_files(paths: str, mut images: str, mut draft: ChatDraft) -> bool needs { ProjectFs, std.sys.Env } {
+    if paths == "" || paths.contains("\x00") || std.bytes.count_byte(paths, 10) >= 8 { return false }
+    let project = project_root() ?? return false
+    project.exact = true
+    let next = images.clone()
+    let mentions = ""
+    for raw in std.text.split(paths, "\n") {
+        if raw.ends_with("/") || raw.ends_with("\\") { return false }
+        let absolute = access_roots_path(raw) ?? return false
+        let path = access_roots_relative(project.path, absolute, false) ?? return false
+        let file = project_read(project, path) catch { ProjectLimit {} => return false }
+        let bytes = file ?? return false
+        if image_extension(path) || image_mime(bytes.view_of()) is .Some(_) {
+            let url = image_inline(bytes.view_of()) ?? return false
+            if !paste_append(mut next, url) { return false }
+        } else {
+            if path.contains("\"") { return false }
+            if mentions == "" && draft.at != 0 && draft.chars[draft.at - 1] != ' ' { mentions.push(" ") }
+            mentions.push("@\"$path\" ")
+        }
+    }
+    if !paste_insert(mut draft, mentions) { return false }
+    images = move next
+    true
+}
+
+test "clipboard file references preserve Unicode cursor and reject control codes atomically" {
+    let draft = ChatDraft {}
+    chat_editor_set(mut draft, "я猫")
+    draft.at = 1
+    assert paste_insert(mut draft, "ABC")
+    assert chat_editor_take(draft) == "яABC猫" && draft.at == 4 && draft.bytes == 8
+    assert !paste_insert(mut draft, "abc\x1bX")
+    assert chat_editor_take(draft) == "яABC猫"
+}
+
+test "clipboard paste requires Alt and excludes AltGr and key releases" {
+    let key = chat_terminal_event(1, 86, 'v', 2) ?? { assert false; return }
+    assert key.key == CHAT_PASTE
+    for flags in [0u32, 8u32, 9u32, 18u32] {
+        if chat_terminal_event(1, 86, 'v', flags) is .Some(e) { assert e.key != CHAT_PASTE }
+    }
+    if chat_terminal_event(0, 86, 'v', 2) is .Some(e) { assert e.key != CHAT_PASTE }
+}

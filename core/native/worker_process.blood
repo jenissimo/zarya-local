@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+// Windows x64. Guard the trusted client in its own kill-on-close job. The
+// client's tool policy applies independently inside its staged working copy.
+@derive(Copy, Eq)
+priv enum WorkerState { Running, Success, Failed }
+
+priv struct WorkerProcess {
+    child: WinChild = WinChild {}
+    reader: u64 = 0
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    state: WorkerState = .Failed
+    eof: bool = false
+    confirmed: bool = true
+}
+
+// Never relaunch argv[0] or search PATH. The caller owns all accumulated
+// pins, including partial results on failure, until closing every worker.
+priv fn worker_binary(project: ProjectRoot, mut pins: Vec<u64>) -> Option<str>
+    needs { EngineOS, WinLaunch, ProjectFs }
+{
+    let name = Vec.filled<u16>(32768, 0)
+    let size = 32768u32
+    if EngineOS.image(WinLaunch.current(), 0, mut name.slice_mut(0, 32768), mut size) == 0
+        || size == 0 || size >= 32768 { return .None }
+    let path = std.sys.utf16_slice_to_utf8(name.view_linear()[..size.to_u64()]) ?? return .None
+    if !std.text.ascii_lower_str(path).ends_with(".exe") { return .None }
+    let bytes = program_pin(project, path, false, false, mut pins) ?? return .None
+    if bytes == 0 { return .None }
+    .Some(path)
+}
+
+// Workers use their own scoped project and must not inherit the lead's Lua profile.
+priv fn worker_filter(mut entries: Vec<std.sys.EnvEntryBytes>) {
+    entries.retain(|entry| {
+        let key = entry.key.view_of()
+        !std.bytes.eq_ignore_ascii_case(key, 0, key.len, "ZARYA_LUA") &&
+        !std.bytes.eq_ignore_ascii_case(key, 0, key.len, "ZARYA_AGENTS")
+    })
+}
+
+// A different cwd must not reinterpret a relative host setting. Take the
+// same trusted snapshot as a host launcher, without manifest overrides.
+priv fn worker_environment() -> Option<Vec<u16>> needs { TrustedEnv, std.Unsafe } {
+    let entries = trusted_env() ?? return .None
+    worker_filter(mut entries)
+    for entry in entries {
+        let key = entry.key.view_of()
+        if std.bytes.eq_ignore_ascii_case(key, 0, key.len, "ZARYA_INSTALL")
+            || std.bytes.eq_ignore_ascii_case(key, 0, key.len, "ZARYA_HOME")
+            || std.bytes.eq_ignore_ascii_case(key, 0, key.len, "ZARYA_BASH") {
+            let path = std.bytes.to_str(entry.value.view_of()) ?? return .None
+            if program_folder(path) is .None { return .None }
+        } else if std.bytes.eq_ignore_ascii_case(key, 0, key.len, "ZARYA_URL") {
+            let url = std.bytes.to_str(entry.value.view_of()) ?? return .None
+            let address = std.text.strip_prefix(url, "http://") ?? url.clone()
+            if chat_endpoint(address) is .None { return .None }
+        }
+    }
+    let overrides: Vec<(str, str)> = []
+    win_env_block(move entries, overrides.view_linear(), false, .None)
+}
+
+priv fn worker_start(exe: str, folder: str, args: [str], task: str, mut proc: WorkerProcess) -> bool
+    needs { ChildPipe, ProjectWrite, WinLaunch, TrustedEnv, std.Unsafe }
+{
+    if proc.child.job != 0 || proc.reader != 0 || !proc.confirmed { return false }
+    proc = WorkerProcess {}
+    if !psec_path(exe, false) || !psec_path(folder, false)
+        || task == "" || task.len() > 16384 || task.contains("\x00") { return false }
+    let path = win_wide(exe) ?? return false
+    let cwd = win_wide(folder) ?? return false
+    let command = win_command(exe, args) ?? return false
+    let env = worker_environment() ?? return false
+
+    // One small, bounded write fits the empty pipe. Close it before launch
+    // for immediate EOF. Flushing here would wait for a nonexistent reader.
+    let input = 0u64
+    let send = 0u64
+    if ChildPipe.create(mut input, mut send, 0, 65536) == 0 { return false }
+    defer { let _ = WinLaunch.close(input) }
+    let sent = 0u32
+    let written = ProjectWrite.write(send, task, task.len().to_u32(), mut sent, 0)
+    if WinLaunch.close(send) == 0 || written == 0 || sent.to_u64() != task.len() { return false }
+
+    let reader = 0u64
+    let writer = 0u64
+    if ChildPipe.create(mut reader, mut writer, 0, 65536) == 0 { return false }
+    let child = WinChild {}
+    let n = command.len()
+    let started = win_start(.Guarded, true, path.view_linear(), mut command.slice_mut(0, n),
+                            env.view_linear(), cwd.view_linear(), input, writer, 0, mut child)
+    let closed = WinLaunch.close(writer)
+    if started != 0 { let _ = WinLaunch.close(reader); return false }
+    proc.child = child
+    proc.reader = reader
+    if closed == 0 { return false }
+    proc.state = .Running
+    true
+}
+
+// There is a single reader. Never wait for a writer or drain a busy worker
+// indefinitely while other jobs have output, deadlines or cancellation due.
+priv fn worker_pump(mut proc: WorkerProcess) -> WorkerState
+    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch }
+{
+    let code = 0u32
+    let status = process_wait(proc.child.process, 0, mut code)
+    if status != 0 && status != 258 { return .Failed }
+    // Failed jobs never contribute a report. Do not dispatch another
+    // worker while waiting for stderr from an already failed sibling.
+    if status == 0 && code != 0 { return .Failed }
+    if !proc.eof {
+        let available = 0u32
+        if ChildPipe.peek(proc.reader, 0, 0, 0, mut available, 0) == 0 {
+            if win_failure() != 109 { return .Failed }
+            proc.eof = true
+        } else if available != 0 {
+            if proc.output.len() + available.to_u64() > 1048576 { return .Failed }
+            let data: [u8; 16384] = [0; 16384]
+            let take = std.num.min(available.to_u64(), data.len())
+            let got = 0u32
+            if ProjectFs.read(proc.reader, mut data, take.to_u32(), mut got, 0) == 0
+                || got == 0 || got.to_u64() > take { return .Failed }
+            proc.output.push_bytes(data[..got.to_u64()])
+        }
+    }
+    if status == 258 || !proc.eof || job_active(proc.child.job) { return .Running }
+    .Success
+}
+
+priv fn worker_poll(mut proc: WorkerProcess) -> WorkerState needs { ChildPipe, ProjectFs, WinJobs, WinLaunch } {
+    if proc.state == .Running {
+        let result = worker_pump(mut proc)
+        proc.state = result
+    }
+    proc.state
+}
+
+// Call even after a failed start. Preserve captured bytes and remember
+// unconfirmed cancellation across repeated cleanup attempts.
+priv fn worker_close(mut proc: WorkerProcess) -> bool needs { ChildPipe, WinLaunch, WinJobs, std.sys.Clock } {
+    let child = proc.child
+    if child.job != 0 {
+        if job_active(child.job) { let _ = job_kill(child.job) }
+        let deadline = std.sys.Clock.now().saturating_add(2000000000)
+        while WinJobs.wait(child.process, 0) != 0 || job_active(child.job) {
+            if std.sys.Clock.now() >= deadline { proc.confirmed = false; break }
+            ChildPipe.pause(2)
+        }
+        if WinLaunch.close(child.process) == 0 { proc.confirmed = false }
+        if WinLaunch.close(child.job) == 0 { proc.confirmed = false }
+        proc.child = WinChild {}
+    }
+    if proc.reader != 0 {
+        if WinLaunch.close(proc.reader) == 0 { proc.confirmed = false }
+        proc.reader = 0
+    }
+    if proc.state == .Running || !proc.confirmed { proc.state = .Failed }
+    proc.confirmed
+}
+
+test "worker preflight rejects relative launch paths and embedded NUL, close is idempotent" {
+    provide { std.Unsafe } {
+        provide { std.sys.Clock.Live, ChildPipe, WinLaunch, WinJobs, ProjectWrite, ProjectFs, TrustedEnv } {
+            let proc = WorkerProcess {}
+            let args: Vec<str> = []
+            assert !worker_start("zarya.exe", "X:\\work", args, "task", mut proc)
+            assert !worker_start("X:\\client.exe", ".", args, "task", mut proc)
+            assert !worker_start("X:\\client.exe", "X:\\work", args, "a\x00b", mut proc)
+            assert worker_poll(mut proc) == .Failed
+            assert worker_close(mut proc)
+            assert worker_close(mut proc)
+            proc.confirmed = false
+            assert !worker_close(mut proc)
+        }
+    }
+}
+
+test "worker environment drops every case variant of the Lua profile" {
+    let entries: Vec<std.sys.EnvEntryBytes> = [
+        win_var("ZARYA_LUA", "first"),
+        win_var("zarya_lua", "second"),
+        win_var("ZaRyA_LuA", "third"),
+        win_var("zarya_AGENTS", "roles"),
+        win_var("ZARYA_LUAX", "keep"),
+        win_var("KEEP", "ok"),
+    ]
+    worker_filter(mut entries)
+    let vars: Vec<(str, str)> = []
+    let .Some(block) = win_env_block(move entries, vars.view_linear(), false, .None) else { assert false; return }
+    assert block == std.sys.utf8_to_utf16_nul("KEEP=ok\x00ZARYA_LUAX=keep\x00")
+}

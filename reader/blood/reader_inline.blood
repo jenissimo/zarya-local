@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: Apache-2.0
+// Bounded inline Markdown subset. All span offsets count output UTF-8 bytes.
+priv struct ReaderSpan { from: u64, to: u64, style: u8, link: str = "" }
+priv struct ReaderInline { text: str = "", spans: Vec<ReaderSpan> = [] }
+priv struct ReaderInlineState { text: std.bytes.Bytes = std.bytes.Bytes.new(), spans: Vec<ReaderSpan> = [], budget: u64 = 0, ref_budget: u64 = 0, ref_active: bool = false }
+
+priv fn reader_inline_emit(mut state: ReaderInlineState, text: str, style: u8, link: str) {
+    if text == "" { return }
+    let start = state.text.len()
+    state.text.push_str(text)
+    let end = state.text.len()
+    if style == 0 && link == "" { return }
+    let n = state.spans.len()
+    if n > 0 && state.spans[n - 1].to == start && state.spans[n - 1].style == style && state.spans[n - 1].link == link {
+        state.spans[n - 1].to = end
+    } else {
+        let target = link
+        if state.ref_active && target != "" {
+            if target.len() > state.ref_budget { target = "" }
+            else { state.ref_budget -= target.len() }
+        }
+        if style != 0 || target != "" { state.spans.push(ReaderSpan { from: start, to: end, style, link: target.clone() }) }
+    }
+}
+
+// Bound per-span link copying and equality work, even across many fragments.
+priv const READER_INLINE_LINK_LIMIT: u64 = 256
+
+// Collapse ASCII whitespace and apply Unicode lowercase. Full Unicode case
+// folding and multi-line definition labels are outside this bounded subset.
+priv fn reader_inline_label(raw: str) -> Option<str> {
+    if raw.len() == 0 || raw.len() > READER_INLINE_LINK_LIMIT { return .None }
+    let unescaped = reader_inline_unescape(raw)
+    let out = std.bytes.Bytes.new()
+    let space = false
+    for i in 0..unescaped.len() {
+        let c = unescaped.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { if out.len() > 0 { space = true }; continue }
+        if c == '[' || c == ']' { return .None }
+        if space { out.push_byte(' '); space = false }
+        out.push_byte(c)
+    }
+    if out.len() == 0 { return .None }
+    .Some(std.text.lower(out.into_str() ?? return .None))
+}
+
+priv fn reader_inline_in_word(s: str, at: u64, width: u64, from: u64, end: u64) -> bool {
+    if at <= from || at + width >= end { return false }
+    let before = s.floor_char_boundary(at - 1)
+    std.text.is_alphanumeric(std.text.decode_char(s, before).c) &&
+        std.text.is_alphanumeric(std.text.decode_char(s, at + width).c)
+}
+
+priv fn reader_inline_punct(c: u8) -> bool {
+    (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+// Every candidate byte examined consumes shared fuel, including nested scans.
+priv fn reader_inline_find(s: str, from: u64, end: u64, marker: str, mut budget: u64) -> Option<u64> {
+    let at = from
+    while at + marker.len() <= end && budget > 0 {
+        budget -= 1
+        if s.byte(at) == '\\' { at += 1; if at < end { at += 1 }; continue }
+        let same = true
+        for k in 0..marker.len() { if s.byte(at + k) != marker.byte(k) { same = false; break } }
+        if same { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+// HTML comments do not treat backslashes as escapes.
+priv fn reader_inline_comment_end(s: str, from: u64, end: u64, mut budget: u64) -> Option<u64> {
+    let at = from
+    while at + 3 <= end && budget > 0 {
+        budget -= 1
+        if s.byte(at) == '-' && s.byte(at + 1) == '-' && s.byte(at + 2) == '>' { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn reader_link_space(s: str, from: u64, end: u64, mut budget: u64) -> u64 {
+    let at = from
+    while at < end && budget > 0 && (s.byte(at) == ' ' || s.byte(at) == 9) {
+        at += 1
+        budget -= 1
+    }
+    at
+}
+
+// A title is presentation metadata. Return the position after its closing
+// delimiter so the inline and reference parsers can check their own ending.
+priv fn reader_link_title_end(s: str, from: u64, end: u64, mut budget: u64) -> Option<u64> {
+    if from >= end || budget == 0 { return .None }
+    let quote = s.byte(from)
+    if quote != '"' && quote != 39 && quote != '(' { return .None }
+    let closing = if quote == '(' { ')' } else { quote }
+    let at = from + 1
+    while at < end && budget > 0 {
+        budget -= 1
+        let c = s.byte(at)
+        if c == '\n' || (quote == '(' && c == '(') { return .None }
+        if c == '\\' && at + 1 < end && reader_inline_punct(s.byte(at + 1)) { at += 2; continue }
+        if c == closing { return .Some(at + 1) }
+        at += 1
+    }
+    .None
+}
+
+// Find the final ')' while allowing balanced inner parentheses and escaped
+// punctuation. This scan shares the global budget with all other searches.
+priv fn reader_inline_destination_end(s: str, from: u64, end: u64, mut budget: u64) -> Option<(u64, u64)> {
+    let at = from
+    let nesting = 0u32
+    while at < end && budget > 0 {
+        budget -= 1
+        let c = s.byte(at)
+        if c == '\\' && at + 1 < end && reader_inline_punct(s.byte(at + 1)) { at += 2; continue }
+        if c == '(' { if nesting >= 32 { return .None }; nesting += 1 }
+        else if c == ')' { if nesting == 0 { return .Some((at, at)) }; nesting -= 1 }
+        else if c == '\n' { return .None }
+        else if nesting == 0 && at > from && (c == ' ' || c == 9) {
+            let title = reader_link_space(s, at, end, mut budget)
+            if title >= end || budget == 0 { return .None }
+            if s.byte(title) == ')' { return .Some((at, title)) }
+            let after = reader_link_title_end(s, title, end, mut budget) ?? return .None
+            let last = reader_link_space(s, after, end, mut budget)
+            if last >= end || budget == 0 || s.byte(last) != ')' { return .None }
+            return .Some((at, last))
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn reader_inline_unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < s.len() {
+        if s.byte(at) == '\\' && at + 1 < s.len() && reader_inline_punct(s.byte(at + 1)) {
+            out.push_byte(s.byte(at + 1)); at += 2
+        } else {
+            let d = std.text.decode_char(s, at)
+            out.push_str(s[at..at + d.len]); at += d.len
+        }
+    }
+    out.into_str() ?? ""
+}
+
+// Matches doc.rs's intentionally small set of visual-only HTML tags.
+priv fn reader_inline_known_tag(name: str) -> bool {
+    let tags = " a abbr article aside b big blockquote body br caption center cite code col colgroup dd del dfn div dl dt em figcaption figure font footer h1 h2 h3 h4 h5 h6 header hr i ins kbd li link main mark nav nobr ol p picture pre q s samp section small source span strike strong sub summary sup table tbody td tfoot th thead tr tt u ul var video wbr "
+    let needle = " "; needle.push(name); needle.push(" ")
+    tags.contains(needle)
+}
+
+// Same literal, case-sensitive attribute syntax as Rust's attribute helper.
+priv fn reader_inline_attribute(tag: str, name: str) -> Option<str> {
+    let needle = " "; needle.push(name); needle.push("=")
+    let start = (tag.find(needle) ?? return .None) + needle.len()
+    if start >= tag.len() { return .None }
+    let quote = tag.byte(start)
+    let at = if quote == '\"' || quote == 39 { start + 1 } else { start }
+    let end = at
+    while end < tag.len() {
+        let c = tag.byte(end)
+        if (quote == '\"' || quote == 39) && c == quote { break }
+        if quote != '\"' && quote != 39 && (c == ' ' || c == '>' || c == '/') { break }
+        end += 1
+    }
+    .Some(tag[at..end].clone())
+}
+
+priv fn reader_inline_entity(name: str) -> Option<str> {
+    match name {
+        "amp" => return .Some("&"), "lt" => return .Some("<"), "gt" => return .Some(">"),
+        "quot" => return .Some("\""), "apos" => return .Some("'"), "nbsp" => return .Some("\u{a0}"),
+        _ => {},
+    }
+    if !name.starts_with("#") { return .None }
+    let i = 1u64
+    let radix = 10u32
+    if i < name.len() && (name.byte(i) == 'x' || name.byte(i) == 'X') { radix = 16; i += 1 }
+    if i == name.len() { return .None }
+    let value = 0u32
+    while i < name.len() {
+        let c = name.byte(i)
+        let d = if c >= '0' && c <= '9' { (c - '0').to_u32() }
+            else if radix == 16 && c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 }
+            else if radix == 16 && c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 }
+            else { return .None }
+        if d >= radix || value > 0x10ffff / radix { return .None }
+        value = value * radix + d
+        i += 1
+    }
+    if value == 0 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) { return .Some("\u{fffd}") }
+    .Some(std.text.from_scalar(value))
+}
+
+priv fn reader_inline_link(s: str, from: u64, to: u64, depth: u32, style: u8, image: bool,
+                           target: str, refs: std.BTreeMap<str, str>, mut state: ReaderInlineState) {
+    if image && from == to {
+        let slash = target.rfind("/") ?? target.len()
+        let alt = if slash < target.len() { target[slash + 1..].clone() } else { target.clone() }
+        reader_inline_emit(mut state, alt, style | 16, target)
+    } else {
+        reader_inline_parse(s, from, to, depth + 1, if image { style | 16 } else { style }, target, refs, mut state)
+    }
+}
+
+priv fn reader_inline_parse(s: str, from: u64, end: u64, depth: u32, style: u8, link: str, refs: std.BTreeMap<str, str>, mut state: ReaderInlineState) {
+    let at = from
+    while at < end {
+        if state.budget == 0 { reader_inline_emit(mut state, s[at..end], style, link); return }
+        state.budget -= 1
+        let c = s.byte(at)
+        if c == '\\' && at + 1 < end {
+            let next = s.byte(at + 1)
+            if next == '\n' { reader_inline_emit(mut state, "\n", style, link); at += 2; continue }
+            if reader_inline_punct(next) { reader_inline_emit(mut state, s[at + 1..at + 2], style, link); at += 2; continue }
+        }
+        if c == ' ' {
+            let next = at
+            while next < end && s.byte(next) == ' ' && state.budget > 0 { state.budget -= 1; next += 1 }
+            if next < end && s.byte(next) == '\n' && next - at >= 2 {
+                reader_inline_emit(mut state, "\n", style, link); at = next + 1; continue
+            }
+            reader_inline_emit(mut state, s[at..next], style, link); at = next; continue
+        }
+        if c == '\n' { reader_inline_emit(mut state, " ", style, link); at += 1; continue }
+        if c == '&' {
+            let stop = std.num.min(end, at + 34)
+            let semi = at + 1
+            while semi < stop && s.byte(semi) != ';' { semi += 1 }
+            if semi < stop && s.byte(semi) == ';' {
+                if reader_inline_entity(s[at + 1..semi]) is .Some(decoded) {
+                    reader_inline_emit(mut state, decoded, style, link); at = semi + 1; continue
+                }
+            }
+        }
+        if c == '`' {
+            let after = at
+            while after < end && s.byte(after) == '`' && state.budget > 0 { state.budget -= 1; after += 1 }
+            let count = after - at
+            if count > 0 {
+                let p = after
+                let close = end
+                while p < end && state.budget > 0 {
+                    state.budget -= 1
+                    if s.byte(p) != '`' { p += 1; continue }
+                    let q = p
+                    while q < end && s.byte(q) == '`' && state.budget > 0 { state.budget -= 1; q += 1 }
+                    if q - p == count { close = p; break }
+                    p = q
+                }
+                if close < end {
+                    let code = s[after..close].clone().replace("\n", " ")
+                    if code.len() >= 2 && code.starts_with(" ") && code.ends_with(" ") && !reader_inline_spaces(code) {
+                        code = code[1..code.len() - 1].clone()
+                    }
+                    reader_inline_emit(mut state, code, style | 4, link)
+                    at = close + count; continue
+                }
+            }
+            reader_inline_emit(mut state, s[at..after], style, link); at = after; continue
+        }
+        if depth < 16 && (c == '*' || c == '_' || c == '~') {
+            let count = if at + 1 < end && s.byte(at + 1) == c { 2u64 } else { 1u64 }
+            if (c != '~' || count == 2) && at + count < end && s.byte(at + count) != ' ' && s.byte(at + count) != '\n' &&
+               !(c == '_' && reader_inline_in_word(s, at, count, from, end)) {
+                let marker = s[at..at + count]
+                let seek = at + count
+                let found = end
+                while seek < end && state.budget > 0 {
+                    let candidate = reader_inline_find(s, seek, end, marker, mut state.budget) ?? end
+                    if candidate == end { break }
+                    if c != '_' || !reader_inline_in_word(s, candidate, count, from, end) { found = candidate; break }
+                    seek = candidate + count
+                }
+                if found < end {
+                    // A closing *** supplies the final two markers to strong,
+                    // leaving its first marker available to an inner emphasis.
+                    let close = found
+                    if count == 2 && c != '~' && close + 2 < end && s.byte(close + 2) == c { close += 1 }
+                    if close > at + count && s.byte(close - 1) != ' ' && s.byte(close - 1) != '\n' {
+                        let add = if c == '~' { 8u8 } else if count == 2 { 1u8 } else { 2u8 }
+                        reader_inline_parse(s, at + count, close, depth + 1, style | add, link, refs, mut state)
+                        at = close + count; continue
+                    }
+                }
+            }
+        }
+        if depth < 16 && (c == '[' || (c == '!' && at + 1 < end && s.byte(at + 1) == '[')) {
+            let image = c == '!'
+            let open = if image { at + 1 } else { at }
+            if !image && open + 1 < end && s.byte(open + 1) == '^' {
+                if reader_inline_find(s, open + 2, end, "]", mut state.budget) is .Some(close) {
+                    if close > open + 2 && close - (open + 2) <= READER_INLINE_LINK_LIMIT - 4 {
+                        let target = "#fn-"; target.push(s[open + 2..close])
+                        let text = "["; text.push(s[open + 2..close]); text.push("]")
+                        reader_inline_emit(mut state, text, style, target)
+                        at = close + 1; continue
+                    }
+                }
+            }
+            if reader_inline_find(s, open + 1, end, "]", mut state.budget) is .Some(close) {
+                if close + 1 < end && s.byte(close + 1) == '(' {
+                  if reader_inline_destination_end(s, close + 2, end, mut state.budget) is .Some((destination, last)) {
+                    if last - (close + 2) <= READER_INLINE_LINK_LIMIT {
+                      let target = reader_inline_unescape(s[close + 2..destination])
+                      if !target.contains(" ") && !target.contains("\n") {
+                        reader_inline_link(s, open + 1, close, depth, style, image, target, refs, mut state)
+                        at = last + 1; continue
+                      }
+                    }
+                  }
+                }
+                // An explicit second label takes precedence over the shortcut.
+                // Unresolved references remain visible as literal Markdown.
+                if refs.len() > 0 && link == "" && (image || close > open + 1) &&
+                   !(close + 1 < end && s.byte(close + 1) == '(') {
+                    let last = close + 1
+                    let label = s[open + 1..close]
+                    let explicit = false
+                    if last < end && s.byte(last) == '[' {
+                        if reader_inline_find(s, last + 1, end, "]", mut state.budget) is .Some(label_end) {
+                            label = if label_end == last + 1 { s[open + 1..close] } else { s[last + 1..label_end] }
+                            last = label_end + 1
+                            explicit = true
+                        } else { last = end + 1 }
+                    }
+                    if last <= end && reader_inline_label(label) is .Some(key) {
+                        if refs.get_cloned(key) is .Some(target) {
+                            if target.len() <= state.ref_budget {
+                                state.ref_active = true
+                                reader_inline_link(s, open + 1, close, depth, style, image, target, refs, mut state)
+                                state.ref_active = false
+                                at = last; continue
+                            }
+                        }
+                    }
+                    if explicit { reader_inline_emit(mut state, s[at..last], style, link); at = last; continue }
+                }
+            }
+        }
+        if c == '<' {
+            if at + 4 <= end && s.byte(at + 1) == '!' && s.byte(at + 2) == '-' && s.byte(at + 3) == '-' {
+                if reader_inline_comment_end(s, at + 4, end, mut state.budget) is .Some(close) {
+                    at = close + 3; continue
+                }
+            }
+            if reader_inline_find(s, at + 1, end, ">", mut state.budget) is .Some(close) {
+                if close - (at + 1) > READER_INLINE_LINK_LIMIT {
+                    reader_inline_emit(mut state, s[at..close + 1], style, link)
+                    at = close + 1; continue
+                }
+                let tag = s[at + 1..close].clone()
+                if (tag.starts_with("https://") || tag.starts_with("http://")) && !tag.contains(" ") {
+                    reader_inline_emit(mut state, tag, style, tag); at = close + 1; continue
+                }
+                let start = if tag.starts_with("/") { 1u64 } else { 0u64 }
+                let stop = start
+                while stop < tag.len() {
+                    let b = tag.byte(stop)
+                    if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { break }
+                    stop += 1
+                }
+                let valid = stop > start && (stop == tag.len() || tag.byte(stop) == ' ' || tag.byte(stop) == '\t' || tag.byte(stop) == '/')
+                if valid {
+                    let name = std.text.ascii_lower_str(tag[start..stop].clone())
+                    if name == "br" {
+                        reader_inline_emit(mut state, "\n", style, link); at = close + 1; continue
+                    }
+                    if name == "img" {
+                        if reader_inline_attribute(tag, "src") is .Some(src) {
+                            let alt = reader_inline_attribute(tag, "alt") ?? ""
+                            if alt == "" {
+                                let slash = src.rfind("/") ?? src.len()
+                                alt = if slash < src.len() { src[slash + 1..].clone() } else { src.clone() }
+                            }
+                            // Raw HTML never introduces an active link.
+                            reader_inline_emit(mut state, alt, style | 16, link)
+                        }
+                        at = close + 1; continue
+                    }
+                    if reader_inline_known_tag(name) { at = close + 1; continue }
+                }
+            }
+        }
+        let d = std.text.decode_char(s, at)
+        reader_inline_emit(mut state, s[at..at + d.len], style, link)
+        at += d.len
+    }
+}
+
+priv fn reader_inline_spaces(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) != ' ' { return false } }
+    true
+}
+
+priv fn reader_inline(source: str) -> ReaderInline {
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    reader_inline_refs(source, refs)
+}
+
+priv fn reader_inline_refs(source: str, refs: std.BTreeMap<str, str>) -> ReaderInline {
+    // Oversized input stays visible without interpreting partial markup.
+    if source.len() > 1048576 { return ReaderInline { text: source.clone() } }
+    let state = ReaderInlineState { budget: source.len() * 32 + 32, ref_budget: 1024 + source.len() * 8 }
+    reader_inline_parse(source, 0, source.len(), 0, 0, "", refs, mut state)
+    ReaderInline { text: state.text.into_str() ?? "", spans: move state.spans }
+}
+
+test "reader inline emits byte ranges for nested styles and links" {
+    let x = reader_inline("A **кот *тут*** [x](https://example.com)!")
+    assert x.text == "A кот тут x!"
+    assert x.spans.len() == 3 && x.spans[0].from == 2 && x.spans[0].to == 9 && x.spans[0].style == 1
+    assert x.spans[1].from == 9 && x.spans[1].to == 15 && x.spans[1].style == 3
+    assert x.spans[2].link == "https://example.com" && x.spans[2].from == 16
+}
+
+test "reader inline escapes code footnotes entities and line breaks" {
+    let x = reader_inline("\\*x\\* `a  b` &amp; [^a]  \nnext<br>end")
+    assert x.text == "*x* a  b & [a]\nnext\nend"
+    assert x.spans.len() == 2 && x.spans[0].style == 4 && x.spans[1].link == "#fn-a"
+    assert reader_inline("unclosed **x [a](b").text == "unclosed **x [a](b"
+}
+
+test "reader inline handles image strike and adversarial open brackets" {
+    let x = reader_inline("![cat](img.png) ~~old~~ <https://example.com>")
+    assert x.text == "cat old https://example.com"
+    assert x.spans.len() == 3 && x.spans[0].style == 16 && x.spans[0].link == "img.png"
+    assert x.spans[1].style == 8 && x.spans[2].link == "https://example.com"
+    let text = ""
+    for _ in 0..10000 { text.push("[") }
+    assert reader_inline(text).text == text
+}
+
+
+test "reader inline bounds links and preserves ordinary brackets and underscores" {
+    let x = reader_inline("[x] до [y](z) snake_case_here _слово_ and _foo_bar_")
+    assert x.text == "[x] до y snake_case_here слово and foo_bar"
+    assert x.spans.len() == 3 && x.spans[0].link == "z"
+    let url = "https://example.com/"
+    for _ in 0..300 { url.push("x") }
+    let input = "[**bold** *italics*]("; input.push(url); input.push(")")
+    let long = reader_inline(input)
+    for span in long.spans { assert span.link == "" }
+    assert long.text.contains(url)
+    let autolink = "<"; autolink.push(url); autolink.push(">")
+    let raw = reader_inline(autolink)
+    assert raw.text == autolink && raw.spans.len() == 0
+}
+
+
+test "reader inline balances link parentheses and preserves malformed destinations" {
+    let x = reader_inline("[bad](javascript:alert(1)) [doc](https://x.test/a(b(c)d)) tail")
+    assert x.text == "bad doc tail" && x.spans.len() == 2
+    assert x.spans[0].link == "javascript:alert(1)" && x.spans[1].link == "https://x.test/a(b(c)d)"
+    let escaped = reader_inline("[x](a\\(b\\))")
+    assert escaped.text == "x" && escaped.spans[0].link == "a(b)"
+    assert reader_inline("[x](a(b) tail").text == "[x](a(b) tail"
+}
+
+test "reader inline keeps unknown HTML visible and strips visual tags" {
+    let x = reader_inline("A <b>bold</b> <!-- hide --> <a href=\"https://x.test\">label</a><br class=\"x\">Z <script>alert(1)</script>")
+    assert x.text == "A bold  label\nZ <script>alert(1)</script>"
+    assert x.spans.len() == 0
+    let image = reader_inline("x <img src=\"img/foo.png\" alt=\"cat\"> <img src=\"img/bar.png\">")
+    assert image.text == "x cat bar.png" && image.spans.len() == 2
+    assert image.spans[0].style == 16 && image.spans[0].link == ""
+    assert reader_inline("a <!-- unclosed").text == "a <!-- unclosed"
+    assert reader_inline("a <!-- backslash \\--> b").text == "a  b"
+    assert reader_inline("a <🐈> b").text == "a <🐈> b"
+}
+
+test "reference labels stay bounded and unknown references remain literal" {
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    refs.insert("guide", "chapters/guide.md#start")
+    let x = reader_inline_refs("[**Раздел**][Guide] [guide][] [guide] [missing][guide-no] ` [guide] ` ![guide]", refs)
+    assert x.text == "Раздел guide guide [missing][guide-no] [guide] guide"
+    assert x.spans.len() == 5 && x.spans[0].style == 1
+    assert x.spans[0].link == "chapters/guide.md#start" && x.spans[1].link == x.spans[0].link
+    assert x.spans[2].link == x.spans[0].link && x.spans[3].style == 4 && x.spans[3].link == ""
+    assert x.spans[4].style == 16 && x.spans[4].link == x.spans[0].link
+    refs.insert("photo", "images/flower.png")
+    let images = reader_inline_refs("![caption][photo] ![][photo] ![alt][none]", refs)
+    assert images.text == "caption flower.png ![alt][none]" && images.spans.len() == 2
+    assert images.spans[0].style == 16 && images.spans[1].link == "images/flower.png"
+    let long = ""
+    for _ in 0..257 { long.push("x") }
+    assert reader_inline_label(long) is .None
+}
+
+test "reader inline separates titles from destinations" {
+    let x = reader_inline("[a](./next.md#part \"Details ) and \\\"quoted\\\"\") [b](b 'title') [c](a(b) (title))")
+    assert x.text == "a b c" && x.spans.len() == 3
+    assert x.spans[0].link == "./next.md#part" && x.spans[1].link == "b" && x.spans[2].link == "a(b)"
+    let malformed = "[x](a \"unclosed) [y](b 'title' extra)"
+    assert reader_inline(malformed).text == malformed
+    assert reader_inline("[x](a(b c) 'title')").spans.len() == 0
+}

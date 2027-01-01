@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of compare::refit. All offsets are UTF-8 byte offsets.
+// As in the Rust callers, from/to are ordered boundaries within old.
+@derive(Copy)
+priv struct ReaderRefit {
+    from: u32
+    to: u32
+    found: bool
+}
+
+priv fn reader_refit(old: str, new: str, from: u32, to: u32, quote: str) -> ReaderRefit {
+    if from == to { return ReaderRefit { from: 0, to: 0, found: true } }
+    let head = 0u64
+    while head < old.len() && head < new.len() {
+        let a = std.text.decode_char(old, head)
+        let b = std.text.decode_char(new, head)
+        if a.c != b.c { break }
+        head += a.len
+    }
+    let room = std.num.min(old.len(), new.len()) - head
+    let tail = 0u64
+    while tail < room {
+        let ai = old.floor_char_boundary(old.len() - tail - 1)
+        let bi = new.floor_char_boundary(new.len() - tail - 1)
+        let a = std.text.decode_char(old, ai)
+        let b = std.text.decode_char(new, bi)
+        if a.c != b.c || tail + a.len > room { break }
+        tail += a.len
+    }
+    let first = from.to_u64()
+    let last = to.to_u64()
+    let expected = if first <= head { first } else { std.num.max((first + new.len()).saturating_sub(old.len()), head) }
+    // match_indices returns non-overlapping matches, and breaks equal-distance
+    // ties in favour of the earlier match. Empty matches occur at boundaries.
+    let best = 0u64
+    let distance = 0u64
+    let found = false
+    if quote.len() == 0 {
+        let at = 0u64
+        while at <= new.len() {
+            let d = if at >= expected { at - expected } else { expected - at }
+            if !found || d < distance { best = at; distance = d; found = true }
+            if at == new.len() { break }
+            at += std.text.decode_char(new, at).len
+        }
+    } else if quote.len() <= new.len() {
+        // KMP scans both strings in linear time, including repeated prefixes.
+        // Resetting matched to zero after each hit gives Rust's non-overlap rule.
+        let prefix: Vec<u64> = Vec.filled(quote.len(), 0u64)
+        let matched = 0u64
+        let i = 1u64
+        while i < quote.len() {
+            while matched > 0 && quote.byte(i) != quote.byte(matched) { matched = prefix[matched - 1] }
+            if quote.byte(i) == quote.byte(matched) { matched += 1 }
+            prefix[i] = matched
+            i += 1
+        }
+        matched = 0
+        i = 0
+        while i < new.len() {
+            while matched > 0 && new.byte(i) != quote.byte(matched) { matched = prefix[matched - 1] }
+            if new.byte(i) == quote.byte(matched) { matched += 1 }
+            if matched == quote.len() {
+                let at = i + 1 - quote.len()
+                let d = if at >= expected { at - expected } else { expected - at }
+                if !found || d < distance { best = at; distance = d; found = true }
+                matched = 0
+            }
+            i += 1
+        }
+    }
+    if found { return ReaderRefit { from: best.to_u32(), to: (best + quote.len()).to_u32(), found: true } }
+    let start = if first <= head { first } else if first + tail >= old.len() { first + new.len() - old.len() } else { head }
+    let end = if last + tail >= old.len() { last + new.len() - old.len() } else if last <= head { last } else { new.len() - tail }
+    ReaderRefit { from: start.to_u32(), to: std.num.max(end, start).to_u32(), found: false }
+}
+
+test "reader refit preserves marks in UTF-8 edits" {
+    let a = reader_refit("a кот z", "a большой кот z", 2, 8, "кот")
+    assert a.from == 17 && a.to == 23 && a.found
+    let b = reader_refit("a кот z", "a пёс z", 2, 8, "кот")
+    assert b.from == 2 && b.to == 8 && !b.found
+    let c = reader_refit("abc", "zzz", 1, 1, "b")
+    assert c.from == 0 && c.to == 0 && c.found
+    let d = reader_refit("aXb", "aYYb", 1, 2, "")
+    assert d.from == 1 && d.to == 1 && d.found
+}
+
+test "reader refit uses non-overlapping matches and earlier tie" {
+    let a = reader_refit("zzxxx", "aaaaa", 1, 2, "aa")
+    assert a.from == 0 && a.to == 2 && a.found
+    let repeated = reader_refit("123456789", "aaaaabaaaaab", 5, 6, "aaaab")
+    assert repeated.from == 7 && repeated.to == 12 && repeated.found
+    let b = reader_refit("hello world", "hello brave world", 6, 11, "absent")
+    assert b.from == 6 && b.to == 17 && !b.found
+}

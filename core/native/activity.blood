@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: Apache-2.0
+// The only animated data that can leave the task is a validated, bounded
+// sample. The scoped layer borrows the dialog's linear VM for synchronous
+// calls. Neither the PSEC pump nor any native callback needs this service.
+@derive(Copy, Eq)
+priv enum ActivityPhase { Idle, Wait, Think, Answer, Code, Tool, Hold, Fold, Done }
+
+priv fn activity_name(phase: ActivityPhase) -> str {
+    match phase {
+        .Idle => "idle", .Wait => "wait", .Think => "think", .Answer => "answer",
+        .Code => "code", .Tool => "tool", .Hold => "hold", .Fold => "fold", .Done => "done",
+    }
+}
+
+@derive(Copy)
+priv struct RhythmFrame {
+    level: u64 = 0
+    pulse: u64 = 0
+    success: u64 = 0
+    error: u64 = 0
+    visible: bool = false
+}
+
+priv fn activity_frame(phase: ActivityPhase, text: str) -> Option<RhythmFrame> {
+    let label = activity_name(phase)
+    if text.len() > 32 || !text.starts_with("$label ") { return .None }
+    let values: [u64; 4] = [0; 4]
+    let at = label.len() + 1
+    for i in 0u64..4 {
+        let start = at
+        while at < text.len() && text.byte(at) != ' ' {
+            let c = text.byte(at)
+            if c < '0' || c > '9' || at - start >= 4 { return .None }
+            values[i] = values[i] * 10 + (c - '0').to_u64()
+            at += 1
+        }
+        if at == start || values[i] > 1000 { return .None }
+        if i != 3 {
+            if at == text.len() { return .None }
+            at += 1
+        }
+    }
+    if at != text.len() { return .None }
+    .Some(RhythmFrame { level: values[0], pulse: values[1], success: values[2], error: values[3], visible: true })
+}
+
+priv fn activity_sample(host: UiVm, phase: ActivityPhase, now: u64, tokens: u64, pieces: u64) -> RhythmFrame
+    needs { ChatLua, UiLua }
+{
+    let ms = now / 1000000
+    let line = ui_vm_invoke(host, "pulse", activity_name(phase), "$ms $tokens $pieces") ?? return RhythmFrame {}
+    activity_frame(phase, line) ?? RhythmFrame {}
+}
+
+priv service Activity {
+    // Native, task-scoped mailbox. No content is forwarded to either Lua
+    // runtime, the audio callbacks, the job pump or a worker conversation.
+    fn exchange(mut editor: SteerInput)
+    fn pending() -> bool
+    fn urgent() -> bool
+    fn scenes() -> bool
+    fn save_scene() -> bool
+    fn metric(kind: str, value: u64) -> bool
+    fn scene(key: str) -> bool
+    fn cell(width: u64, height: u64)
+    fn frame(width: u64, height: u64, now: u64) -> Option<std.bytes.Bytes>
+    fn tube(w: u64, h: u64, back: u32) -> Option<std.bytes.Bytes>
+    fn juice(name: str, mask: [u8], cells: u64) -> Option<std.bytes.Bytes>
+    fn arrival(width: u64, height: u64, elapsed: u64, mask: [u8]) -> Option<std.bytes.Bytes>
+    fn sample(phase: ActivityPhase, now: u64, tokens: u64, pieces: u64) -> RhythmFrame
+    fn result(bad: bool, ms: u64) -> bool
+}
+
+priv layer QuietActivity: Activity {
+    fn exchange(mut editor: SteerInput) {}
+    fn pending() -> bool { false }
+    fn urgent() -> bool { false }
+    fn scenes() -> bool { false }
+    fn save_scene() -> bool { true }
+    fn metric(kind: str, value: u64) -> bool { false }
+    fn scene(key: str) -> bool { false }
+    fn cell(width: u64, height: u64) {}
+    fn frame(width: u64, height: u64, now: u64) -> Option<std.bytes.Bytes> { .None }
+    fn tube(w: u64, h: u64, back: u32) -> Option<std.bytes.Bytes> { .None }
+    fn juice(name: str, mask: [u8], cells: u64) -> Option<std.bytes.Bytes> { .None }
+    fn arrival(width: u64, height: u64, elapsed: u64, mask: [u8]) -> Option<std.bytes.Bytes> { .None }
+    fn sample(phase: ActivityPhase, now: u64, tokens: u64, pieces: u64) -> RhythmFrame { RhythmFrame {} }
+    fn result(bad: bool, ms: u64) -> bool { true }
+}
+
+priv layer ProjectActivity(host: UiVm, motion: bool, inbox: std.sync.Mutex<SteerInput>, remember: bool): Activity
+    needs { ChatLua, UiLua, ProjectFs, ProjectWrite, std.sys.Env, ChildPipe, std.sys.Clock } {
+    fn exchange(mut editor: SteerInput) {
+        editor = inbox.with { mut slot =>
+            std.mem.replace(mut slot, std.mem.replace(mut editor, SteerInput {}))
+        }
+    }
+    fn pending() -> bool { inbox.with { mut slot => slot.waiting.len() != 0 } }
+    fn urgent() -> bool { inbox.with { mut slot => slot.hurry } }
+    fn scenes() -> bool { motion }
+    fn juice(name: str, mask: [u8], cells: u64) -> Option<std.bytes.Bytes> {
+        if !motion || cells < 48 || cells > 256 * 202 || (mask.len != 0 && mask.len != cells * 12) { return .None }
+        ui_vm_cells(host, "juice", name, mask, cells * 16)
+    }
+    fn tube(w: u64, h: u64, back: u32) -> Option<std.bytes.Bytes> {
+        ui_vm_cells(host, "crt", "header", "$w $h $back", 480)
+    }
+    fn save_scene() -> bool { !remember || scene_save(host) }
+    fn metric(kind: str, value: u64) -> bool {
+        if kind != "call" && kind != "reply" && kind != "rate" { return false }
+        ui_vm_invoke(host, "event", kind, "$value") == .Some("ok")
+    }
+    fn scene(key: str) -> bool { motion && ui_vm_invoke(host, "scene", key, "") == .Some("open") }
+    fn cell(width: u64, height: u64) {
+        if motion { let _ = ui_vm_invoke(host, "scene", "cell", "$width $height") }
+    }
+    fn frame(width: u64, height: u64, now: u64) -> Option<std.bytes.Bytes> {
+        if !motion { return .None }
+        ui_vm_frame(host, width, height, now / 1000000)
+    }
+    fn arrival(width: u64, height: u64, elapsed: u64, mask: [u8]) -> Option<std.bytes.Bytes> {
+        if !motion { return .None }
+        ui_vm_arrival(host, width, height, elapsed, mask)
+    }
+    fn sample(phase: ActivityPhase, now: u64, tokens: u64, pieces: u64) -> RhythmFrame {
+        let frame = activity_sample(host, phase, now, tokens, pieces)
+        if !motion { frame.visible = false }
+        frame
+    }
+    fn result(bad: bool, ms: u64) -> bool {
+        let code = if bad { "1" } else { "0" }
+        ui_vm_invoke(host, "event", "result", "$code $ms") == .Some("ok")
+    }
+}
+
+priv fn activity_mark(phase: ActivityPhase) needs { std.sys.Clock, Activity } {
+    let _ = Activity.sample(phase, std.sys.Clock.now(), 0, 0)
+}
+
+priv fn activity_phase(pulse: Pulse, now: u64) -> ActivityPhase {
+    if now.saturating_sub(pulse.changed) >= 2000000000 { return .Wait }
+    match pulse.phase {
+        .Waiting => .Wait, .Thinking => .Think, .Answering => .Answer,
+        .Writing => if pulse.code_draft { .Code } else { .Answer },
+    }
+}
+
+// Never print strings from the VM. Keep the numeric rate and Esc hint intact
+// on narrow consoles, and avoid animation if the operator disabled motion.
+priv fn activity_line(pulse: Pulse, now: u64, width: u64, frame: RhythmFrame) -> str {
+    let line = pulse_line(pulse, now, width, false)
+    if !frame.visible || line.len() + 13 > width { return line }
+    let bars = std.num.min(8u64, (frame.level * 6 + frame.pulse * 2 + 500) / 1000)
+    line.push("  [")
+    for i in 0u64..8 { line.push(if i < bars { "=" } else { "." }) }
+    line.push("]")
+    line
+}
+
+priv fn activity_localized(pulse: Pulse, now: u64, width: u64, frame: RhythmFrame, language: UiLanguage) -> str {
+    if language == .English { return activity_line(pulse, now, width, frame) }
+    let line = pulse_localized(pulse, now, width, false, language)
+    if !frame.visible || pulse_cells(line) + 13 > width { return line }
+    let bars = std.num.min(8u64, (frame.level * 6 + frame.pulse * 2 + 500) / 1000)
+    line.push("  [")
+    for i in 0u64..8 { line.push(if i < bars { "=" } else { "." }) }
+    line.push("]")
+    line
+}
+
+test "localized activity bounds its animated line in cells" {
+    let p = Pulse { phase: .Thinking, changed: 1 }
+    let frame = RhythmFrame { visible: true, level: 1000, pulse: 1000 }
+    assert activity_localized(p, 1, 120, frame, .Russian).ends_with("[========]")
+    for width in 0..80 {
+        assert pulse_cells(activity_localized(p, 1, width, frame, .Russian)) <= width
+    }
+}
+
+test "UI samples must match the requested phase and four bounded integers" {
+    let .Some(frame) = activity_frame(.Think, "think 2 1000 0 9") else { assert false; return }
+    assert frame.level == 2 && frame.pulse == 1000 && frame.success == 0 && frame.error == 9
+    for text in ["", "code 2 1 0 0", "think 1001 0 0 0", "think 2 -3 0 0", "think 2 0 0",
+                 "think 0 0  2", "think 1 2 3 4 ", "think 1 2 3 4\x1b", "think 0 0 0 1 0"] {
+        assert activity_frame(.Think, text) is .None
+    }
+}
+
+test "activity distinguishes code from tool argument serialization and respects quiet and width" {
+    let p = Pulse { phase: .Writing }
+    assert activity_phase(p, 1) == .Answer
+    p.code_draft = true
+    assert activity_phase(p, 1) == .Code
+    assert activity_phase(p, 2000000000) == .Wait
+    let f = RhythmFrame { level: 1000, pulse: 1000, visible: true }
+    assert activity_line(p, 1, 60, f).ends_with("[========]")
+    assert activity_line(p, 1, 19, f) == pulse_line(p, 1, 19, false)
+    assert activity_line(p, 1, 60, RhythmFrame {}) == pulse_line(p, 1, 60, false)
+}

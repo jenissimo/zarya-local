@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: Apache-2.0
+// Windows x64. The caller lends a live process or job handle throughout
+// each call and remains responsible for closing it. Never open a process
+// by PID here or let a null job select the caller's own job.
+priv shareable extern service WinJobs {
+    fn id(process: u64) -> u32 = "GetProcessId"
+    fn wait(process: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn status(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn query(job: u64, kind: u32, @ptr mut info: [u64], size: u32, used: u64) -> i32 = "QueryInformationJobObject"
+    fn kill(job: u64, code: u32) -> i32 = "TerminateJobObject"
+}
+
+// Reject NULL, INVALID_HANDLE_VALUE and negative pseudo-handles.
+priv fn win_owned(handle: u64) -> bool {
+    handle != 0 && handle < 0x8000_0000_0000_0000u64
+}
+
+@export("zarya_win_id")
+pub fn win_id(process: u64) -> u32 {
+    if !win_owned(process) { return 0 }
+    provide { std.Unsafe } {
+        provide { WinJobs } { WinJobs.id(process) }
+    }
+}
+
+// Preserve finite waits even for very long durations. INFINITE is reserved.
+priv fn win_timeout(ms: u64) -> u32 {
+    if ms >= 0xffff_ffff { 0xffff_fffe } else { ms.to_u32() }
+}
+
+// Return WAIT_OBJECT_0, WAIT_TIMEOUT or WAIT_FAILED. A signaled process
+// can have *any* DWORD exit code, including STILL_ACTIVE or WAIT_FAILED.
+@export("zarya_win_wait")
+pub fn win_wait(process: u64, ms: u64, mut code: u32) -> u32 {
+    provide { std.Unsafe } {
+        provide { WinJobs } { process_wait(process, ms, mut code) }
+    }
+}
+
+priv fn process_wait(process: u64, ms: u64, mut code: u32) -> u32 needs { WinJobs } {
+    code = 0
+    if !win_owned(process) { return std.u32.MAX }
+    let result = WinJobs.wait(process, win_timeout(ms))
+    if result == 258 { return result }
+    if result != 0 || WinJobs.status(process, mut code) == 0 { return std.u32.MAX }
+    0
+}
+
+@export("zarya_win_active")
+pub fn win_active(job: u64) -> bool {
+    provide { std.Unsafe } {
+        provide { WinJobs } { job_active(job) }
+    }
+}
+
+priv fn job_active(job: u64) -> bool needs { WinJobs } {
+    if !win_owned(job) { return true }
+    // JobObjectBasicAccountingInformation: four LARGE_INTEGERs,
+    // then four DWORDs. ActiveProcesses is at byte offset 40.
+    // Only a successful query with zero active members confirms exit.
+    let info: [u64; 6] = [0; 6]
+    WinJobs.query(job, 1, mut info, 48, 0) == 0 || (info[5] & 0xffff_ffff) != 0
+}
+
+@export("zarya_win_left")
+pub fn win_left(job: u64, mut ids: [u32]) -> u32 {
+    if !win_owned(job) || ids.len == 0 { return 0 }
+    provide { std.Unsafe } {
+        provide { WinJobs } {
+            // JobObjectBasicProcessIdList: DWORD assigned, DWORD returned,
+            // followed by up to 256 ULONG_PTRs. Display only, never used
+            // to infer that a group has exited.
+            let info: [u64; 257] = [0; 257]
+            if WinJobs.query(job, 3, mut info, 257 * 8, 0) == 0 { return 0 }
+            let count = info[0] >> 32
+            if count > 256 { count = 256 }
+            if count > ids.len { count = ids.len }
+            for i in 0..count { ids[i] = (info[i + 1] & 0xffff_ffff).to_u32() }
+            count.to_u32()
+        }
+    }
+}
+
+// Both operations report a Win32 error or ERROR_SUCCESS. Only an explicit
+// release after normal completion clears JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+@export("zarya_win_kill")
+pub fn win_kill(job: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { WinJobs, WinLaunch } { job_kill(job) }
+    }
+}
+
+priv fn job_kill(job: u64) -> u32 needs { WinJobs, WinLaunch } {
+    if !win_owned(job) { return 6 }
+    if WinJobs.kill(job, 1) == 0 { return win_failure() }
+    0
+}
+
+@export("zarya_win_release")
+pub fn win_release(job: u64) -> u32 {
+    if !win_owned(job) { return 6 }
+    provide { std.Unsafe } {
+        provide { WinLaunch } {
+            if std.mem.size_of<WinJobLimits>() != 144 { return 87 }
+            let limits = WinJobLimits { flags: 0 }
+            if WinLaunch.limit(job, 9, mut limits, 144) == 0 { return win_failure() }
+            0
+        }
+    }
+}
+
+test "Windows process waits never turn a finite duration into INFINITE" {
+    assert win_timeout(0) == 0 && win_timeout(123) == 123
+    assert win_timeout(0xffff_fffe) == 0xffff_fffe
+    assert win_timeout(0xffff_ffff) == 0xffff_fffe
+    assert win_timeout(std.u64.MAX) == 0xffff_fffe
+}
+
+test "Windows job operations never fall back to the calling process" {
+    let code = 42u32
+    let ids: [u32; 1] = [42]
+    assert win_id(0) == 0 && win_id(std.u64.MAX) == 0
+    assert win_wait(0, 0, mut code) == std.u32.MAX && code == 0
+    assert win_wait(std.u64.MAX, 0, mut code) == std.u32.MAX
+    assert win_active(0) && win_active(std.u64.MAX)
+    assert win_left(0, mut ids) == 0 && ids[0] == 42
+    assert win_kill(0) == 6 && win_release(0) == 6
+}

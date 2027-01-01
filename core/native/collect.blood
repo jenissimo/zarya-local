@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+// The host keeps the original receipts and assignments outside the worker
+// directories. Validate every participant before writing a combined view.
+// No worker-provided directory listing determines the files we copy.
+priv struct WorkerInput {
+    root: ProjectRoot
+    names: Vec<str>
+    counts: Map<str, u64>
+}
+
+priv struct WorkerGroup {
+    inputs: Vec<WorkerInput> = []
+    owners: Map<str, u64> = Map.new()
+    base: Snapshot = Snapshot {}
+}
+
+priv fn worker_mark(node: std.json.DocNode) -> Option<FileMark> {
+    if !replay_keys(node, ["sha256", "size", "mode"]) { return .None }
+    let digest = (node.get("sha256") ?? return .None).as_str() ?? return .None
+    let size = (node.get("size") ?? return .None).as_u64() ?? return .None
+    let mode = (node.get("mode") ?? return .None).as_u64() ?? return .None
+    if !point_hex(digest, 64) || size > PROJECT_BYTES || mode > 1 { return .None }
+    .Some(FileMark { digest, size, mode: mode.to_u32() })
+}
+
+priv fn worker_manifest(files: std.json.DocNode, write: std.json.DocNode, mut group: WorkerGroup)
+    -> Option<Vec<str>>
+{
+    if !files.is_object() || files.len() == 0 || files.len() > INVENTORY_ENTRIES ||
+       !write.is_array() || write.len() == 0 || write.len() > 128 { return .None }
+    let included = Map.new<str, bool>()
+    let names: Vec<str> = []
+    let it = files.fields()
+    while it.next(files) is .Some(item) {
+        let name = item.key_str()
+        if included.contains(name) || extract_parts(name) is .None { return .None }
+        let mark = worker_mark(item.value) ?? return .None
+        if group.base.files.get_cloned(name) is .Some(first) {
+            if first.digest != mark.digest || first.size != mark.size || first.mode != mark.mode { return .None }
+        } else {
+            group.base.bytes += mark.size
+            if group.base.bytes > INVENTORY_BYTES || group.base.names.len() >= INVENTORY_ENTRIES { return .None }
+            group.base.names.push(name.clone())
+            group.base.files.insert(name.clone(), move mark)
+        }
+        included.insert(name.clone(), true)
+        names.push(name.clone())
+    }
+    let assignments = write.elems()
+    while assignments.next(write) is .Some(item) {
+        let raw = item.as_str() ?? return .None
+        let name = assigned_name(raw)
+        if raw.len() > 4096 || !included.contains(name) || group.owners.contains(name) { return .None }
+        group.owners.insert(move name, group.inputs.len())
+    }
+    .Some(move names)
+}
+
+priv fn worker_group(project: ProjectRoot, root: std.json.DocNode, mut pins: Vec<u64>) -> Option<WorkerGroup>
+    needs { ProjectFs, ProjectWrite, std.sys.Env }
+{
+    if !root.is_array() || root.len() == 0 || root.len() > 8 { return .None }
+    let temp = program_folder(std.sys.Env.var("TMP") ?? std.sys.Env.var("TEMP") ?? "") ?? return .None
+    if under_scope(temp, project.path) { return .None }
+    let prefix = secret_join(temp, "zarya-worker-")
+    let group = WorkerGroup {}
+    let items = root.elems()
+    while items.next(root) is .Some(item) {
+        if !replay_keys(item, ["view", "write"]) { return .None }
+        let view = item.get("view") ?? return .None
+        if !replay_keys(view, ["files", "path"]) { return .None }
+        let path = (view.get("path") ?? return .None).as_str() ?? return .None
+        let suffix = std.text.strip_prefix(path, prefix) ?? return .None
+        if !point_hex(suffix, 32) || scope_intersects(project.path, path) ||
+           !project_location(path) || !project_scope_at(path) || publish_path(project, path) is .None { return .None }
+        for input in group.inputs { if input.root.path == path { return .None } }
+        let names = worker_manifest(view.get("files") ?? return .None, item.get("write") ?? return .None, mut group)
+            ?? return .None
+        let counts = worker_directories(names) ?? return .None
+        if !store_folder(path, false, mut pins) { return .None }
+        let leaf = "zarya-worker-$suffix"
+        if !(project_final(pins[pins.len() - 1]) ?? return .None).ends_with("\\$leaf") { return .None }
+        let local = ProjectRoot { path, closed: project.closed.clone(), exact: true }
+        group.inputs.push(WorkerInput { root: local, names, counts })
+    }
+    group.base.names.sort()
+    .Some(move group)
+}
+
+// The base includes shared reads. A change to any one of them can invalidate
+// more than one proposal, even when the write sets are disjoint.
+priv fn worker_current(root: ProjectRoot, name: str, mark: FileMark) -> bool needs { ProjectFs } {
+    let mode = 0u32
+    let data = inventory_read(root, name, mark.size, mut mode) ?? return false
+    mode == mark.mode && data.len() == mark.size && journal_hash(data.view_of()) == mark.digest
+}
+
+priv fn worker_consistent(project: ProjectRoot, group: WorkerGroup, proposed: Map<str, FileMark>)
+    -> bool needs { ProjectFs }
+{
+    for name in group.base.names {
+        let first = group.base.files.get_cloned(name) ?? return false
+        if !worker_current(project, name, first) { return false }
+    }
+    for i in 0..group.inputs.len() {
+        let input = group.inputs[i]
+        for name in input.names {
+            let expected = if group.owners.get_cloned(name) == .Some(i) {
+                proposed.get_cloned(name) ?? return false
+            } else { group.base.files.get_cloned(name) ?? return false }
+            if !worker_current(input.root, name, expected) { return false }
+        }
+        if !worker_exact(input.root, input.counts) { return false }
+    }
+    true
+}
+
+priv fn worker_combine(node: std.json.DocNode, mut staged: str) -> Option<str> needs { ProjectFs, ProjectWrite, std.sys.Env } {
+    if !project_scope() { return .None }
+    let project = project_root() ?? return .None
+    project.exact = true
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let group = worker_group(project, node, mut pins) ?? return .None
+    worker_delivery(project, group, mut staged)
+}
+
+priv fn worker_delivery(project: ProjectRoot, group: WorkerGroup, mut staged: str) -> Option<str>
+    needs { ProjectFs, ProjectWrite, std.sys.Env }
+{
+    let tree = Inventory {}
+    let proposed = Map.new<str, FileMark>()
+    for name in group.base.names {
+        let first = group.base.files.get_cloned(name) ?? return .None
+        let included = if group.owners.get_cloned(name) is .Some(index) {
+            inventory_include(group.inputs[index].root, name, mut tree)
+        } else { inventory_include(project, name, mut tree) }
+        if !included || tree.generated.len() != 0 { return .None }
+        let file = tree.files[tree.files.len() - 1]
+        if first.mode != file.mode { return .None }
+        if first.mode == 1 || !group.owners.contains(name) {
+            if file.digest != first.digest || file.data.len() != first.size { return .None }
+        }
+        proposed.insert(name.clone(), FileMark { digest: file.digest.clone(), size: file.data.len(), mode: file.mode })
+    }
+    if !worker_consistent(project, group, proposed) { return .None }
+    let receipt = worker_stage(project, group.base.names, tree, mut staged) ?? return .None
+    if !worker_consistent(project, group, proposed) { return .None }
+    .Some(receipt)
+}
+
+priv fn worker_collect() -> u8 needs { ProjectFs, ProjectWrite, std.sys.Env, std.sys.Stdio, SseHost } {
+    let bad = "Supply the original worker receipts and disjoint write assignments on stdin."
+    let data = std.sys.Stdio.read_all_bytes(INVENTORY_MANIFEST) catch { std.sys.IoError { .. } => return fail_chat(bad) }
+    let doc = std.json.Doc.new()
+    if decode(mut doc, data.view_of(), detached_sink()) != .Ok { return fail_chat(bad) }
+    let staged = ""
+    let receipt = worker_combine(doc.root(), mut staged)
+        ?? return worker_error("Cannot combine worker results. Check assignments, receipts and changed inputs.", staged)
+    if !say(receipt, false) { return worker_error("Could not write a receipt.", staged) }
+    0
+}

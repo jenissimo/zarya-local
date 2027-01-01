@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: Apache-2.0
+// Operator-granted roots only. This module does not grant shell, network,
+// worker, model, write-assignment or SPEC authority by itself.
+priv const ACCESS_ROOTS_LIMIT: u64 = 8
+priv const ACCESS_ROOTS_ERROR: str = "Cannot grant this folder. Choose an existing local folder outside the project, protected paths and other grants."
+
+priv struct ExtraRoot { number: u64, path: str, pins: Vec<u64> = [] }
+priv struct AccessRoots { next: u64 = 101, roots: Vec<ExtraRoot> = [] }
+
+// Compare complete UTF-16 components using Windows ordinal case folding.
+// Comparison errors are fatal rather than being interpreted as disjoint.
+priv fn access_roots_contains(parent: str, path: str) -> Option<bool> needs { ProjectFs } {
+    let base = std.sys.utf8_to_utf16_nul(parent)
+    let child = std.sys.utf8_to_utf16_nul(path)
+    if base.len() < 4 || child.len() < base.len() { return .Some(false) }
+    let n = base.len() - 1
+    if base[n - 1] != '\\' && child[n] != 0 && child[n] != '\\' { return .Some(false) }
+    let order = ProjectFs.compare(base, n.to_i32(), child, n.to_i32(), 1)
+    if order == 0 { return .None }
+    .Some(order == 2)
+}
+
+priv fn access_roots_overlap(a: str, b: str) -> Option<bool> needs { ProjectFs } {
+    if (access_roots_contains(a, b) ?? return .None) { return .Some(true) }
+    access_roots_contains(b, a)
+}
+
+// This is deliberately stricter than GetFullPathNameW: reject drive roots,
+// UNC, ADS, parent components and ambiguous syntax before normalisation.
+priv fn access_roots_path(raw: str) -> Option<str> {
+    if raw == "" || raw.contains("\x00") { return .None }
+    let clean = raw.replace("/", "\\")
+    while clean.len() > 3 && clean.ends_with("\\") { clean = clean[..clean.len() - 1].clone() }
+    if !psec_path(clean, false) || !project_location(clean) { return .None }
+    if std.sys.utf8_to_utf16_nul(clean).len() > 32763 { return .None }
+    .Some(clean)
+}
+
+// Operator input only: resolve relative components lexically against the
+// project before calling add. Model-supplied paths must never use this helper.
+// GetFullPathNameW does not follow junctions; add pins/rechecks every component.
+priv fn access_roots_requested(project: ProjectRoot, raw: str) -> Option<str> needs { ProjectFs } {
+    if raw == "" || raw.contains("\x00") { return .None }
+    let text = raw.replace("/", "\\")
+    while text.len() > 3 && text.ends_with("\\") { text = text[..text.len() - 1].clone() }
+    let absolute = project_drive(text)
+    if !absolute && (text.starts_with("\\") || text.contains(":")) { return .None }
+    let tail = if absolute { text[3..].clone() } else { text.clone() }
+    for part in std.text.split(tail, "\\") {
+        if part == "" || (part != "." && part != ".." && !project_name(part)) { return .None }
+    }
+    let joined = if absolute { text } else { secret_join(project.path, text) }
+    access_roots_path(project_full(joined) ?? return .None)
+}
+
+// APPDATA overlap is excused only for a strict descendant of the actual TMP
+// which itself lies inside LOCALAPPDATA\Temp. Never grant TMP or all AppData.
+priv fn access_roots_temp_exception(path: str, temp: str, local: str) -> bool needs { ProjectFs } {
+    let standard = secret_join(local, "Temp")
+    if !(access_roots_contains(standard, temp) ?? return false) { return false }
+    if !(access_roots_contains(temp, path) ?? return false) { return false }
+    if (access_roots_contains(path, temp) ?? return false) { return false }
+    true
+}
+
+// Fail closed on malformed/relative configured paths and check both the
+// operator spelling and its resolved destination (including junction aliases).
+priv fn access_roots_protected_path(raw: str) -> Option<str> {
+    if raw == "" || raw.contains("\x00") { return .None }
+    let clean = raw.replace("/", "\\")
+    while clean.len() > 3 && clean.ends_with("\\") { clean = clean[..clean.len() - 1].clone() }
+    if !psec_path(clean, false) || std.sys.utf8_to_utf16_nul(clean).len() > 32763 { return .None }
+    .Some(clean)
+}
+
+priv fn access_roots_avoid(path: str, raw: str) -> bool needs { ProjectFs } {
+    let original = access_roots_protected_path(raw) ?? return false
+    if !project_local(original) { return false }
+    if (access_roots_overlap(original, path) ?? return false) { return false }
+    let resolved = scope_path(original) ?? return false
+    !(access_roots_overlap(resolved, path) ?? return false)
+}
+
+priv fn access_roots_executable() -> Option<str> needs { EngineOS, WinLaunch } {
+    let data = Vec.filled<u16>(32768, 0)
+    let count = 32768u32
+    if EngineOS.image(WinLaunch.current(), 0, mut data.slice_mut(0, 32768), mut count) == 0 ||
+       count == 0 || count >= 32768 { return .None }
+    let path = std.sys.utf16_slice_to_utf8(data.view_linear()[..count.to_u64()]) ?? return .None
+    access_roots_protected_path(path)
+}
+
+// Pin each opened ancestor without DELETE sharing. Allow directory write
+// sharing so creating an ordinary child remains possible through its own
+// separately checked handle. No path or reparse point is followed unchecked.
+priv fn access_roots_pin(project: ProjectRoot, path: str, mut pins: Vec<u64>) -> bool needs { ProjectFs } {
+    let at = 3u64
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '\\')
+        let name = store_name(path[..end].clone()) ?? return false
+        let h = ProjectFs.open(name, 0x81, 3, 0, 3, 0x02200000, 0)
+        if h == 0 || h == std.u64.MAX { return false }
+        pins.push(h)
+        let info: [u32; 13] = [0; 13]
+        if ProjectFs.info(h, mut info) == 0 || store_metadata(h, name, true) is .None { return false }
+        // AppData and other ordinary ancestors may have hidden/system flags.
+        // Only the granted leaf itself must satisfy strict project attrs.
+        if end == path.len() && !project_attrs(info[0], true) { return false }
+        // The selected root cannot enter a protected prefix. Ancestors of a
+        // protected path may be pinned, but are never granted themselves.
+        let plain = std.sys.utf8_to_utf16_nul(path[..end].clone())
+        if !project_allowed(plain, project.closed.view_linear()) { return false }
+        at = end + 1
+    }
+    true
+}
+
+priv fn access_roots_safe(project: ProjectRoot, path: str, known: [str]) -> bool needs { ProjectFs, std.sys.Env, EngineOS, WinLaunch } {
+    if !project_local(path) || !project_scope_at(path) { return false }
+    if (access_roots_overlap(project.path, path) ?? return false) { return false }
+    for item in project.closed.view_linear() {
+        if item.len() < 2 || item[item.len() - 1] != 0 { return false }
+        let secret = std.sys.utf16_slice_to_utf8(item.view_linear()[..item.len() - 1]) ?? return false
+        if (access_roots_overlap(secret, path) ?? return false) { return false }
+    }
+    // Independently fail closed on comparator errors for system/profile
+    // locations, including configurations that are not in project.closed.
+    let temp = std.sys.Env.var("TMP") ?? std.sys.Env.var("TEMP") ?? ""
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let exception = false
+    if temp != "" && local != "" {
+        let t = scope_path(temp) ?? return false
+        let l = scope_path(local) ?? return false
+        exception = access_roots_temp_exception(path, t, l)
+    }
+    for key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA"] {
+        if std.sys.Env.var(key) is .Some(raw) && raw != "" {
+            let folder = scope_path(raw) ?? return false
+            if exception && (key == "APPDATA" || key == "LOCALAPPDATA") {
+                let temp_path = scope_path(temp) ?? return false
+                // Only waive an ancestor of TMP; a relocated profile inside
+                // TMP remains protected even when the caller grants a sibling.
+                if (access_roots_contains(folder, temp_path) ?? return false) &&
+                   !(access_roots_contains(temp_path, folder) ?? return false) { continue }
+            }
+            if (access_roots_overlap(folder, path) ?? return false) { return false }
+        }
+    }
+    if std.sys.Env.var("ZARYA_INSTALL") is .Some(install) {
+        if !access_roots_avoid(path, install) { return false }
+    }
+    if std.sys.Env.var("ZARYA_AGENTS") is .Some(roles) {
+        if !access_roots_avoid(path, roles) { return false }
+    }
+    if std.sys.Env.var("ZARYA_LUA") is .Some(lua) {
+        if lua == "" || lua.starts_with(";") || lua.ends_with(";") || lua.contains(";;") { return false }
+        for folder in std.text.split(lua, ";") {
+            if !access_roots_avoid(path, folder) { return false }
+        }
+    }
+    let exe = access_roots_executable() ?? return false
+    if !access_roots_avoid(path, exe) { return false }
+    // The caller supplies any other active grants as absolute paths, after
+    // resolving relative output/assignment grants against the project.
+    for grant in known {
+        let valid = access_roots_path(grant) ?? return false
+        if (access_roots_overlap(valid, path) ?? return false) { return false }
+        let resolved = scope_path(valid) ?? return false
+        if (access_roots_overlap(resolved, path) ?? return false) { return false }
+    }
+    true
+}
+
+// Empty string means success. Pins are acquired atomically; failed additions
+// never modify the list or retain handles.
+priv fn access_roots_add(mut roots: AccessRoots, project: ProjectRoot, raw: str, known: [str]) -> str
+    needs { ProjectFs, std.sys.Env, EngineOS, WinLaunch }
+{
+    if roots.roots.len() >= ACCESS_ROOTS_LIMIT { return ACCESS_ROOTS_ERROR }
+    let clean = access_roots_path(raw) ?? return ACCESS_ROOTS_ERROR
+    let full = project_full(clean) ?? return ACCESS_ROOTS_ERROR
+    if !(access_roots_contains(clean, full) ?? return ACCESS_ROOTS_ERROR) ||
+       !(access_roots_contains(full, clean) ?? return ACCESS_ROOTS_ERROR) { return ACCESS_ROOTS_ERROR }
+    if !access_roots_safe(project, full, known) { return ACCESS_ROOTS_ERROR }
+    for root in roots.roots.view_linear() {
+        if (access_roots_overlap(root.path, full) ?? return ACCESS_ROOTS_ERROR) { return ACCESS_ROOTS_ERROR }
+    }
+    // Pin the current project during addition too: it cannot be renamed over
+    // a checked external location while the new root is being acquired.
+    let guard: Vec<u64> = []
+    defer project_release(guard)
+    if !access_roots_pin(project, project.path, mut guard) { return ACCESS_ROOTS_ERROR }
+    let pins: Vec<u64> = []
+    let keep = false
+    defer { if !keep { project_release(pins) } }
+    if !access_roots_pin(project, full, mut pins) || pins.len() == 0 { return ACCESS_ROOTS_ERROR }
+    let canonical = project_final(pins[pins.len() - 1]) ?? return ACCESS_ROOTS_ERROR
+    if !(access_roots_contains(canonical, full) ?? return ACCESS_ROOTS_ERROR) ||
+       !(access_roots_contains(full, canonical) ?? return ACCESS_ROOTS_ERROR) ||
+       !access_roots_safe(project, canonical, known) { return ACCESS_ROOTS_ERROR }
+    roots.roots.push(ExtraRoot { number: roots.next, path: canonical, pins: pins.clone() })
+    roots.next += 1
+    keep = true
+    ""
+}
+
+// Index is zero-based; no operation may still borrow its pins at revocation.
+priv fn access_roots_revoke(mut roots: AccessRoots, index: u64) -> bool needs { ProjectFs } {
+    if index >= roots.roots.len() { return false }
+    let root = roots.roots.remove(index) ?? return false
+    project_release(root.pins)
+    true
+}
+
+priv fn access_roots_release(mut roots: AccessRoots) needs { ProjectFs } {
+    for root in roots.roots.view_linear() { project_release(root.pins) }
+    roots.roots.clear()
+}
+
+// Return the relative name only after comparing a complete component prefix.
+// The platform-independent path parser subsequently rejects secrets, ADS,
+// reparse aliases and invalid components; actual reads/writes still reopen
+// through ProjectRoot checks. The caller must keep the matching pins alive
+// until the operation completes and serialize against revoke/release.
+priv fn access_roots_relative(root: str, absolute: str, folder: bool) -> Option<str> needs { ProjectFs } {
+    if !(access_roots_contains(root, absolute) ?? return .None) { return .None }
+    let a = std.sys.utf8_to_utf16_nul(root)
+    let b = std.sys.utf8_to_utf16_nul(absolute)
+    let start = a.len() - 1
+    if b[start] == 0 { return if folder { .Some(".") } else { .None } }
+    if b[start] != '\\' { return .None }
+    let relative = std.sys.utf16_slice_to_utf8(b.view_linear()[start + 1..b.len() - 1]) ?? return .None
+    let _ = project_parts(relative, folder) ?? return .None
+    .Some(relative.replace("\\", "/"))
+}
+
+priv fn access_roots_resolve(allowed: [str], absolute: str, folder: bool)
+    -> Option<(str, str)> needs { ProjectFs }
+{
+    if !folder && (absolute.ends_with("/") || absolute.ends_with("\\")) { return .None }
+    let clean = access_roots_path(absolute) ?? return .None
+    for root in allowed {
+        let canonical = access_roots_path(root) ?? return .None
+        if canonical != root { return .None }
+        if access_roots_relative(canonical, clean, folder) is .Some(relative) {
+            return .Some((canonical, relative))
+        }
+    }
+    .None
+}
+
+test "extra root paths reject ambiguous and nonlocal spellings" {
+    assert access_roots_path("D:/work/folder/") == .Some("D:\\work\\folder")
+    for bad in ["", ".", "D:\\", "D:folder", "\\\\server\\share", "D:\\a\\..\\b", "D:\\x:stream", "D:\\x\\.git", "D:\\x\\a\x00b"] {
+        assert access_roots_path(bad) is .None
+    }
+}
+
+test "extra root component comparisons preserve Windows case and boundaries" {
+    provide { std.Unsafe } {
+        provide { ProjectFs } {
+            assert access_roots_contains("D:\\Работа", "d:\\РАБОТА\\a.txt") == .Some(true)
+            assert access_roots_overlap("D:\\abc", "D:\\abcd") == .Some(false)
+            assert access_roots_relative("D:\\Работа", "d:\\РАБОТА\\a.txt", false) == .Some("a.txt")
+            assert access_roots_relative("D:\\work", "D:\\work\\..\\other", false) is .None
+            assert access_roots_relative("D:\\work", "D:\\work", false) is .None
+            assert access_roots_relative("D:\\work", "D:\\work", true) == .Some(".")
+        }
+    }
+}
+
+test "temp exception is restricted to strict descendants of local Temp" {
+    provide { std.Unsafe } {
+        provide { ProjectFs } {
+            let local = "X:\\Profiles\\sample\\AppData\\Local"
+            let temp = "X:\\Profiles\\sample\\AppData\\Local\\Temp"
+            assert access_roots_temp_exception("X:\\Profiles\\sample\\AppData\\Local\\Temp\\sibling", temp, local)
+            assert !access_roots_temp_exception(temp, temp, local)
+            assert !access_roots_temp_exception(local, temp, local)
+            assert !access_roots_temp_exception("X:\\Profiles\\sample\\AppData\\Local\\Other\\sibling", "X:\\Profiles\\sample\\AppData\\Local\\Other", local)
+            assert !access_roots_temp_exception("X:\\Profiles\\sample\\AppData\\Local\\Tempest\\x", temp, local)
+        }
+    }
+}
+
+test "operator resolves relative sibling without accepting rooted escapes" {
+    provide { std.Unsafe } {
+        provide { ProjectFs } {
+            let project = ProjectRoot { path: "C:\\Temp\\work", closed: [] }
+            assert access_roots_requested(project, "../sibling") == .Some("C:\\Temp\\sibling")
+            assert access_roots_requested(project, "\\\\server\\share") is .None
+            assert access_roots_requested(project, "\\rooted") is .None
+            assert access_roots_requested(project, "C:relative") is .None
+            assert access_roots_requested(project, "../bad:stream") is .None
+            assert access_roots_protected_path("X:\\Profiles\\sample\\.zarya\\client.exe") is .Some(_)
+            let allowed: Vec<str> = ["C:\\Temp\\sibling"]
+            let .Some((root, relative)) = access_roots_resolve(allowed, "c:\\TEMP\\SIBLING\\file.txt", false) else { assert false; return }
+            assert root == "C:\\Temp\\sibling" && relative == "file.txt"
+            assert access_roots_resolve(allowed, "C:\\Temp\\sibling-other\\file.txt", false) is .None
+        }
+    }
+}

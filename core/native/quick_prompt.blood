@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+// The prompt owns the terminal. The worker only sees the completed project
+// conversation and is joined before the next line can change the session.
+priv service QuickPrompt {
+    fn enabled() -> bool
+    fn poll() -> Option<Vec<str>>
+    fn cancel()
+}
+
+priv layer NoQuick: QuickPrompt {
+    fn enabled() -> bool { false }
+    fn poll() -> Option<Vec<str>> { .None }
+    fn cancel() {}
+}
+
+priv layer ProjectQuick(bus: std.sync.Mutex<QuickWire>): QuickPrompt needs { ChatLua, UiLua } {
+    fn enabled() -> bool { true }
+    fn poll() -> Option<Vec<str>> {
+        let text = quick_poll(bus) ?? return .None
+        .Some(quick_lines(text))
+    }
+    fn cancel() { quick_cancel(bus) }
+}
+
+priv fn quick_edit(bus: std.sync.Mutex<QuickWire>, past: ChatPast, theme: ThemeState, mut ui: TuiScreen,
+                   mut images: str, language: UiLanguage) -> (bool, Option<str>)
+    needs { ChatLua, UiLua, ImagePaste, ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio,
+            std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env, Activity }
+{
+    provide { ProjectQuick(bus) } {
+        let failed = false
+        let value = chat_prompt_edit(past, theme, mut ui, mut images, language) catch {
+            ChatInputError {} => { failed = true; .None }
+        }
+        (failed, value)
+    }
+}
+
+priv fn project_prompt(offer: bool, config: ChatConfig, history: [str], past: ChatPast, theme: ThemeState,
+                       mut ui: TuiScreen, mut images: str, language: UiLanguage) -> Option<str>
+    needs { ChatLua, UiLua, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+            ImagePaste, ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env, Activity }
+    fails { ChatInputError }
+{
+    let ask = if offer && std.tasks.Tasks.width() > 1 { quick_ask() } else { "" }
+    let model = if ask != "" { std.sys.Env.var("ZARYA_QUICK") ?? "" } else { "" }
+    let target: Option<ChatEndpoint> = if model == "" { .None } else { quick_target(std.sys.Env.var("ZARYA_URL") ?? "", model) }
+    let .Some(endpoint) = target else {
+        return provide { NoQuick } { chat_prompt_edit(past, theme, mut ui, mut images, language)? }
+    }
+    let body = quick_body(history, ask, model, config.effort)
+    let bus = std.sync.Mutex.new(QuickWire {})
+    let result = scope(max_concurrency = 2) {
+        let worker = fork {
+            provide { DetachedSse } { quick_start(bus, endpoint, body.view_of()) }
+            true
+        }
+        let line = quick_edit(bus, past, theme, mut ui, mut images, language)
+        quick_cancel(bus)
+        let _ = std.tasks.Task.join_ok(move worker)
+        line
+    }
+    let _ = std.sync.Mutex.into_inner(move bus)
+    let (failed, value) = result
+    if failed { fail ChatInputError {} }
+    value
+}
+
+// Never let a hotkey send a hidden suffix. Omit rows that cannot be shown
+// in full, including invisible or unsupported scalars.
+priv fn quick_visible(lines: [str], ui: TuiScreen) -> Vec<str> {
+    let shown: Vec<str> = []
+    if ui.tiny || ui.history.height < 5 || ui.widths.len() != TUI_WIDTH_TABLE_BYTES ||
+       ui.history.top != tui_history_bottom(ui.history) || ui.selection.active { return shown }
+    for line in lines {
+        let width = 8u64
+        let at = 0u64
+        while at < line.len() {
+            let d = std.text.decode_char(line, at)
+            let c = d.c.to_u64().to_u32()
+            let cells = tui_frame_width(c, ui.widths.view_linear())
+            if cells == 0 || cells > 2 || tui_frame_scalar(c) != c { break }
+            width += cells
+            at += d.len
+        }
+        if at == line.len() && width <= ui.history.width { shown.push(line.clone()) }
+        if shown.len() == 3 { break }
+    }
+    shown
+}
+
+// Paint transient rows above the status line. Scrollback, selection and
+// copy retain the original answer and never gain synthetic messages.
+priv fn quick_paint(mut ui: TuiScreen, lines: [str]) -> bool needs { std.sys.Stdio } {
+    let h = ui.history.height
+    let w = ui.history.width
+    if h < lines.len || lines.len > 3 { return false }
+    let grid = tui_grid(ui.history, ui.widths.view_linear(), ui.colors, ui.title, ui.hint) ?? return false
+    let shift = std.num.min(ui.history.rows, h).saturating_sub(h - lines.len)
+    let count = grid.len()
+    for i in w..(h + 1 - lines.len) * w { grid[i] = grid[i + shift * w] }
+    for i in 0..lines.len {
+        let row = h + 1 - lines.len + i
+        let key = i + 1
+        for j in 0..w {
+            grid[row * w + j] = TerminalCell { ch: 32, fg: ui.colors.text, bg: ui.colors.back, attr: 0 }
+        }
+        let x = 1u64
+        tui_frame_text(mut grid.slice_mut(0, count), w, row, mut x, w, "Alt+$key  ", ui.colors.accent, ui.colors.back, 1, ui.widths.view_linear())
+        tui_frame_text(mut grid.slice_mut(0, count), w, row, mut x, w, lines[i], ui.colors.text, ui.colors.back, 0, ui.widths.view_linear())
+    }
+    tui_stamp(mut grid.slice_mut(0, count), w, ui.header.view_of())
+    tui_write_frame(tui_encode(grid.view_linear(), w, ui.widths.view_linear()) ?? return false, h)
+}

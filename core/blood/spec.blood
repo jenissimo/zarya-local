@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only the host constructs events. A tool name or its JSON arguments can
+// never select a mode, record a review, or approve a task.
+@repr(u8) @derive(Copy, Eq)
+pub enum SpecMode { Open, Auto, NextDirect, Direct, Intent, Spec, Interview }
+
+@repr(C) @derive(Copy)
+pub struct SpecState {
+    pub answers: u64 = 0
+    pub mode: SpecMode = .Open
+    pub explored: bool = false
+    pub wrote: bool = false
+    pub reviewed: bool = false
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum SpecEvent {
+    Ordinary, StartIntent, ApproveIntent, EndIntent, Start, Selected, Cancel, Direct, Task,
+    Approve, RequestReview, Review, Ready, Reminder, Target, Inspect, Permit, Completed,
+    Observed, Active, Interview, Intent,
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum SpecReply {
+    No, Yes, CheckMenu, CheckQuestion, CheckTarget, CheckProject, Reminder,
+    Inspect, Question, Write, Review, Blocked, Pending, NeedIntent, Decided,
+    BeginIntent, InProgress, Autonomous, Finished,
+}
+
+priv fn inspecting(name: str) -> bool {
+    match name {
+        "read" | "ls" | "grep" | "find" => true,
+        _ => false,
+    }
+}
+
+priv fn spec_gate(mut d: SpecState, name: str, has_path: bool) -> SpecReply {
+    if inspecting(name) { return .Yes }
+    if d.mode == .Intent { return .Pending }
+    if d.mode == .Spec || d.mode == .Interview {
+        match name {
+            "facts" | "reach" => return .Yes,
+            "workflow" => return .InProgress,
+            "ask" => {
+                if d.mode != .Interview { return .Autonomous }
+                if !d.explored { return .Inspect }
+                if d.wrote || d.answers >= 4 { return .Finished }
+                return .CheckQuestion
+            },
+            "write" | "edit" => {
+                if d.mode == .Interview && d.answers == 0 { return .Reminder }
+                return .CheckTarget
+            },
+            _ => return .Blocked,
+        }
+    }
+    if name == "workflow" {
+        if d.mode == .Open || d.mode == .Auto { return .CheckMenu }
+        return .Decided
+    }
+    let effect = match name {
+        "write" | "edit" | "agent" | "bash" | "job" => true,
+        "fetch" => d.mode != .Auto || has_path,
+        _ => false,
+    }
+    if effect {
+        if d.mode == .Auto {
+            d = SpecState { mode: .Intent }
+            return .BeginIntent
+        }
+        d.mode = .Direct
+    }
+    .Yes
+}
+
+// The flag denotes interview choice for Start/Selected, a non-null path for
+// Permit, and a host-verified snapshot for Approve/Ready/Reminder/Review.
+@export("zarya_spec")
+pub fn spec_step(mut d: SpecState, event: SpecEvent, name: [u8], flag: bool) -> SpecReply {
+    let active = d.mode == .Spec || d.mode == .Interview
+    let pending = d.mode == .Intent
+    let current = active && d.reviewed && flag
+    match event {
+        .Ordinary => { if !active && !pending { d = SpecState { mode: .Auto } } },
+        .StartIntent => { d = SpecState { mode: .Intent } },
+        .ApproveIntent => {
+            if !pending { return .No }
+            // This task only. Task consumes Direct, unlike NextDirect.
+            d.mode = .Direct
+        },
+        .EndIntent => { if pending || d.mode == .Auto { d = SpecState {} } },
+        .Start | .Selected => {
+            let explored = event == .Selected && d.explored
+            d = SpecState { mode: if flag { .Interview } else { .Spec }, explored }
+        },
+        .Cancel => { d = SpecState {} },
+        .Direct => { d = SpecState { mode: .NextDirect } },
+        .Task => {
+            if d.mode == .NextDirect { d.mode = .Direct }
+            else if d.mode == .Open || d.mode == .Direct { d = SpecState {} }
+        },
+        .Approve => {
+            if !current { return .No }
+            d = SpecState { mode: .NextDirect }
+        },
+        .RequestReview => { d.reviewed = false },
+        .Review => {
+            if !d.wrote || !flag { return .No }
+            d.reviewed = true
+        },
+        .Ready => { if !current { return .No } },
+        .Reminder => {
+            if !active || current { return .Yes }
+            if d.mode == .Interview && !d.explored { return .Inspect }
+            if d.mode == .Interview && d.answers == 0 { return .Question }
+            if !d.wrote { return .Write }
+            return .Review
+        },
+        .Target => {
+            if pending { return .Pending }
+            if d.mode == .Auto { return .NeedIntent }
+            if active { return .CheckTarget }
+        },
+        .Inspect => {
+            if pending && !inspecting(std.bytes.to_str(name) ?? return .Pending) { return .Pending }
+        },
+        .Permit => return spec_gate(mut d, std.bytes.to_str(name) ?? return .Blocked, flag),
+        .Completed => {
+            let tool = std.bytes.to_str(name) ?? return .No
+            let open = d.mode == .Open || d.mode == .Auto
+            if tool == "ask" && active { d.answers = d.answers.saturating_add(1) }
+            if tool == "workflow" && open { d.mode = .Direct }
+            if !d.explored && (open || d.mode == .Interview) && inspecting(tool) { return .CheckProject }
+            if active && (tool == "write" || tool == "edit") {
+                d.wrote = true
+                d.reviewed = false
+            }
+        },
+        .Observed => { d.explored = true },
+        .Active => { if !active { return .No } },
+        .Interview => { if d.mode != .Interview { return .No } },
+        .Intent => { if !pending { return .No } },
+    }
+    .Yes
+}
+
+test "automatic side effects require a real operator approval for each task" {
+    let d = SpecState {}
+    assert spec_step(mut d, .Ordinary, "", false) == .Yes
+    assert spec_step(mut d, .Permit, "fetch", false) == .Yes
+    assert spec_step(mut d, .Permit, "fetch", true) == .BeginIntent
+    assert spec_step(mut d, .Permit, "ApproveIntent", true) == .Pending
+    assert spec_step(mut d, .Completed, "workflow", true) == .Yes
+    assert spec_step(mut d, .Target, "", true) == .Pending
+    assert spec_step(mut d, .Approve, "", true) == .No
+    assert spec_step(mut d, .ApproveIntent, "", false) == .Yes
+    assert spec_step(mut d, .ApproveIntent, "", false) == .No
+    assert spec_step(mut d, .Task, "", false) == .Yes
+    assert d.mode == .Open
+}
+
+test "a write and a verified read precede approval, and edits revoke it" {
+    let d = SpecState {}
+    assert spec_step(mut d, .Start, "", true) == .Yes
+    assert spec_step(mut d, .Permit, "write", true) == .Reminder
+    assert spec_step(mut d, .Review, "", true) == .No
+    assert spec_step(mut d, .Completed, "read", false) == .CheckProject
+    assert spec_step(mut d, .Observed, "", false) == .Yes
+    assert spec_step(mut d, .Permit, "ask", false) == .CheckQuestion
+    assert spec_step(mut d, .Completed, "ask", false) == .Yes
+    assert spec_step(mut d, .Permit, "edit", true) == .CheckTarget
+    assert spec_step(mut d, .Completed, "edit", false) == .Yes
+    assert spec_step(mut d, .Review, "", true) == .Yes
+    assert spec_step(mut d, .Approve, "", false) == .No
+    assert spec_step(mut d, .Completed, "edit", false) == .Yes
+    assert spec_step(mut d, .Approve, "", true) == .No
+}

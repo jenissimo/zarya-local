@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+// Offline bridge for the reader. Keep the IO boundary independent of the
+// terminal adapter and validate the whole request before emitting any result.
+priv fn reader_pair(mut buf: std.bytes.Bytes, a: u64, b: u64) {
+    buf.push_byte('[')
+    buf.push_u64(a)
+    buf.push_byte(',')
+    buf.push_u64(b)
+    buf.push_byte(']')
+}
+
+priv fn reader_ranges(mut buf: std.bytes.Bytes, ranges: [ReaderRange]) {
+    buf.push_byte('[')
+    for i in 0..ranges.len {
+        if i != 0 { buf.push_byte(',') }
+        reader_pair(mut buf, ranges[i].from.to_u64(), ranges[i].to.to_u64())
+    }
+    buf.push_byte(']')
+}
+
+priv fn reader_diff_batch(root: std.json.DocNode, mut out: std.bytes.Bytes) -> bool {
+    if !root.is_array() || root.len() == 0 || root.len() > 1024 { return false }
+    let it = root.elems()
+    out.push_byte('[')
+    while it.next(root) is .Some(item) {
+        if !replay_keys(item, ["old", "new", "from", "to", "quote"]) { return false }
+        let old = (item.get("old") ?? return false).as_str() ?? return false
+        let new = (item.get("new") ?? return false).as_str() ?? return false
+        let quote = (item.get("quote") ?? return false).as_str() ?? return false
+        let a = (item.get("from") ?? return false).as_u64() ?? return false
+        let b = (item.get("to") ?? return false).as_u64() ?? return false
+        if a > b || b > old.len() || old.floor_char_boundary(a) != a || old.floor_char_boundary(b) != b { return false }
+        let range = reader_refit(old, new, a.to_u32(), b.to_u32(), quote)
+        let diff = reader_difference(old, new)
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_str("{\"gone\":")
+        reader_ranges(mut out, diff.gone)
+        out.push_str(",\"added\":")
+        reader_ranges(mut out, diff.added)
+        out.push_str(",\"readable\":")
+        out.push_str(if diff.readable { "true" } else { "false" })
+        out.push_str(",\"mark\":[")
+        out.push_u64(range.from.to_u64())
+        out.push_byte(',')
+        out.push_u64(range.to.to_u64())
+        out.push_byte(',')
+        out.push_str(if range.found { "true" } else { "false" })
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+    true
+}
+
+priv fn reader_take_blocks(list: std.json.DocNode) -> Option<Vec<ReaderBlock>> {
+    if !list.is_array() || list.len() > 8192 { return .None }
+    let blocks: Vec<ReaderBlock> = []
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        if !replay_keys(item, ["text", "visual", "kind", "line"]) { return .None }
+        let text = (item.get("text") ?? return .None).as_str() ?? return .None
+        let visual = (item.get("visual") ?? return .None).as_str() ?? return .None
+        let kind = (item.get("kind") ?? return .None).as_u64() ?? return .None
+        let line = (item.get("line") ?? return .None).as_u64() ?? return .None
+        if kind > 7 || line > 0xffff_ffff { return .None }
+        blocks.push(ReaderBlock { text, visual, kind: kind.to_u32(), line: line.to_u32() })
+    }
+    .Some(move blocks)
+}
+
+priv fn reader_block_batch(root: std.json.DocNode, mut out: std.bytes.Bytes) -> bool {
+    if !replay_keys(root, ["old", "new", "locate"]) { return false }
+    let old = reader_take_blocks(root.get("old") ?? return false) ?? return false
+    let new = reader_take_blocks(root.get("new") ?? return false) ?? return false
+    let queries = root.get("locate") ?? return false
+    if !queries.is_array() || queries.len() > 128 { return false }
+    let fits = reader_compare(old, new)
+    out.push_str("{\"fit\":[")
+    for i in 0..fits.len() {
+        if i != 0 { out.push_byte(',') }
+        reader_pair(mut out, fits[i].kind.to_u64(), fits[i].old.to_u64())
+    }
+    out.push_str("],\"locations\":[")
+    let it = queries.elems()
+    let first = true
+    while it.next(queries) is .Some(item) {
+        if !replay_keys(item, ["text", "line"]) { return false }
+        let text = (item.get("text") ?? return false).as_str() ?? return false
+        let line = (item.get("line") ?? return false).as_u64() ?? return false
+        if line > 0xffff_ffff { return false }
+        if !first { out.push_byte(',') }
+        first = false
+        let hit = reader_locate(old, text, line.to_u32())
+        if hit.found {
+            out.push_byte('[')
+            out.push_u64(hit.index)
+            out.push_byte(',')
+            out.push_str(if hit.exact { "true" } else { "false" })
+            out.push_byte(']')
+        } else { out.push_str("null") }
+    }
+    out.push_str("]}")
+    true
+}
+
+priv fn reader_cli(blocks: bool) -> u8 needs { std.sys.Stdio, SseHost } {
+    let issue = "Invalid reader request. Check the UTF-8 byte offsets, fields and input limits."
+    let data = std.sys.Stdio.read_all_bytes(4 * 1024 * 1024) catch { std.sys.IoError { .. } => return fail_chat(issue) }
+    let doc = std.json.Doc.new()
+    if decode(mut doc, data.view_of(), detached_sink()) != .Ok { return fail_chat(issue) }
+    let out = std.bytes.Bytes.new()
+    let valid = if blocks { reader_block_batch(doc.root(), mut out) } else { reader_diff_batch(doc.root(), mut out) }
+    if !valid { return fail_chat(issue) }
+    if !say(out.into_str() ?? return fail_chat(issue), false) { return 1 }
+    0
+}

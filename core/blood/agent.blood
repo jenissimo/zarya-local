@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: Apache-2.0
+// The session owns the history. All decisions below are deterministic and
+// borrow just fingerprints, flags and counts, never prompts or file data.
+
+priv const ROUND: u64 = 6
+priv const OFTEN: u64 = 3
+priv const PERIOD: u64 = 8
+
+// Each step is a fingerprint and an inspection flag. Recent observations
+// survive context folds. A changed file or a live job clears this window.
+@export("zarya_stalled")
+pub fn stalled(steps: [u64], folds: u64) -> bool {
+    let n = steps.len / 2
+    if n == 0 { return false }
+    if folds >= 3 && n >= 10 && steps[n * 2 - 1] != 0 {
+        let repeats = 0u64
+        let streak = 0u64
+        for i in (n - 10)..n {
+            let old = false
+            if steps[2 * i + 1] != 0 {
+                for j in 0..i {
+                    if steps[2 * j + 1] != 0 && steps[2 * j] == steps[2 * i] {
+                        old = true
+                        break
+                    }
+                }
+            }
+            if old {
+                repeats += 1
+                streak += 1
+            } else {
+                streak = 0
+            }
+        }
+        if repeats >= ROUND && streak >= 2 { return true }
+    }
+    let min_count = if folds >= 2 { ROUND } else { ROUND * 2 }
+    for p in 1..(PERIOD + 1) {
+        let count = std.num.max(p * OFTEN, min_count)
+        if n < count { continue }
+        let i = n
+        while i > n - count + p {
+            i -= 1
+            if steps[2 * i] != steps[2 * (i - p)] || steps[2 * i + 1] != steps[2 * (i - p) + 1] {
+                break
+            }
+            if i == n - count + p { return true }
+        }
+    }
+    false
+}
+
+// Records are [result key, call key, previous-circle flags]. Prefer the
+// stricter result match even if the looser call-only loop is longer.
+priv fn suffix(turns: [u64], field: u64, often: u64) -> u64 {
+    let n = turns.len / 3
+    if n < OFTEN { return 0 }
+    let counts: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        let key = turns[3 * i + field]
+        let old = counts.get_cloned(key) ?? 0u64
+        counts.insert(key, old + 1)
+    }
+    let repeated = 0u64
+    let back = 0u64
+    for i in 0..n {
+        let base = 3 * (n - i - 1)
+        if i == repeated && (counts.get_cloned(turns[base + field]) ?? 0u64) >= often {
+            repeated += 1
+        }
+        if i == back && (turns[base + 2] & (1u64 << field)) != 0 { back += 1 }
+        if back <= i && repeated <= i { break }
+    }
+    if repeated >= ROUND || back >= OFTEN { std.num.max(repeated, back) } else { 0 }
+}
+
+@export("zarya_circle")
+pub fn circle(turns: [u64]) -> i64 {
+    let exact = suffix(turns, 0, OFTEN)
+    if exact > 0 { return exact.to_i64() }
+    -suffix(turns, 1, 5).to_i64()
+}
+
+@repr(C) @derive(Copy)
+pub struct Budget {
+    pub answer: u64 = 0
+    pub thoughts: u64 = 0
+}
+
+@export("zarya_budget")
+pub fn budget(limit: u64, prompt: u64, thoughts: u64, mut result: Budget) {
+    answer_budget(limit, prompt, thoughts, mut result)
+}
+
+priv fn answer_budget(limit: u64, prompt: u64, thoughts: u64, mut result: Budget) {
+    let margin = std.num.min(limit / 16, 1024)
+    let space = limit.saturating_sub(prompt).saturating_sub(margin)
+    result.answer = std.num.clamp(space, 1, 98304)
+    let before = result.answer - std.num.min(result.answer / 4, 1024)
+    result.thoughts = std.num.min(thoughts, std.num.max(before, 1))
+}
+
+test "stalled distinguishes periods across folds and changed observations" {
+    let steps: [u64; 12] = [1, 0, 2, 1, 1, 0, 2, 1, 1, 0, 2, 1]
+    assert stalled(steps, 2)
+    assert !stalled(steps, 0)
+    steps[1] = 1
+    assert !stalled(steps, 2)
+}
+
+test "returning to a closed loop is distinguished from a new action" {
+    let turns: [u64; 9] = [1, 2, 2, 3, 2, 2, 4, 2, 2]
+    assert circle(turns) == -3
+    turns[8] = 0
+    assert circle(turns) == 0
+}

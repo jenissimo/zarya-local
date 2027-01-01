@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: Apache-2.0
+// Offline host operation. The worker receives an explicit set of ordinary
+// inputs, with no checkout, dependency install or recursive source walk.
+priv fn worker_list(args: [str]) -> Option<Vec<str>> needs { std.sys.Stdio, SseHost } {
+    let names: Vec<str> = []
+    if args.len == 2 && args[0] == "--manifest" && args[1] == "-" {
+        let data = std.sys.Stdio.read_all_bytes(INVENTORY_MANIFEST) catch { std.sys.IoError { .. } => return .None }
+        let doc = std.json.Doc.new()
+        if decode(mut doc, data.view_of(), detached_sink()) != .Ok { return .None }
+        let list = doc.root()
+        if !list.is_array() || list.len() == 0 || list.len() > INVENTORY_ENTRIES { return .None }
+        let items = list.elems()
+        while items.next(list) is .Some(item) {
+            let name = item.as_str() ?? return .None
+            names.push(assigned_name(name))
+        }
+    } else {
+        if args.len == 0 || args.len % 2 != 0 || args.len / 2 > INVENTORY_ENTRIES { return .None }
+        let i = 0u64
+        while i < args.len {
+            if args[i] != "--only" { return .None }
+            names.push(assigned_name(args[i + 1]))
+            i += 2
+        }
+    }
+    names.sort()
+    for i in 0..names.len() {
+        if extract_parts(names[i]) is .None || (i > 0 && names[i] == names[i - 1]) { return .None }
+    }
+    .Some(move names)
+}
+
+priv fn worker_receipt(tree: Inventory, folder: str) -> Option<str> {
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"path\":")
+    std.json.push_str_bytes(mut data, folder)
+    data.push_str(",\"files\":{")
+    for i in 0..tree.files.len() {
+        let file = tree.files[i]
+        if i != 0 { data.push_byte(',') }
+        std.json.push_str_bytes(mut data, file.name)
+        data.push_str(":{\"sha256\":")
+        std.json.push_str_bytes(mut data, file.digest)
+        data.push_str(",\"size\":")
+        data.push_u64(file.data.len())
+        data.push_str(",\"mode\":")
+        data.push_u64(file.mode.to_u64())
+        data.push_byte('}')
+        if data.len() + 2 > INVENTORY_MANIFEST { return .None }
+    }
+    data.push_str("}}")
+    .Some(data.into_str() ?? return .None)
+}
+
+priv fn worker_matches(project: ProjectRoot, file: SourceFile) -> bool needs { ProjectFs } {
+    let mode = 0u32
+    let content = inventory_read(project, file.name, file.data.len(), mut mode) ?? return false
+    mode == file.mode && std.bytes.eq(content.view_of(), file.data.view_of())
+}
+
+// Count all entries in the destination, including hidden or skipped names.
+// The separate byte checks ensure that every expected file is also present.
+priv fn worker_directories(names: [str]) -> Option<Map<str, u64>> {
+    let counts = Map.new<str, u64>()
+    counts.insert(".", 0)
+    for name in names {
+        let parent = "."
+        let at = 0u64
+        loop {
+            let end = std.bytes.find_byte(name, at, name.len(), '/')
+            let count = counts.get_cloned(parent) ?? return .None
+            if end == name.len() {
+                counts.insert(parent, count + 1)
+                break
+            }
+            let dir = name[..end].clone()
+            if !counts.contains(dir) {
+                if counts.len() >= INVENTORY_ENTRIES { return .None }
+                counts.insert(dir.clone(), 0)
+                counts.insert(parent.clone(), count + 1)
+            }
+            parent = move dir
+            at = end + 1
+        }
+    }
+    .Some(move counts)
+}
+
+priv fn worker_exact(view: ProjectRoot, counts: Map<str, u64>) -> bool needs { ProjectFs } {
+    for parent in counts.keys() {
+        let parts = project_parts(parent, true) ?? return false
+        let dir = ProjectView { path: view.path.clone() }
+        defer project_release(dir.handles)
+        if !project_enter(view, mut dir, parts.view_linear(), true) { return false }
+        let n = counts.get_cloned(parent) ?? return false
+        if !store_contents(dir.handles[dir.handles.len() - 1], n) { return false }
+    }
+    true
+}
+
+priv fn worker_copy(names: [str], mut staged: str) -> Option<str> needs { ProjectFs, ProjectWrite, std.sys.Env } {
+    if names.len == 0 || !project_scope() { return .None }
+    let project = project_root() ?? return .None
+    project.exact = true
+    let tree = Inventory {}
+    // Read the current filesystem bytes, including unpublished edits and
+    // untracked inputs. Reject the complete selection if one entry is unsafe.
+    for name in names {
+        if !inventory_include(project, name, mut tree) || tree.generated.len() != 0 { return .None }
+    }
+    let receipt = worker_stage(project, names, tree, mut staged) ?? return .None
+    for file in tree.files {
+        if !worker_matches(project, file) { return .None }
+    }
+    .Some(receipt)
+}
+
+// Both a worker and the host's combined verification view are created
+// from an explicit, already checked set of bytes. Never link to an input.
+priv fn worker_stage(project: ProjectRoot, names: [str], tree: Inventory, mut staged: str) -> Option<str>
+    needs { ProjectFs, ProjectWrite, std.sys.Env }
+{
+    let counts = worker_directories(names) ?? return .None
+    let temp = program_folder(std.sys.Env.var("TMP") ?? std.sys.Env.var("TEMP") ?? "") ?? return .None
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    if under_scope(temp, project.path) || !store_folder(temp, false, mut pins) { return .None }
+    let nonce = Vec.filled<u8>(16, 0)
+    if ProjectWrite.random(0, mut nonce.slice_mut(0, 16), 16, 2) != 0 { return .None }
+    let suffix = std.text.to_hex(nonce)
+    let folder = secret_join(temp, "zarya-worker-$suffix")
+    let root = publish_path(project, folder) ?? return .None
+    if !project_location(folder) || !project_scope_at(folder) || scope_intersects(project.path, folder) { return .None }
+    let receipt = worker_receipt(tree, folder) ?? return .None
+    for name in names {
+        if publish_path(project, secret_join(folder, name.replace("/", "\\"))) is .None { return .None }
+    }
+    if ProjectWrite.mkdir(root, 0) == 0 { return .None }
+    staged = suffix.clone()
+    let size = 0u64
+    let h = project_open(folder, project.closed.view_linear(), true, mut size) ?? return .None
+    pins.push(h)
+    if !store_empty(folder) { return .None }
+    let view = ProjectRoot { path: folder.clone(), closed: project.closed.clone(), exact: true }
+    for file in tree.files {
+        if !extract_one(view, folder, file) { return .None }
+    }
+    // Callers also recheck their respective inputs before publishing the receipt.
+    for file in tree.files {
+        if !worker_matches(view, file) { return .None }
+    }
+    if !worker_exact(view, counts) { return .None }
+    .Some(receipt)
+}
+
+test "worker directory counts include shared parents exactly once" {
+    let names = ["NOTICE", "src/main", "src/nested/a", "src/nested/b", "test/input"]
+    let .Some(counts) = worker_directories(names) else { assert false; return }
+    assert counts.len() == 4 && counts.get_cloned(".") == .Some(3)
+    assert counts.get_cloned("src") == .Some(2) && counts.get_cloned("src/nested") == .Some(2)
+    assert counts.get_cloned("test") == .Some(1)
+}
+
+// Identify only the host-generated name. Never follow a failed copy with
+// recursive deletion of a tree that could have changed since validation.
+priv fn worker_error(message: str, staged: str) -> u8 needs { std.sys.Stdio } {
+    if staged == "" { return fail_chat(message) }
+    fail_chat("$message Check the unpublished zarya-worker-$staged folder under the host temporary directory.")
+}
+
+priv fn worker_view(args: [str]) -> u8 needs { ProjectFs, ProjectWrite, std.sys.Env, std.sys.Stdio, SseHost } {
+    let names = worker_list(args) ?? return fail_chat("Supply exact, distinct inputs with --only FILE or --manifest -.")
+    let staged = ""
+    let receipt = worker_copy(names.view_linear(), mut staged)
+        ?? return worker_error("Could not verify worker inputs or create a separate local directory.", staged)
+    if !say(receipt, false) { return worker_error("Could not write a receipt.", staged) }
+    0
+}

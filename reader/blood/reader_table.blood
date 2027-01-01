@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: Apache-2.0
+// Reflow the parsed cell ranges into a bounded plain-text table. Span offsets
+// always address the transformed UTF-8; separators and padding have no span.
+priv const READER_TABLE_BYTES: u64 = 4 * 1024 * 1024
+priv const READER_TABLE_SPANS: u64 = 65536
+priv const READER_TABLE_WORK: u64 = 2 * 1024 * 1024
+
+priv struct ReaderTableCell { lines: Vec<ReaderCellRange> = [] }
+
+// Styled input spans emitted by reader_inline are ordered and disjoint.
+// Reject malformed foreign parts rather than silently misplacing a link.
+priv fn reader_table_valid(part: ReaderPart) -> bool {
+    if part.columns.len() == 0 || part.columns.len() > READER_MD_COLUMNS ||
+       part.cells.len() == 0 || part.cells.len() > READER_MD_CELLS ||
+       part.cells.len() % part.columns.len() != 0 || part.body.text.len() > READER_MD_BYTES ||
+       part.body.spans.len() > READER_TABLE_SPANS { return false }
+    let last = 0u64
+    for cell in part.cells {
+        if cell.from < last || cell.from > cell.to || cell.to > part.body.text.len() ||
+           !part.body.text.is_char_boundary(cell.from) || !part.body.text.is_char_boundary(cell.to) { return false }
+        last = cell.to
+    }
+    last = 0
+    for span in part.body.spans {
+        if span.from < last || span.from >= span.to || span.to > part.body.text.len() ||
+           !part.body.text.is_char_boundary(span.from) || !part.body.text.is_char_boundary(span.to) { return false }
+        last = span.to
+    }
+    for alignment in part.columns { if alignment > 3 { return false } }
+    true
+}
+
+// Tabs must be expanded relative to each cell line, before measuring columns.
+// Iterate input and spans once; a tab's replacement inherits its style/link.
+priv fn reader_table_normal(part: ReaderPart, mut cells: Vec<ReaderCellRange>) -> Option<ReaderInline> {
+    let state = ReaderInlineState {}
+    let span = 0u64
+    let work = 0u64
+    for cell in part.cells {
+        let start = state.text.len()
+        let at = cell.from
+        let width = 0u64
+        while at < cell.to {
+            work += 1
+            if work > READER_TABLE_WORK || state.text.len() > READER_TABLE_BYTES - 4 { return .None }
+            while span < part.body.spans.len() && part.body.spans[span].to <= at { span += 1 }
+            let style = 0u8
+            let link = ""
+            if span < part.body.spans.len() && part.body.spans[span].from <= at {
+                style = part.body.spans[span].style
+                link = part.body.spans[span].link
+                work = work.saturating_add(link.len())
+                if work > READER_TABLE_WORK { return .None }
+            }
+            let ch = std.text.decode_char(part.body.text, at)
+            let end = at + ch.len
+            if ch.c == 9 {
+                let spaces = 4 - width % 4
+                for _ in 0..spaces { reader_inline_emit(mut state, " ", style, link) }
+                width += spaces
+            } else {
+                reader_inline_emit(mut state, part.body.text[at..end].clone(), style, link)
+                if ch.c == 10 { width = 0 } else { width += std.text.char_width(ch.c) }
+            }
+            if state.spans.len() > READER_TABLE_SPANS { return .None }
+            at = end
+        }
+        cells.push(ReaderCellRange { from: start, to: state.text.len() })
+    }
+    .Some(ReaderInline { text: state.text.into_str() ?? return .None, spans: move state.spans })
+}
+
+// Split at explicit newlines and display width without dropping combining
+// scalars. The caller will render the resulting text with reader_rows(code).
+priv fn reader_table_lines(text: str, cell: ReaderCellRange, width: u64) -> Option<Vec<ReaderCellRange>> {
+    if width == 0 { return .None }
+    let out: Vec<ReaderCellRange> = []
+    let from = cell.from
+    let at = from
+    let used = 0u64
+    let split = from
+    let tail = 0u64
+    while at < cell.to {
+        let ch = std.text.decode_char(text, at)
+        let next = at + ch.len
+        if ch.c == 10 {
+            out.push(ReaderCellRange { from, to: at })
+            from = next
+            used = 0
+            split = next
+            tail = 0
+        } else {
+            let w = std.text.char_width(ch.c)
+            if w > width { return .None }
+            if used + w > width {
+                // Prefer an earlier space to splitting an ordinary word.
+                // A separator at the right edge belongs to neither row.
+                if ch.c == 32 {
+                    out.push(ReaderCellRange { from, to: at })
+                    from = next
+                    used = 0
+                    split = next
+                    tail = 0
+                    at = next
+                    continue
+                }
+                if split > from && tail + w <= width {
+                    out.push(ReaderCellRange { from, to: split - 1 })
+                    from = split
+                    used = tail
+                } else {
+                    out.push(ReaderCellRange { from, to: at })
+                    from = at
+                    used = 0
+                }
+                split = from
+                tail = 0
+            }
+            used += w
+            if ch.c == 32 && at > from { split = next; tail = 0 }
+            else { tail += w }
+        }
+        at = next
+    }
+    out.push(ReaderCellRange { from, to: cell.to })
+    .Some(move out)
+}
+
+test "reader table wraps prose on word boundaries" {
+    let text = "a little test"
+    let .Some(lines) = reader_table_lines(text, ReaderCellRange { from: 0, to: text.len() }, 9) else { assert false; return }
+    assert lines.len() == 2 && lines[0].to == 8 && lines[1].from == 9
+}
+
+priv fn reader_table_width(text: str, from: u64, to: u64) -> u64 {
+    let width = 0u64
+    let at = from
+    while at < to {
+        let ch = std.text.decode_char(text, at)
+        width += std.text.char_width(ch.c)
+        at += ch.len
+    }
+    width
+}
+
+// Copy a substring while mapping only overlapping source spans. Binary search
+// avoids a scan of every span for every cell fragment.
+priv fn reader_table_copy(input: ReaderInline, from: u64, to: u64, mut out: ReaderInlineState, mut work: u64) -> bool {
+    let lo = 0u64
+    let hi = input.spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if input.spans[mid].to <= from { lo = mid + 1 } else { hi = mid }
+    }
+    let at = from
+    let i = lo
+    while at < to {
+        work += 1
+        if work > READER_TABLE_WORK { return false }
+        if i >= input.spans.len() || input.spans[i].from >= to {
+            reader_inline_emit(mut out, input.text[at..to].clone(), 0, "")
+            break
+        }
+        let span = input.spans[i]
+        if at < span.from {
+            let end = std.num.min(span.from, to)
+            reader_inline_emit(mut out, input.text[at..end].clone(), 0, "")
+            at = end
+        } else {
+            work = work.saturating_add(span.link.len())
+            if work > READER_TABLE_WORK { return false }
+            let end = std.num.min(span.to, to)
+            reader_inline_emit(mut out, input.text[at..end].clone(), span.style, span.link)
+            at = end
+            i += 1
+        }
+        if out.spans.len() > READER_TABLE_SPANS || out.text.len() > READER_TABLE_BYTES { return false }
+    }
+    out.text.len() <= READER_TABLE_BYTES && out.spans.len() <= READER_TABLE_SPANS
+}
+
+priv fn reader_table_rule(mut out: ReaderInlineState, widths: [u64], left: str, middle: str, right: str) -> bool {
+    reader_inline_emit(mut out, left, 0, "")
+    for i in 0..widths.len {
+        if i > 0 { reader_inline_emit(mut out, middle, 0, "") }
+        for _ in 0..widths[i] + 2 { reader_inline_emit(mut out, "─", 0, "") }
+    }
+    reader_inline_emit(mut out, right, 0, "")
+    out.text.len() <= READER_TABLE_BYTES
+}
+
+priv fn reader_table(part: ReaderPart, room: u64) -> Option<ReaderInline> {
+    if !reader_table_valid(part) || room > 4096 { return .None }
+    let n = part.columns.len()
+    // The caller retains the original vertical cell list on None.
+    if room < 3 * n + 1 { return .None }
+    let cells: Vec<ReaderCellRange> = []
+    let normalized = reader_table_normal(part, mut cells) ?? return .None
+    let widths = reader_columns(normalized.text, cells, n, room - (3 * n + 1)) ?? return .None
+    let pieces: Vec<ReaderTableCell> = []
+    for i in 0..cells.len() {
+        let lines = reader_table_lines(normalized.text, cells[i], widths[i % n]) ?? return .None
+        pieces.push(ReaderTableCell { lines })
+    }
+    let out = ReaderInlineState {}
+    let work = 0u64
+    if !reader_table_rule(mut out, widths, "┌", "┬", "┐") { return .None }
+    let row = 0u64
+    let tall = false
+    while row * n < cells.len() {
+        let high = 1u64
+        for col in 0..n { high = std.num.max(high, pieces[row * n + col].lines.len()) }
+        if row == 1 || (row > 1 && (tall || high > 1)) {
+            reader_inline_emit(mut out, "\n", 0, "")
+            if !reader_table_rule(mut out, widths, "├", "┼", "┤") { return .None }
+        }
+        tall = row > 0 && high > 1
+        for y in 0..high {
+            reader_inline_emit(mut out, "\n", 0, "")
+            for col in 0..n {
+                work += 1
+                if work > READER_TABLE_WORK || out.text.len() > READER_TABLE_BYTES - 16384 { return .None }
+                reader_inline_emit(mut out, if col == 0 { "│ " } else { " │ " }, 0, "")
+                let lines = pieces[row * n + col].lines
+                let range = if y < lines.len() { lines[y] } else { ReaderCellRange { from: 0, to: 0 } }
+                let used = reader_table_width(normalized.text, range.from, range.to)
+                if used > widths[col] { return .None }
+                let gap = widths[col] - used
+                let before = if part.columns[col] == 2 { gap / 2 } else if part.columns[col] == 3 { gap } else { 0u64 }
+                for _ in 0..before { reader_inline_emit(mut out, " ", 0, "") }
+                if !reader_table_copy(normalized, range.from, range.to, mut out, mut work) { return .None }
+                for _ in 0..gap - before { reader_inline_emit(mut out, " ", 0, "") }
+            }
+            reader_inline_emit(mut out, " │", 0, "")
+        }
+        row += 1
+    }
+    reader_inline_emit(mut out, "\n", 0, "")
+    if !reader_table_rule(mut out, widths, "└", "┴", "┘") { return .None }
+    .Some(ReaderInline { text: out.text.into_str() ?? return .None, spans: move out.spans })
+}
+
+test "reader table lays out aligned wide and linked cells without losing styles" {
+    let source = "| **Name** | [猫](https://example.com) |\n| :--- | ---: |\n| a | xy |\n"
+    let .Some(parts) = reader_markdown(source) else { assert false; return }
+    let .Some(table) = reader_table(parts[0], 28) else { assert false; return }
+    assert table.text.contains("│ Name │ 猫 │")
+    assert table.text.contains("│ a    │ xy │")
+    assert table.spans.len() == 2
+    let first = table.spans[0]
+    let second = table.spans[1]
+    assert table.text[first.from..first.to] == "Name" && first.style != 0
+    assert table.text[second.from..second.to] == "猫" && second.link == "https://example.com"
+    for line in reader_rows(table.text, 28, true) { assert line.width <= 28 }
+}
+
+test "reader table preserves newlines and tabs and falls back to all cells" {
+    let part = ReaderPart { line: 1, end: 1, kind: 5, columns: [0u8, 0],
+        body: ReaderInline { text: "a\tb\n猫\nx\ny\n" },
+        cells: [ReaderCellRange { from: 0, to: 7 }, ReaderCellRange { from: 8, to: 9 },
+                ReaderCellRange { from: 10, to: 11 }, ReaderCellRange { from: 12, to: 12 }] }
+    let .Some(table) = reader_table(part, 25) else { assert false; return }
+    assert table.text.contains("a   b") && table.text.contains("猫") && table.text.contains("x")
+    assert reader_table(part, 3) is .None
+    assert reader_table(part, 4097) is .None
+}

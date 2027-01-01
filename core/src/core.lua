@@ -260,6 +260,7 @@ end
 
 --- What the user has chosen, kept between two starts. With a value it changes it.
 function lib.setting(name, ...) return core.setting(name, ...) end
+function lib.blood_tools() return core.blood_tools == true end
 
 --- The files prompts/*.md, agents/*.md or skills/*/SKILL.md, ours and those in ~/.zarya: { name, path, head, text }.
 function lib.texts(kind)

@@ -101,7 +101,12 @@ class Zarya:
         block = C.create_unicode_buffer("".join("%s=%s\0" % x for x in whole.items()) + "\0")
         self.began = time.perf_counter()
         assert k.CreateProcessW(None, C.create_unicode_buffer(subprocess.list2cmdline([str(EXE), *args])), None, None, False, 0x80400, block, str(cwd or CORE), C.byref(si), C.byref(self.pi)), C.get_last_error()
-        threading.Thread(target=self.read, daemon=True).start()
+        # ConPTY owns its copies. Keeping the creator's write handle open
+        # would prevent the output reader from ever receiving EOF.
+        k.CloseHandle(ir)
+        k.CloseHandle(ow)
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
 
     def read(self):
         dec = codecs.getincrementaldecoder("utf-8")("replace"); buf = C.create_string_buffer(65536); n = W.DWORD()
@@ -172,7 +177,7 @@ class Zarya:
             subprocess.run([r"C:\Program Files\Google\Chrome\Application\chrome.exe", "--headless=new", "--disable-gpu", "--hide-scrollbars", "--window-size=%d,%d" % (self.grid.cols * 9.4 + 4, self.grid.rows * 20), "--user-data-dir=" + profile, "--screenshot=" + str(path), page.as_uri()], capture_output=True, timeout=40)
 
 
-def serve(answer):
+def serve(answer, *, cleanup=None):
     """A model by script: `answer(number, body)` yields (kind, text), ("tool", name, arguments) or a number of seconds to wait. Returns the address and the requests."""
     asked = []
 
@@ -212,7 +217,12 @@ def serve(answer):
             except OSError: body["cut"] = True
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler); server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    thread = threading.Thread(target=server.serve_forever, args=(0.02 if cleanup else 0.5,), daemon=True)
+    thread.start()
+    if cleanup is not None:
+        cleanup.callback(thread.join)
+        cleanup.callback(server.server_close)
+        cleanup.callback(server.shutdown)
     return "127.0.0.1:%d/v1" % server.server_port, asked
 
 

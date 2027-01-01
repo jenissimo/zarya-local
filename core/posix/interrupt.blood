@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+priv extern service ForegroundSignal {
+    fn begin() -> i32 = "zarya_interrupt_begin"
+    fn poll() -> i32 = "zarya_interrupt_poll"
+    fn end() -> i32 = "zarya_interrupt_end"
+    fn width() -> u64 = "zarya_progress_width"
+}
+
+priv const POSIX_CLEAR: str = "\r\x1b[2K"
+
+// Canonical input uses Ctrl+C. Never advertise the Windows Esc binding or
+// infer a token rate from byte counts, SSE fragments or final usage.
+priv fn posix_progress(pulse: Pulse, now: u64, width: u64, language: UiLanguage) -> str {
+    let line = pulse_localized(pulse, now, 256, false, language)
+    let end = line.find(" Esc ") ?? line.len()
+    let body = line[..end].clone()
+    if pulse.sequence == 0 && pulse.pieces > 0 {
+        let n = pulse.pieces
+        body.push(if language == .Russian { " $n фрагм." } else if n == 1 { " 1 chunk" } else { " $n chunks" })
+    }
+    let hint = if language == .Russian { " Ctrl+C остановить" } else { " Ctrl+C stop" }
+    let cells = pulse_cells(hint)
+    if width < cells + 12 { return pulse_prefix(body, width) }
+    let result = pulse_prefix(body, width - cells)
+    result.push(hint)
+    result
+}
+
+priv fn posix_status(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes_no_sigpipe(text) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+// Inspect only the last few hundred bytes of a growing channel. Never
+// let untrusted output move the cursor or replace the host's status.
+priv fn posix_live_tail(data: [u8], room: u64) -> str {
+    if data.len == 0 || room < 8 { return "" }
+    let width = std.num.min(room, 160)
+    let from = data.len.saturating_sub(width * 4)
+    while from < data.len && (data[from] & 192) == 128 { from += 1 }
+    let tail = std.bytes.to_str(data[from..]) ?? return ""
+    let safe = console_line(tail)
+    let text = (safe.to_str() ?? return "").replace("\n", " ")
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == 32 { end -= 1 }
+    let start = end
+    let left = width
+    while start > 0 {
+        let prev = text.floor_char_boundary(start - 1)
+        let c = std.text.decode_char(text, prev).c
+        let cells = std.text.char_width(c)
+        if cells > left { break }
+        left -= cells
+        start = prev
+    }
+    while start < end {
+        let d = std.text.decode_char(text, start)
+        if std.text.char_width(d.c) != 0 && d.c != 32 { break }
+        start += d.len
+    }
+    text[start..end].clone()
+}
+
+priv layer PosixMonitor: ChatMonitor needs { ForegroundSignal, std.sys.Stdio } {
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64, think: [u8], text: [u8]) -> bool {
+        if ForegroundSignal.poll() != 0 { return false }
+        if !state.progress || (state.visible && now.saturating_sub(state.last_draw) < 120000000) { return true }
+        let width = ForegroundSignal.width()
+        if width < 2 { return true }
+        let line = POSIX_CLEAR.clone()
+        let status = posix_progress(pulse, now, width - 1, state.language)
+        line.push(status)
+        let room = width.saturating_sub(pulse_cells(status) + 4)
+        let tail = if pulse.phase == .Answering { posix_live_tail(text, room) }
+                   else if pulse.phase == .Thinking { posix_live_tail(think, room) }
+                   else { "" }
+        if tail != "" { line.push(" | "); line.push(tail) }
+        state.visible = true
+        state.last_draw = now
+        state.progress = posix_status(line)
+        ForegroundSignal.poll() == 0
+    }
+}
+
+priv layer PosixLine: LineRequest
+    needs { ForegroundSignal, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, SseHost, PeerCheck }
+{
+    fn post(link: ModelLink, body: [u8], mut stream: ChatStream) -> LineResult {
+        let endpoint = chat_endpoint(link.address) ?? return .Failed
+        let document = ChatDocument { pid: link.pid }
+        let progress = stream.interactive && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) &&
+            std.sys.Stdio.is_tty(2) && (std.sys.Env.var("TERM") ?? "") != "dumb"
+        let state = WatchState { progress, language: stream.language }
+        let now = std.sys.Clock.now()
+        // Poll even when no HTTP headers or SSE chunks have arrived.
+        stream.pulse = Pulse { active: true, started: now, changed: now }
+        if ForegroundSignal.begin() != 0 { return .Failed }
+        let received = provide { PosixMonitor } {
+            chat_tick(mut state, mut stream, now) &&
+                chat_transfer(endpoint, body, CHAT_TIMEOUT_NS, mut stream, mut document, mut state)
+        }
+        if state.visible { let _ = posix_status(POSIX_CLEAR) }
+        let stopped = ForegroundSignal.end()
+        if stopped > 0 { return .Cancelled }
+        if stopped < 0 || !received { return .Failed }
+        .Complete
+    }
+}

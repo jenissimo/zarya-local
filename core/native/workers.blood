@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: Apache-2.0
+// Host-only queue. A worker sees its task, exact assignment and local inputs.
+priv fn worker_arguments(task: WorkerTask, sandbox: bool) -> Vec<str> {
+    let args: Vec<str> = ["--no-session", "-p", "-"]
+    if sandbox { args.push("--sandbox") }
+    for name in task.write {
+        args.push("--allow-write")
+        args.push(if name.starts_with("-") { "./$name" } else { name.clone() })
+    }
+    args
+}
+
+// Read shared inputs once. Check all source files and actual command lines
+// before creating any worker directory or starting an inference request.
+priv fn worker_prepare(project: ProjectRoot, exe: str, plan: WorkerPlan, mut pins: Vec<u64>,
+                       mut staged: str) -> Option<WorkerGroup>
+    needs { ProjectFs, ProjectWrite, std.sys.Env, std.sys.Stdio }
+{
+    let temp = program_folder(std.sys.Env.var("TMP") ?? std.sys.Env.var("TEMP") ?? "") ?? return .None
+    let source = Inventory {}
+    let positions = Map.new<str, u64>()
+    let group = WorkerGroup {}
+    for i in 0..plan.tasks.len() {
+        let task = plan.tasks[i]
+        let args = worker_arguments(task, plan.sandbox)
+        if win_command(exe, args) is .None { return .None }
+        for name in task.files {
+            if positions.contains(name) { continue }
+            if !inventory_include(project, name, mut source) || source.generated.len() != 0 { return .None }
+            let index = source.files.len() - 1
+            let file = source.files[index]
+            positions.insert(name.clone(), index)
+            group.base.files.insert(name.clone(), FileMark {
+                digest: file.digest.clone(), size: file.data.len(), mode: file.mode,
+            })
+            group.base.names.push(name.clone())
+        }
+        for name in task.write {
+            if group.owners.contains(name) || (group.base.files.get_cloned(name) ?? return .None).mode != 0 {
+                return .None
+            }
+            group.owners.insert(name.clone(), i)
+        }
+    }
+    group.base.names.sort()
+    group.base.bytes = source.bytes
+    if worker_directories(group.base.names) is .None ||
+       worker_receipt(source, secret_join(temp, "zarya-worker-00000000000000000000000000000000")) is .None {
+        return .None
+    }
+    for i in 0..plan.tasks.len() {
+        let names = plan.tasks[i].files
+        let tree = Inventory {}
+        for name in names {
+            let index = positions.get_cloned(name) ?? return .None
+            tree.files.push(source.files[index].clone())
+        }
+        let counts = worker_directories(names) ?? return .None
+        if worker_stage(project, names, tree, mut staged) is .None { return .None }
+        let leaf = "zarya-worker-$staged"
+        let path = secret_join(temp, leaf)
+        if !store_folder(path, false, mut pins) { return .None }
+        let root = ProjectRoot { path, closed: project.closed.clone(), exact: true }
+        group.inputs.push(WorkerInput { root, names: names.clone(), counts })
+        let n = i + 1
+        if !say("Worker $n copy retained in host temp directory: $leaf", true) { return .None }
+        staged = ""
+    }
+    if !worker_consistent(project, group, group.base.files) { return .None }
+    .Some(move group)
+}
+
+priv fn worker_shutdown(mut running: Vec<WorkerProcess>) -> bool
+    needs { ChildPipe, WinLaunch, WinJobs, std.sys.Clock }
+{
+    let clean = true
+    for i in 0..running.len() {
+        if !worker_close(mut running[i]) { clean = false }
+    }
+    clean
+}
+
+// Process every live job before dispatching more work. Completion order
+// must not change ownership, report order or any other worker's input.
+priv fn worker_schedule(exe: str, plan: WorkerPlan, group: WorkerGroup,
+                        mut running: Vec<WorkerProcess>, mut reports: Vec<str>) -> str
+    needs { std.sys.Clock, std.sys.Stdio, WinJobs, WinLaunch, ChildPipe, ProjectFs, ProjectWrite, TrustedEnv, std.Unsafe }
+{
+    let deadline = std.sys.Clock.now().saturating_add(plan.timeout * 1000000000)
+    let count = plan.tasks.len()
+    let done = Vec.filled<bool>(count, false)
+    let completed = 0u64
+    for _ in 0..count { reports.push("") }
+    while completed < count {
+        if std.sys.Clock.now() >= deadline { return "Worker batch timed out." }
+        for i in 0..running.len() {
+            if done[i] { continue }
+            let n = i + 1
+            let state = worker_poll(mut running[i])
+            if state == .Running { continue }
+            if state == .Failed { return "Worker $n failed. No combined proposal was produced." }
+            let report = std.bytes.to_str(running[i].output.view_of()) ?? return "Invalid worker report."
+            if !worker_close(mut running[i]) { return "Cannot confirm worker exit." }
+            reports[i] = dialog_trim(report)
+            done[i] = true
+            completed += 1
+            if !say("Worker $n finished", true) { return "Cannot write worker status." }
+        }
+        while running.len() < count && running.len() - completed < plan.parallel {
+            if std.sys.Clock.now() >= deadline { return "Worker batch timed out." }
+            let i = running.len()
+            let n = i + 1
+            let task = plan.tasks[i]
+            let args = worker_arguments(task, plan.sandbox)
+            running.push(WorkerProcess {})
+            if !worker_start(exe, group.inputs[i].root.path, args, task.task, mut running[i]) {
+                return "Cannot start worker $n."
+            }
+            let pid = WinJobs.id(running[i].child.process)
+            if pid == 0 || !say("Worker $n started (PID $pid)", true) { return "Cannot write worker status." }
+        }
+        if completed < count { ChildPipe.pause(4) }
+    }
+    ""
+}
+
+priv fn worker_response(receipt: str, group: WorkerGroup, reports: [str]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"view\":")
+    out.push_str(receipt)
+    out.push_str(",\"workers\":[")
+    for i in 0..reports.len {
+        if i != 0 { out.push_byte(',') }
+        out.push_str("{\"path\":")
+        std.json.push_str_bytes(mut out, group.inputs[i].root.path)
+        out.push_str(",\"report\":")
+        std.json.push_str_bytes(mut out, reports[i])
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    .Some(out.into_str() ?? return .None)
+}
+
+priv fn run_workers() -> u8
+    needs { ProjectFs, ProjectWrite, std.sys.Env, std.sys.Stdio, SseHost, ChildPipe, WinJobs, WinLaunch,
+            EngineOS, TrustedEnv, ModelAccess, std.Unsafe, std.sys.Clock }
+{
+    let bad = "Supply a valid host worker plan on stdin with disjoint assignments."
+    let data = std.sys.Stdio.read_all_bytes(INVENTORY_MANIFEST) catch { std.sys.IoError { .. } => return fail_chat(bad) }
+    let doc = std.json.Doc.new()
+    if decode(mut doc, data.view_of(), detached_sink()) != .Ok { return fail_chat(bad) }
+    let plan = worker_plan(doc.root()) ?? return fail_chat(bad)
+    if !project_scope() { return fail_chat("Choose an ordinary local project folder.") }
+    let project = project_root() ?? return fail_chat(bad)
+    project.exact = true
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let exe = worker_binary(project, mut pins) ?? return fail_chat("Run a trusted client installed outside this project.")
+    if worker_environment() is .None { return fail_chat("Invalid worker environment.") }
+    let staged = ""
+    let group = worker_prepare(project, exe, plan, mut pins, mut staged)
+        ?? return worker_error("Cannot prepare isolated workers. Check the inputs and assignments.", staged)
+
+    // One public lease for a managed batch keeps the server alive and
+    // prevents workers racing for startup. Children still check the peer.
+    let link = ModelLink { address: "", limit: 262144 }
+    defer ModelAccess.close(mut link)
+    if std.sys.Env.var("ZARYA_URL") is .None {
+        let model = std.sys.Env.var("ZARYA_MODEL") ?? "muse-sm86"
+        let effort = std.sys.Env.var("ZARYA_EFFORT") ?? "xhigh"
+        let issue = ModelAccess.prepare(mut link, model, effort, false)
+        if issue != "" { return fail_chat(issue) }
+    }
+    let running: Vec<WorkerProcess> = []
+    let reports: Vec<str> = []
+    let issue = worker_schedule(exe, plan, group, mut running, mut reports)
+    if !worker_shutdown(mut running) { return fail_chat("Cannot confirm that all worker jobs stopped.") }
+    if issue != "" { return fail_chat(issue) }
+    let receipt = worker_delivery(project, group, mut staged)
+        ?? return worker_error("Cannot combine worker results. Check assignments and changed inputs.", staged)
+    let response = worker_response(receipt, group, reports) ?? return worker_error("Invalid worker result.", staged)
+    if !say(response, false) { return worker_error("Cannot write worker result.", staged) }
+    0
+}

@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: Apache-2.0
+// Task-correlated audit records for comparing protected snapshots. A pair
+// describes observed changes. It cannot authorize any write or deletion.
+// Legacy session/final records do not identify their initial point or outcome
+// and are deliberately not treated as evidence of a task boundary.
+priv const UNDO_HISTORY_BYTES: u64 = 8 * 1024 * 1024
+priv const UNDO_HISTORY_ROWS: u64 = 32768
+
+priv struct UndoHistoryPair {
+    initial: str = ""
+    final_id: str = ""
+    task: str = ""
+    coverage: bool = false
+}
+priv struct UndoHistoryScan {
+    audit: str = ""
+    pair: UndoHistoryPair = UndoHistoryPair {}
+    initials: Map<str, bool> = Map.new()
+    finals: Map<str, bool> = Map.new()
+    actions: Map<str, str> = Map.new()
+    publications: Vec<Publication> = []
+    confirmed: Vec<u64> = []
+    baseline: str = ""
+}
+
+priv fn undo_history_session_keys(root: std.json.DocNode) -> bool {
+    replay_keys(root, ["event", "psec", "private", "scope", "host_ack", "judge_requested",
+                       "undo_task", "undo_initial", "undo_coverage", "undo_base"])
+}
+priv fn undo_history_final_keys(root: std.json.DocNode) -> bool {
+    replay_keys(root, ["event", "id", "checked", "verified", "incomplete", "warned", "changed", "missing",
+                       "pending", "failures", "unconfirmed", "unresolved", "uncertain",
+                       "undo_task", "undo_initial", "undo_coverage", "undo_outcome", "undo_base", "confirmed_writes"])
+}
+
+// Add fields to the existing exact audit row. The host must use one fresh
+// CSPRNG 128-bit lowercase hex task token for the entire task. `coverage`
+// certifies only the initial capture. The baseline is the digest of all
+// point IDs, captured under the store-wide task lock BEFORE
+// this task's initial point is created. Empty baseline disables selection.
+priv fn undo_history_start(raw: str, task: str, initial: str, coverage: bool, baseline: str) -> Option<str> needs { SseHost } {
+    if coverage || !point_hex(task, 32) || !point_id(initial) || (baseline != "" && !point_hex(baseline, 64)) { return .None }
+    let doc = std.json.Doc.new()
+    let text = dialog_trim(raw)
+    if text.len() > 65536 || decode(mut doc, text, detached_sink()) != .Ok { return .None }
+    let row = doc.root()
+    if !undo_history_session_keys(row) || row.get("undo_task") is .Some(_) ||
+       row.get("undo_initial") is .Some(_) || row.get("undo_coverage") is .Some(_) || row.get("undo_base") is .Some(_) ||
+       (row.get("event") ?? return .None).as_str() != .Some("session") ||
+       (row.get("private") ?? return .None).as_bool() != .Some(false) ||
+       (row.get("scope") ?? return .None).as_str() != .Some("project") ||
+       (row.get("psec") ?? return .None).as_bool() is .None ||
+       (row.get("host_ack") ?? return .None).as_bool() is .None ||
+       (row.get("judge_requested") ?? return .None).as_bool() is .None || !text.ends_with("}") { return .None }
+    let result = text[..text.len() - 1].clone()
+    result.push(",\"undo_task\":\"$task\",\"undo_initial\":\"$initial\",\"undo_coverage\":")
+    result.push(audit_bool(coverage))
+    result.push(",\"undo_base\":\"$baseline\"}")
+    .Some(move result)
+}
+
+// Called only at actual outer task exit, after job shutdown and final capture;
+// outcome is the host's decision, not model text or a tool status.
+priv fn undo_history_end(raw: str, task: str, initial: str, coverage: bool, outcome: str) -> Option<str> needs { SseHost } {
+    if coverage || !point_hex(task, 32) || !point_id(initial) ||
+       (outcome != "success" && outcome != "cancel" && outcome != "error") { return .None }
+    let doc = std.json.Doc.new()
+    let text = dialog_trim(raw)
+    if text.len() > 65536 || decode(mut doc, text, detached_sink()) != .Ok { return .None }
+    let row = doc.root()
+    if !undo_history_final_keys(row) || row.get("undo_task") is .Some(_) || row.get("undo_initial") is .Some(_) ||
+       row.get("undo_coverage") is .Some(_) || row.get("undo_outcome") is .Some(_) || row.get("undo_base") is .Some(_) ||
+       (row.get("event") ?? return .None).as_str() != .Some("final") ||
+       !point_id((row.get("id") ?? return .None).as_str() ?? return .None) || !text.ends_with("}") { return .None }
+    let result = text[..text.len() - 1].clone()
+    result.push(",\"undo_task\":\"$task\",\"undo_initial\":\"$initial\",\"undo_coverage\":")
+    result.push(audit_bool(coverage))
+    result.push(",\"undo_outcome\":\"$outcome\"}")
+    .Some(move result)
+}
+
+// Only the latest session can nominate a pair. A completed older incident
+// or parallel job still has a boundary, but cannot itself nominate a pair.
+priv fn undo_history_scan(data: [u8]) -> Option<UndoHistoryScan> needs { SseHost } {
+    if data.len == 0 || data.len > UNDO_HISTORY_BYTES || data[data.len - 1] != '\n' { return .None }
+    let text = std.bytes.to_str(data) ?? return .None
+    let out = UndoHistoryScan {}
+    let active = false
+    let legacy = false
+    let legacy_final = false
+    let excluded = false
+    let last_check = ""
+    let task = ""
+    let initial = ""
+    let coverage = false
+    let pending = false
+    let pending_id = ""
+    let pending_tool = ""
+    let pending_target = ""
+    let pending_serial = 0u64
+    let seen = Map.new<str, bool>()
+    let rows = 0u64
+    let doc = std.json.Doc.new()
+    for line in std.text.split(text, "\n") {
+        if line == "" { continue }
+        rows += 1
+        if rows > UNDO_HISTORY_ROWS || line.len() > INVENTORY_MANIFEST ||
+           decode(mut doc, line, detached_sink()) != .Ok { return .None }
+        let row = doc.root()
+        let event = (row.get("event") ?? return .None).as_str() ?? return .None
+        if event == "session" {
+            // Rust can emit multiple final rows while asking for a recheck.
+            // A following session closes a legacy segment only if its most
+            // recent operation has a completed final and nothing is pending.
+            if active && legacy && legacy_final && !pending { active = false }
+            if active || pending || !undo_history_session_keys(row) { return .None }
+            if (row.get("private") ?? return .None).as_bool() != .Some(false) ||
+               (row.get("scope") ?? return .None).as_str() != .Some("project") ||
+               (row.get("psec") ?? return .None).as_bool() is .None ||
+               (row.get("host_ack") ?? return .None).as_bool() is .None ||
+               (row.get("judge_requested") ?? return .None).as_bool() is .None { return .None }
+            out.pair = UndoHistoryPair {}
+            excluded = false
+            last_check = ""
+            if row.get("undo_task") is .None {
+                if row.get("undo_initial") is .Some(_) || row.get("undo_coverage") is .Some(_) || row.get("undo_base") is .Some(_) { return .None }
+                legacy = true
+                legacy_final = false
+                active = true
+                continue
+            }
+            let key = (row.get("undo_task") ?? return .None).as_str() ?? return .None
+            let id = (row.get("undo_initial") ?? return .None).as_str() ?? return .None
+            let full = (row.get("undo_coverage") ?? return .None).as_bool() ?? return .None
+            let baseline = (row.get("undo_base") ?? return .None).as_str() ?? return .None
+            if full || !point_hex(key, 32) || !point_id(id) || seen.contains(key) ||
+               (baseline != "" && !point_hex(baseline, 64)) { return .None }
+            seen.insert(key.clone(), true)
+            out.initials = Map.new()
+            out.finals = Map.new()
+            out.actions = Map.new()
+            out.publications = []
+            out.confirmed = []
+            out.initials.insert(id.clone(), true)
+            out.baseline = baseline.clone()
+            task = key.clone(); initial = id.clone(); coverage = full
+            legacy = false
+            active = true
+        } else if event == "final" {
+            if !active || (pending && !legacy) || !undo_history_final_keys(row) { return .None }
+            if legacy {
+                if row.get("undo_task") is .Some(_) || row.get("undo_initial") is .Some(_) ||
+                   row.get("undo_coverage") is .Some(_) || row.get("undo_outcome") is .Some(_) ||
+                   row.get("undo_base") is .Some(_) || row.get("confirmed_writes") is .Some(_) ||
+                   !point_id((row.get("id") ?? return .None).as_str() ?? return .None) { return .None }
+                let jobs = (row.get("pending") ?? return .None).as_u64() ?? return .None
+                legacy_final = !pending && jobs == 0
+                continue
+            }
+            let key = (row.get("undo_task") ?? return .None).as_str() ?? return .None
+            let id = (row.get("id") ?? return .None).as_str() ?? return .None
+            let start = (row.get("undo_initial") ?? return .None).as_str() ?? return .None
+            let full = (row.get("undo_coverage") ?? return .None).as_bool() ?? return .None
+            let outcome = (row.get("undo_outcome") ?? return .None).as_str() ?? return .None
+            if key != task || start != initial || (full && !coverage) || full || !point_id(id) || id == initial || out.finals.contains(id) ||
+               (outcome != "success" && outcome != "cancel" && outcome != "error") ||
+               (row.get("incomplete") ?? return .None).as_bool() is .None ||
+               (row.get("warned") ?? return .None).as_bool() is .None ||
+               (row.get("unresolved") ?? return .None).as_bool() is .None ||
+               (row.get("verified") ?? return .None).as_bool() is .None ||
+               (row.get("changed") ?? return .None).as_bool() is .None ||
+               (row.get("uncertain") ?? return .None).as_bool() is .None ||
+               (row.get("failures") ?? return .None).as_u64() is .None ||
+               (row.get("unconfirmed") ?? return .None).as_u64() is .None ||
+               !(row.get("missing") ?? return .None).is_array() ||
+               (row.get("pending") ?? return .None).as_u64() != .Some(0) { return .None }
+            let checked = row.get("checked") ?? return .None
+            if !checked.is_null() && !point_id(checked.as_str() ?? return .None) { return .None }
+            out.finals.insert(id.clone(), true)
+            if !excluded && (checked.as_str() ?? "") != last_check { return .None }
+            if !excluded && row.get("confirmed_writes") is .Some(ids) {
+                if !ids.is_array() || ids.len() > out.publications.len() { return .None }
+                let prior = 0u64
+                let entries = ids.elems()
+                while entries.next(ids) is .Some(entry) {
+                    let serial = entry.as_u64() ?? return .None
+                    if serial <= prior { return .None }
+                    out.confirmed.push(serial)
+                    prior = serial
+                }
+            }
+            // A missing input is itself a useful deletion to display. The
+            // user can inspect it, but cannot authorize undo from this diff.
+            if !excluded && outcome == "success" && (row.get("incomplete") ?? return .None).as_bool() == .Some(false) &&
+               (row.get("warned") ?? return .None).as_bool() == .Some(false) &&
+               (row.get("unresolved") ?? return .None).as_bool() == .Some(false) {
+                out.pair = UndoHistoryPair { initial: initial.clone(), final_id: id.clone(), task: task.clone(), coverage }
+            }
+            active = false
+        } else if event == "incident" || event == "follow_up" {
+            if legacy { legacy_final = false }
+            if !active || !point_id((row.get("before") ?? return .None).as_str() ?? return .None) ||
+               !point_id((row.get("after") ?? return .None).as_str() ?? return .None) { return .None }
+            excluded = true
+            pending = false
+        } else if event == "review" {
+            if !active || pending || !undo_history_final_keys(row) || row.get("undo_task") is .Some(_) ||
+               row.get("undo_initial") is .Some(_) || row.get("undo_coverage") is .Some(_) ||
+               row.get("undo_outcome") is .Some(_) || row.get("undo_base") is .Some(_) { return .None }
+            let id = (row.get("id") ?? return .None).as_str() ?? return .None
+            if !point_id(id) { return .None }
+            if !legacy {
+                if id == initial || out.finals.contains(id) { return .None }
+                out.finals.insert(id.clone(), true)
+            }
+        } else if event == "handover" && legacy {
+            if !active || !replay_keys(row, ["event", "started", "latest", "after", "job"]) { return .None }
+            let started = (row.get("started") ?? return .None).as_str() ?? return .None
+            let latest = (row.get("latest") ?? return .None).as_str() ?? return .None
+            let after = (row.get("after") ?? return .None).as_str() ?? return .None
+            let job = row.get("job") ?? return .None
+            if !point_id(started) || !point_id(latest) || !point_id(after) ||
+               (!job.is_null() && job.as_u64() is .None) { return .None }
+            if !excluded {
+                if !pending || started != pending_id { return .None }
+                pending_id = latest
+            }
+            legacy_final = false
+        } else if event == "before" || event == "after" {
+            if !active { return .None }
+            if legacy { legacy_final = false }
+            if excluded { continue }
+            if (event == "before" && pending) ||
+               (event == "after" && (row.get("overlap") ?? return .None).as_bool() == .Some(true)) {
+                excluded = true
+                pending = false
+                continue
+            }
+            if event == "before" {
+                let keys = if legacy {
+                    replay_keys(row, ["event", "serial", "tool", "risk", "id", "skipped", "version", "refused", "capture_us"])
+                } else {
+                    replay_keys(row, ["event", "serial", "tool", "risk", "id", "skipped", "version", "refused", "target_hash"])
+                }
+                if pending || !keys { return .None }
+                if row.get("capture_us") is .Some(value) && value.as_u64() is .None { return .None }
+                let id = (row.get("id") ?? return .None).as_str() ?? return .None
+                let tool = (row.get("tool") ?? return .None).as_str() ?? return .None
+                let refused = (row.get("refused") ?? return .None).as_bool() ?? return .None
+                if !point_id(id) || tool == "" || (row.get("risk") ?? return .None).as_str() is .None ||
+                   (row.get("serial") ?? return .None).as_u64() is .None ||
+                   (row.get("skipped") ?? return .None).as_u64() is .None ||
+                   (row.get("version") ?? return .None).as_u64() is .None { return .None }
+                pending_target = ""
+                pending_serial = (row.get("serial") ?? return .None).as_u64() ?? return .None
+                if row.get("target_hash") is .Some(value) {
+                    pending_target = value.as_str() ?? return .None
+                    if legacy || refused || !point_hex(pending_target, 64) ||
+                       (tool != "edit" && tool != "write" && tool != "fetch") { return .None }
+                }
+                if !refused { pending = true; pending_id = id.clone(); pending_tool = tool.clone() }
+                if !legacy { out.actions.insert(id.clone(), "before") }
+            } else {
+                let keys = if legacy {
+                    replay_keys(row, ["event", "tool", "before", "after", "ok", "status", "changed", "removed", "overlap", "suite", "evidence",
+                                      "reason", "job", "code", "stopped", "timed_out", "elapsed_ms"])
+                } else {
+                    replay_keys(row, ["event", "tool", "before", "after", "captured", "ok", "status", "changed", "removed", "overlap", "suite", "evidence", "publication"])
+                }
+                if !pending || !keys ||
+                   (row.get("overlap") ?? return .None).as_bool() != .Some(false) ||
+                   (row.get("before") ?? return .None).as_str() != .Some(pending_id.clone()) ||
+                   (row.get("tool") ?? return .None).as_str() != .Some(pending_tool.clone()) ||
+                   !point_id((row.get("after") ?? return .None).as_str() ?? return .None) ||
+                   (row.get("ok") ?? return .None).as_bool() is .None ||
+                   (row.get("status") ?? return .None).as_str() is .None ||
+                   (row.get("changed") ?? return .None).as_u64() is .None ||
+                   (row.get("removed") ?? return .None).as_u64() is .None { return .None }
+                if legacy {
+                    if row.get("reason") is .Some(value) && !value.is_null() && value.as_str() is .None { return .None }
+                    if row.get("job") is .Some(value) && !value.is_null() && value.as_u64() is .None { return .None }
+                    if row.get("code") is .Some(value) && !value.is_null() && !value.is_number() { return .None }
+                    if row.get("stopped") is .Some(value) && !value.is_null() && value.as_bool() is .None { return .None }
+                    if row.get("timed_out") is .Some(value) && !value.is_null() && value.as_bool() is .None { return .None }
+                    if row.get("elapsed_ms") is .Some(value) && value.as_u64() is .None { return .None }
+                }
+                let suite = row.get("suite") ?? return .None
+                if row.get("publication") is .Some(receipt) {
+                    let change = publication_parse(receipt, task, pending_serial, pending_target) ?? return .None
+                    out.publications.push(move change)
+                } else if pending_target != "" && (row.get("ok") ?? return .None).as_bool() == .Some(true) {
+                    excluded = true
+                }
+                if !legacy {
+                    let id = (row.get("after") ?? return .None).as_str() ?? return .None
+                    if (row.get("status") ?? return .None).as_str() == .Some("checked") {
+                        let captured = (row.get("captured") ?? return .None).as_str() ?? return .None
+                        if !point_id(captured) || captured == id || out.actions.contains(id) { return .None }
+                        if out.actions.get_cloned(captured) is .Some(kind) && kind != "after" { return .None }
+                        out.actions.insert(captured.clone(), "after")
+                        out.actions.insert(id.clone(), "checked")
+                        last_check = id.clone()
+                    } else {
+                        if row.get("captured") is .Some(_) { return .None }
+                        if out.actions.get_cloned(id) is .Some(kind) && kind != "after" { return .None }
+                        out.actions.insert(id.clone(), "after")
+                    }
+                }
+                let evidence = row.get("evidence") ?? return .None
+                if (!suite.is_null() && suite.as_str() is .None) || (!evidence.is_null() && evidence.as_bool() is .None) { return .None }
+                pending = false
+            }
+        } else { return .None }
+    }
+    if active || out.pair.initial == "" { return .None }
+    .Some(move out)
+}
+
+// IDs must be sorted by the caller; newline separation is unambiguous because
+// point_id excludes newline. Never hash arbitrary paths or point contents.
+priv fn undo_history_checksum(ids: [str]) -> Option<str> {
+    if ids.len > JOURNAL_POINTS { return .None }
+    let out = std.bytes.Bytes.new()
+    let previous = ""
+    for id in ids {
+        if !point_id(id) || (previous != "" && std.bytes.cmp(previous, id) != .Less) { return .None }
+        out.push_str(id)
+        out.push_byte('\n')
+        previous = id.clone()
+    }
+    .Some(journal_hash(out.view_of()))
+}
+
+// Capture this before the task's own initial snapshot, while excluding other
+// task starts with the store-wide lock. A failed call must disable undo for
+// the task, not abort ordinary protected work.
+priv fn undo_history_base(dir: str) -> Option<str> needs { ProjectFs } {
+    let ids = point_ids(dir) ?? return .None
+    // One directory scan per task. Do not open every historic JSON file.
+    undo_history_checksum(ids.view_linear())
+}
+
+// For read-only display under the recovery store lock. The caller must
+// verify the two manifests before rendering any paths.
+// Remove only the candidate's validated points, including reused actions.
+// All remaining IDs must exactly match the recorded pre-task base.
+priv fn diff_history_select(dir: str) -> Option<UndoHistoryScan> needs { ProjectFs, SseHost } {
+    let data = std.bytes.Bytes.new()
+    if store_read("$dir\\events.jsonl", UNDO_HISTORY_BYTES, mut data) != .Present { return .None }
+    let scan = undo_history_scan(data.view_of()) ?? return .None
+    scan.audit = journal_hash(data.view_of())
+    if !point_hex(scan.baseline, 64) { return .None }
+    let ids = point_ids(dir) ?? return .None
+    let base: Vec<str> = []
+    for id in ids {
+        if !scan.initials.contains(id) && !scan.finals.contains(id) && !scan.actions.contains(id) {
+            base.push(id.clone())
+        }
+    }
+    if undo_history_checksum(base.view_linear()) != .Some(scan.baseline.clone()) { return .None }
+    for id in scan.actions.keys() {
+        let point = read_point(dir, id) ?? return .None
+        if scan.actions.get_cloned(id) != .Some(point.kind.clone()) { return .None }
+    }
+    for id in scan.initials.keys() {
+        let point = read_point(dir, id) ?? return .None
+        if point.kind != "initial" || point.skipped.len() != 0 { return .None }
+    }
+    for id in scan.finals.keys() {
+        let point = read_point(dir, id) ?? return .None
+        if point.kind != "final" || (id == scan.pair.final_id && point.skipped.len() != 0) { return .None }
+    }
+    .Some(move scan)
+}
+
+test "legacy and incomplete audit cannot nominate an undo task" {
+    provide { std.Unsafe } { provide { DetachedSse } {
+        assert undo_history_scan("") is .None
+        assert undo_history_scan("{\"event\":\"session\",\"psec\":false,\"private\":false,\"scope\":\"project\",\"host_ack\":false,\"judge_requested\":false}\n") is .None
+        assert undo_history_scan("{\"event\":\"final\"}") is .None
+    } }
+}
+
+test "task audit records bind IDs, coverage and outcome" {
+    provide { std.Unsafe } { provide { DetachedSse } {
+        let task = std.text.repeat("a", 32)
+        let initial = "00000000000000000000000000000001-"; initial.push(std.text.repeat("b", 64))
+        let final_id = "00000000000000000000000000000002-"; final_id.push(std.text.repeat("c", 64))
+        let start = "{\"event\":\"session\",\"psec\":false,\"private\":false,\"scope\":\"project\",\"host_ack\":false,\"judge_requested\":false}"
+        let end = "{\"event\":\"final\",\"id\":\"$final_id\",\"checked\":null,\"verified\":false,\"incomplete\":false,\"warned\":false,\"changed\":false,\"missing\":[],\"pending\":0,\"failures\":0,\"unconfirmed\":0,\"unresolved\":false,\"uncertain\":true}"
+        let base = undo_history_checksum([]) ?? { assert false; return }
+        let a = undo_history_start(start, task, initial, false, base) ?? { assert false; return }
+        let b = undo_history_end(end, task, initial, false, "success") ?? { assert false; return }
+        let .Some(scan) = undo_history_scan("$a\n$b\n") else { assert false; return }
+        assert scan.pair.initial == initial && scan.pair.final_id == final_id && !scan.pair.coverage
+        assert undo_history_scan("$a\n$a\n$b\n") is .None
+        assert undo_history_scan("$a\n$b") is .None
+        assert undo_history_end(end, task, initial, true, "success") is .None
+        let wrong = b.replace("\"undo_coverage\":false", "\"undo_coverage\":true")
+        assert undo_history_scan("$a\n$wrong\n") is .None
+        let cancelled = undo_history_end(end, task, initial, false, "cancel") ?? { assert false; return }
+        assert undo_history_scan("$a\n$cancelled\n") is .None
+        assert undo_history_scan("$a\n$b\n$start\n") is .None
+        // A completed legacy task can precede a labelled task; an unfinished
+        // or newer unlabelled task, or overlap, can never nominate that pair.
+        let .Some(after_legacy) = undo_history_scan("$start\n$end\n$a\n$b\n") else { assert false; return }
+        assert after_legacy.pair.initial == initial && after_legacy.baseline == base
+        assert undo_history_scan("$start\n$a\n$b\n") is .None
+        assert undo_history_scan("$a\n$b\n$start\n$end\n") is .None
+        let review_id = "00000000000000000000000000000003-"; review_id.push(std.text.repeat("d", 64))
+        let review = end.replace("\"event\":\"final\"", "\"event\":\"review\"").replace(final_id, review_id)
+        let .Some(with_review) = undo_history_scan("$a\n$review\n$b\n") else { assert false; return }
+        assert with_review.pair.final_id == final_id && with_review.finals.contains(review_id)
+        assert undo_history_scan("$a\n$review\n") is .None
+        let before_id = "00000000000000000000000000000004-"; before_id.push(std.text.repeat("e", 64))
+        let after_id = "00000000000000000000000000000005-"; after_id.push(std.text.repeat("f", 64))
+        let before = "{\"event\":\"before\",\"serial\":1,\"tool\":\"write\",\"risk\":\"Normal\",\"id\":\"$before_id\",\"skipped\":0,\"version\":0,\"refused\":false}"
+        let after = "{\"event\":\"after\",\"tool\":\"write\",\"before\":\"$before_id\",\"after\":\"$after_id\",\"ok\":true,\"status\":\"observed\",\"changed\":1,\"removed\":0,\"overlap\":false,\"suite\":null,\"evidence\":null}"
+        assert undo_history_scan("$a\n$before\n$after\n$review\n$b\n") is .Some(_)
+        let rust_before = before.replace("\"refused\":false}", "\"refused\":false,\"capture_us\":54}")
+        let rust_after = after.replace("\"evidence\":null}", "\"evidence\":null,\"reason\":null,\"job\":null,\"code\":null,\"stopped\":null,\"timed_out\":null,\"elapsed_ms\":23}")
+        assert undo_history_scan("$start\n$rust_before\n$rust_after\n$end\n$a\n$b\n") is .Some(_)
+        let busy_final = end.replace("\"pending\":0", "\"pending\":1")
+        assert undo_history_scan("$start\n$rust_before\n$rust_after\n$busy_final\n$a\n$b\n") is .None
+        assert undo_history_scan("$start\n$rust_before\n$rust_after\n$busy_final\n$end\n$a\n$b\n") is .Some(_)
+        let mixed_after = after.replace("\"evidence\":null}", "\"evidence\":null,\"elapsed_ms\":23}")
+        assert undo_history_scan("$a\n$before\n$mixed_after\n$b\n") is .None
+        assert undo_history_scan("$start\n$rust_before\n$rust_after\n$a\n$b\n") is .None
+        assert undo_history_scan("$start\n$rust_before\n$rust_after\n$end\n$rust_before\n$a\n$b\n") is .None
+        assert undo_history_scan("$a\n$rust_before\n$rust_after\n$b\n") is .None
+        assert undo_history_scan("$start\n$rust_before\n$rust_after\n$end\n$rust_before\n$rust_after\n$end\n$a\n$b\n") is .Some(_)
+        assert undo_history_scan("$a\n$before\n$b\n") is .None
+        let mismatched = after.replace(before_id, after_id)
+        assert undo_history_scan("$a\n$before\n$mismatched\n$b\n") is .None
+        let overlapping = after.replace("\"overlap\":false", "\"overlap\":true")
+        assert undo_history_scan("$a\n$before\n$overlapping\n$b\n") is .None
+        assert undo_history_start(start, task, initial, true, base) is .None
+        let disabled = undo_history_start(start, task, initial, false, "") ?? { assert false; return }
+        let .Some(disabled_scan) = undo_history_scan("$disabled\n$b\n") else { assert false; return }
+        assert disabled_scan.baseline == ""
+    } }
+}
+
+test "undo baseline checksum is sorted, bounded and sensitive to orphan points" {
+    let a = "00000000000000000000000000000001-"; a.push(std.text.repeat("a", 64))
+    let b = "00000000000000000000000000000002-"; b.push(std.text.repeat("b", 64))
+    let one = undo_history_checksum([a.clone()]) ?? ""
+    let both = undo_history_checksum([a.clone(), b.clone()]) ?? ""
+    assert one != "" && both != "" && one != both
+    assert undo_history_checksum([b.clone(), a.clone()]) is .None
+    assert undo_history_checksum([a.clone(), a.clone()]) is .None
+    assert undo_history_checksum(["bad"]) is .None
+}

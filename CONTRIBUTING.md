@@ -4,29 +4,21 @@ Start with a short description of the user-visible problem and the smallest way 
 
 ## Check a change
 
-Run these commands from the repository root. Use Python 3.11+ and a new client prefix. On macOS use `python3`.
-
-~~~sh
-python -B tools/check_sources.py
-python tools/project.py build --prefix out/candidate
-python tools/project.py check --prefix out/candidate
-cargo test --locked --manifest-path reader/Cargo.toml -- --test-threads=2
-python -B engine/tools/release.py
-~~~
-
-Then run the engine suite from `engine/`. Set `ZE_BENCH_PREFIX` to the client installation so that the three scripted tool-call scenarios exercise the actual Rust client. In PowerShell use the following commands.
+Use Python 3.11+ from the repository root. For Windows x64, follow the [Blood build prerequisites](docs/WINDOWS.md#developer-build) and run in a Native Tools shell with Git Bash available. Supply trusted local inputs. The full regression compares the checkout to the Git index, so stage the changes you intend to check first.
 
 ~~~powershell
-Set-Location engine
-$env:ZE_BENCH_PREFIX = (Resolve-Path '../out/candidate').Path
-python -B -m unittest discover -s tests
+python -B tools/ci_windows_blood.py --compiler (Get-Command blood.exe).Source --luajit-source out/luajit-src.crate --bash $env:ZARYA_BASH
 ~~~
 
-In a POSIX shell run `cd engine` and then `ZE_BENCH_PREFIX=../out/candidate python3 -B -m unittest discover -s tests`. These tests use a scripted server and require no GPU or model download. Pillow is optional for the in-memory image test.
+The driver builds a fresh client without Cargo, runs scripted loopback and sandbox tests and discards the temporary installation. For a quicker check of an installed Blood client use `python zarya.py check --offline --prefix out/zarya`. For Linux and macOS see the [POSIX Blood preview](core/posix/README.md).
 
-The check runs locked Rust tests, a scripted session with the installed client and integration tests using local loopback servers. Cargo can fetch dependencies on the first run. With a populated Cargo cache add `--offline` to both commands. Use a fresh prefix each time. Additional options for `check` include `--lua lua` and the Windows-only `--wall` for compatible Git Bash. A separate ignored Rust test expects a local archive of private model calls that is excluded from the distribution.
+### Engine and compatibility checks
 
-* Keep the actual permissions in the Rust core. A new tool or extension must respect folder permissions and the chosen isolation boundary.
+Run `python -B engine/tools/release.py` from the repository root. Run `python -B -m unittest discover -s tests` from `engine/`. Set `ZE_BENCH_PREFIX` to the absolute installation directory to run the three scripted tool scenarios with the built Blood client. These tests require no GPU or model download.
+
+Use the [Rust reference tree](https://github.com/jenissimo/zarya-local/tree/b126132da895cd5099b636d1fe01f167d1380665) for building the old client. On Windows, pass its executable as `--legacy` to the Blood CI driver for bidirectional tests of saved sessions and recovery. See the [Windows upgrade guide](docs/WINDOWS.md#testing-an-upgrade-and-returning-to-the-previous-client).
+
+* Enforce permissions in the client host. A new tool or extension must respect folder permissions and the chosen isolation boundary.
 * Test both successful and failed commands. Include zero-test runs, filtered output and background completion when relevant.
 * Keep fixtures synthetic. Remove tokens, user names, prompts from real sessions, machine-specific paths and generated files. Review [SECURITY.md](SECURITY.md) before reporting sensitive issues.
 * Identify the source and license of third-party material. Preserve upstream notices and describe modifications. Submit only contributions you have the right to license under the terms of [Apache-2.0](LICENSE).

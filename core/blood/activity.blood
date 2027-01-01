@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: Apache-2.0
+// Status data only. No draft content, command, output or download address
+// crosses this interface. Clock readings are nanoseconds since task creation.
+@repr(u8) @derive(Copy, Eq)
+pub enum ActivityKind { Draft, Inference, Call, Download, Output, Result, Reply, Reset }
+
+@repr(u8) @derive(Copy, Eq)
+pub enum ActivityMode { Idle, Draft, Run, Done, Fail }
+
+@repr(C)
+pub struct ActivityState {
+    pub count: u64 = 0
+    pub failed: u64 = 0
+    pub tokens: u64 = 0
+    pub decoded: u64 = 0
+    pub seconds: f64 = 0.0
+    pub index: u64 = 0
+    pub since: u64 = 0
+    pub changed: u64 = 0
+    pub bytes: u64 = 0
+    pub generated: u64 = 0
+    pub draft: u64 = 0
+    pub first: u64 = 0
+    pub total: u64 = 0
+    pub transfer: f64 = 0.0
+    pub head: u64 = 0
+    pub size: u64 = 0
+    pub name: u64 = 0
+    pub file: u64 = 0
+    pub mode: ActivityMode = .Idle
+    pub finished: bool = false
+    pub by_tokens: bool = false
+    pub download: bool = false
+    pub fetch: bool = false
+}
+
+@repr(C)
+pub struct ActivityEvent {
+    pub now: u64 = 0
+    pub index: u64 = 0
+    pub bytes: u64 = 0
+    pub tokens: u64 = 0
+    pub draft: u64 = 0
+    pub total: u64 = 0
+    pub predicted: u64 = 0
+    pub completion: u64 = 0
+    pub ms: f64 = 0.0
+    pub rate: f64 = 0.0
+    pub tok_s: f64 = 0.0
+    pub has_total: bool = false
+    pub has_predicted: bool = false
+    pub has_ms: bool = false
+    pub has_rate: bool = false
+    pub success: bool = false
+    pub bad: bool = false
+    pub finished: bool = false
+}
+
+@repr(C)
+pub struct ActivityFrame {
+    pub now: u64 = 0
+    pub delta: u64 = 0
+    pub pieces: u64 = 0
+    pub written: u64 = 0
+    pub tokens: u64 = 0
+    pub tps: f64 = 0.0
+    pub ms: f64 = 0.0
+    pub quiet: f64 = 0.0
+    pub speed: f64 = 0.0
+}
+
+priv fn activity_elapsed(end: u64, start: u64) -> f64 {
+    let ns = end.saturating_sub(start)
+    (ns / 1000000000).to_f64() + (ns % 1000000000).to_f64() / 1000000000.0
+}
+
+// The first 320 bytes hold at most 80 full UTF-8 scalars. Ignore control
+// characters and direction overrides, including isolates, in file names.
+priv fn activity_file(path: [u8], mut labels: [u8]) -> u64 {
+    let i = path.len
+    while i > 0 && path[i - 1] != '/' && path[i - 1] != '\\' { i -= 1 }
+    let chars = 0u64
+    let size = 0u64
+    while i < path.len && chars < 80 {
+        let d = std.bytes.decode_utf8_at(path, i) catch { std.Malformed { .. } => break }
+        let c = d.c
+        if c >= 32 && (c < 127 || c > 159) && !(c >= 0x202a && c <= 0x202e) && !(c >= 0x2066 && c <= 0x2069) {
+            for j in 0u64..d.len { labels[size + j] = path[i + j] }
+            size += d.len
+            chars += 1
+        }
+        i += d.len
+    }
+    size
+}
+
+priv fn activity_start(mut s: ActivityState, mode: ActivityMode, e: ActivityEvent, name: [u8], mut labels: [u8]) {
+    s.mode = mode
+    s.index = e.index
+    s.since = e.now
+    s.changed = e.now
+    s.bytes = 0
+    s.generated = 0
+    s.draft = 0
+    s.by_tokens = e.tokens > 0 || e.draft > 0
+    s.first = if s.by_tokens { std.num.max(e.tokens, e.draft) } else { e.bytes }
+    s.download = false
+    s.total = 0
+    s.size = 0
+    s.head = 0
+    s.transfer = 0.0
+    s.name = 0
+    s.file = 0
+    for c in name {
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' {
+            labels[320 + s.name] = c
+            s.name += 1
+            if s.name == 40 { break }
+        }
+    }
+    s.fetch = mode == .Run && std.bytes.eq(labels[320..320 + s.name], b"fetch")
+}
+
+// Keep every distinct byte count, with one sample just outside the window.
+// Host storage grows geometrically when full. There is no sampling cap.
+priv fn activity_download(mut s: ActivityState, e: ActivityEvent, mut ring: [u64]) {
+    if !s.fetch || s.mode != .Run { return }
+    if !s.download || (e.bytes == 0 && !e.has_total) {
+        s.download = true
+        s.changed = e.now
+        s.size = 0
+        s.head = 0
+    }
+    if s.bytes != e.bytes { s.changed = e.now }
+    s.bytes = e.bytes
+    s.total = if e.total >= s.bytes { e.total } else { 0u64 }
+    let cap = ring.len / 2
+    let next = (s.head + s.size) % cap
+    if s.size == 0 || ring[2 * ((next + cap - 1) % cap) + 1] != s.bytes {
+        ring[2 * next] = e.now
+        ring[2 * next + 1] = s.bytes
+        s.size += 1
+    }
+    while s.size > 2 && e.now.saturating_sub(ring[2 * ((s.head + 1) % cap)]) >= 2000000000 {
+        s.head = (s.head + 1) % cap
+        s.size -= 1
+    }
+    let last = 2 * ((s.head + s.size - 1) % cap)
+    let seconds = activity_elapsed(ring[last], ring[2 * s.head])
+    s.transfer = if seconds < 0.3 { 0.0 } else {
+        ring[last + 1].saturating_sub(ring[2 * s.head + 1]).to_f64() / seconds
+    }
+}
+
+// Only successful turns contribute to the final, time-weighted decode rate.
+priv fn activity_inference(mut s: ActivityState, e: ActivityEvent) {
+    if !e.success { return }
+    let n = if e.has_predicted { e.predicted } else { e.completion }
+    if n == 0 || n > 1073741824 { return }
+    let seconds = e.ms / 1000.0
+    if !e.has_ms {
+        let rate = if e.has_rate { e.rate } else { e.tok_s }
+        if rate <= 0.0 { return }
+        seconds = n.to_f64() / rate
+    }
+    if seconds > 0.0 && seconds.is_finite() {
+        s.decoded = s.decoded.saturating_add(n)
+        s.seconds += seconds
+    }
+}
+
+// True requests a fresh live Decode window for the next response.
+@export("zarya_activity")
+pub fn activity(mut s: ActivityState, kind: ActivityKind, e: ActivityEvent, name: [u8], path: [u8],
+                mut labels: [u8], mut ring: [u64]) -> bool {
+    match kind {
+        .Draft => {
+            if s.mode != .Draft || s.index != e.index {
+                activity_start(mut s, .Draft, e, name, mut labels)
+            }
+            // The engine can supply the actual name after emitting "tool".
+            if !std.bytes.eq(name, b"tool") && !std.bytes.eq(name, labels[320..320 + s.name]) {
+                for j in 0u64..name.len { labels[320 + j] = name[j] }
+                s.name = name.len
+            }
+            if e.bytes > s.bytes || e.tokens > s.generated || e.draft > s.draft {
+                s.changed = e.now
+                s.bytes = std.num.max(s.bytes, e.bytes)
+                s.generated = std.num.max(s.generated, e.tokens)
+                s.draft = std.num.max(s.draft, e.draft)
+            }
+        },
+        .Inference => activity_inference(mut s, e),
+        .Call => {
+            activity_start(mut s, .Run, e, name, mut labels)
+            s.file = activity_file(path, mut labels)
+        },
+        .Download => activity_download(mut s, e, mut ring),
+        .Output => {
+            if s.mode == .Run && !s.download {
+                s.bytes = e.bytes
+                s.changed = e.now
+            }
+        },
+        .Result => {
+            s.count += 1
+            if e.bad { s.failed += 1 }
+            if s.mode != .Idle {
+                s.mode = if e.bad { .Fail } else { .Done }
+                s.changed = e.now
+            }
+        },
+        .Reply | .Reset => {
+            if kind == .Reply { s.tokens = s.tokens.saturating_add(e.tokens) }
+            else { s.finished = e.finished }
+            s.mode = .Idle
+            s.size = 0
+            return true
+        },
+    }
+    false
+}
+
+@export("zarya_activity_frame")
+pub fn activity_frame(s: ActivityState, mut frame: ActivityFrame) {
+    if s.finished && s.seconds > 0.0 { frame.tps = s.decoded.to_f64() / s.seconds }
+    if !(frame.tps > 0.0 && frame.tps < 10000000.0) { frame.tps = 0.0 }
+    frame.tokens = s.tokens.saturating_add(frame.delta)
+    frame.written = frame.written.saturating_add(std.num.max(frame.pieces, frame.delta))
+    if s.mode == .Idle { return }
+    frame.ms = activity_elapsed(frame.now, s.since) * 1000.0
+    let quiet = activity_elapsed(frame.now, s.changed)
+    frame.quiet = quiet * 1000.0
+    if quiet >= 2.0 { return }
+    if s.download { frame.speed = s.transfer; return }
+    let seconds = activity_elapsed(s.changed, s.since)
+    if s.mode == .Draft && seconds > 0.3 {
+        let amount = if s.by_tokens { std.num.max(s.generated, s.draft) } else { s.bytes }
+        frame.speed = amount.saturating_sub(s.first).to_f64() / seconds
+    }
+}
+
+test "activity excludes the first measurement and expires a quiet tool" {
+    let s = ActivityState {}
+    let labels: [u8; 360] = [0; 360]
+    let ring: [u64; 4] = [0; 4]
+    let e = ActivityEvent { tokens: 100 }
+    assert !activity(mut s, .Draft, e, b"tool", b"", mut labels, mut ring)
+    e.now = 500000000
+    e.tokens = 125
+    assert !activity(mut s, .Draft, e, b"read", b"", mut labels, mut ring)
+    let f = ActivityFrame { now: e.now }
+    activity_frame(s, mut f)
+    assert f.speed == 50.0 && s.by_tokens
+    let late = ActivityFrame { now: e.now + 2000000000 }
+    activity_frame(s, mut late)
+    assert late.speed == 0.0
+}

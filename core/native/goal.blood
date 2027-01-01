@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+// Local goal state only. This module does not start a task, invoke a judge,
+// persist a goal or grant any capability. The host owns those boundaries.
+priv const GOAL_TEXT_LIMIT: u64 = 65536
+priv const GOAL_ERROR: str = "Cannot verify the goal. Stopping without confirmation."
+
+@derive(Copy, Eq)
+priv enum GoalAction { Status, Set, Cleared, Error }
+
+priv struct GoalState {
+    text: str = ""
+    found: str = ""
+}
+priv struct GoalResult { action: GoalAction, message: str }
+
+priv fn goal_reset(mut goal: GoalState) {
+    goal = GoalState {}
+}
+
+// `argument` is user-supplied text following /goal. Preserve the requested
+// goal after trimming its outer whitespace, without truncation or case-folding.
+// This accepts no model-generated commands and does not initiate a turn.
+priv fn goal_command(mut goal: GoalState, argument: str) -> GoalResult {
+    if argument.len() > GOAL_TEXT_LIMIT || argument.contains("\x00") {
+        return GoalResult { action: .Error, message: "Goal must be at most 65536 bytes and contain no NUL." }
+    }
+    let text = chat_control_trim(argument)
+    if text == "" {
+        let current = goal.text.clone()
+        let message = if goal.text == "" { "There is no goal. /goal and what has to be there sets one." }
+                      else { "The goal: $current" }
+        return GoalResult { action: .Status, message }
+    }
+    if text == "off" {
+        goal_reset(mut goal)
+        return GoalResult { action: .Cleared, message: "The goal is gone." }
+    }
+    goal.text = move text
+    goal.found = ""
+    GoalResult { action: .Set, message: "" }
+}
+
+test "goal status set replace and off never start work" {
+    let goal = GoalState {}
+    let empty = goal_command(mut goal, " \n")
+    assert empty.action == .Status && empty.message.contains("There is no goal")
+    let set = goal_command(mut goal, "  Сделать 🐈\nбез потерь  ")
+    assert set.action == .Set && goal.text == "Сделать 🐈\nбез потерь"
+    assert set.message == ""
+    let shown = goal_command(mut goal, "")
+    assert shown.action == .Status && shown.message.contains(goal.text)
+    let case = goal_command(mut goal, "OFF")
+    assert case.action == .Set && goal.text == "OFF"
+    let clear = goal_command(mut goal, " off ")
+    assert clear.action == .Cleared && goal.text == ""
+}
+
+test "invalid goal leaves existing state intact without truncation" {
+    let goal = GoalState { text: "keep 🐈" }
+    let bad = goal_command(mut goal, "new\x00goal")
+    assert bad.action == .Error && goal.text == "keep 🐈"
+    let long = std.text.repeat("猫", 21846)
+    assert long.len() > GOAL_TEXT_LIMIT
+    assert goal_command(mut goal, long).action == .Error && goal.text == "keep 🐈"
+    let fits = std.text.repeat("a", GOAL_TEXT_LIMIT)
+    assert goal_command(mut goal, fits).action == .Set && goal.text.len() == GOAL_TEXT_LIMIT
+    goal_reset(mut goal)
+    assert goal.text == ""
+}

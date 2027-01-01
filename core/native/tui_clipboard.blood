@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+// Text selection writes only. Picture reads require an explicit Alt+V in
+// the project prompt and are excluded from the private prompt layer.
+priv const TUI_COPY_LIMIT: u64 = 1024 * 1024
+
+priv extern service ClipboardOS {
+    fn picture(@ptr mut out: [u8], capacity: u64) -> i64 = "zarya_clip_picture"
+    fn alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc"
+    fn lock(handle: u64) -> u64 = "GlobalLock"
+    fn unlock(handle: u64) -> i32 = "GlobalUnlock"
+    fn free(handle: u64) -> u64 = "GlobalFree"
+    fn set_error(code: u32) = "SetLastError"
+    fn error() -> u32 = "GetLastError"
+    fn copy(destination: u64, @ptr source: [u16], bytes: u64) -> u64 = "memcpy"
+    fn open(window: u64) -> i32 = "OpenClipboard"
+    fn empty() -> i32 = "EmptyClipboard"
+    fn set(format: u32, handle: u64) -> u64 = "SetClipboardData"
+    fn close() -> i32 = "CloseClipboard"
+}
+
+// Match the existing Rust client's newline convention and reject NUL rather
+// than silently copying a truncated CF_UNICODETEXT value. The bound applies
+// before normalization; UTF-16, CRLF expansion and the terminator together
+// remain bounded as well.
+priv fn tui_copy_units(text: str) -> Option<Vec<u16>> {
+    if text == "" || text.len() > TUI_COPY_LIMIT || text.contains("\x00") { return .None }
+    let normalized = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    .Some(std.sys.utf8_to_utf16_nul(normalized))
+}
+
+priv fn tui_copy(text: str) -> bool needs { ClipboardOS, ApprovalOS, std.Unsafe } {
+    let units = tui_copy_units(text) ?? return false
+    let window = ApprovalOS.window()
+    // OpenClipboard(NULL) followed by EmptyClipboard loses the owner and
+    // SetClipboardData then fails. Never clear the clipboard in that case.
+    if window == 0 { return false }
+    let memory = ClipboardOS.alloc(2, units.len() * 2) // GMEM_MOVEABLE
+    if memory == 0 { return false }
+    let owned = true
+    defer { if owned { let _ = ClipboardOS.free(memory) } }
+    let destination = ClipboardOS.lock(memory)
+    if destination == 0 { return false }
+    let copied = ClipboardOS.copy(destination, units.view_linear(), units.len() * 2)
+    // GlobalUnlock normally returns zero on the final successful unlock.
+    ClipboardOS.set_error(0)
+    let locked = ClipboardOS.unlock(memory)
+    let unlock_error = ClipboardOS.error()
+    if copied != destination || locked != 0 || unlock_error != 0 { return false }
+    if ClipboardOS.open(window) == 0 { return false }
+    let open = true
+    defer { if open { let _ = ClipboardOS.close() } }
+    if ClipboardOS.empty() == 0 { return false }
+    // On success the system owns the allocation, even if closing fails.
+    if ClipboardOS.set(13, memory) == 0 { return false } // CF_UNICODETEXT
+    owned = false
+    let closed = ClipboardOS.close()
+    open = false
+    closed != 0
+}
+
+test "clipboard UTF-16 handles newlines and non-BMP text without NUL" {
+    let .Some(got) = tui_copy_units("a\r\nb\nкот 🐈") else { assert false; return }
+    let expected = std.sys.utf8_to_utf16_nul("a\r\nb\r\nкот 🐈")
+    assert got.len() == expected.len()
+    for i in 0..got.len() { assert got[i] == expected[i] }
+    assert got[got.len() - 1] == 0
+}
+
+test "clipboard preparation refuses empty oversized and embedded NUL" {
+    assert tui_copy_units("") is .None
+    assert tui_copy_units("before\x00after") is .None
+    let text = std.text.repeat("x", TUI_COPY_LIMIT + 1)
+    assert tui_copy_units(text) is .None
+}

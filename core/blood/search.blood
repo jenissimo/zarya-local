@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+// The caller keeps the unconsumed bytes of a line until it has read its LF
+// or reached EOF. Only inspect newly read bytes, even for a single huge row.
+// First is a complete initial block (at least 8192 bytes unless at EOF).
+@export("zarya_literal_page")
+pub fn literal_page(data: [u8], first: bool, eof: bool, mut breaks: u64) -> u64 {
+    breaks = 0
+    if first {
+        let n = std.num.min(data.len, 8192u64)
+        if std.bytes.find_byte(data, 0, n, 0) < n { return std.u64.MAX }
+    }
+    let end = data.len
+    if !eof {
+        let last = std.bytes.rfind_byte(data, '\n') ?? return 0
+        end = last + 1
+        breaks = std.bytes.count_byte(data[..end], '\n')
+    }
+    end
+}
+
+test "literal pages keep a split line and screen only the initial binary prefix" {
+    let breaks = 0u64
+    assert literal_page(b"x\r\n\nx", true, false, mut breaks) == 4 && breaks == 2
+    assert literal_page(b"tail", false, false, mut breaks) == 0 && breaks == 0
+    assert literal_page(b"x\x00", true, true, mut breaks) == std.u64.MAX
+    assert literal_page(b"x\x00", false, true, mut breaks) == 2
+}
+
+// Input starts on a line boundary. Each output triple is the one-based line
+// number, start offset and exclusive end before LF. A new batch begins after LF.
+@export("zarya_literal")
+pub fn literal(data: [u8], needle: [u8], mut rows: [u64]) -> u64 {
+    if needle.len == 0 { return 0 }
+    let pos = 0u64
+    let row = 1u64
+    let used = 0u64
+    while pos < data.len && used + 3 <= rows.len {
+        let hit = std.bytes.find(data, pos, data.len, needle)
+        if hit == data.len { break }
+        let start = pos
+        if std.bytes.rfind_byte(data[pos..hit], '\n') is .Some(last) {
+            start += last + 1
+            row += std.bytes.count_byte(data[pos..start], '\n')
+        }
+        let end = std.bytes.find_byte(data, hit + needle.len, data.len, '\n')
+        rows[used] = row
+        rows[used + 1] = start
+        rows[used + 2] = end
+        used += 3
+        pos = end + 1
+        row += 1
+    }
+    used / 3
+}
+
+test "literal returns each matching line once and stops at the caller's budget" {
+    let rows: [u64; 6] = [0; 6]
+    assert literal(b"\nx x\r\ny\nx\nx", b"x", mut rows) == 2
+    assert rows[0] == 2 && rows[1] == 1 && rows[2] == 5
+    assert rows[3] == 4 && rows[4] == 8 && rows[5] == 9
+    assert literal(b"last", b"st", mut rows) == 1
+    assert rows[0] == 1 && rows[1] == 0 && rows[2] == 4
+    assert literal(b"miss", b"x", mut rows) == 0
+}

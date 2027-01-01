@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+// The C boundary owns checked descriptor-relative, no-follow access.
+priv shareable extern service ProjectFs {
+    fn profiles(fd: i32, @ptr path: [u8], length: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_profiles"
+    fn root() -> i32 = "zarya_root"
+    fn release(fd: i32) -> i32 = "zarya_release"
+    fn filter_run(fd: i32, mode: u32, @ptr argv: [u8], argv_len: u64,
+                  @ptr input: [u8], size: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_filter_run"
+    fn build_run(fd: i32, @ptr bwrap: [u8], bwrap_len: u64, @ptr cmd: [u8], cmd_len: u64,
+                 timeout: u32, @ptr bundle: [u8], size: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_build_run"
+    fn publish(fd: i32, @ptr path: [u8], path_len: u64, @ptr data: [u8], size: u64) -> i32 = "zarya_publish_new"
+    fn publish_held(fd: i32, @ptr path: [u8], path_len: u64, @ptr data: [u8], size: u64,
+                    @ptr mut version: [u8], cap: u64) -> i32 = "zarya_publish_held"
+    fn park_created(fd: i32, @ptr path: [u8], path_len: u64, held: i32, @ptr expected: [u8], len: u64,
+                    @ptr token: [u8], token_len: u64, @ptr mut backup: [u8], backup_cap: u64,
+                    @ptr mut version: [u8], version_cap: u64) -> i32 = "zarya_park_created"
+    fn hold_parked(fd: i32, @ptr path: [u8], path_len: u64, @ptr backup: [u8], backup_len: u64,
+                   @ptr expected: [u8], len: u64) -> i32 = "zarya_hold_parked"
+    fn hold(fd: i32, @ptr path: [u8], path_len: u64, @ptr expected: [u8], size: u64) -> i32 = "zarya_hold_version"
+    fn swap_file(fd: i32, @ptr path: [u8], path_len: u64, held: i32, @ptr expected: [u8], old_size: u64,
+                 @ptr data: [u8], size: u64, @ptr mut backup: [u8], room: u64,
+                 @ptr mut version: [u8], version_cap: u64, @ptr required_version: [u8], required_len: u64) -> i32 = "zarya_replace_version_held"
+    fn same_version(a: i32, b: i32) -> i32 = "zarya_same_version"
+    fn undo_parent(root: i32, @ptr path: [u8], path_len: u64) -> i32 = "zarya_undo_parent"
+    fn undo_version(fd: i32, @ptr mut out: [u8], cap: u64) -> i32 = "zarya_undo_version"
+    fn recovery_compare(fd: i32, @ptr path: [u8], path_len: u64, @ptr backup: [u8], backup_len: u64) -> i32 = "zarya_recovery_compare"
+    fn inspect(fd: i32, mode: u32, @ptr path: [u8], path_len: u64,
+               @ptr mut out: [u8], cap: u64) -> i64 = "zarya_inspect"
+}
+
+@derive(Copy)
+priv struct ProjectRoot { fd: i32 }
+@derive(Copy)
+priv struct ProjectLimit {}
+priv const IGNORE_FOLD: bool = false
+priv const PROJECT_BYTES: u64 = 8 * 1024 * 1024
+priv const PROJECT_NAMES: u64 = 4096
+
+priv fn project_root() -> Option<ProjectRoot> needs { ProjectFs } {
+    let fd = ProjectFs.root()
+    if fd < 0 { return .None }
+    .Some(ProjectRoot { fd })
+}
+
+// Caller owns one descriptor and must close it after the task.
+priv fn project_close(project: ProjectRoot) -> bool needs { ProjectFs } {
+    ProjectFs.release(project.fd) == 0
+}
+
+priv fn project_posix_path(path: str, folder: bool) -> Option<str> {
+    let parts = project_parts(path, folder) ?? return .None
+    if parts.len() == 0 { return .Some(".") }
+    let normalized = ""
+    for part in parts {
+        if normalized != "" { normalized.push("/") }
+        normalized.push(part)
+    }
+    .Some(normalized)
+}
+
+// -1 denied/error; -2 exceeds cap; -3 only missing ignore metadata.
+priv fn project_posix_bytes(project: ProjectRoot, mode: u32, path: str, limit: u64)
+    -> Option<std.bytes.Bytes> needs { ProjectFs } fails { ProjectLimit }
+{
+    let data = std.bytes.Bytes.new()
+    // Most files and listings fit in one small buffer. Larger objects are
+    // read afresh through the same checked ABI. Never concatenate attempts.
+    let capacity = std.num.min(limit, 65536u64)
+    loop {
+        data.resize(capacity, 0)
+        let n = ProjectFs.inspect(project.fd, mode, path, path.len(), mut data.slice_mut(0, capacity), capacity)
+        if n == -2 {
+            if capacity == limit { fail ProjectLimit {} }
+            capacity = limit
+            continue
+        }
+        if n < 0 { return .None }
+        let size = n.to_u64()
+        if size > capacity { fail ProjectLimit {} }
+        data.resize(size, 0)
+        return .Some(data)
+    }
+}
+
+priv fn project_read(project: ProjectRoot, path: str) -> Option<std.bytes.Bytes>
+    needs { ProjectFs } fails { ProjectLimit }
+{
+    let name = project_posix_path(path, false) ?? return .None
+    project_posix_bytes(project, 0, name, PROJECT_BYTES)?
+}
+
+priv fn project_list(project: ProjectRoot, path: str) -> Option<Vec<str>>
+    needs { ProjectFs } fails { ProjectLimit }
+{
+    let name = project_posix_path(path, true) ?? return .None
+    let bytes = project_posix_bytes(project, 1, name, PROJECT_BYTES)? ?? return .None
+    let data = bytes.view_of()
+    let entries: Vec<str> = []
+    let at = 0u64
+    while at < data.len {
+        let end = std.bytes.find_byte(data, at, data.len, 0)
+        if end == data.len || end == at { return .None }
+        let entry = std.bytes.to_str(data[at..end]) ?? return .None
+        let folder = entry.ends_with("/")
+        let leaf = if folder { entry[..entry.len() - 1].clone() } else { entry.clone() }
+        if project_name(leaf) {
+            if entries.len() >= PROJECT_NAMES { fail ProjectLimit {} }
+            entries.push(entry)
+        }
+        at = end + 1
+    }
+    entries.sort()
+    .Some(entries)
+}
+
+priv fn ignore_load(project: ProjectRoot, base: str, mut rules: IgnoreRules) -> bool needs { ProjectFs } {
+    if rules.bytes > IGNORE_MAX_BYTES { return false }
+    let path = project_posix_path(if base == "" { "." } else { base.clone() }, true) ?? return false
+    let limit = IGNORE_MAX_BYTES - rules.bytes
+    let data = std.bytes.Bytes.new()
+    data.resize(limit + 1, 0)
+    let n = ProjectFs.inspect(project.fd, 2, path, path.len(), mut data.slice_mut(0, limit + 1), limit + 1)
+    if n == -3 { return true }
+    if n < 0 || n.to_u64() > limit { return false }
+    data.resize(n.to_u64(), 0)
+    ignore_add(mut rules, base, data.view_of())
+}
+
+test "POSIX adapter normalizes only accepted relative names" {
+    assert project_posix_path(".", true) == .Some(".")
+    assert project_posix_path("./src\\file", false) == .Some("src/file")
+    assert project_posix_path("a/../secret", false) is .None
+    assert project_posix_path(".gitignore", false) is .None
+    assert project_posix_path("/etc/passwd", false) is .None
+}

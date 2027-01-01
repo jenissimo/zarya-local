@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: Apache-2.0
+// Match the summary recognizers from checks.rs on one complete, cleaned
+// line. Only evidence() updates the report or decides whether a run passed.
+priv fn summary_spaces(text: str, start: u64) -> u64 {
+    detail_space(text, start) ?? start
+}
+
+priv fn summary_word(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    let b = text.byte(at)
+    if b < 128 { return b == '_' || std.text.is_ascii_alnum(b) }
+    let c = std.text.decode_char(text, at).c
+    if std.text.is_whitespace(c) { return false }
+    // Treat zero-width characters, including combining marks and joiners,
+    // as continuations. A hidden separator cannot introduce a pass count.
+    std.text.is_alphabetic(c) || detail_decimal(c) || std.text.char_width(c) == 0
+        || c == 0x203f || c == 0x2040 || c == 0x2054 || c == 0xfe33 || c == 0xfe34
+        || (c >= 0xfe4d && c <= 0xfe4f) || c == 0xff3f
+}
+
+priv fn summary_start(text: str, at: u64) -> bool {
+    at == 0 || !summary_word(text, text.floor_char_boundary(at - 1))
+}
+
+priv fn summary_prefix(data: [u8], at: u64, literal: str) -> bool {
+    let end = at + literal.len()
+    end <= data.len && std.bytes.eq(data[at..end], literal)
+}
+
+priv fn summary_token(text: str, at: u64, literal: str) -> bool {
+    summary_prefix(text, at, literal) && !summary_word(text, at + literal.len())
+}
+
+priv fn summary_digits(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn summary_nonzero(text: str, at: u64) -> bool {
+    at < text.len() && text.byte(at) >= '1' && text.byte(at) <= '9'
+}
+
+priv fn summary_bad_head(text: str) -> bool {
+    for label in ["fail", "failed", "error"] {
+        if text.starts_with(label) {
+            let end = label.len()
+            if end == text.len() || text.byte(end) == ':' || summary_spaces(text, end) > end { return true }
+        }
+    }
+    if text.starts_with("not ok") {
+        let start = summary_spaces(text, 6)
+        if start == 6 { return false }
+        let end = start
+        while end < text.len() {
+            let d = std.text.decode_char(text, end)
+            if !detail_decimal(d.c) { break }
+            end += d.len
+        }
+        return end > start && !summary_word(text, end)
+    }
+    let mark = if text.starts_with("#") { 1u64 } else if text.starts_with("ℹ") { 3u64 } else { return false }
+    let at = summary_spaces(text, mark)
+    if at == mark { return false }
+    for label in ["fail", "cancelled", "tests"] {
+        if !summary_prefix(text, at, label) { continue }
+        let end = at + label.len()
+        let count = summary_spaces(text, end)
+        if count == end { return false }
+        if label == "tests" { return summary_token(text, count, "0") }
+        return summary_nonzero(text, count)
+    }
+    false
+}
+
+priv fn summary_bad(text: str) -> bool {
+    if summary_bad_head(text) { return true }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != 'n' && b != 'c' && b != 'r' && b != 't' && !summary_nonzero(text, i) { continue }
+        if !summary_start(text, i) { continue }
+        match b {
+            'n' => if summary_token(text, i, "no tests ran") || summary_token(text, i, "no tests collected")
+                       || summary_token(text, i, "no tests found") { return true },
+            'c' => if summary_token(text, i, "collected 0 items") { return true },
+            'r' => if summary_token(text, i, "ran 0 test") || summary_token(text, i, "ran 0 tests") { return true },
+            't' => if summary_token(text, i, "test result: failed") { return true },
+            _ => {
+                let end = summary_digits(text, i)
+                for reason in [" failed", " error", " errors", " failure", " failures",
+                               " test failed", " tests failed", " check failed", " checks failed",
+                               " test failure", " test failures", " check failure", " check failures"] {
+                    if summary_token(text, end, reason) { return true }
+                }
+            },
+        }
+    }
+    false
+}
+
+priv fn summary_pass(text: str, at: u64, require_subject: bool) -> bool {
+    for subject in [" test ", " tests ", " check ", " checks ", " "] {
+        if require_subject && subject == " " { return false }
+        if !summary_prefix(text, at, subject) { continue }
+        let verb = at + subject.len()
+        if summary_token(text, verb, "pass") || summary_token(text, verb, "passed") { return true }
+    }
+    false
+}
+
+priv fn summary_ctest(text: str, at: u64) -> bool {
+    let label = "100% tests passed, 0 tests failed out of "
+    if !summary_prefix(text, at, label) { return false }
+    let count = at + label.len()
+    summary_nonzero(text, count) && !summary_word(text, summary_digits(text, count))
+}
+
+// A fraction outranks every plain count on the line. Keep both original
+// digit spans so 01/1, 0/0 and integers too wide for u64 retain their meaning.
+priv fn summary_counts(mut report: Report, text: str) -> bool {
+    let kind = Finding.Finish
+    let fraction = false
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) || !summary_start(text, i) { continue }
+        let end = summary_digits(text, i)
+        let slash = summary_spaces(text, end)
+        if slash < text.len() && text.byte(slash) == '/' {
+            let second = summary_spaces(text, slash + 1)
+            let last = summary_digits(text, second)
+            if last > second && summary_pass(text, last, false) {
+                let _ = evidence(mut report, .Fraction, text[i..end], text[second..last])
+                if report.negative { return true }
+                // A later fraction in this same line can still show a failure.
+                fraction = true
+            }
+        }
+        if text.byte(i) == '0' || kind == .Good { continue }
+        if summary_pass(text, end, true) || summary_ctest(text, i) { kind = .Good }
+        else if summary_token(text, end, " passed") { kind = .Count }
+    }
+    if fraction { return true }
+    if kind == .Finish { return false }
+    let _ = evidence(mut report, kind, "", "")
+    true
+}
+
+priv fn summary_named(mut report: Report, text: str, original: str) {
+    if report.explicit_only || report.positive { return }
+    let end = text.find(" ") ?? return
+    if end < 2 || end > 65 || !std.text.is_ascii_alpha(text.byte(0)) { return }
+    if text[end..] != " ok" && text[end..] != " passed" { return }
+    for i in 1..end {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '.' && c != '-' { return }
+    }
+    // evidence applies ASCII lowercase to the original capture, even when
+    // a Unicode simple fold made the expression match.
+    let space = original.find(" ") ?? return
+    let _ = evidence(mut report, .Named, original[..space], "")
+}
+
+priv fn observe_line(mut report: Report, line: str) {
+    if report.negative || line == "" || line.len() > 4096 { return }
+    if report.go_verbose && report_detail(mut report, line, 0) { return }
+    // The two additional simple folds into [a-z] are long s and Kelvin sign.
+    let text = std.text.ascii_lower_str(line)
+    if text.contains("ſ") { text = text.replace("ſ", "s") }
+    if text.contains("K") { text = text.replace("K", "k") }
+    if summary_bad(text) {
+        let _ = evidence(mut report, .Bad, "", "")
+        return
+    }
+    if report_detail(mut report, line, 1) { return }
+    if summary_counts(mut report, text) { return }
+    summary_named(mut report, text, line)
+}
+
+test "Failures take priority over success on the same or another line" {
+    for line in ["FAILED: setup", "FAIL", "error\u{2003}details", "no tests collected",
+                 "No tests ran.", "no tests found", "collected 0 items", "Ran 0 tests in 1s",
+                 "test result: FAILED.", "12 errors", "1 failure", "3 FAILED, 8 passed",
+                 "3 passed; 1 error", "# tests 0", "# cancelled 1", "ℹ fail 10", "not OK 2 - check",
+                 "2 tests passed, 1 test failed", "2 checks passed, 1 check failed",
+                 "2/2 tests passed; 1/2 checks passed", "2/2 tests passed; 0/0 checks passed"] {
+        let r = Report {}
+        observe_line(mut r, "1 test passed")
+        observe_line(mut r, line)
+        observe_line(mut r, "2 passed")
+        assert r.negative && !evidence(mut r, .Finish, "", "")
+    }
+}
+
+test "Summary cues respect numeric boundaries and the runner's evidence policy" {
+    for line in ["1 test pass", "12 CHECKS PASSED.", "10/10 tests passed", "01\u{2003}/\t01 PASS",
+                 "100% tests passed, 0 tests failed out of 5", "1 passed, 2 tests passed"] {
+        let r = Report { explicit_only: true }
+        observe_line(mut r, line)
+        assert evidence(mut r, .Finish, "", "")
+    }
+    for line in ["PASS", "0 passed", "0/0 tests passed", "1/2 passed", "1/01 checks passed",
+                 "12 tests passed; 2/3 passed", "100% tests passed, 0 tests failed out of 0",
+                 "20 input records pass", "x3 passed!", "я3 passed", "2 passed_2", "2 passedя"] {
+        let r = Report {}
+        observe_line(mut r, line)
+        assert !evidence(mut r, .Finish, "", "")
+    }
+    let regular = Report {}
+    observe_line(mut regular, "test result: ok. 5 passed; 0 failed;")
+    assert evidence(mut regular, .Finish, "", "")
+    let explicit = Report { explicit_only: true }
+    observe_line(mut explicit, "3 passed")
+    assert !evidence(mut explicit, .Finish, "", "")
+}
+
+test "Named summaries require two distinct non-generic names" {
+    let r = Report {}
+    for line in ["Build OK", "TEST OK", "a OK", "font-a OK", "FONT-A passed"] { observe_line(mut r, line) }
+    assert !evidence(mut r, .Finish, "", "")
+    observe_line(mut r, "layout.2 OK")
+    assert evidence(mut r, .Finish, "", "")
+    let unicode = Report {}
+    observe_line(mut unicode, "Key OK")
+    observe_line(mut unicode, "ſuccess passed")
+    assert evidence(mut unicode, .Finish, "", "")
+}
+
+test "TAP case names outrank fractions but cannot mask an explicit failure" {
+    let r = Report {}
+    observe_line(mut r, "ok 1 - example 1/2 passed")
+    assert r.passed_case && !r.positive && !r.negative
+    observe_line(mut r, "# pass 1")
+    assert evidence(mut r, .Finish, "", "")
+    observe_line(mut r, "ok 2 - 1 failed")
+    assert r.negative && !evidence(mut r, .Finish, "", "")
+}

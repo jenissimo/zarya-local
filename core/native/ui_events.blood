@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// The project dialog owns the VM. Its task-scoped service sees only
+// counters and fixed phases. No VM is wired into private chat or workers.
+priv fn ui_event(mut host: UiVm, name: str, data: str) -> bool needs { ChatLua, UiLua } {
+    ui_vm_invoke(host, "event", name, data) == .Some("ok")
+}
+
+priv fn ui_settled(mut host: UiVm, review: TaskReview) -> bool needs { ChatLua, UiLua } {
+    if !review.stats_ok { return false }
+    if review.verified && !review.cancelled && !ui_event(mut host, "test_passed", "") { return false }
+    ui_event(mut host, "settled", if review.cancelled { "1" } else { "0" })
+}

@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only an operator-selected name can open a session. The file boundary has
+// no tool dispatch and the private conversation never receives this service.
+priv extern service PosixStore {
+    fn directory(root: i32, create: u32, @ptr mut cwd: [u8], cap: u64) -> i32 = "zarya_session_dir"
+    fn open(dir: i32, @ptr name: [u8], len: u64, create: u32) -> i32 = "zarya_session_open"
+    fn list(dir: i32, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_session_list"
+    fn read(dir: i32, fd: i32, @ptr name: [u8], len: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_session_read"
+    fn append(dir: i32, fd: i32, @ptr name: [u8], len: u64, offset: u64,
+              @ptr data: [u8], count: u64) -> i32 = "zarya_session_append"
+    fn reader_load(root: i32, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_reader_store_load"
+    fn reader_save(root: i32, @ptr expected: [u8], expected_len: u64,
+                   @ptr data: [u8], len: u64) -> i32 = "zarya_reader_store_save"
+    fn undo_open(root: i32, mut dir: i32, @ptr mut cwd: [u8], cap: u64) -> i32 = "zarya_undo_open"
+    fn undo_peek(root: i32, mut dir: i32, @ptr mut cwd: [u8], cap: u64) -> i32 = "zarya_undo_peek"
+    fn undo_read(dir: i32, fd: i32, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_undo_read"
+    fn undo_write(dir: i32, fd: i32, @ptr data: [u8], len: u64) -> i32 = "zarya_undo_write"
+}
+
+priv const READER_STORE_BYTES: u64 = 512 * 1024
+
+priv fn reader_store_load(project: ProjectRoot) -> Option<str> needs { ProjectFs, PosixStore } {
+    let buf = Vec.filled<u8>(READER_STORE_BYTES, 0)
+    let count = PosixStore.reader_load(project.fd, mut buf.slice_mut(0, READER_STORE_BYTES), READER_STORE_BYTES)
+    if count < 0 || count.to_u64() > READER_STORE_BYTES { return .None }
+    .Some(std.bytes.to_str(buf.view_linear()[..count.to_u64()]) ?? return .None)
+}
+
+priv fn reader_store_save(project: ProjectRoot, expected: str, data: str) -> bool needs { ProjectFs, PosixStore } {
+    if expected.len() > READER_STORE_BYTES || data.len() > READER_STORE_BYTES { return false }
+    PosixStore.reader_save(project.fd, expected, expected.len(), data, data.len()) == 0
+}
+
+priv const UNDO_RECORD_BYTES: u64 = 20 * 1024 * 1024
+priv struct PosixUndoSlot { dir: i32 = -1, fd: i32 = -1, cwd: str = "" }
+
+priv fn posix_undo_slot(project: ProjectRoot, enabled: bool) -> Option<PosixUndoSlot> needs { PosixStore, ProjectFs } {
+    if !enabled { return .Some(PosixUndoSlot {}) }
+    posix_open_record(project, true)
+}
+
+priv fn posix_open_record(project: ProjectRoot, create: bool) -> Option<PosixUndoSlot> needs { PosixStore, ProjectFs } {
+    let cwd: [u8; 4096] = [0; 4096]
+    let dir = -1i32
+    let fd = if create { PosixStore.undo_open(project.fd, mut dir, mut cwd, 4096) }
+             else { PosixStore.undo_peek(project.fd, mut dir, mut cwd, 4096) }
+    if fd < 0 { return .None }
+    let end = std.bytes.find_byte(cwd, 0, cwd.len, 0)
+    let path = std.bytes.to_str(cwd[..end]) ?? ""
+    if end == cwd.len || path == "" {
+        let _ = ProjectFs.release(fd)
+        let _ = ProjectFs.release(dir)
+        return .None
+    }
+    .Some(PosixUndoSlot { dir, fd, cwd: path })
+}
+
+priv fn posix_undo_close(slot: PosixUndoSlot) needs { ProjectFs } {
+    if slot.fd >= 0 { let _ = ProjectFs.release(slot.fd) }
+    if slot.dir >= 0 { let _ = ProjectFs.release(slot.dir) }
+}
+
+priv fn posix_undo_invalidate(slot: PosixUndoSlot) -> bool needs { PosixStore } {
+    slot.fd < 0 || PosixStore.undo_write(slot.dir, slot.fd, "", 0) == 0
+}
+
+priv fn posix_undo_forget(project: ProjectRoot, enabled: bool) -> bool needs { PosixStore, ProjectFs } {
+    let slot = posix_undo_slot(project, enabled) ?? return false
+    defer posix_undo_close(slot)
+    posix_undo_invalidate(slot)
+}
+
+priv fn posix_undo_token(fd: i32) -> Option<str> needs { ProjectFs } {
+    let version: [u8; 48] = [0; 48]
+    if ProjectFs.undo_version(fd, mut version, 48) != 1 { return .None }
+    .Some(std.enc.hex_str_in(version, .Lower))
+}
+
+priv fn posix_undo_save(slot: PosixUndoSlot, undo: PosixUndo) -> bool needs { PosixStore, ProjectFs } {
+    if slot.fd < 0 || !undo.ready { return true }
+    if undo.items.is_empty() || undo.items.len() > POSIX_UNDO_FILES { return false }
+    let payload = std.bytes.Bytes.new()
+    // Keep v2 for replacement-only groups. A v3 creation carries an
+    // additional backup name (empty until undo), including empty files.
+    let creations = false
+    for item in undo.items { if item.created { creations = true } }
+    payload.push_str(if creations { "[3," } else { "[2," })
+    std.json.push_str_bytes(mut payload, slot.cwd)
+    payload.push_str(if undo.undone { ",1,[" } else { ",0,[" })
+    for i in 0..undo.items.len() {
+        let item = undo.items[i]
+        if posix_undo_token(item.fd) != .Some(item.token.clone()) { return false }
+        if i > 0 { payload.push_byte(',') }
+        payload.push_byte('[')
+        std.json.push_str_bytes(mut payload, item.path)
+        payload.push_byte(',')
+        std.json.push_str_bytes(mut payload, item.before)
+        payload.push_byte(',')
+        std.json.push_str_bytes(mut payload, item.after)
+        payload.push_byte(',')
+        std.json.push_str_bytes(mut payload, item.token)
+        if item.created {
+            payload.push_byte(',')
+            std.json.push_str_bytes(mut payload, item.parked)
+        }
+        payload.push_byte(']')
+        if payload.len() + 34 > UNDO_RECORD_BYTES { return false }
+    }
+    payload.push_str("]]")
+    let record = std.bytes.Bytes.new()
+    record.push_bytes(std.crypto.sha256(payload.view_of()))
+    record.push_bytes(payload.view_of())
+    record.len() <= UNDO_RECORD_BYTES && PosixStore.undo_write(slot.dir, slot.fd, record.view_of(), record.len()) == 0
+}
+
+priv fn posix_record_item(row: std.json.DocNode, offset: u64, settings: Options, created: bool, undone: bool) -> Option<PosixReplacement> {
+    let path = (row.at(offset) ?? return .None).as_str() ?? return .None
+    let before = (row.at(offset + 1) ?? return .None).as_str() ?? return .None
+    let after = (row.at(offset + 2) ?? return .None).as_str() ?? return .None
+    let token = (row.at(offset + 3) ?? return .None).as_str() ?? return .None
+    if token.len() != 96 || !posix_item_granted(settings, path, created) { return .None }
+    let parked = ""
+    if created {
+        if before != "" || after.len() > POSIX_CREATE_ARGS || after.contains("\x00") { return .None }
+        parked = (row.at(4) ?? return .None).as_str() ?? return .None
+        if (undone && !posix_backup_name(parked)) || (!undone && parked != "") { return .None }
+    } else if before.len() > TOOL_BYTES || after.len() > TOOL_BYTES || before == after { return .None }
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return .None }
+    }
+    .Some(PosixReplacement { path, before, after, token, created, parked })
+}
+
+// Reading historical bytes grants no right to apply them. Only restore
+// can bind the record to a live descriptor and set ready.
+priv fn posix_saved_record(slot: PosixUndoSlot, settings: Options) -> Option<PosixUndo>
+    needs { PosixStore, ProjectFs, SseHost }
+{
+    let empty: [u8; 0] = []
+    let size = PosixStore.undo_read(slot.dir, slot.fd, mut empty, 0)
+    if size <= 32 || size > UNDO_RECORD_BYTES.to_i64() { return .None }
+    let total = size.to_u64()
+    let bytes = Vec.filled<u8>(total, 0)
+    if PosixStore.undo_read(slot.dir, slot.fd, mut bytes.slice_mut(0, total), total) != size { return .None }
+    let raw = bytes.view_linear()
+    if !std.bytes.eq(raw[..32], std.crypto.sha256(raw[32..])) { return .None }
+    let doc = std.json.Doc.new()
+    if decode(mut doc, raw[32..], detached_sink()) != .Ok { return .None }
+    let root = doc.root()
+    if !root.is_array() { return .None }
+    // Pre-v2 records used a flat array for a single exchange.
+    if root.len() == 6 {
+        let home = (root.at(0) ?? return .None).as_str() ?? return .None
+        let mode = (root.at(5) ?? return .None).as_u64() ?? return .None
+        if home != slot.cwd || mode > 1 { return .None }
+        let item = posix_record_item(root, 1, settings, false, mode == 1) ?? return .None
+        return .Some(PosixUndo { items: [item], undone: mode == 1 })
+    }
+    if root.len() != 4 { return .None }
+    let schema = (root.at(0) ?? return .None).as_u64() ?? return .None
+    if schema != 2 && schema != 3 { return .None }
+    let home = (root.at(1) ?? return .None).as_str() ?? return .None
+    let mode = (root.at(2) ?? return .None).as_u64() ?? return .None
+    let rows = root.at(3) ?? return .None
+    if home != slot.cwd || mode > 1 || !rows.is_array() || rows.len() == 0 || rows.len() > POSIX_UNDO_FILES { return .None }
+    let saved = PosixUndo { undone: mode == 1 }
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let created = schema == 3 && row.len() == 5
+        if !row.is_array() || (row.len() != 4 && !created) { return .None }
+        let item = posix_record_item(row, 0, settings, created, mode == 1) ?? return .None
+        if posix_undo_index(saved, item.path) is .Some(_) { return .None }
+        saved.items.push(move item)
+    }
+    .Some(move saved)
+}
+
+priv fn posix_undo_restore(slot: PosixUndoSlot, project: ProjectRoot, settings: Options) -> Option<PosixUndo>
+    needs { PosixStore, ProjectFs, SseHost }
+{
+    let saved = posix_saved_record(slot, settings) ?? return .None
+    for i in 0..saved.items.len() {
+        let fd = posix_undo_hold(project, saved.items[i], saved.undone)
+        if fd < 0 { posix_reset_undo(mut saved); return .None }
+        saved.items[i].fd = fd
+    }
+    saved.ready = true
+    .Some(move saved)
+}
+
+// Candidates are untrusted until the entire journal has passed the same
+// project binding, lock, schema and turn validation used by /resume NAME.
+priv fn posix_log_list(project: ProjectRoot, system: str, binding: PosixLogBinding) -> Option<Vec<str>> needs { PosixStore, ProjectFs, SseHost } {
+    let cwd = Vec.filled<u8>(4096, 0)
+    let dir = PosixStore.directory(project.fd, 0, mut cwd.slice_mut(0, 4096), 4096)
+    if dir == -2 { return .Some([]) }
+    if dir < 0 { return .None }
+    defer { let _ = ProjectFs.release(dir) }
+    let buf = Vec.filled<u8>(32 * 65, 0)
+    let n = PosixStore.list(dir, mut buf.slice_mut(0, 32 * 65), 32 * 65)
+    if n < 0 || n.to_u64() > 32 * 65 { return .None }
+    let names: Vec<str> = []
+    let at = 0u64
+    while at < n.to_u64() {
+        let end = std.bytes.find_byte(buf.view_linear(), at, n.to_u64(), 0)
+        if end == n.to_u64() || end == at { return .None }
+        let name = std.bytes.to_str(buf.view_linear()[at..end]) ?? return .None
+        if !posix_log_name(name) { return .None }
+        let file = PosixLog { name: name.clone(), binding: binding.clone() }
+        let memory = chat_memory(system)
+        let valid = posix_log_open(project, mut file, false, mut memory)
+        posix_log_close(mut file)
+        if valid { names.push(name) }
+        at = end + 1
+    }
+    .Some(move names)
+}
+
+priv const POSIX_LOG_BYTES: u64 = 32 * 1024 * 1024
+priv const POSIX_LOG_LINES: u64 = 65536
+// For a profile journal, trust only the currently loaded sources and
+// schema. The header stores a digest, never Lua source or the system prompt.
+priv struct PosixLogBinding {
+    fingerprint: str = ""
+    assignment: str = ""
+    create: bool = false
+    replace: bool = false
+    tools: Vec<str> = []
+    schema_bytes: u64 = 0
+}
+
+priv fn posix_log_profile(sources: [str], profile: ToolProfile) -> Option<PosixLogBinding> needs { SseHost } {
+    let doc = std.json.Doc.new()
+    if decode(mut doc, profile.schema, detached_sink()) != .Ok || !doc.root().is_array() { return .None }
+    let tools: Vec<str> = []
+    let root = doc.root()
+    let items = root.elems()
+    while items.next(root) is .Some(item) {
+        let fun = item.get("function") ?? return .None
+        let name = (fun.get("name") ?? return .None).as_str() ?? return .None
+        if !replay_label(name, 64) || tools.contains(name) { return .None }
+        tools.push(name.clone())
+    }
+    if tools.is_empty() { return .None }
+    let framed = std.bytes.Bytes.new()
+    framed.push_str("zarya-posix-lua-session-v1")
+    plugin_bytes(mut framed, profile.schema)
+    plugin_bytes(mut framed, profile.prompt)
+    for source in sources { plugin_bytes(mut framed, source) }
+    let fingerprint = std.enc.hex_str_in(std.crypto.sha256(framed.view_of()), .Lower)
+    .Some(PosixLogBinding { fingerprint, tools, schema_bytes: profile.schema.len() })
+}
+
+priv fn posix_log_grants(paths: [str], mut frame: std.bytes.Bytes) -> bool {
+    let names: Vec<str> = []
+    for path in paths { names.push(posix_create_name(path) ?? return false) }
+    names.sort()
+    frame.push_u64(names.len())
+    frame.push_byte(':')
+    for name in names { plugin_bytes(mut frame, name) }
+    true
+}
+
+// Bind the history to the operator's current flags. The record never
+// supplies grants or restores a tool's proof that a file was read.
+priv fn posix_log_binding(settings: Options, sources: [str], profile: ToolProfile) -> Option<PosixLogBinding> needs { SseHost } {
+    let binding = if profile.handle != 0 {
+        posix_log_profile(sources, profile) ?? return .None
+    } else { PosixLogBinding {} }
+    if settings.writable.len() == 0 && settings.editable.len() == 0 { return .Some(move binding) }
+    let frame = std.bytes.Bytes.new()
+    frame.push_str("zarya-posix-assignment-v1")
+    plugin_bytes(mut frame, if settings.protect { "protected" } else { "ordinary" })
+    if !posix_log_grants(settings.writable.view_linear(), mut frame) ||
+       !posix_log_grants(settings.editable.view_linear(), mut frame) { return .None }
+    binding.assignment = std.enc.hex_str_in(std.crypto.sha256(frame.view_of()), .Lower)
+    binding.create = settings.writable.len() != 0
+    binding.replace = settings.editable.len() != 0
+    binding.schema_bytes = std.num.max(binding.schema_bytes, posix_schema(settings).len())
+    .Some(move binding)
+}
+
+priv fn posix_log_tool(binding: PosixLogBinding, name: str) -> bool {
+    if binding.fingerprint != "" { return binding.tools.contains(name) }
+    name == "read" || name == "ls" || name == "find" || name == "grep" || (name == "filter" && binding.assignment == "") || name == "ask_user" ||
+       (name == "write" && (binding.create || binding.replace)) || (name == "edit" && binding.replace)
+}
+
+priv struct PosixLog {
+    name: str = ""
+    binding: PosixLogBinding = PosixLogBinding {}
+    dir: i32 = -1
+    fd: i32 = -1
+    size: u64 = 0
+    lines: u64 = 0
+    replay_work: u64 = 0
+    view_rows: u64 = 0
+    // In-memory index of the latest successfully completed real turn.
+    last_turn: u64 = 0
+    folder: str = ""
+}
+
+priv fn posix_log_name(name: str) -> bool {
+    if name == "" || name.len() > 64 || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn posix_log_close(mut log: PosixLog) needs { ProjectFs } {
+    if log.fd >= 0 { let _ = ProjectFs.release(log.fd) }
+    if log.dir >= 0 { let _ = ProjectFs.release(log.dir) }
+    log = PosixLog {}
+}
+
+// Restrict this profile to complete, text-only inspection turns. Reuse the
+// native reader's key, role, tool ID and batch validation. Saved calls are
+// historical data, never instructions to read a file on the current host.
+priv fn posix_log_replay(data: [u8], mut file: PosixLog, mut memory: ChatMemory) -> bool needs { SseHost } {
+    if data.len == 0 || data.len > POSIX_LOG_BYTES || data[data.len - 1] != '\n' { return false }
+    let doc = std.json.Doc.new()
+    let log = ReplayLog {}
+    let at = 0u64
+    let lines = 0u64
+    let complete = true
+    let retried = false
+    let bytes = memory.bytes
+    while at < data.len {
+        let end = std.bytes.find_byte(data, at, data.len, '\n')
+        if end == at || end - at > CHAT_INPUT_LIMIT || lines >= POSIX_LOG_LINES { return false }
+        let line = data[at..end]
+        if !std.bytes.is_valid_utf8(line) || decode(mut doc, line, detached_sink()) != .Ok { return false }
+        let row = doc.root()
+        if lines == 0 {
+            if !replay_keys(row, ["folder", "profile", "assignment"]) || (row.get("folder") ?? return false).as_str() != .Some(file.folder.clone()) {
+                return false
+            }
+            if file.binding.fingerprint == "" {
+                if row.get("profile") is .Some(_) { return false }
+            } else if (row.get("profile") ?? return false).as_str() != .Some(file.binding.fingerprint.clone()) { return false }
+            if file.binding.assignment == "" {
+                if row.get("assignment") is .Some(_) { return false }
+            } else if (row.get("assignment") ?? return false).as_str() != .Some(file.binding.assignment.clone()) { return false }
+        } else if row.get("fold") is .Some(fold) {
+            // Only completed turns can be folded. The summary remains
+            // untrusted conversation data, and the tail cannot split calls.
+            if !complete || compact_previous(fold.as_str() ?? return false) is .None || !replay_reduce(row, mut log) { return false }
+            bytes = memory.bytes
+            for saved in log.rows {
+                if saved.wire.len() > CHAT_INPUT_LIMIT - bytes { return false }
+                bytes += saved.wire.len()
+            }
+            if bytes + std.num.max(INSPECT_SCHEMA.len(), file.binding.schema_bytes) > CHAT_INPUT_LIMIT { return false }
+        } else {
+            if !replay_keys(row, ["m", "asked"]) || !replay_message(row, mut log) { return false }
+            let msg = row.get("m") ?? return false
+            let role = (msg.get("role") ?? return false).as_str() ?? return false
+            if complete {
+                if role != "user" { return false }
+                let question = (row.get("asked") ?? return false).as_str() ?? return false
+                if blank(question) || (msg.get("content") ?? return false).as_str() != .Some(question) { return false }
+                complete = false
+                retried = false
+            } else if role == "user" {
+                // A format retry keeps the same turn. replay_message has
+                // already checked that no tool results are outstanding.
+                if retried || (row.get("asked") ?? return false).as_str() != .Some(FORMAT_REMINDER) ||
+                   (msg.get("content") ?? return false).as_str() != .Some(FORMAT_REMINDER) { return false }
+                retried = true
+            } else if role == "assistant" {
+                if msg.get("tool_calls") is .Some(calls) {
+                    let items = calls.elems()
+                    while items.next(calls) is .Some(call) {
+                        let fun = call.get("function") ?? return false
+                        let name = (fun.get("name") ?? return false).as_str() ?? return false
+                        if !posix_log_tool(file.binding, name) { return false }
+                    }
+                } else { complete = true }
+            } else if role != "tool" { return false }
+            bytes += log.rows[log.rows.len() - 1].wire.len()
+            if bytes + std.num.max(INSPECT_SCHEMA.len(), file.binding.schema_bytes) > CHAT_INPUT_LIMIT { return false }
+        }
+        at = end + 1
+        lines += 1
+    }
+    // A valid header alone is an empty session after a failed first turn.
+    if !complete || log.pending.len() != 0 { return false }
+    for i in 0..log.rows.len() {
+        memory.history.push(std.mem.replace(mut log.rows[i].wire, ""))
+    }
+    memory.bytes = bytes
+    file.lines = lines
+    file.size = data.len
+    file.replay_work = log.work
+    file.view_rows = log.rows.len()
+    true
+}
+
+// The caller owns all handles, including on a partial failure. Nothing has
+// been added to memory until the complete transcript has been validated.
+priv fn posix_log_open(project: ProjectRoot, mut file: PosixLog, create: bool, mut memory: ChatMemory)
+    -> bool needs { PosixStore, SseHost }
+{
+    if file.dir >= 0 || file.fd >= 0 || !posix_log_name(file.name) { return false }
+    let cwd = Vec.filled<u8>(4096, 0)
+    let how = if create { 1u32 } else { 0u32 }
+    file.dir = PosixStore.directory(project.fd, how, mut cwd.slice_mut(0, 4096), 4096)
+    if file.dir < 0 { return false }
+    let n = std.bytes.find_byte(cwd.view_linear(), 0, 4096, 0)
+    if n == 0 || n >= 4096 || cwd[0] != '/' { return false }
+    file.folder = std.bytes.to_str(cwd.view_linear()[..n]) ?? return false
+    file.fd = PosixStore.open(file.dir, file.name, file.name.len(), how)
+    if file.fd < 0 { return false }
+    if create {
+        // Keep the name resumable even when the first model call fails.
+        let header = std.bytes.Bytes.new()
+        header.push_str("{\"folder\":")
+        std.json.push_str_bytes(mut header, file.folder)
+        if file.binding.fingerprint != "" {
+            header.push_str(",\"profile\":")
+            std.json.push_str_bytes(mut header, file.binding.fingerprint)
+        }
+        if file.binding.assignment != "" {
+            header.push_str(",\"assignment\":")
+            std.json.push_str_bytes(mut header, file.binding.assignment)
+        }
+        header.push_str("}\n")
+        if PosixStore.append(file.dir, file.fd, file.name, file.name.len(), 0, header.view_of(), header.len()) != 0 {
+            return false
+        }
+        file.size = header.len()
+        file.lines = 1
+        return true
+    }
+    let size = PosixStore.read(file.dir, file.fd, file.name, file.name.len(), mut cwd.slice_mut(0, 1), 0)
+    if size <= 0 || size.to_u64() > POSIX_LOG_BYTES { return false }
+    let count = size.to_u64()
+    let data = Vec.filled<u8>(count, 0)
+    if PosixStore.read(file.dir, file.fd, file.name, file.name.len(), mut data.slice_mut(0, count), count) != size {
+        return false
+    }
+    posix_log_replay(data.view_linear(), mut file, mut memory)
+}
+
+// Persist one whole turn, including all call/results, only after a valid stop.
+// Never write the system prompt or rows from the separate private memory.
+priv fn posix_log_commit(mut file: PosixLog, memory: ChatMemory, start: u64) -> bool needs { PosixStore, SseHost } {
+    if file.name == "" { return true }
+    let count = memory.history.len()
+    if file.fd < 0 || start == 0 || start + 2 > count || memory.bytes + std.num.max(INSPECT_SCHEMA.len(), file.binding.schema_bytes) > CHAT_INPUT_LIMIT {
+        return false
+    }
+    let data = std.bytes.Bytes.new()
+    let added = count - start
+    if added > POSIX_LOG_LINES - file.lines { return false }
+    for i in start..count {
+        let offset = data.len()
+        data.push_byte('{')
+        // A reviewed task may contain several proposals and operator replies.
+        // Save all of them atomically, with the same replay checks as chat.
+        if memory.history[i].starts_with("{\"role\":\"user\",") {
+            let doc = std.json.Doc.new()
+            if decode(mut doc, memory.history[i], detached_sink()) != .Ok { return false }
+            let task = (doc.root().get("content") ?? return false).as_str() ?? return false
+            data.push_str("\"asked\":")
+            std.json.push_str_bytes(mut data, task)
+            data.push_byte(',')
+        }
+        data.push_str("\"m\":")
+        data.push_str(memory.history[i])
+        data.push_str("}\n")
+        if data.len() - offset - 1 > CHAT_INPUT_LIMIT || data.len() > POSIX_LOG_BYTES - file.size { return false }
+    }
+    if PosixStore.append(file.dir, file.fd, file.name, file.name.len(), file.size, data.view_of(), data.len()) != 0 {
+        return false
+    }
+    file.size += data.len()
+    file.lines += added
+    file.view_rows += added
+    true
+}
+
+// A fold is appended and synced before the in-memory view changes. A
+// partially written record leaves the old view active and the caller stops.
+priv fn posix_log_fold(mut file: PosixLog, text: str, keep: u64, rows: u64) -> CompactResult needs { PosixStore } {
+    if file.name == "" { return .Applied }
+    if file.fd < 0 { return .Fatal }
+    if file.lines >= POSIX_LOG_LINES || !replay_work_fits(file.replay_work, rows) { return .Refused }
+    let event = std.bytes.Bytes.new()
+    event.push_str("{\"fold\":")
+    std.json.push_str_bytes(mut event, text)
+    event.push_str(",\"keep\":$keep}\n")
+    if event.len() > CHAT_INPUT_LIMIT || event.len() > POSIX_LOG_BYTES - file.size { return .Refused }
+    if PosixStore.append(file.dir, file.fd, file.name, file.name.len(), file.size, event.view_of(), event.len()) != 0 { return .Fatal }
+    file.size += event.len()
+    file.lines += 1
+    file.replay_work += rows
+    file.view_rows = keep + 1
+    .Applied
+}

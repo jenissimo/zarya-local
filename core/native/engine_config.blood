@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only the compiled-in servers.lua can describe a program or arguments.
+// The host selects an installation, never a module from the project.
+priv const ENGINE_CONFIG_ERROR: str = "Set ZARYA_URL or check ZARYA_INSTALL, ZARYA_RELEASE and the managed model settings."
+priv const ENGINE_PROFILE: str = r#"
+local configure, root, tag, name, effort, port = ...
+local server
+local function getenv(key)
+  if key == "ZARYA_INSTALL" then return root end
+  if key == "ZARYA_RELEASE" then return tag end
+end
+setfenv(configure, { zarya = { dir = "", server = function(row) server = row end },
+                     os = { getenv = getenv }, error = error })
+configure()
+assert(server.managed == "qengine")
+local model, start = server.models[1], server.start
+local function contains(list, s)
+  for _, v in ipairs(list) do if v == s then return true end end
+end
+assert(name == model.id or contains(model.names, name))
+assert(contains(model.efforts, effort))
+assert(start.pid == server.stop.pid)
+local base = assert(server.address:match("^127%.0%.0%.1:(%d+)/v1$"))
+if port == "" then port = base end
+assert(port:match("^[1-9]%d*$") and tonumber(port) >= 1024 and tonumber(port) <= 65535)
+local args, env = start.args, {}
+for i, word in ipairs(args) do
+  if word == "--port" then assert(args[i+1] == base) args[i+1] = port end
+end
+args[#args+1] = "--launcher-pid-file"
+args[#args+1] = start.pid
+for key, value in pairs(start.env) do
+  env[#env+1] = key
+  env[#env+1] = value
+end
+local defaults = {}
+for k, v in pairs(model.more) do
+  assert(k:match("^[%w_]+$") and (type(v) == "number" or type(v) == "boolean"))
+  defaults[#defaults+1] = ',"' .. k .. '":' .. tostring(v)
+end
+table.sort(defaults)
+local function pack(words) return table.concat(words, "\0") .. "\0" end
+return model.id, tostring(model.context), port, start.program, start.cwd, start.pid,
+       server.unless[1], pack(server.needs), pack(args), pack(env), table.concat(defaults)
+"#
+
+priv struct EngineProfile {
+    root: str
+    model: str
+    limit: u64
+    address: str
+    port: u32
+    program: str
+    folder: str
+    pid_file: str
+    pause: str
+    required: Vec<str>
+    args: Vec<str>
+    env: Vec<str>
+    defaults: str
+}
+
+priv fn engine_config(directory: str, tag: str, name: str, effort: str, override_port: str) -> Option<EngineProfile>
+    needs { ChatLua }
+{
+    let root = program_folder(directory) ?? return .None
+    let vm = ChatLua.create() ?? return .None
+    defer ChatLua.close(vm)
+    ChatLua.open(vm)
+    if ChatLua.compile(vm, ENGINE_PROFILE, c"=profile", c"t") != 0
+        || ChatLua.compile(vm, SERVERS_SOURCE, c"@servers.lua", c"t") != 0 { return .None }
+    ChatLua.push(vm, root)
+    ChatLua.push(vm, tag)
+    ChatLua.push(vm, name)
+    ChatLua.push(vm, effort)
+    ChatLua.push(vm, override_port)
+    if ChatLua.invoke(vm, 6, 11, 0) != 0 { return .None }
+    let model = chat_string(vm, 1, 128) ?? return .None
+    let limit = std.num.parse_u64(chat_string(vm, 2, 16) ?? "") ?? return .None
+    let port = std.num.parse_u64(chat_string(vm, 3, 5) ?? "") ?? return .None
+    let program = chat_string(vm, 4, 65536) ?? return .None
+    let folder = chat_string(vm, 5, 65536) ?? return .None
+    let pid_file = chat_string(vm, 6, 65536) ?? return .None
+    let pause = chat_string(vm, 7, 65536) ?? return .None
+    let required = unpack_win(chat_string(vm, 8, 1048576) ?? "") ?? return .None
+    let args = unpack_win(chat_string(vm, 9, 1048576) ?? "") ?? return .None
+    let env = unpack_win(chat_string(vm, 10, 65536) ?? "") ?? return .None
+    let defaults = chat_string(vm, 11, 16384) ?? return .None
+    if env.len() == 0 || env.len() % 2 != 0 || args.len() == 0 || required.len() == 0 { return .None }
+    .Some(EngineProfile { root, model, limit, address: "127.0.0.1:$port/v1", port: port.to_u32(),
+        program, folder, pid_file, pause, required, args, env, defaults })
+}
+
+priv fn engine_profile(model: str, effort: str) -> Option<EngineProfile> needs { std.sys.Env, ChatLua } {
+    let root = std.sys.Env.var("ZARYA_INSTALL") ?? return .None
+    let tag = std.sys.Env.var("ZARYA_RELEASE") ?? "local"
+    let port = std.sys.Env.var("ZARYA_ENGINE_PORT") ?? ""
+    engine_config(root, tag, model, effort, port)
+}
+
+test "only embedded server profiles can supply a managed engine command" {
+    provide { ChatLua } {
+        let root = "X:\\Managed Space"
+        let .Some(p) = engine_config(root, "local", "glimmer", "xhigh", "12345") else { assert false; return }
+        assert p.address == "127.0.0.1:12345/v1" && p.model == "muse-sm86"
+        assert p.program == "X:\\Managed Space\\python\\Scripts\\python.exe"
+        assert p.args[p.args.len() - 1] == p.pid_file
+        assert p.defaults.contains("\"steering\":false")
+        assert engine_config(root, "..\\escape", "muse", "low", "") is .None
+        assert engine_config(root, "local", "unknown", "low", "") is .None
+        assert engine_config(root, "local", "muse", "high", "65536") is .None
+        assert engine_config(".", "local", "muse", "high", "") is .None
+    }
+}

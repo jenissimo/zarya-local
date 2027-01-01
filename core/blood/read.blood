@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+// Zero-based line indexes. The caller sends an empty block once at EOF.
+@repr(C) @derive(Copy)
+pub struct ReadWindow {
+    pub start: u64 = 0
+    pub stop: u64 = 0
+    pub lines: u64 = 0
+    pub breaks: u64 = 0
+    pub first: u64 = 0
+    pub width: u64 = 0
+    pub used: u64 = 0
+    pub cr: bool = false
+    pub clipped: bool = false
+}
+
+// Keep only complete lines in out[0..used]. A line can span many blocks,
+// even when its first byte already falls outside the output buffer.
+@export("zarya_read")
+pub fn read_block(mut w: ReadWindow, data: [u8], mut out: [u8]) {
+    let at = 0u64
+    if w.breaks < w.start {
+        let count = std.bytes.count_byte(data, 10)
+        if w.breaks + count < w.start {
+            w.breaks += count
+            return
+        }
+        while w.breaks < w.start {
+            at = std.bytes.find_byte(data, at, data.len(), 10) + 1
+            w.breaks += 1
+        }
+    }
+    while !w.clipped && w.breaks < w.stop && (at < data.len() || data.len() == 0) {
+        let end = std.bytes.find_byte(data, at, data.len(), 10)
+        let before = w.used + if w.breaks > w.start { 1u64 } else { 0u64 }
+        let dest = before + w.width
+        if dest < out.len() {
+            let _ = std.slice.copy_bytes(mut out[dest..], data[at..end])
+        }
+        w.width += end - at
+        if end > at { w.cr = data[end - 1] == 13 }
+        if data.len() > 0 && end == data.len() { return }
+        if w.cr && end < data.len() { w.width -= 1 }
+        if w.breaks == w.start { w.first = w.width }
+        // An empty line immediately after the last allowed line still fits.
+        let index = w.breaks - w.start
+        w.clipped = before + w.width > out.len() || index > w.lines || (index == w.lines && w.width > 0)
+        if !w.clipped {
+            if index > 0 { out[w.used] = 10 }
+            w.used = before + w.width
+        }
+        if data.len() == 0 { return }
+        w.width = 0
+        w.cr = false
+        w.breaks += 1
+        at = end + 1
+    }
+    // Past the requested range, only the exact line count is needed.
+    w.breaks += std.bytes.count_byte(data[at..], 10)
+}
+
+test "read handles a split CRLF and counts the tail after clipping" {
+    let w = ReadWindow { start: 1, stop: 9, lines: 2 }
+    let out: [u8; 3] = [0; 3]
+    read_block(mut w, "skip\na\r", mut out)
+    read_block(mut w, "\nb\nc\nd\n", mut out)
+    read_block(mut w, "", mut out)
+    assert w.breaks == 5 && w.clipped && w.used == 3 && w.first == 1
+    assert out == b"a\nb"
+}

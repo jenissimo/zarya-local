@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+// All POSIX prompts share this adapter. Pipe input retains the existing
+// buffered reader, while a terminal consumes exactly one edited line.
+priv extern service PosixEditor {
+    fn read(@ptr mut out: [u8], cap: u64) -> i64 = "zarya_editor_read"
+    fn private_mode(enabled: i32) = "zarya_editor_private"
+}
+
+priv fn posix_read_prompt(mut reader: std.io.StdinLineReader) -> Option<str>
+    needs { std.sys.Stdio, PosixEditor } fails { ChatInputError }
+{
+    let data = Vec.filled<u8>(16385, 0)
+    let size = PosixEditor.read(mut data.slice_mut(0, 16385), 16385)
+    if size == -3 { return reader.next_line() catch { _ => fail ChatInputError {} } }
+    if size == -2 { return .None }
+    if size < 0 || size.to_u64() >= 16385 { fail ChatInputError {} }
+    .Some(std.bytes.to_str(data.view_linear()[..size.to_u64()]) ?? fail ChatInputError {})
+}
+
+priv fn posix_input_private(enabled: bool) needs { PosixEditor } {
+    PosixEditor.private_mode(if enabled { 1 } else { 0 })
+}

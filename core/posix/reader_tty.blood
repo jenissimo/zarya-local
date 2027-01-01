@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+// Keep reader_view's capabilities separate: only the outer scope can switch modes.
+priv extern service ReaderOS {
+    fn enter() -> i32 = "zarya_reader_open"
+    fn leave() -> i32 = "zarya_reader_close"
+}
+
+priv extern service ApprovalOS {
+    fn flush() -> i32 = "zarya_review_flush"
+    fn size(mut width: u64, mut height: u64) -> i32 = "zarya_reader_size"
+    fn key() -> i32 = "zarya_reader_key"
+}
+
+// Matches the non-Unicode key range in reader_tty.c.
+priv const READER_UP: u32 = 0x110000
+priv const READER_DOWN: u32 = 0x110001
+priv const READER_PGUP: u32 = 0x110002
+priv const READER_PGDN: u32 = 0x110003
+priv const READER_HOME: u32 = 0x110004
+priv const READER_END: u32 = 0x110005
+priv const READER_LEFT: u32 = 0x110006
+priv const READER_RIGHT: u32 = 0x110007
+priv const READER_RESIZE: u32 = 0x110008
+
+priv struct ReaderTerminal {
+    width: u64 = 0
+    height: u64 = 0
+    input: u64 = 0
+}
+
+priv fn reader_size(mut term: ReaderTerminal) -> bool needs { ApprovalOS } {
+    if term.input == 0 { return false }
+    let width = 0u64
+    let height = 0u64
+    if ApprovalOS.size(mut width, mut height) != 0 { return false }
+    term.width = width
+    term.height = height
+    true
+}
+
+priv fn reader_key(mut term: ReaderTerminal) -> Option<u32> needs { ApprovalOS, std.Unsafe } {
+    if term.input == 0 { return .None }
+    let key = ApprovalOS.key()
+    if key < 0 { return .None }
+    .Some(key.to_u32())
+}
+
+priv fn reader_close(mut term: ReaderTerminal) -> bool needs { ReaderOS, ApprovalOS, std.sys.Stdio } {
+    if term.input != 0 && ReaderOS.leave() != 0 { return false }
+    term.input = 0
+    true
+}
+
+priv fn reader_open(mut term: ReaderTerminal) -> bool needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe } {
+    if term.input != 0 { return false }
+    let status = ReaderOS.enter()
+    // A positive status leaves ownership with the caller for a cleanup retry.
+    if status >= 0 { term.input = 1 }
+    status == 0
+}
+
+priv fn reader_paint(frame: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out_no_sigpipe("\x1b[0m\x1b[2J\x1b[H") catch { std.sys.IoError { .. } => return false }
+    std.sys.Stdio.write_out_no_sigpipe(frame) catch { std.sys.IoError { .. } => return false }
+    true
+}

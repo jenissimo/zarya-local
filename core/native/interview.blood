@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: Apache-2.0
+// Parse model-proposed questions without granting the model an answer.
+priv struct InterviewOption {
+    label: str = ""
+    about: str = ""
+}
+priv struct InterviewQuestion {
+    question: str = ""
+    options: Vec<InterviewOption> = []
+}
+
+// Collapse Unicode whitespace so a label or description cannot manufacture
+// extra numbered lines; say() separately escapes terminal controls.
+priv fn interview_normalize(text: str) -> str {
+    let out = ""
+    let at = 0u64
+    let space = false
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        if std.text.is_whitespace(d.c) { if out.len() > 0 { space = true } }
+        else {
+            if space { out.push(" "); space = false }
+            out.push_char(d.c)
+        }
+        at += d.len
+    }
+    out
+}
+
+priv fn interview_keys(node: std.json.DocNode, option: bool) -> bool {
+    if !node.is_object() { return false }
+    let seen = 0u64
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let key = std.bytes.to_str(field.key()) ?? return false
+        let bit = if option {
+            match key { "label" => 1u64, "about" => 2u64, _ => 0u64 }
+        } else {
+            match key { "question" => 1u64, "options" => 2u64, _ => 0u64 }
+        }
+        if bit == 0 || (seen & bit) != 0 { return false }
+        seen = seen | bit
+    }
+    true
+}
+
+priv fn interview_args(node: std.json.DocNode, mut prompt: InterviewQuestion) -> str {
+    prompt = InterviewQuestion {}
+    if !interview_keys(node, false) { return "error: invalid or duplicate ask_user arguments" }
+    let q = (node.get("question") ?? return "error: question is required").as_str() ?? return "error: question must be a string"
+    let question = interview_normalize(q)
+    if question == "" { return "error: question must not be blank" }
+    let options = node.get("options") ?? return "error: ask_user needs two to four answers to choose from"
+    if !options.is_array() || options.len() < 2 || options.len() > 4 { return "error: ask_user needs two to four answers to choose from" }
+    let next = InterviewQuestion { question }
+    let items = options.elems()
+    while items.next(options) is .Some(item) {
+        let label = ""
+        let about = ""
+        if item.is_object() {
+            if !interview_keys(item, true) { return "error: invalid or duplicate answer fields" }
+            label = (item.get("label") ?? return "error: answer needs a label").as_str() ?? return "error: answer label must be a string"
+            if item.get("about") is .Some(value) { about = value.as_str() ?? return "error: answer description must be a string" }
+        } else { label = item.as_str() ?? return "error: answer must be a string or object" }
+        label = interview_normalize(label)
+        if label.ends_with(" (recommended)") { label = label[..label.len() - 14].clone() }
+        label = interview_normalize(label)
+        if label == "" { return "error: Give distinct, non-empty answer labels." }
+        let folded = index_lower(label)
+        for i in 0..next.options.len() {
+            if index_lower(next.options[i].label) == folded { return "error: Give distinct, non-empty answer labels." }
+        }
+        next.options.push(InterviewOption { label: move label, about: interview_normalize(about) })
+    }
+    prompt = move next
+    ""
+}
+
+// The input passed here comes only from the operator's line reader.
+priv fn interview_answer(prompt: InterviewQuestion, input: str) -> str {
+    let choice = std.num.parse_u64(input) ?? 0
+    if choice > 0 && choice <= prompt.options.len() {
+        let label = prompt.options[choice - 1].label
+        return "The user chose: $label"
+    }
+    "The user answered in their own words: $input"
+}
+
+priv fn interview_ask(prompt: InterviewQuestion, mut review: TaskReview, mut reader: std.io.StdinLineReader, language: UiLanguage) -> Option<str>
+    needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
+{
+    if !review_input_ready(mut reader) { return .None }
+    if !say(prompt.question, true) { return .None }
+    for i in 0..prompt.options.len() {
+        let n = i + 1
+        let option = prompt.options[i]
+        let label = option.label
+        let marker = if i != 0 { "" } else if language == .Russian { " (рекомендуется)" } else { " (recommended)" }
+        if !say("  $n. $label$marker", true) { return .None }
+        if option.about != "" {
+            let about = option.about
+            if !say("     $about", true) { return .None }
+        }
+    }
+    if !say(if language == .Russian { "Выберите номер или напишите свой ответ. Для отмены введите /cancel." }
+                else { "Choose a number or answer in your own words. Enter /cancel to stop." }, true) { return .None }
+    loop {
+        let line = read_prompt(mut reader) catch { ChatInputError { .. } => return .None }
+        let input = dialog_trim(line ?? "")
+        if review_cancelled(mut review, input, line is .None) { return .Some("error: No answer was given. Do not assume a choice.") }
+        if input.starts_with("//") { return .Some(interview_answer(prompt, input[1..].clone())) }
+        if !input.starts_with("/") { return .Some(interview_answer(prompt, input)) }
+        if !say(if language == .Russian { "Введите ответ, начните его с // для буквального слеша или введите /cancel для отмены." }
+                else { "Answer the question, use // for a literal slash or /cancel to stop." }, true) { return .None }
+    }
+}
+
+test "interview accepts both option shapes and strips recommendation marker" {
+    let doc = std.json.Doc.parse(r#"{"question":" What next? ","options":[{"label":"  First   choice (recommended)  ","about":"A\n choice"},"Second"]}"#)?
+    let prompt = InterviewQuestion {}
+    assert interview_args(doc.root(), mut prompt) == ""
+    assert prompt.question == "What next?" && prompt.options.len() == 2
+    assert prompt.options[0].label == "First choice" && prompt.options[0].about == "A choice"
+    assert interview_answer(prompt, "1") == "The user chose: First choice"
+    assert interview_answer(prompt, "a different way") == "The user answered in their own words: a different way"
+}
+
+test "interview refuses duplicates, unknown fields and empty labels" {
+    let doc = std.json.Doc.new()
+    let bad: Vec<str> = [
+        r#"{"question":"q","options":["КОТ","кот"]}"#,
+        r#"{"question":"q","options":["one"," one (recommended) "]}"#,
+        r#"{"question":"q","options":[" ","b"]}"#,
+        r#"{"question":"q","options":["a"]}"#,
+        r#"{"question":"q","options":["a","b"],"answer":"a"}"#,
+        r#"{"question":"q","options":[{"label":"a","label":"b"},"c"]}"#,
+        r#"{"question":"q","options":[{"label":"a","about":3},"b"]}"#,
+        r#"{"question":" ","options":["a","b"]}"#,
+    ]
+    for i in 0..bad.len() {
+        doc.parse_into(bad[i].clone())?
+        let prompt = InterviewQuestion {}
+        assert interview_args(doc.root(), mut prompt).starts_with("error: ")
+        assert prompt.options.len() == 0 && prompt.question == ""
+    }
+}

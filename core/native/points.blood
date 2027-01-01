@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+// Read-only recovery commands accept no paths from a point record. Validate
+// the identifier before opening a file and the digest before parsing its JSON.
+priv struct IterationPoint {
+    id: str
+    at: u64
+    bytes: u64
+    files: u64
+    kind: str
+    skipped: Vec<str>
+    stamp: str
+    tree: str
+    raw_size: u64
+}
+
+priv fn point_hex(text: [u8], n: u64) -> bool {
+    if text.len != n { return false }
+    for c in text {
+        if (c < '0' || c > '9') && (c < 'a' || c > 'f') { return false }
+    }
+    true
+}
+
+priv fn point_id(id: [u8]) -> bool {
+    id.len == 97 && id[32] == '-' && point_hex(id[..32], 32) && point_hex(id[33..], 64)
+}
+
+priv fn point_stamp(stamp: [u8], id: [u8]) -> bool {
+    stamp.len == 58 && id.len == 97 && stamp[32] == '-' && stamp[41] == '-'
+        && std.bytes.eq(stamp[..32], id[..32]) && point_hex(stamp[33..41], 8) && point_hex(stamp[42..], 16)
+}
+
+priv fn point_kind(kind: [u8]) -> bool {
+    if kind.len == 0 || kind.len > 64 { return false }
+    for c in kind {
+        if c != '-' && c != '_' && (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+            return false
+        }
+    }
+    true
+}
+
+// Both writers emit this exact set of keys. Check decoded keys as well as
+// their count so an escaped duplicate cannot shadow an earlier value.
+priv fn point_fields(root: std.json.DocNode) -> bool {
+    if !root.is_object() || root.len() != 7 { return false }
+    let fields = root.fields()
+    let seen = 0u64
+    while fields.next(root) is .Some(field) {
+        let name = std.bytes.to_str(field.key()) ?? return false
+        let bit = match name {
+            "at" => 1u64,
+            "bytes" => 2u64,
+            "files" => 4u64,
+            "kind" => 8u64,
+            "skipped" => 16u64,
+            "stamp" => 32u64,
+            "tree" => 64u64,
+            _ => return false,
+        }
+        if (seen & bit) != 0 { return false }
+        seen = seen | bit
+    }
+    seen == 127
+}
+
+priv fn point_skips(node: std.json.DocNode) -> Option<Vec<str>> {
+    // An exhausted walk may append "." after all entries were counted.
+    if !node.is_array() || node.len() > INVENTORY_ENTRIES + 1 { return .None }
+    let names: Vec<str> = []
+    let it = node.elems()
+    while it.next(node) is .Some(item) {
+        let name = item.as_str() ?? return .None
+        if name != "." && !entry_rule(name, .Valid) { return .None }
+        if names.len() > 0 && std.bytes.cmp(names[names.len() - 1], name) != .Less { return .None }
+        names.push(move name)
+    }
+    .Some(move names)
+}
+
+priv fn parse_point(id: str, data: [u8]) -> Option<IterationPoint> needs { SseHost } {
+    if !point_id(id) || data.len > INVENTORY_MANIFEST || journal_hash(data) != id[33..] { return .None }
+    let doc = std.json.Doc.new()
+    if decode(mut doc, data, detached_sink()) != .Ok { return .None }
+    let root = doc.root()
+    if !point_fields(root) { return .None }
+    let at = number(root.get("at")) ?? return .None
+    let bytes = number(root.get("bytes")) ?? return .None
+    let files = number(root.get("files")) ?? return .None
+    if files > INVENTORY_ENTRIES || bytes > INVENTORY_BYTES || bytes > files * PROJECT_BYTES { return .None }
+    let kind = (root.get("kind") ?? return .None).as_str() ?? return .None
+    let stamp = (root.get("stamp") ?? return .None).as_str() ?? return .None
+    let tree = (root.get("tree") ?? return .None).as_str() ?? return .None
+    if !point_kind(kind) || !point_stamp(stamp, id) || !point_hex(tree, 64) { return .None }
+    let skipped = point_skips(root.get("skipped") ?? return .None) ?? return .None
+    .Some(IterationPoint { id: id.clone(), at, bytes, files, kind, skipped, stamp, tree, raw_size: data.len })
+}
+
+priv fn read_point(dir: str, id: str) -> Option<IterationPoint> needs { ProjectFs, SseHost } {
+    if !point_id(id) { return .None }
+    let data = std.bytes.Bytes.new()
+    if store_read("$dir\\points\\$id", INVENTORY_MANIFEST, mut data) != .Present { return .None }
+    parse_point(id, data.view_of())
+}
+
+priv fn point_batch(data: [u8], mut ids: Vec<str>) -> bool {
+    let at = 0u64
+    loop {
+        if at + 68 > data.len { return false }
+        let next = std.bytes.load_u32_le(data, at).to_u64()
+        let attrs = std.bytes.load_u32_le(data, at + 56)
+        let length = std.bytes.load_u32_le(data, at + 60).to_u64()
+        if length == 0 || length % 2 != 0 || at + 68 + length > data.len { return false }
+        let units: Vec<u16> = []
+        for i in 0..length / 2 { units.push(std.bytes.load_u16_le(data, at + 68 + 2 * i)) }
+        let id = std.sys.utf16_slice_to_utf8(units) ?? return false
+        if id != "." && id != ".." && !id.starts_with(".tmp-") {
+            // Reject directories, devices and reparse points on enumeration.
+            // store_read rechecks the actual file handle, including link count.
+            if (attrs & 0x450) != 0 || ids.len() >= JOURNAL_POINTS || !point_id(id) { return false }
+            ids.push(move id)
+        }
+        if next == 0 { return true }
+        if next % 8 != 0 || next < 68 + length || at + next >= data.len { return false }
+        at += next
+    }
+}
+
+priv fn point_ids(dir: str) -> Option<Vec<str>> needs { ProjectFs } {
+    let name = store_name("$dir\\points") ?? return .None
+    let h = ProjectFs.open(name, 0x81, 3, 0, 3, 0x02200000, 0)
+    if h == std.u64.MAX || h == 0 { return .None }
+    defer { let _ = ProjectFs.close(h) }
+    if store_metadata(h, name, true) is .None { return .None }
+    let ids: Vec<str> = []
+    let buffer = std.bytes.Bytes.new()
+    buffer.resize(65536, 0)
+    loop {
+        if ProjectFs.list(h, 14, mut buffer.slice_mut(0, 65536), 65536) == 0 {
+            if ProjectFs.error() != 18 { return .None }
+            break
+        }
+        if !point_batch(buffer.view_of(), mut ids) { return .None }
+    }
+    ids.sort()
+    for i in 1..ids.len() {
+        if ids[i - 1] == ids[i] { return .None }
+    }
+    .Some(move ids)
+}
+
+// Re-encode the typed fields in the same order as the Rust reader. No raw
+// fragments from disk are concatenated into the response.
+priv fn point_row(point: IterationPoint) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"at\":")
+    out.push_u64(point.at)
+    out.push_str(",\"bytes\":")
+    out.push_u64(point.bytes)
+    out.push_str(",\"files\":")
+    out.push_u64(point.files)
+    out.push_str(",\"id\":")
+    std.json.push_str_bytes(mut out, point.id)
+    out.push_str(",\"kind\":")
+    std.json.push_str_bytes(mut out, point.kind)
+    out.push_str(",\"skipped\":[")
+    for i in 0..point.skipped.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str_bytes(mut out, point.skipped[i])
+    }
+    out.push_str("],\"stamp\":")
+    std.json.push_str_bytes(mut out, point.stamp)
+    out.push_str(",\"tree\":")
+    std.json.push_str_bytes(mut out, point.tree)
+    out.push_byte('}')
+    .Some(out.into_str() ?? return .None)
+}
+
+priv fn point_output(data: [u8]) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out_no_sigpipe(data) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn list_points(dir: str) -> u8 needs { ProjectFs, SseHost, std.sys.Stdio } {
+    let ids = point_ids(dir) ?? return fail_chat("Cannot read iteration directory.")
+    // Validate the entire list before touching stdout. Retain compact rows,
+    // dropping the parse tree and the raw input after each record.
+    let rows: Vec<str> = []
+    let total = 0u64
+    for i in 0..ids.len() {
+        let point = read_point(dir, ids[i]) ?? return fail_chat("Invalid or damaged iteration record.")
+        total += point.raw_size
+        if total > JOURNAL_BYTES { return fail_chat("Iteration storage limit exceeded.") }
+        let row = point_row(point) ?? return fail_chat("Cannot encode iteration record.")
+        rows.push(move row)
+    }
+    if !point_output("[") { return 1 }
+    for i in 0..rows.len() {
+        if i > 0 && !point_output(",") { return 1 }
+        // Escape bidi controls while preserving the decoded path in JSON.
+        let safe = console_line(rows[i])
+        if !point_output(safe.view_of()[..safe.len() - 1]) { return 1 }
+    }
+    if !point_output("]\n") { return 1 }
+    0
+}
+
+test "Iteration IDs are fixed lowercase hexadecimal components" {
+    let time = "0000000000000000000000000012d687"
+    let hash = journal_hash("abc")
+    assert point_id("$time-$hash")
+    assert !point_id("$time/$hash")
+    assert !point_id("$time-$hash.")
+    assert !point_hex("ABcd", 4)
+    assert !point_kind("")
+    assert !point_kind("before\n")
+    assert point_kind("after-1_done")
+}
+
+test "Both journal writers share the point schema and damaged records fail closed" {
+    let tree = Inventory {}
+    tree.skipped.push(".")
+    tree.skipped.push("src/я")
+    let hash = journal_hash("[{},{},[]]")
+    let .Some(valid) = journal_point(tree, "initial", hash, 1234567, 99, 1) else { assert false; return }
+    provide { std.Unsafe } {
+        provide { DetachedSse } {
+            let .Some(point) = parse_point(valid.id, valid.raw) else { assert false; return }
+            assert point.id == valid.id && point.tree == hash && point.skipped.len() == 2
+            let row = point_row(point) ?? ""
+            assert row.contains("\"id\":") && row.contains("[\".\",\"src/я\"]")
+            assert parse_point(valid.id, row) is .None
+            let time = valid.id[..32].clone()
+            for invalid in [valid.raw.replace("\"at\":1", "\"at\":1,\"extra\":2"),
+                            valid.raw.replace("\"at\":1", "\"at\":1,\"\\u0061t\":1"),
+                            valid.raw.replace("\"at\":1", "\"at\":1.0"),
+                            valid.raw.replace("\"bytes\":0", "\"bytes\":1"),
+                            valid.raw.replace("src/я", "../x"),
+                            valid.raw.replace("src/я", "a\\u001b[1m"),
+                            valid.raw.replace("initial", "initial\\n"),
+                            valid.raw.replace("00000063-", "0000006Z-"),
+                            valid.raw.replace(hash, "x")] {
+                let digest = journal_hash(invalid)
+                assert parse_point("$time-$digest", invalid) is .None
+            }
+        }
+    }
+}

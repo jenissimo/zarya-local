@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only the two fixed names are eligible. The host distinguishes a genuinely
+// absent name from an unsafe object or an unstable read.
+priv fn posix_guide_load(project: ProjectRoot, mut system: str) -> bool needs { ProjectFs } {
+    let data = Vec.filled<u8>(GUIDE_FILE_LIMIT + 1, 0)
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let n = ProjectFs.inspect(project.fd, 3, name, name.len(),
+                                  mut data.slice_mut(0, GUIDE_FILE_LIMIT + 1), GUIDE_FILE_LIMIT + 1)
+        if n == -3 { continue }
+        if n < 0 || n.to_u64() > GUIDE_FILE_LIMIT { return false }
+        let text = std.bytes.to_str(data.view_linear()[..n.to_u64()]) ?? return false
+        if name == "CLAUDE.md" {
+            // If the preferred guide appeared during fallback, refuse rather
+            // than silently select the less preferred file.
+            let probe = Vec.filled<u8>(1, 0)
+            if ProjectFs.inspect(project.fd, 3, "AGENTS.md", 9, mut probe.slice_mut(0, 1), 1) != -3 { return false }
+        }
+        return guide_append(mut system, name, text)
+    }
+    true
+}

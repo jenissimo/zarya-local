@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only the bundled next.lua receives the quick response, in a fresh VM.
+// Never pass a transcript or the persistent UI dispatcher here.
+priv fn quick_call(op: str, data: str) -> str needs { ChatLua, UiLua } {
+    let .Some(ui) = ui_vm_open(QUICK_HOST, QUICK_NEXT) else { return "" }
+    defer ui_vm_close(move ui)
+    ui_vm_invoke(ui, op, "", data) ?? ""
+}
+
+priv fn quick_ask() -> str needs { ChatLua, UiLua } {
+    quick_call("ask", "")
+}
+
+// A suggested message cannot run a command or expand a local file reference.
+priv fn quick_safe(line: str) -> bool {
+    if line == "" || line.starts_with("/") || line.contains("@") { return false }
+    let at = 0u64
+    while at < line.len() {
+        let d = std.text.decode_char(line, at)
+        if reader_unsafe(d.c) { return false }
+        at += d.len
+    }
+    true
+}
+
+priv fn quick_lines(answer: str) -> Vec<str> needs { ChatLua, UiLua } {
+    let lines: Vec<str> = []
+    let parsed = quick_call("lines", answer)
+    for raw in std.text.split(parsed, "\n") {
+        let line = chat_control_trim(raw)
+        if quick_safe(line) { lines.push(move line) }
+        if lines.len() == 3 { break }
+    }
+    lines
+}
+
+test "quick suggestions use the bundled prompt and Lua normalization" {
+    provide { ChatLua, UiLua } {
+        assert quick_ask().contains("up to 3 messages")
+        let lines = quick_lines("nothing.\n1. «Проверь тесты»\r\n- Проверь тесты\n* second\n3) third\nfourth")
+        assert lines.len() == 3
+        assert lines[0] == "Проверь тесты" && lines[1] == "second" && lines[2] == "third"
+        assert quick_lines(std.text.repeat("猫", 200)).len() == 1
+        assert quick_lines(std.text.repeat("猫", 201)).len() == 0
+    }
+}
+
+test "quick suggestions exclude terminal controls and local actions" {
+    provide { ChatLua, UiLua } {
+        assert quick_lines("1. /quit\nread @secret\nbad\x1b[1m").len() == 0
+        let unsafe_text = "bad\x00text\nbad\ttext\nbad"
+        unsafe_text.push_char(std.text.Char(0x2028))
+        unsafe_text.push("text")
+        assert quick_lines(unsafe_text).len() == 0
+        assert quick_lines("nothing").len() == 0
+    }
+}

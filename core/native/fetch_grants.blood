@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure permission state. The caller validates FetchArgs/FetchUrl, owns each
+// redirect chain and supplies the freshly loaded exact project grants.
+priv struct FetchGrants {
+    task: Vec<str> = []
+    session: Vec<str> = []
+    denied: Vec<str> = []
+}
+
+priv struct FetchChain { hosts: Vec<str> = [] }
+
+@derive(Copy, Eq)
+priv enum FetchPermit { Allow, Denied, Ask, SaveProject, Invalid }
+
+priv struct FetchOffer {
+    state: FetchPermit = .Invalid
+    prompt: str = ""
+    options: Vec<str> = []
+    group: Vec<str> = []
+}
+
+priv fn fetch_has(names: [str], host: str) -> bool {
+    for name in names { if name == host { return true } }
+    false
+}
+
+priv fn fetch_add(mut names: Vec<str>, host: str) {
+    if !fetch_has(names, host) { names.push(host.clone()) }
+}
+
+priv fn fetch_reset(mut grants: FetchGrants) {
+    grants.task.clear()
+    grants.denied.clear()
+}
+
+priv fn fetch_granted(grants: FetchGrants, project: [str], host: str) -> bool {
+    fetch_has(grants.task, host) || fetch_has(grants.session, host) || fetch_has(project, host)
+}
+
+// Match Rust's split-before-query redirect preview and 150-scalar limit.
+priv fn fetch_redirect_view(url: str) -> str {
+    let end = std.bytes.find_byte(url, 0, url.len(), '?')
+    let at = 0u64
+    let count = 0u64
+    while at < end && count < 150 {
+        at += std.text.decode_char(url, at).len
+        count += 1
+    }
+    let result = url[..at].clone()
+    if at < url.len() { result.push("…") }
+    result
+}
+
+// Call before every hop. A returned Allow is recorded for this chain; a new
+// chain starts empty. An unavailable project store must be supplied as [].
+priv fn fetch_offer(grants: FetchGrants, mut chain: FetchChain, project: [str],
+                   args: FetchArgs, url: FetchUrl, redirect: bool) -> FetchOffer {
+    if !fetch_host(url.host) || fetch_unsafe_text(url.full) || fetch_unsafe_text(args.why) || fetch_unsafe_text(args.path) {
+        return FetchOffer {}
+    }
+    if fetch_has(grants.denied, url.host) { return FetchOffer { state: .Denied } }
+    if fetch_has(chain.hosts, url.host) || fetch_granted(grants, project, url.host) {
+        fetch_add(mut chain.hosts, url.host)
+        return FetchOffer { state: .Allow }
+    }
+    let options: Vec<str> = ["Deny", "Allow once", "Allow for this session",
+                              "Always allow for this project", "Allow this host for this task"]
+    let group: Vec<str> = []
+    if !redirect {
+        if args.related.len() > 4 { return FetchOffer {} }
+        let proposed: Vec<str> = []
+        let total = 0u64
+        for raw in args.related {
+            let name = std.text.ascii_lower_str(raw)
+            if !fetch_host(name) { return FetchOffer {} }
+            if !fetch_has(proposed, name) {
+                total += name.len()
+                fetch_add(mut proposed, name)
+            }
+        }
+        if total > 180 { return FetchOffer {} }
+        for name in proposed {
+            if name != url.host && !fetch_granted(grants, project, name) && !fetch_has(grants.denied, name) {
+                group.push(name.clone())
+            }
+        }
+        if group.len() > 0 {
+            group.push(url.host.clone())
+            group.sort()
+            let label = ""
+            for i in 0..group.len() {
+                if i != 0 { label.push(", ") }
+                label.push(group[i])
+            }
+            let n = group.len()
+            options.push("Allow all $n hosts for this task\n$label")
+        }
+    }
+    let location = if redirect {
+        let safe = fetch_redirect_view(url.full)
+        "Redirect to $safe"
+    } else { url.full.clone() }
+    let host = url.host
+    let why = args.why
+    let prompt = "Allow HTTPS downloads from $host?\nGET $location\nReason from agent: $why"
+    if args.path != "" { let path = args.path; prompt.push("\nSave new file: $path") }
+    FetchOffer { state: .Ask, prompt, options, group }
+}
+
+// Indices match the displayed options. For SaveProject the caller MUST first
+// lock, reload, persist, and reload successfully, then call fetch_offer again
+// with the resulting project grants. No chain permission is granted here.
+// A missing selection is passed as 0 (deny). Rebuild the offer immediately
+// before this call so a stale group can never resurrect a denied host.
+priv fn fetch_choose(mut grants: FetchGrants, mut chain: FetchChain, project: [str],
+                    args: FetchArgs, url: FetchUrl, redirect: bool, choice: u64) -> FetchPermit {
+    if !fetch_host(url.host) { return .Invalid }
+    if fetch_has(grants.denied, url.host) { return .Denied }
+    let offer = fetch_offer(grants, mut chain, project, args, url, redirect)
+    if offer.state != .Ask { return offer.state }
+    match choice {
+        1 => {},
+        2 => fetch_add(mut grants.session, url.host),
+        3 => return .SaveProject,
+        4 => fetch_add(mut grants.task, url.host),
+        5 => {
+            if offer.group.len() == 0 { fetch_add(mut grants.denied, url.host); return .Denied }
+            for host in offer.group { fetch_add(mut grants.task, host) }
+        },
+        _ => { fetch_add(mut grants.denied, url.host); return .Denied },
+    }
+    fetch_add(mut chain.hosts, url.host)
+    .Allow
+}
+
+test "fetch once applies to a chain, denial overrides grants, reset is task local" {
+    let g = FetchGrants {}
+    let chain = FetchChain {}
+    let url = FetchUrl { host: "one.invalid", full: "https://one.invalid/a" }
+    let args = FetchArgs { url: url.clone(), why: "docs" }
+    let project: Vec<str> = []
+    assert fetch_offer(g, mut chain, project, args, url, false).state == .Ask
+    assert fetch_choose(mut g, mut chain, project, args, url, false, 1) == .Allow
+    assert fetch_offer(g, mut chain, project, args, url, true).state == .Allow
+    let other = FetchChain {}
+    assert fetch_offer(g, mut other, project, args, url, false).state == .Ask
+    assert fetch_choose(mut g, mut other, project, args, url, false, 0) == .Denied
+    let saved: Vec<str> = ["one.invalid"]
+    assert fetch_offer(g, mut chain, saved, args, url, false).state == .Denied
+    g.session.push("session.invalid")
+    fetch_reset(mut g)
+    assert g.denied.len() == 0 && g.task.len() == 0 && g.session.len() == 1
+}
+
+test "fetch group is explicit, exact, sorted, and redirects hide query" {
+    let g = FetchGrants {}
+    g.denied.push("denied.invalid")
+    let chain = FetchChain {}
+    let url = FetchUrl { host: "origin.invalid", full: "https://origin.invalid/a" }
+    let args = FetchArgs { url: url.clone(), why: "docs", related: ["CDN.invalid", "denied.invalid", "cdn.invalid", "api.invalid"] }
+    let project: Vec<str> = []
+    let offer = fetch_offer(g, mut chain, project, args, url, false)
+    assert offer.state == .Ask && offer.options.len() == 6 && offer.group.len() == 3
+    assert offer.group[0] == "api.invalid" && offer.group[1] == "cdn.invalid" && offer.group[2] == "origin.invalid"
+    assert fetch_choose(mut g, mut chain, project, args, url, false, 5) == .Allow
+    let target = FetchUrl { host: "cdn.invalid", full: "https://cdn.invalid/a?secret=value" }
+    assert fetch_offer(g, mut chain, project, args, target, true).state == .Allow
+    let unknown = FetchUrl { host: "sub.cdn.invalid", full: "https://sub.cdn.invalid/a?secret=value" }
+    let next = fetch_offer(g, mut chain, project, args, unknown, true)
+    assert next.state == .Ask && next.options.len() == 5 && !next.prompt.contains("secret")
+}
+
+test "project choice requires persisted grant and invalid group never widens scope" {
+    let g = FetchGrants {}
+    let chain = FetchChain {}
+    let url = FetchUrl { host: "one.invalid", full: "https://one.invalid/" }
+    let args = FetchArgs { url: url.clone(), why: "read" }
+    let empty: Vec<str> = []
+    assert fetch_choose(mut g, mut chain, empty, args, url, false, 3) == .SaveProject
+    assert chain.hosts.len() == 0 && fetch_offer(g, mut chain, empty, args, url, false).state == .Ask
+    let saved: Vec<str> = ["one.invalid"]
+    assert fetch_offer(g, mut chain, saved, args, url, false).state == .Allow
+    let bad = FetchArgs { url: url.clone(), why: "read", related: ["*.invalid"] }
+    let fresh = FetchChain {}
+    assert fetch_offer(g, mut fresh, empty, bad, url, false).state == .Invalid
+    assert fetch_redirect_view("https://one.invalid/a?secret=x") == "https://one.invalid/a…"
+    assert fetch_unsafe_text("bad\nmenu") && fetch_unsafe_text("bad\u{202e}text")
+}

@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: Apache-2.0
+// Shared in place with Rust, the document reader and Lua.
+@repr(C) @derive(Copy, Eq)
+pub struct TerminalCell {
+    pub ch: u32
+    pub fg: u32
+    pub bg: u32
+    pub attr: u32
+}
+
+// Resume at a cell boundary when the host grows the reusable output buffer.
+// pen is the one-based index at which another glyph can be sent without CUP.
+@repr(C)
+pub struct TerminalFrame {
+    pub width: u64 = 0
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub last_x: u64 = 0
+    pub last_y: u64 = 0
+    pub index: u64 = 0
+    pub used: u64 = 0
+    pub pen: u64 = 0
+    pub fg: u32 = 0
+    pub bg: u32 = 0
+    pub attr: u32 = 0
+    pub bare: bool = false
+}
+
+@inline
+priv fn terminal_copy(mut out: [u8], pos: u64, text: [u8]) -> u64 {
+    for j in 0u64..text.len { out[pos + j] = text[j] }
+    pos + text.len
+}
+
+priv fn terminal_move(mut out: [u8], pos: u64, x: u64, y: u64) -> u64 {
+    let p = terminal_copy(mut out, pos, b"\x1b[")
+    p = std.text.write_decimal(mut out, p, y + 1)
+    out[p] = ';'
+    p = std.text.write_decimal(mut out, p + 1, x + 1)
+    out[p] = 'H'
+    p + 1
+}
+
+priv fn terminal_rgb(mut out: [u8], pos: u64, rgb: u32, fg: bool) -> u64 {
+    if rgb >= 0xff000000 { return pos }
+    let p = terminal_copy(mut out, pos, if fg { b";38;2;" } else { b";48;2;" })
+    p = std.text.write_decimal(mut out, p, (rgb >> 16).to_u64())
+    out[p] = ';'
+    p = std.text.write_decimal(mut out, p + 1, ((rgb >> 8) & 255).to_u64())
+    out[p] = ';'
+    std.text.write_decimal(mut out, p + 1, (rgb & 255).to_u64())
+}
+
+priv fn terminal_style(mut out: [u8], pos: u64, c: TerminalCell) -> u64 {
+    let p = terminal_copy(mut out, pos, b"\x1b[0")
+    if (c.attr & 1) != 0 { p = terminal_copy(mut out, p, b";1") }
+    if (c.attr & 2) != 0 { p = terminal_copy(mut out, p, b";3") }
+    if (c.attr & 4) != 0 { p = terminal_copy(mut out, p, b";4") }
+    if (c.attr & 8) != 0 { p = terminal_copy(mut out, p, b";9") }
+    p = terminal_rgb(mut out, p, c.fg, true)
+    p = terminal_rgb(mut out, p, c.bg, false)
+    out[p] = 'm'
+    p + 1
+}
+
+@export("zarya_frame")
+pub fn terminal_frame(mut f: TerminalFrame, cells: [TerminalCell], mut shown: [TerminalCell],
+                      widths: [u8], mut out: [u8]) -> bool {
+    let i = f.index
+    let p = f.used
+    while i < cells.len {
+        let c = cells[i]
+        if c == shown[i] { i += 1; continue }
+        if c.ch == 0 { shown[i] = c; i += 1; continue }
+        // Sync + CUP (two u64) + SGR (all flags and both colors) + UTF-8.
+        if out.len - p < 128 { f.index = i; f.used = p; return false }
+        shown[i] = c
+        let first = p == 0
+        if first { p = terminal_copy(mut out, p, b"\x1b[?2026h\x1b[?25l") }
+        let x = i % f.width
+        if f.pen != i + 1 { p = terminal_move(mut out, p, x, i / f.width) }
+        if first || f.fg != c.fg || f.bg != c.bg || f.attr != c.attr {
+            p = terminal_style(mut out, p, c)
+            f.fg = c.fg
+            f.bg = c.bg
+            f.attr = c.attr
+        }
+        let ch = c.ch
+        if ch < 32 || (ch >= 127 && ch <= 159) || (ch >= 0xd800 && ch <= 0xdfff) || ch > 0x10ffff { ch = 32 }
+        let width = 1u64
+        if ch < 128 {
+            out[p] = ch.to_u8()
+            p += 1
+        } else {
+            // Same Unicode tables as the reader, four scalar widths per byte.
+            width = ((widths[(ch >> 2).to_u64()] >> ((ch & 3) * 2).to_u8()) & 3).to_u64()
+            let n = std.bytes.encode_utf8_at(mut out, p, ch) catch { std.Malformed { .. } => 0u64 }
+            p += n
+        }
+        f.pen = if x + width < f.width { i + width + 1 } else { 0u64 }
+        i += 1
+    }
+    let cx = if f.bare { 0xffffffffffffffffu64 } else { f.x }
+    let cy = if f.bare { 1u64 } else { f.y }
+    if p != 0 || cx != f.last_x || cy != f.last_y {
+        if out.len - p < 64 { f.index = i; f.used = p; return false }
+        let closing = p != 0
+        if f.bare { p = terminal_copy(mut out, p, b"\x1b[?25l") }
+        else {
+            p = terminal_move(mut out, p, cx, cy)
+            p = terminal_copy(mut out, p, b"\x1b[?25h")
+        }
+        if closing { p = terminal_copy(mut out, p, b"\x1b[?2026l") }
+        f.last_x = cx
+        f.last_y = cy
+    }
+    f.used = p
+    true
+}
+
+priv fn terminal_hex(mut out: [u8], pos: u64, color: u32) -> u64 {
+    let digits = b"0123456789abcdef"
+    let shift = if color > 0xfffffff { 32u32 } else if color > 0xffffff { 28u32 } else { 24u32 }
+    let p = pos
+    while shift > 0 {
+        shift -= 4
+        out[p] = digits[((color >> shift) & 15).to_u64()]
+        p += 1
+    }
+    out[p] = 7
+    p + 1
+}
+
+@export("zarya_osc")
+pub fn terminal_osc(title: bool, text: [u8], back: u32, fg: u32, mut out: [u8]) -> u64 {
+    if title {
+        let p = terminal_copy(mut out, 0, b"\x1b]0;")
+        p = terminal_copy(mut out, p, text)
+        out[p] = 7
+        return p + 1
+    }
+    if back > 0xffffff { return terminal_copy(mut out, 0, b"\x1b]111\x07\x1b]110\x07") }
+    let p = terminal_copy(mut out, 0, b"\x1b]11;#")
+    p = terminal_hex(mut out, p, back)
+    p = terminal_copy(mut out, p, b"\x1b]10;#")
+    terminal_hex(mut out, p, fg)
+}
+
+test "a changed continuation cell alone never opens a synchronized update" {
+    let empty = TerminalCell { ch: 0, fg: 1, bg: 2, attr: 3 }
+    let cells = [empty]
+    let shown = [TerminalCell { ch: 32, fg: 1, bg: 2, attr: 3 }]
+    let f = TerminalFrame { width: 1 }
+    let out: [u8; 128] = [0; 128]
+    assert terminal_frame(mut f, cells, mut shown, b"", mut out)
+    assert f.used == 0 && shown[0] == empty
+}

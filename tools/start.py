@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 
@@ -69,9 +70,32 @@ def save(prefix, profile):
         f.write("\n")
 
 
-def launch():
+def client_path(prefix, *, reference=False):
+    if os.name == "nt":
+        exe = prefix / "zarya.exe"
+        if not reference:
+            marker = prefix / "native-blood.txt"
+            expected = b"zarya-blood-v1\n"
+            try:
+                info = marker.lstat()
+            except FileNotFoundError:
+                raise ValueError("Missing Blood client marker") from None
+            if (not stat.S_ISREG(info.st_mode) or info.st_size != len(expected)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or marker.read_bytes() != expected):
+                raise ValueError("Invalid Blood client marker")
+        return exe
+    return prefix / ("zarya" if reference else "zarya-posix")
+
+
+def launch(*, reference=False):
     if any(arg in ("-m","--model") for arg in sys.argv[1:]):
         raise ValueError("This launcher uses the configured ID. Run zarya directly for another model")
+    exe = client_path(BASE, reference=reference)
+    if exe.is_symlink():
+        raise ValueError("Refusing a linked client")
+    if not exe.is_file():
+        raise ValueError("Missing reference client" if reference else "Missing installed Blood client")
     profile = json.loads((BASE / NAME).read_bytes())
     if not isinstance(profile, dict) or set(profile) != {"port","model","context"}:
         raise ValueError("Missing or malformed local-model.json")
@@ -79,10 +103,12 @@ def launch():
     model = live["model"]
     inherited = {k:v for k,v in os.environ.items()
                  if not k.upper().startswith("ZARYA_") or k.upper() in ("ZARYA_BASH","ZARYA_LANG","ZARYA_HOME","ZARYA_PROTECT",
-                                                       "ZARYA_REQUIRE_SANDBOX","ZARYA_STREAM_TIMEOUT")}
+                                                       "ZARYA_REQUIRE_SANDBOX","ZARYA_STREAM_TIMEOUT","ZARYA_NO_SESSION")}
     env = {**inherited, "ZARYA_URL": f"http://127.0.0.1:{live['port']}/v1",
            "ZARYA_MODEL": model, "ZARYA_CONTEXT": str(live["context"])}
-    exe = BASE / ("zarya.exe" if os.name == "nt" else "zarya")
+    if not reference and os.name == "nt":
+        value = os.environ.get("ZARYA_TUI", "1")
+        env["ZARYA_TUI"] = value if value in ("0", "1") else "1"
     return subprocess.call([exe, *sys.argv[1:]], env=env)
 
 

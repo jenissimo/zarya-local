@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure, bounded .gitignore rules for the Rust reader's traversal semantics.
+// Bases and relative names are slash-separated, without a trailing slash.
+priv const IGNORE_MAX_BYTES: u64 = 65536
+priv const IGNORE_MAX_RULES: u64 = 256
+priv const IGNORE_MAX_PATTERN: u64 = 256
+
+priv struct IgnoreRule {
+    base: str
+    pattern: str
+    path: bool
+    keep: bool
+    folder: bool
+    simple: GlobPlan
+    matcher: regex.Matcher
+}
+priv struct IgnoreRules { entries: Vec<IgnoreRule> = [], bytes: u64 = 0 }
+
+priv fn ignore_valid_path(path: str, empty: bool) -> bool {
+    if path == "" { return empty }
+    if path.len() > 4096 || path.starts_with("/") || path.ends_with("/") || path.contains("\\") || path.contains("\x00") { return false }
+    for part in std.text.split(path, "/") {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+// Like Rust str::trim_end, this also trims whitespace following a backslash.
+priv fn ignore_trim_end(line: str) -> str {
+    let end = line.len()
+    while end > 0 {
+        let from = line.floor_char_boundary(end - 1)
+        if !std.text.is_whitespace(std.text.decode_char(line, from).c) { break }
+        end = from
+    }
+    line[..end].clone()
+}
+
+// False means limits, malformed base, or a glob the bounded matcher could not
+// compile. It does not commit partial rules; the caller should report an
+// incomplete search instead of treating the missing rules as permission.
+// Refuse malformed metadata so traversal can mark this subtree incomplete.
+priv fn ignore_add(mut rules: IgnoreRules, base: str, data: [u8]) -> bool {
+    if !ignore_valid_path(base, true) || rules.bytes > IGNORE_MAX_BYTES || data.len > IGNORE_MAX_BYTES - rules.bytes { return false }
+    let text = std.bytes.to_str(data) ?? return false
+    let added: Vec<IgnoreRule> = []
+    for raw in std.text.split(text, "\n") {
+        let line = ignore_trim_end(raw)
+        if line == "" || line.starts_with("#") { continue }
+        let keep = line.starts_with("!")
+        if keep { line = line[1..].clone() }
+        let folder = line.ends_with("/")
+        if folder { line = line[..line.len() - 1].clone() }
+        // Rust records whether the untrimmed-leading-slash form had a slash.
+        let path = line.contains("/")
+        let at = 0u64
+        while at < line.len() && line.byte(at) == '/' { at += 1 }
+        let pattern = line[at..].clone()
+        if pattern.len() > IGNORE_MAX_PATTERN || rules.entries.len() + added.len() >= IGNORE_MAX_RULES { return false }
+        let plan = GlobPlan {}
+        let scratch: [u8; 1] = [0; 1]
+        let size = compile_glob(pattern, false, mut plan, mut scratch)
+        // Bound regex construction separately from the source byte cap.
+        if size > 4096 { return false }
+        let encoded = Vec.filled<u8>(size, 0)
+        if compile_glob(pattern, false, mut plan, mut encoded.slice_mut(0, size)) != size { return false }
+        let expression = std.bytes.to_str(encoded.view_linear()) ?? return false
+        let syntax = if IGNORE_FOLD { "(?i:$expression)" } else { expression }
+        let matcher = regex.Matcher.compile(syntax, regex.CompileOptions { budget: .Runtime }) catch {
+            regex.Refused { .. } => return false
+        }
+        added.push(IgnoreRule { base: base.clone(), pattern, path, keep, folder, simple: plan, matcher })
+    }
+    rules.bytes += data.len
+    for entry in move added { rules.entries.push(move entry) }
+    true
+}
+
+// Last matching applicable rule wins. Callers must prune ignored directories:
+// as with Rust, a child cannot be re-included if its parent is never visited.
+priv fn ignore_skips(rules: IgnoreRules, relative: str, directory: bool) -> bool {
+    if !ignore_valid_path(relative, false) { return true }
+    let n = rules.entries.len()
+    while n > 0 {
+        n -= 1
+        let rule = rules.entries[n]
+        if rule.folder && !directory { continue }
+        let offset = 0u64
+        if rule.base != "" {
+            if relative.len() <= rule.base.len() || !relative.starts_with(rule.base) || relative.byte(rule.base.len()) != '/' { continue }
+            offset = rule.base.len() + 1
+        }
+        let subpath = relative[offset..]
+        let slash = subpath.rfind("/") ?? subpath.len()
+        let value = if rule.path { subpath.clone() } else if slash < subpath.len() { subpath[slash + 1..].clone() } else { subpath.clone() }
+        let matched = if rule.simple.simple && path_glob_ascii(rule.pattern) && path_glob_ascii(value) {
+            match_glob(rule.simple, rule.pattern, value, IGNORE_FOLD)
+        } else { regex.is_match(rule.matcher, value) }
+        if matched { return !rule.keep }
+    }
+    false
+}
+
+test "ignore uses ordered negation and exact subtree bases" {
+    let rules = IgnoreRules {}
+    assert ignore_add(mut rules, "", "*.tmp\n!keep.tmp\n/build\ncache/\n")
+    assert ignore_add(mut rules, "src", "!keep.tmp\nsecret/*.rs\n")
+    assert ignore_skips(rules, "src/x.tmp", false)
+    assert !ignore_skips(rules, "src/keep.tmp", false)
+    assert ignore_skips(rules, "build", false) && !ignore_skips(rules, "src/build", false)
+    assert ignore_skips(rules, "cache", true) && !ignore_skips(rules, "cache", false)
+    assert ignore_skips(rules, "src/secret/A.RS", false) == IGNORE_FOLD
+    assert !ignore_skips(rules, "other/secret/a.rs", false)
+}
+
+test "ignore supports stars classes escapes and literal braces" {
+    let rules = IgnoreRules {}
+    assert ignore_add(mut rules, "", "**/*.rs\n\\#name\n\\!name\nx.{rs,py}\n[ab]?.txt\n")
+    assert ignore_skips(rules, "a.rs", false) && ignore_skips(rules, "deep/A.RS", false) == IGNORE_FOLD
+    assert ignore_skips(rules, "#name", false) && ignore_skips(rules, "!name", false)
+    assert ignore_skips(rules, "x.{rs,py}", false) && !ignore_skips(rules, "x.py", false)
+    assert ignore_skips(rules, "a1.txt", false) && !ignore_skips(rules, "c1.txt", false)
+}
+
+test "ignore bounds and invalid files cannot partially add rules" {
+    let rules = IgnoreRules {}
+    assert ignore_add(mut rules, "", "ok\n")
+    let large: Vec<u8> = Vec.filled(IGNORE_MAX_BYTES, 'x')
+    assert !ignore_add(mut rules, "", large.view_linear())
+    assert ignore_skips(rules, "ok", false) && rules.entries.len() == 1
+    assert !ignore_add(mut rules, "../outside", "x")
+    let too_long = "new\n"; for _ in 0..257 { too_long.push("x") }
+    assert !ignore_add(mut rules, "", too_long) && rules.entries.len() == 1
+    assert !ignore_skips(rules, "new", false)
+    assert !ignore_add(mut rules, "", b"new\n\xff") && rules.entries.len() == 1
+    assert ignore_trim_end("foo\\ \t") == "foo\\"
+}

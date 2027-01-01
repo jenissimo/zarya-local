@@ -1,0 +1,46 @@
+// Standalone agent with project tools via Win32 and an embedded Lua prompt.
+Package {
+    name: "zarya"
+    deps: [Dep { name: "regex", source: .Path { path: "../regex" }, caps: [] }]
+    entry: "main"
+    caps: [.Env, .Stdio, .Net, .Clock, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "zv_abi", "zpl_open", "zpl_step", "zpl_close", "zarya_clip_picture",
+            "luaL_newstate", "luaL_openlibs", "lua_close", "luaL_loadbufferx",
+            "lua_pushlstring", "lua_pushnumber", "lua_pcall", "lua_tolstring",
+            "lua_tonumber", "lua_type", "lua_pushvalue", "lua_settop", "memcpy",
+            "WSAStartup", "WSACleanup", "GetAddrInfoW", "FreeAddrInfoW",
+            "CreateFileW", "GetFinalPathNameByHandleW",
+            "SetConsoleMode", "GetConsoleCursorInfo", "SetConsoleCursorInfo", "PeekConsoleInputW",
+            "GetStdHandle", "GetConsoleMode", "GetConsoleScreenBufferInfo", "ReadConsoleInputW", "FlushConsoleInputBuffer",
+            "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFullPathNameW",
+            "GetSystemTimePreciseAsFileTime", "GetLocalTime", "GetCurrentProcessId",
+            "OpenProcess", "QueryFullProcessImageNameW", "GetProcessTimes", "CreateToolhelp32Snapshot",
+            "Process32FirstW", "Process32NextW", "GetExtendedTcpTable",
+            "GetConsoleWindow", "IsWindowVisible", "GetCurrentConsoleFontEx",
+            "GlobalAlloc", "GlobalLock", "GlobalUnlock", "GlobalFree",
+            "SetLastError", "OpenClipboard", "EmptyClipboard", "SetClipboardData", "CloseClipboard",
+            "GetLastError", "CloseHandle", "ReadFile", "CompareStringOrdinal", "SetFilePointerEx",
+            "DeviceIoControl", "QueryDosDeviceW",
+            "CreateDirectoryW", "WriteFile", "FlushFileBuffers", "MoveFileExW",
+            "ReplaceFileW", "SetFileInformationByHandle", "SetEndOfFile", "BCryptGenRandom",
+            "MultiByteToWideChar", "GetStringTypeW",
+            "GetSystemDirectoryW", "GetCurrentProcess", "DuplicateHandle", "CreateJobObjectW",
+            "SetInformationJobObject", "IsProcessInJob", "AssignProcessToJobObject",
+            "LocalAlloc", "LocalFree", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute",
+            "DeleteProcThreadAttributeList", "CreateProcessW", "ResumeThread", "TerminateProcess",
+            "GetEnvironmentStringsW", "FreeEnvironmentStringsW",
+            "LoadLibraryExW", "GetProcAddress", "FreeLibrary",
+            "GetProcessId", "CreateEventW", "SetEvent", "WaitForSingleObject", "GetExitCodeProcess", "QueryInformationJobObject",
+            "TerminateJobObject", "CreatePipe", "PeekNamedPipe", "Sleep",
+            "zarya_win_sandbox_open", "zarya_win_sandbox_close", "zarya_win_launch",
+            "zarya_win_id", "zarya_win_wait", "zarya_win_active", "zarya_win_left",
+            "zarya_win_kill", "zarya_win_release", "zarya_risk"
+        ]
+        windows: Link {
+            lib_dirs: ["lib"]
+            libs: ["luajit", "zarya_radio", "zarya_plugins", "winmm", "avrt", "ws2_32", "bcrypt", "iphlpapi", "user32", "gdi32", "gdiplus", "ole32"]
+        }
+    }
+}

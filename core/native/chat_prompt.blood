@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: Apache-2.0
+// One editable row in the primary screen. The scrollback above it belongs to
+// the user. Readers and decision prompts own the console only after we close.
+priv fn chat_prompt_width(c: u32) -> u64 {
+    if reader_unsafe(c) { 1 } else { std.text.char_width(std.text.Char(c)) }
+}
+
+// Work on the visible slice around the caret even for very large pasted
+// prompts. Bound runs of combining marks on both sides of the caret.
+priv fn chat_prompt_row(chars: [u32], pos: u64, width: u64, style: ThemeColors) -> str {
+    chat_labeled_row(chars, pos, width, style, "")
+}
+
+// Prefix is host-generated ASCII only. Keep the editable text and cursor
+// within one row, including when a live draft scrolls horizontally.
+priv fn chat_labeled_row(chars: [u32], pos: u64, width: u64, style: ThemeColors, label: str) -> str {
+    let out = "\r\x1b[2K"
+    let prefix = if width >= label.len() + 7 { label.clone() } else { "" }
+    if width < 7 { out.push(">"); return out }
+    let room = width - 4 - prefix.len()
+    let at = std.num.min(pos, chars.len)
+    let left = at
+    let before = 0u64
+    let budget = if at == chars.len { room } else { room * 3 / 4 }
+    while left > 0 && at - left < 2048 {
+        let w = chat_prompt_width(chars[left - 1])
+        if before + w > budget { break }
+        before += w
+        left -= 1
+    }
+    out.push(theme_escape(style.accent, style.back))
+    out.push(prefix)
+    out.push(if left == 0 { "› " } else { "‹ " })
+    out.push(theme_escape(style.text, style.back))
+    let used = 0u64
+    let i = left
+    while i < chars.len && i < at + 2048 {
+        let c = chars[i]
+        let w = chat_prompt_width(c)
+        if used + w > room { break }
+        if c == 10 { out.push("↵") }
+        else if reader_unsafe(c) { out.push("?") }
+        else { out.push_char(std.text.Char(c)) }
+        used += w
+        i += 1
+    }
+    if i < chars.len { out.push("…") }
+    let column = 3 + before + prefix.len()
+    out.push("\x1b[0m\x1b[")
+    out.push("$column")
+    out.push("G")
+    out
+}
+
+priv fn chat_action(input: ChatKey) -> Option<EditorInput> {
+    match input.key {
+        READER_LEFT => .Some(.Left),
+        READER_RIGHT => .Some(.Right),
+        READER_UP => .Some(.Up),
+        READER_DOWN => .Some(.Down),
+        READER_HOME => .Some(.Home),
+        READER_END => .Some(.End),
+        CHAT_DELETE => .Some(.Delete),
+        8 => .Some(.Back),
+        13 => .Some(.Enter),
+        _ => if input.key <= 0x10ffff && !reader_field_control(input.key) { .Some(.Type) } else { .None },
+    }
+}
+
+priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeColors, mut ui: TuiScreen, mut images: str, language: UiLanguage) -> Option<str>
+    needs { QuickPrompt, ImagePaste, ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, Activity } fails { ChatInputError }
+{
+    let draft = std.mem.replace(mut ui.unsent, ChatDraft {})
+    draft.place = past.entries.len()
+    let overflow = false
+    let dirty = ui.enabled
+    let scenes = Activity.scenes()
+    let juice = scenes && ui.enabled && Activity.scene("juice")
+    let burst = TuiReaction { kind: ui.reaction }
+    ui.reaction = 0
+    let open = scenes && Activity.scene("state")
+    let resumed: Option<ChatKey> = .None
+    let pending = QuickPrompt.enabled() && !open
+    let choices: Vec<str> = []
+    if open { QuickPrompt.cancel() }
+    loop {
+        if open {
+            let surface = SceneSurface {}
+            let outcome = scene_idle(mut term, ui, mut surface)
+            let _ = Activity.scene("close")
+            open = false
+            if !scene_leave(mut surface, ui, false) || !chat_terminal_width(mut term) { fail ChatInputError {} }
+            let resume = outcome ?? fail ChatInputError {}
+            resumed = surface.resume_key
+            if !Activity.save_scene() && !tui_message(mut ui, .Fail, "Could not save the visual preference.") {
+                fail ChatInputError {}
+            }
+            if !resume { return .None }
+            dirty = ui.enabled
+        }
+        if dirty {
+            if ui.crt && tui_fit(mut ui) {
+                ui.header = Activity.tube(ui.history.width, ui.history.height + 3, ui.colors.back) ?? std.bytes.Bytes.new()
+            }
+            if choices.len() == 0 {
+                if !tui_paint(mut ui) { fail ChatInputError {} }
+            } else if !quick_paint(mut ui, choices.view_linear()) { fail ChatInputError {} }
+            dirty = false
+        }
+        if term.next >= term.last_text && term.remaining == 0 {
+            let row = if overflow { "\r\x1b[2KInput too long. Esc to clear." }
+                else { chat_prompt_row(draft.chars.view_linear(), chat_editor_position(draft), term.width, style) }
+            if !reader_write(row) { fail ChatInputError {} }
+            if juice && burst.kind != 0 && resumed is .None && !overflow {
+                let outcome = tui_juice(mut term, ui, burst, row) ?? fail ChatInputError {}
+                if outcome is .Key(key) { resumed = .Some(key) }
+                if !tui_paint(mut ui) || !reader_write(row) { fail ChatInputError {} }
+            }
+        }
+        burst = TuiReaction {}
+        let event = if resumed is .Some(key) {
+            let first = key
+            resumed = .None
+            first
+        } else if scenes || pending || choices.len() != 0 {
+            term.quick_keys = choices.len() != 0
+            let next = chat_terminal_poll(mut term, if pending { 40u32 } else { 0x7fffffffu32 }) ?? fail ChatInputError {}
+            // A silent server must not cause idle editor redraws.
+            while pending && next is .Timeout {
+                let .Some(lines) = QuickPrompt.poll() else {
+                    next = chat_terminal_poll(mut term, 40) ?? fail ChatInputError {}
+                    continue
+                }
+                pending = false
+                choices = quick_visible(lines.view_linear(), ui)
+                dirty = choices.len() != 0
+            }
+            let .Key(key) = next else { continue }
+            key
+        } else { chat_terminal_key(mut term) ?? fail ChatInputError {} }
+        if pending || choices.len() != 0 {
+            QuickPrompt.cancel()
+            pending = false
+            term.quick_keys = false
+            if choices.len() != 0 {
+                dirty = true
+                if event.alt && !event.ctrl && !event.shift && event.key >= '1' && event.key <= '3' {
+                    let index = event.key.to_u64() - 49
+                    if index < choices.len() {
+                        if !chat_terminal_submit(mut term) { fail ChatInputError {} }
+                        return .Some(choices[index].clone())
+                    }
+                }
+                choices.clear()
+                if event.key == CHAT_MOUSE { continue }
+            }
+        }
+        if event.key == CHAT_F7 || event.key == CHAT_F8 {
+            open = scenes && Activity.scene(if event.key == CHAT_F7 { "matrix" } else { "open" })
+            continue
+        }
+        if event.key == READER_RESIZE {
+            if ui.selection.active {
+                let _ = tui_selection_clear(mut ui.selection)
+                ui.status = ""
+            }
+            if !chat_terminal_width(mut term) { fail ChatInputError {} }
+            dirty = ui.enabled
+            continue
+        }
+        if ui.enabled {
+            if event.key == CHAT_MOUSE {
+                dirty = tui_mouse(mut ui, event)
+                if juice && dirty && event.flags == 4 {
+                    burst = tui_edge(ui, (event.buttons & 0x80000000) != 0)
+                } else if juice && dirty && event.flags == 0 && event.buttons == 0 && !ui.selection.active {
+                    burst = TuiReaction { kind: 1, x: event.x, y: event.y }
+                }
+                continue
+            }
+            if ui.selection.active {
+                if event.key == 3 && ui.selection.moved {
+                    tui_copy_selection(mut ui)
+                    dirty = true
+                    continue
+                }
+                let _ = tui_selection_clear(mut ui.selection)
+                ui.status = "Selection cleared"
+                dirty = true
+                if event.key == 27 { continue }
+            }
+            if tui_navigation(event) is .Some(scroll) {
+                tui_history_scroll(mut ui.history, scroll)
+                if juice { burst = tui_edge(ui, event.key == READER_PGDN || event.key == READER_END) }
+                dirty = true
+                continue
+            }
+        }
+        if event.key == 3 { return .None }
+        if event.key == CHAT_PASTE {
+            if overflow { continue }
+            let before = image_count(images)
+            let .Some(ok) = ImagePaste.attach(mut images, mut draft) else { continue }
+            let count = image_count(images)
+            let note = if !ok {
+                if language == .Russian { "Не удалось прикрепить содержимое буфера. Проверь формат, размер и доступ к файлам." }
+                else { "Cannot attach clipboard image. Check format, size and project access." }
+            } else if count > before {
+                if language == .Russian { "Изображений прикреплено: $count · /image off" }
+                else { "Clipboard image attached · $count selected · /image off" }
+            } else if language == .Russian { "Пути из буфера вставлены" } else { "Clipboard paths inserted" }
+            if !ui.enabled && !reader_write("\r\x1b[2K") { fail ChatInputError {} }
+            if !tui_message(mut ui, if ok { .Note } else { .Fail }, note) { fail ChatInputError {} }
+            dirty = ui.enabled
+            continue
+        }
+        if event.key == 27 {
+            draft = chat_editor_start(past)
+            if images != "" {
+                images = ""
+                if !ui.enabled && !reader_write("\r\x1b[2K") { fail ChatInputError {} }
+                if !tui_message(mut ui, .Note, ui_word(language, "Image cleared.")) { fail ChatInputError {} }
+                dirty = ui.enabled
+            }
+            overflow = false
+            continue
+        }
+        // Never submit a silently truncated draft on the tail of a paste.
+        if overflow { continue }
+        if event.key == 13 && !event.shift && !event.alt && !event.ctrl {
+            if !chat_terminal_submit(mut term) { fail ChatInputError {} }
+            return .Some(chat_editor_take(draft))
+        }
+        let action = chat_action(event) ?? continue
+        let room = std.num.max(term.width.saturating_sub(4), 2u64)
+        let before = draft.chars.len()
+        if !chat_editor_step(mut draft, past, action, event.key, event.ctrl, event.alt, room) { overflow = true }
+        if juice && before != draft.chars.len() {
+            burst = TuiReaction { kind: if draft.chars.len() > before { 7 } else { 8 },
+                x: chat_editor_position(draft), y: draft.chars.len() }
+        }
+    }
+}
+
+priv fn chat_prompt(past: ChatPast, theme: ThemeState, mut ui: TuiScreen) -> Option<str>
+    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env, Activity } fails { ChatInputError }
+{
+    let images = ""
+    provide { NoImagePaste, NoQuick } { chat_prompt_edit(past, theme, mut ui, mut images, .English)? }
+}
+
+priv fn chat_prompt_edit(past: ChatPast, theme: ThemeState, mut ui: TuiScreen, mut images: str, language: UiLanguage) -> Option<str>
+    needs { QuickPrompt, ImagePaste, ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env, Activity } fails { ChatInputError }
+{
+    let palette = theme_current(theme) ?? fail ChatInputError {}
+    let old = ui.colors
+    ui.colors = palette.colors
+    if !tui_open(mut ui) { fail ChatInputError {} }
+    let term = ChatTerminal { mouse: ui.enabled }
+    if !chat_terminal_open(mut term) { fail ChatInputError {} }
+    if ui.arrive {
+        ui.arrive = false
+        if ui.enabled && Activity.scenes() && !tui_arrival(mut term, ui) {
+            let _ = chat_terminal_close(mut term)
+            fail ChatInputError {}
+        }
+    }
+    if ui.enabled && ui.animate {
+        ui.animate = false
+        if !ui.tiny && std.sys.Env.var("ZARYA_MOTION") != .Some("0") &&
+           !tui_transition(mut term, ui, old) {
+            let _ = chat_terminal_close(mut term)
+            fail ChatInputError {}
+        }
+    }
+    let result = chat_prompt_loop(mut term, past, palette.colors, mut ui, mut images, language) catch { ChatInputError {} => {
+        let _ = chat_terminal_close(mut term)
+        fail ChatInputError {}
+    }}
+    let printed = reader_write(if ui.active { "\x1b[0m\r\x1b[2K" } else { "\x1b[0m\r\n" })
+    let closed = chat_terminal_close(mut term)
+    if !closed || !printed { fail ChatInputError {} }
+    result
+}
+
+test "prompt redraw bounds the viewport and never replays control codes" {
+    let chars: [u32; 7] = [0x732b, 0x301, 27, 91, 48, 109, 10]
+    let row = chat_prompt_row(chars, 1, 20, theme_base())
+    assert row.contains("猫\u{301}?[0m↵") && row.ends_with("\x1b[5G")
+    let end = chat_prompt_row(chars, 7, 8, theme_base())
+    assert end.contains("‹ ") && end.ends_with("\x1b[7G")
+    assert !chat_prompt_row(chars, 0, 1, theme_base()).contains("猫")
+}

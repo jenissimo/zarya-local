@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure HTTPS transfer bookkeeping. curl's private metadata is never exposed
+// in errors; redirect validation is the caller's responsibility.
+priv const FETCH_TEXT_LIMIT: u64 = 4 * 1024 * 1024
+priv const FETCH_FILE_LIMIT: u64 = 256 * 1024 * 1024
+
+priv struct FetchResult {
+    redirect: str = ""
+    error: str = ""
+}
+
+priv fn fetch_seconds(limit: u64, received: u64) -> u64 {
+    if limit <= FETCH_TEXT_LIMIT { return 900 }
+    900 + std.num.min(std.num.min(received, limit) / (96 * 1024), 2700u64)
+}
+
+priv fn fetch_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+priv fn fetch_support(version: str) -> bool {
+    let at = 0u64
+    while at < version.len() && fetch_space(version.byte(at)) { at += 1 }
+    while at < version.len() && !fetch_space(version.byte(at)) { at += 1 }
+    while at < version.len() && fetch_space(version.byte(at)) { at += 1 }
+    let end = at
+    while end < version.len() && !fetch_space(version.byte(end)) { end += 1 }
+    let token: [u8] = version[at..end]
+    let first = std.bytes.find_byte(token, 0, token.len(), '.')
+    if first == token.len() { return false }
+    let second = std.bytes.find_byte(token, first + 1, token.len(), '.')
+    let major = http_uint(token[..first], 10) ?? return false
+    let minor = http_uint(token[first + 1..second], 10) ?? return false
+    if major > 0xffffffffu64 || minor > 0xffffffffu64 { return false }
+    major > 8 || (major == 8 && minor >= 10)
+}
+
+// A partial line is never a completed HTTP header line.
+priv fn fetch_line(metadata: [u8], mut at: u64) -> Option<[u8]> from { metadata } {
+    let lf = std.bytes.find_byte(metadata, at, metadata.len(), '\n')
+    if lf == metadata.len() { return .None }
+    let end = lf
+    while end > at && fetch_space(metadata[end - 1]) { end -= 1 }
+    let line = metadata[at..end]
+    at = lf + 1
+    .Some(line)
+}
+
+// Like https.rs, only the first completed non-informational 200..205 head
+// supplies a denominator. Never use trailers, redirects or chunked heads.
+priv fn fetch_length(metadata: [u8]) -> Option<u64> {
+    let at = 0u64
+    loop {
+        let status = fetch_line(metadata, mut at) ?? return .None
+        if status.len() < 5 || !std.bytes.eq(status[..5], "HTTP/") { return .None }
+        let space = std.bytes.find_byte(status, 5, status.len(), ' ')
+        if space == status.len() { return .None }
+        let end = std.bytes.find_byte(status, space + 1, status.len(), ' ')
+        let code = status[space + 1..end]
+        if code.len() != 3 { return .None }
+        for c in code { if c < '0' || c > '9' { return .None } }
+        if code[0] == '1' {
+            loop {
+                let line = fetch_line(metadata, mut at) ?? return .None
+                if line.len() == 0 { break }
+            }
+            continue
+        }
+        if code[0] != '2' || code[1] != '0' || code[2] > '5' { return .None }
+        let total = 0u64
+        let seen = false
+        loop {
+            let line = fetch_line(metadata, mut at) ?? return .None
+            if line.len() == 0 { return if seen { .Some(total) } else { .None } }
+            let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+            if colon == line.len() { return .None }
+            if std.bytes.eq_ignore_ascii_case(line, 0, colon, "transfer-encoding") { return .None }
+            if std.bytes.eq_ignore_ascii_case(line, 0, colon, "content-length") {
+                let value = std.bytes.trim_ascii(line[colon + 1..])
+                if seen || value.len() == 0 { return .None }
+                for c in value { if c < '0' || c > '9' { return .None } }
+                total = http_uint(value, 10) ?? return .None
+                seen = true
+            }
+        }
+    }
+}
+
+priv fn fetch_amount(metadata: [u8], limit: u64, received: u64) -> Option<u64> {
+    let total = fetch_length(metadata) ?? return .None
+    if total == 0 || total < received || total > limit { return .None }
+    .Some(total)
+}
+
+priv fn fetch_finish(metadata: [u8], limit: u64, received: u64) -> FetchResult {
+    let missing = "Invalid HTTPS response metadata"
+    let split = std.bytes.rfind_byte(metadata, '\n') ?? return FetchResult { error: missing }
+    let doc = std.json.Doc.parse_bytes_with(metadata[split + 1..], std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => return FetchResult { error: missing },
+    }
+    let root = doc.root()
+    let code = (root.get("http_code") ?? return FetchResult { error: missing }).as_u64() ?? return FetchResult { error: missing }
+    if code == 301 || code == 302 || code == 303 || code == 307 || code == 308 {
+        let url = (root.get("redirect_url") ?? return FetchResult { error: "Redirect without an HTTPS URL" }).as_str() ?? return FetchResult { error: "Redirect without an HTTPS URL" }
+        if url == "" { return FetchResult { error: "Redirect without an HTTPS URL" } }
+        return FetchResult { redirect: move url }
+    }
+    if code >= 200 && code <= 205 {
+        if received > limit { return FetchResult { error: "Download exceeds the size limit" } }
+        if fetch_length(metadata[..split]) is .Some(total) {
+            if total != received { return FetchResult { error: "HTTPS response length mismatch" } }
+        }
+        return FetchResult {}
+    }
+    FetchResult { error: "HTTPS GET returned HTTP $code" }
+}
+
+test "fetch timeout credit and curl version support" {
+    assert fetch_seconds(FETCH_FILE_LIMIT, 0) == 900
+    assert fetch_seconds(FETCH_FILE_LIMIT, 96 * 1024 - 1) == 900
+    assert fetch_seconds(FETCH_FILE_LIMIT, 96 * 1024) == 901
+    assert fetch_seconds(FETCH_TEXT_LIMIT, FETCH_TEXT_LIMIT) == 900
+    assert fetch_seconds(FETCH_FILE_LIMIT, FETCH_FILE_LIMIT) == 3600
+    for version in ["curl 7.87.1", "curl 8.9.1", "", "curl x.y"] { assert !fetch_support(version) }
+    for version in ["curl 8.10.0 (Windows)", "curl 8.23.0", "curl 9.0.0"] { assert fetch_support(version) }
+}
+
+test "fetch progress uses only complete unambiguous success heads" {
+    let head: [u8] = "HTTP/1.1 103 Early Hints\r\nContent-Length: 88\r\n\r\nHTTP/2 200\r\ncOnTeNt-LeNgTh:\t6\r\n\r\n"
+    for end in 0..head.len() { assert fetch_amount(head[..end], 6, 3) is .None }
+    assert fetch_amount(head, 6, 3) == .Some(6u64)
+    assert fetch_amount(head, 5, 3) is .None
+    assert fetch_amount(head, 6, 7) is .None
+    for bad in ["HTTP/1.1 200 OK\r\n\r\nContent-Length: 8\r\n\r\n",
+        "HTTP/2 200\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/3 200\nContent-Length: 4\nContent-Length: 123\n\n",
+        "HTTP/2 200\nContent-Length: +4\n\n", "HTTP/2 302\r\nContent-Length: 4\r\n\r\n"] {
+        assert fetch_amount(bad, 100, 0) is .None
+    }
+}
+
+test "fetch finish verifies status, size and does not disclose metadata" {
+    let meta: [u8] = "HTTP/2 200\r\nContent-Length: 4\r\n\r\n\n{\"http_code\":200}"
+    assert fetch_finish(meta, 10, 4).error == ""
+    assert fetch_finish(meta, 10, 3).error == "HTTPS response length mismatch"
+    assert fetch_finish(meta, 3, 4).error == "Download exceeds the size limit"
+    let redirect = fetch_finish("\n{\"http_code\":302,\"redirect_url\":\"https://example.com/?token=secret\"}", 10, 0)
+    assert redirect.error == "" && redirect.redirect == "https://example.com/?token=secret"
+    let missing = fetch_finish("secret\n{\"http_code\":302}", 10, 0)
+    assert missing.error == "Redirect without an HTTPS URL" && missing.redirect == ""
+    let invalid = fetch_finish("secret\nnot json", 10, 0)
+    assert invalid.error == "Invalid HTTPS response metadata"
+    assert fetch_finish("\n{\"http_code\":206}", 10, 0).error == "HTTPS GET returned HTTP 206"
+}

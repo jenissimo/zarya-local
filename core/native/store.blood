@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: Apache-2.0
+// The caller chooses a private root outside the workspace, pins each parent
+// through store_folder for the whole operation and serializes writers on lock.
+@derive(Copy, Eq)
+priv enum StoreState { Missing, Present, Failed }
+
+@derive(Copy, Eq)
+priv struct StoreMeta {
+    size: u64
+    modified: u64
+    readonly: bool
+}
+
+priv fn store_name(path: str) -> Option<Vec<u16>> {
+    if !psec_path(path, false) { return .None }
+    let clean = path.replace("/", "\\")
+    let wide = std.sys.utf8_to_utf16_nul("\\\\?\\$clean")
+    if wide.len() > 32767 { return .None }
+    .Some(wide)
+}
+
+// Compare normalized long names as well as checking OPEN_REPARSE_POINT.
+// A short DOS alias must not provide a second spelling of a reserved file.
+priv fn store_metadata(h: u64, path: [u16], folder: bool) -> Option<StoreMeta> needs { ProjectFs } {
+    checked_metadata(h, path, folder, false)
+}
+
+priv fn checked_metadata(h: u64, path: [u16], folder: bool, shared_weight: bool) -> Option<StoreMeta> needs { ProjectFs } {
+    let info: [u32; 13] = [0; 13]
+    if ProjectFs.info(h, mut info) == 0 || (info[0] & 0x440) != 0
+        || ((info[0] & 0x10) != 0) != folder || (!folder && !shared_weight && info[10] != 1) { return .None }
+    let n = path.len
+    let actual = Vec.filled<u16>(n, 0)
+    let got = ProjectFs.final_path(h, mut actual.slice_mut(0, n), n.to_u32(), 0).to_u64()
+    if got + 1 != n || ProjectFs.compare(path, -1, actual, -1, 1) != 2 { return .None }
+    .Some(StoreMeta {
+        size: (info[8].to_u64() << 32) | info[9].to_u64(),
+        modified: (info[6].to_u64() << 32) | info[5].to_u64(),
+        readonly: (info[0] & 1) != 0,
+    })
+}
+
+priv fn store_folder(path: str, create: bool, mut pins: Vec<u64>) -> bool needs { ProjectFs, ProjectWrite } {
+    open_store_folder(path, create, mut pins) == .Present
+}
+
+// Listing history must distinguish a first run from an unsafe path without
+// creating any directories just to answer the query.
+priv fn open_store_folder(path: str, create: bool, mut pins: Vec<u64>) -> StoreState needs { ProjectFs, ProjectWrite } {
+    let clean = path.replace("/", "\\")
+    if !psec_path(clean, false) || !project_local(clean) { return .Failed }
+    let fresh: Vec<u64> = []
+    let keep = false
+    defer { if !keep { project_release(fresh) } }
+    let at = 3u64
+    while at < clean.len() {
+        let end = std.bytes.find_byte(clean, at, clean.len(), '\\')
+        let name = store_name(clean[..end].clone()) ?? return .Failed
+        // Share read/write to allow publication into a pinned directory,
+        // withhold delete sharing to prevent renaming it out from under us.
+        let h = ProjectFs.open(name, 0x81, 3, 0, 3, 0x02200000, 0)
+        if h == std.u64.MAX && ProjectFs.error() == 2 {
+            if !create { return .Missing }
+            if ProjectWrite.mkdir(name, 0) == 0 && ProjectFs.error() != 183 { return .Failed }
+            h = ProjectFs.open(name, 0x81, 3, 0, 3, 0x02200000, 0)
+        }
+        if h == 0 || h == std.u64.MAX { return .Failed }
+        fresh.push(h)
+        if store_metadata(h, name, true) is .None { return .Failed }
+        at = end + 1
+    }
+    for h in fresh { pins.push(h) }
+    keep = true
+    .Present
+}
+
+// One attempt, so an interactive server launch can poll for cancellation
+// during contention without changing the policy for other state files.
+priv fn store_try_lock(name: [u16], mut busy: bool) -> Option<u64> needs { ProjectFs } {
+    busy = false
+    // GENERIC_READ | GENERIC_WRITE, exclusive, OPEN_ALWAYS.
+    let h = ProjectFs.open(name, 0xc0000000, 0, 0, 4, 0x00200080, 0)
+    if h == std.u64.MAX { busy = ProjectFs.error() == 32; return .None }
+    if h == 0 { return .None }
+    if store_metadata(h, name, false) is .Some(_) { return .Some(h) }
+    let _ = ProjectFs.close(h)
+    .None
+}
+
+priv fn store_lock(path: str) -> Option<u64> needs { ProjectFs, ChildPipe, std.sys.Clock } {
+    let name = store_name(path) ?? return .None
+    let deadline = std.sys.Clock.now().saturating_add(2000000000)
+    loop {
+        let busy = false
+        if store_try_lock(name, mut busy) is .Some(h) { return .Some(h) }
+        if !busy || std.sys.Clock.now() >= deadline { return .None }
+        ChildPipe.pause(5)
+    }
+}
+
+priv fn store_open_read(name: [u16], mut h: u64) -> StoreState needs { ProjectFs } {
+    h = ProjectFs.open(name, 0x81, 1, 0, 3, 0x00200000, 0)
+    if h == std.u64.MAX {
+        if ProjectFs.error() == 2 { return .Missing }
+        return .Failed
+    }
+    if h == 0 { return .Failed }
+    .Present
+}
+
+priv fn store_read(path: str, limit: u64, mut data: std.bytes.Bytes) -> StoreState needs { ProjectFs } {
+    data.resize(0, 0)
+    let name = store_name(path) ?? return .Failed
+    let h = 0u64
+    let opened = store_open_read(name, mut h)
+    if opened != .Present { return opened }
+    defer { let _ = ProjectFs.close(h) }
+    let before = store_metadata(h, name, false) ?? return .Failed
+    if before.size > limit || before.size >= 0xffffffff { return .Failed }
+    let cap = before.size + 1
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(cap, 0)
+    let at = 0u64
+    while at < cap {
+        let got = 0u32
+        if ProjectFs.read(h, mut bytes.slice_mut(at, cap), (cap - at).to_u32(), mut got, 0) == 0 { return .Failed }
+        if got == 0 { break }
+        at += got.to_u64()
+    }
+    let after = store_metadata(h, name, false) ?? return .Failed
+    if at != before.size || before != after { return .Failed }
+    bytes.resize(at, 0)
+    data = move bytes
+    .Present
+}
+
+priv fn store_publish(path: str, data: [u8], replace: bool) -> bool needs { ProjectFs, ProjectWrite } {
+    store_publish_checked(path, data, replace, "")
+}
+
+priv fn store_publish_checked(path: str, data: [u8], replace: bool, previous: [u8]) -> bool needs { ProjectFs, ProjectWrite } {
+    if data.len > 0xffffffff { return false }
+    let clean = path.replace("/", "\\")
+    let dest = store_name(clean) ?? return false
+    let at = clean.rfind("\\") ?? return false
+    if replace && !clean.ends_with("\\usage.json") {
+        if previous.len == 0 || previous.len > 64 { return false }
+        if !clean.ends_with("\\interface.lang") && !clean.ends_with("\\interface.theme") &&
+           !clean.ends_with("\\interface.fx") && !clean.ends_with("\\interface.effect") &&
+           !clean.ends_with("\\interface.scene") && !clean.ends_with("\\interface.text") &&
+           !clean.ends_with("\\interface.crt") && !clean.ends_with("\\interface.juice") &&
+           !clean.ends_with("\\interface.orbit") { return false }
+    }
+    let random = Vec.filled<u8>(16, 0)
+    if ProjectWrite.random(0, mut random.slice_mut(0, 16), 16, 2) != 0 { return false }
+    let nonce = std.text.to_hex(random)
+    let stage = store_name(secret_join(clean[..at].clone(), ".tmp-$nonce")) ?? return false
+    let (pin, fresh) = publish_stage(stage, data) ?? return false
+    let installed = false
+    defer {
+        if !installed { publish_cleanup(stage, fresh) }
+        let _ = ProjectFs.close(pin)
+    }
+    // Never replace objects, trees or points. Even usage.json gets
+    // create-only semantics when it didn't already exist.
+    if replace && !publish_absent(dest) {
+        let h = ProjectFs.open(dest, 0x81, 5, 0, 3, 0x00200000, 0)
+        if h == 0 || h == std.u64.MAX { return false }
+        defer { let _ = ProjectFs.close(h) }
+        if store_metadata(h, dest, false) is .None { return false }
+        // Recheck the validated setting under the handle that excludes writers.
+        if previous.len != 0 && !publish_matches(h, previous) { return false }
+        let old = publish_id(h) ?? return false
+        let backup = store_name(secret_join(clean[..at].clone(), ".tmp-old-$nonce")) ?? return false
+        installed = publish_install(dest, stage, backup, old, fresh, data)
+    } else {
+        if previous.len != 0 { return false }
+        let verified = publish_verified(stage, fresh, data) ?? return false
+        defer { let _ = ProjectFs.close(verified) }
+        installed = ProjectWrite.rename(stage, dest, 8) != 0
+    }
+    if !installed { return false }
+    let result = publish_pin(dest, fresh) ?? return false
+    ProjectFs.close(result) != 0
+}
+
+priv fn store_record(line: [u8]) -> bool {
+    line.len >= 2 && line.len <= 65536 && line[line.len - 1] == 10
+        && std.bytes.find_byte(line, 0, line.len, 10) == line.len - 1
+        && std.bytes.find_byte(line, 0, line.len, 13) == line.len
+        && std.bytes.is_valid_utf8(line)
+}
+
+priv fn session_rollback_size(before: u64, after: u64, attempted: u64) -> bool {
+    after >= before && after - before <= attempted
+}
+
+test "journal rollback never truncates unexplained lengths" {
+    assert session_rollback_size(42, 42, 10)
+    assert session_rollback_size(42, 47, 10)
+    assert session_rollback_size(42, 52, 10)
+    assert !session_rollback_size(42, 41, 10)
+    assert !session_rollback_size(42, 53, 10)
+    assert !session_rollback_size(42, std.u64.MAX, 10)
+}
+
+priv fn store_append(path: str, line: [u8]) -> bool needs { ProjectFs, ProjectWrite } {
+    if !store_record(line) { return false }
+    let name = store_name(path) ?? return false
+    // FILE_READ_DATA | FILE_APPEND_DATA | FILE_READ_ATTRIBUTES. The same
+    // exclusive handle checks the tail and appends, without overwrite access.
+    let h = ProjectFs.open(name, 0x85, 0, 0, 4, 0x00200080, 0)
+    if h == 0 || h == std.u64.MAX { return false }
+    defer { let _ = ProjectFs.close(h) }
+    let before = store_metadata(h, name, false) ?? return false
+    if before.size > 16 * 1024 * 1024 - line.len { return false }
+    if before.size != 0 {
+        let last: [u8; 1] = [0; 1]
+        let got = 0u32
+        // FILE_END - 1. Never join a new record to a torn write.
+        if ProjectFs.seek(h, -1, 0, 2) == 0 || ProjectFs.read(h, mut last, 1, mut got, 0) == 0
+            || got != 1 || last[0] != 10 { return false }
+    }
+    store_write_record(h, line)
+}
+
+priv fn store_write_record(h: u64, line: [u8]) -> bool needs { ProjectWrite } {
+    let at = 0u64
+    while at < line.len {
+        let n = 0u32
+        if ProjectWrite.write(h, line[at..], (line.len - at).to_u32(), mut n, 0) == 0
+            || n == 0 || n.to_u64() > line.len - at { return false }
+        at += n.to_u64()
+    }
+    ProjectWrite.flush(h) != 0
+}
+
+// FileFullDirectoryInfo. Any entry other than "." and ".." counts, even
+// a hidden file, an abandoned staging file or an undecodable name.
+priv fn store_count(data: [u8], mut remaining: u64) -> bool {
+    let at = 0u64
+    loop {
+        if at + 68 > data.len { return false }
+        let next = std.bytes.load_u32_le(data, at).to_u64()
+        let size = std.bytes.load_u32_le(data, at + 60).to_u64()
+        if size < 2 || size % 2 != 0 || at + 68 + size > data.len { return false }
+        let dot = std.bytes.load_u16_le(data, at + 68) == 46
+            && (size == 2 || (size == 4 && std.bytes.load_u16_le(data, at + 70) == 46))
+        if !dot {
+            if remaining == 0 { return false }
+            remaining -= 1
+        }
+        if next == 0 { return true }
+        if next % 8 != 0 || next < 68 + size || at + next >= data.len { return false }
+        at += next
+    }
+}
+
+priv fn store_empty(path: str) -> bool needs { ProjectFs } {
+    let name = store_name(path) ?? return false
+    let h = ProjectFs.open(name, 0x81, 1, 0, 3, 0x02200000, 0)
+    if h == std.u64.MAX || h == 0 { return false }
+    defer { let _ = ProjectFs.close(h) }
+    if store_metadata(h, name, true) is .None { return false }
+    store_contents(h, 0)
+}
+
+priv fn store_contents(h: u64, expected: u64) -> bool needs { ProjectFs } {
+    let remaining = expected
+    let batch: [u8; 4096] = [0; 4096]
+    loop {
+        if ProjectFs.list(h, 14, mut batch, 4096) == 0 { return ProjectFs.error() == 18 && remaining == 0 }
+        if !store_count(batch, mut remaining) { return false }
+    }
+}
+
+// Called under the journal lock if usage.json is missing. Never infer
+// zero usage from an unreadable store or a missing counter alone.
+priv fn store_unused(dir: str) -> bool needs { ProjectFs } {
+    for part in ["objects", "trees", "points"] {
+        if !store_empty(secret_join(dir, part)) { return false }
+    }
+    let events = std.bytes.Bytes.new()
+    store_read("$dir\\events.jsonl", 0, mut events) != .Failed
+}
+
+test "journal directory emptiness accounts for all entries and rejects partial records" {
+    let batch: [u8; 144] = [0; 144]
+    batch[0] = 72
+    batch[60] = 2
+    batch[68] = 46
+    batch[132] = 4
+    batch[140] = 46
+    batch[142] = 46
+    let remaining = 0u64
+    assert store_count(batch, mut remaining)
+    assert !store_count(batch[..143], mut remaining)
+    batch[142] = 97
+    assert !store_count(batch, mut remaining)
+    remaining = 1
+    assert store_count(batch, mut remaining) && remaining == 0
+    batch[0] = 70
+    assert !store_count(batch, mut remaining)
+}
+
+test "journal rejects ambiguous paths and multi-line or oversized events" {
+    assert store_name("D:\\first\\..\\second") is .None
+    assert store_name("D:\\first:stream") is .None
+    assert store_name("\\\\server\\share\\file") is .None
+    assert store_name("D:/folder/usage.json") is .Some(_)
+    assert store_record("{}\n")
+    assert !store_record("{}\n{}\n")
+    assert !store_record("{}")
+    assert !store_record("\n")
+    assert !store_record(b"\xff\n")
+    let line = Vec.filled<u8>(65536, '0')
+    line.push(10)
+    assert !store_record(line)
+    assert store_record(line.view_linear()[1..])
+}

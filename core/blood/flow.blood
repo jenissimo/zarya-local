@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+// A frame can expose part of a burst. Only complete letters appear on screen.
+priv const LAG: f64 = 160.0
+priv const SOON: f64 = 30.0
+
+// Zero-initialized by the caller, once per chat block. All times in ms.
+@repr(C) @derive(Copy)
+pub struct Pace {
+    pub behind: f64 = 0.0
+    pub speed: f64 = 0.0
+    pub gap: f64 = 0.0
+    pub came: f64 = 0.0
+    pub last: f64 = 0.0
+    pub hidden: u64 = 0
+    pub shown: u64 = 0
+    pub started: bool = false
+}
+
+@export("zarya_feed")
+pub fn feed(mut p: Pace, letters: u64, now: f64) {
+    if letters == 0 { return }
+    if p.started {
+        p.gap += (std.num.min(now - p.came, LAG * 2.0) - p.gap) * 0.3
+    }
+    p.came = now
+    p.started = true
+    if p.behind <= 0.0 {
+        p.last = now
+        p.speed = 0.0
+    }
+    p.behind += letters.to_f64()
+    // A new burst must never delay a letter that was already waiting.
+    p.speed = std.num.max(p.speed, p.behind / std.num.clamp(p.gap, SOON, LAG))
+    p.hidden = p.behind.ceil().to_u64()
+}
+
+@export("zarya_step")
+pub fn step(mut p: Pace, now: f64, live: bool) -> u64 {
+    let before = p.hidden
+    p.behind = if live {
+        std.num.max(p.behind - p.speed * std.num.max(now - p.last, 0.0), 0.0)
+    } else { 0.0 }
+    p.last = now
+    p.hidden = p.behind.ceil().to_u64()
+    let more = before - p.hidden
+    p.shown += more
+    more
+}
+
+test "a frame reveals whole letters and the last frame drains the queue" {
+    let p = Pace {}
+    feed(mut p, 3, 0.0)
+    assert step(mut p, 9.0, true) == 0
+    assert step(mut p, 10.0, true) == 1
+    assert step(mut p, 1.0, true) == 0
+    assert step(mut p, 1.0, false) == 2
+    assert p.shown == 3 && p.hidden == 0
+}

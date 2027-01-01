@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure preflight for the job tool. Zero fields mean no explicit id/latest
+// and no explicit wait/default; an explicitly supplied id must be positive.
+@derive(Copy)
+priv struct JobRequest {
+    stop: bool = false
+    id: u32 = 0
+    wait_ms: u64 = 0
+}
+
+priv fn job_args(args: std.json.DocNode, mut request: JobRequest) -> str {
+    if !args.is_object() { return "error: expected a job argument object" }
+    let fields = args.fields()
+    let seen = 0u64
+    while fields.next(args) is .Some(field) {
+        let key = std.bytes.to_str(field.key()) ?? return "error: invalid job argument name"
+        let bit = match key { "action" => 1u64, "id" => 2u64, "seconds" => 4u64,
+                              _ => return "error: unsupported job argument" }
+        if (seen & bit) != 0 { return "error: duplicate job argument" }
+        seen = seen | bit
+    }
+    let action = (args.get("action") ?? return "error: job action is required").as_str()
+        ?? return "error: job action must be wait or stop"
+    let stop = match action {
+        "wait" => false, "stop" => true,
+        _ => return "error: job action must be wait or stop",
+    }
+    let id = 0u32
+    if args.get("id") is .Some(value) {
+        let number = value.as_u64() ?? return "error: job id must be a positive integer"
+        if number == 0 || number > 4294967295 { return "error: job id must be a positive 32-bit integer" }
+        id = number.to_u32()
+    }
+    let wait_ms = 0u64
+    if args.get("seconds") is .Some(value) {
+        let seconds = value.as_f64() ?? return "error: job seconds must be a nonnegative number"
+        if !seconds.is_finite() || seconds < 0.0 { return "error: job seconds must be a finite nonnegative number" }
+        // The Rust shell clamps explicit wait times to 1..900 seconds.
+        wait_ms = (std.num.clamp(seconds, 1.0, 900.0) * 1000.0).to_u64()
+    }
+    // Never expose a partial request after a failed validation.
+    request = JobRequest { stop, id, wait_ms }
+    ""
+}
+
+test "job parses defaults explicit ids seconds and bounded Rust waits" {
+    provide { std.Unsafe } {
+        provide { DetachedSse } {
+            let doc = std.json.Doc.new()
+            let result = JobRequest {}
+            assert decode(mut doc, "{\"action\":\"wait\"}", detached_sink()) == .Ok
+            assert job_args(doc.root(), mut result) == "" && !result.stop && result.id == 0 && result.wait_ms == 0
+            assert decode(mut doc, "{\"action\":\"stop\",\"id\":4294967295,\"seconds\":1.75}", detached_sink()) == .Ok
+            assert job_args(doc.root(), mut result) == "" && result.stop && result.id == 4294967295 && result.wait_ms == 1750
+            assert decode(mut doc, "{\"action\":\"wait\",\"seconds\":0}", detached_sink()) == .Ok
+            assert job_args(doc.root(), mut result) == "" && result.wait_ms == 1000
+            assert decode(mut doc, "{\"action\":\"wait\",\"seconds\":10000}", detached_sink()) == .Ok
+            assert job_args(doc.root(), mut result) == "" && result.wait_ms == 900000
+        }
+    }
+}
+
+test "job rejects explicit zero ids malformed fields and partial changes" {
+    provide { std.Unsafe } {
+        provide { DetachedSse } {
+            let doc = std.json.Doc.new()
+            for bad in ["{}", "{\"action\":\"run\"}", "{\"action\":null}",
+                        "{\"action\":\"stop\",\"id\":0}", "{\"action\":\"wait\",\"id\":-1}",
+                        "{\"action\":\"wait\",\"id\":1.5}", "{\"action\":\"wait\",\"id\":4294967296}",
+                        "{\"action\":\"wait\",\"id\":null}", "{\"action\":\"wait\",\"seconds\":-1}",
+                        "{\"action\":\"wait\",\"seconds\":\"1\"}", "{\"action\":\"wait\",\"extra\":1}",
+                        "{\"action\":\"wait\",\"action\":\"stop\"}",
+                        "{\"action\":\"wait\",\"id\":1,\"id\":2}",
+                        "{\"action\":\"wait\",\"seconds\":1,\"seconds\":2}"] {
+                assert decode(mut doc, bad, detached_sink()) == .Ok
+                let result = JobRequest { stop: true, id: 7, wait_ms: 1234 }
+                assert job_args(doc.root(), mut result) != ""
+                assert result.stop && result.id == 7 && result.wait_ms == 1234
+            }
+        }
+    }
+}

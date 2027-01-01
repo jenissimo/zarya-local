@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: Apache-2.0
+// TTY ownership is restricted to one foreground operation. The socket code,
+// renderer and background pump never receive permission to run a tool.
+priv struct WatchState {
+    editor: SteerInput = SteerInput {}
+    borrowed: bool = false
+    streaming: bool = false
+    terminal: LiveTerminal = LiveTerminal {}
+    surface: SceneSurface = SceneSurface {}
+    preview_shown: bool = false
+    preview_text: u64 = 0
+    preview_think: u64 = 0
+    scenes: bool = false
+    overlay: bool = false
+    poll_after: u64 = 0
+    draw_after: u64 = 0
+    last: str = ""
+    failed: bool = false
+    monitor_startup: bool = false
+    opened: bool = false
+    cancelled: bool = false
+}
+
+priv fn watch_keys(mut state: WatchState, final_poll: bool) -> Option<bool>
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
+{
+    if !state.scenes && !state.editor.enabled {
+        let stop = live_cancel(mut state.terminal) ?? return .None
+        return .Some(stop || (final_poll && state.terminal.escape))
+    }
+    let keys = live_scene_poll(mut state.terminal, final_poll, state.editor.enabled) ?? return .None
+    let submitted = false
+    for key in keys.view_linear() {
+        if key == .Cancel || (key == .Escape && !state.overlay) { return .Some(true) }
+        let toggle = key == .Toggle || key == .Matrix
+        if !state.overlay && state.editor.enabled && !toggle {
+            if steer_event(key) is .Some(event) {
+                if submitted {
+                    if !state.editor.overflow && state.editor.notice == "" {
+                        state.editor.notice = "Extra input discarded after Enter"
+                    }
+                } else {
+                    submitted = steer_edit(mut state.editor, event, state.streaming, state.terminal.width)
+                }
+                state.draw_after = 0
+            }
+            continue
+        }
+        if !state.scenes { continue }
+        if !state.overlay && !toggle { continue }
+        let action = match key {
+            .Matrix => if state.overlay { "close" } else if state.monitor_startup { "matrix_load" } else { "matrix" },
+            .Toggle => if state.overlay { "close" } else { "open" },
+            .Escape => "esc", .Next => "tab", .Previous => "backtab", .Enter => "enter",
+            .Left => "left", .Right => "right", .Up => "up", .Down => "down",
+            .Space => "space", .Cancel => return .Some(true),
+            .Edit(event) => match event.key {
+                13 => "enter", 32 => "space", READER_LEFT => "left", READER_RIGHT => "right",
+                READER_UP => "up", READER_DOWN => "down", _ => "other",
+            },
+        }
+        state.overlay = Activity.scene(action)
+        state.draw_after = 0
+    }
+    .Some(false)
+}
+
+priv fn wait_open(mut state: WatchState) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
+{
+    state.scenes = Activity.scenes()
+    if !live_open(mut state.terminal) { return false }
+    Activity.exchange(mut state.editor)
+    state.borrowed = true
+    true
+}
+
+priv fn wait_finish(mut state: WatchState, ui: TuiScreen) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
+{
+    if state.borrowed {
+        Activity.exchange(mut state.editor)
+        state.borrowed = false
+    }
+    if state.overlay { let _ = Activity.scene("close"); state.overlay = false }
+    // The preview never enters history. Restore the committed grid before
+    // releasing the terminal, including on a failed or cancelled transfer.
+    let repaint = state.preview_shown && !state.surface.shown
+    let restored = scene_leave(mut state.surface, ui, true)
+    if !restored { let _ = scene_leave(mut state.surface, ui, true) }
+    if repaint && !tui_paint_committed(ui) {
+        let _ = tui_paint_committed(ui)
+        restored = false
+    }
+    if !live_close(mut state.terminal) {
+        let _ = live_close(mut state.terminal)
+        return false
+    }
+    restored
+}
+
+// Only host-owned ASCII and Cyrillic telemetry may reach the terminal.
+// Never accept controls, escapes, bidi marks, or text from model/tool output.
+priv fn watch_status(text: str, width: u64) -> Option<str> {
+    let at = 0u64
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c = d.c.to_u64().to_u32()
+        if !((c >= 32 && c <= 126) || (c >= 0x410 && c <= 0x44f) || c == 0x401 || c == 0x451) {
+            return .None
+        }
+        at += d.len
+    }
+    .Some(pulse_prefix(text, width.saturating_sub(1)))
+}
+
+priv fn watch_draw(mut state: WatchState, ui: TuiScreen, now: u64, line: str) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
+{
+    if state.overlay {
+        if scene_paint(mut state.surface, state.terminal.output, ui, now, true) { return true }
+        let _ = Activity.scene("close")
+        state.overlay = false
+    }
+    if state.surface.shown {
+        if !scene_leave(mut state.surface, ui, true) { return false }
+        state.preview_shown = false
+        state.last = ""
+    }
+    if state.editor.enabled && steer_visible(state.editor) {
+        let row = if ui.language == .Russian && state.editor.draft.bytes == 0 && state.editor.notice == "" {
+            let count = state.editor.waiting.len()
+            let prefix = if state.streaming { "В очереди $count   Enter сейчас   Вверх правка  |  " }
+                         else { "В очереди $count   Вверх правка  |  " }
+            let safe = watch_status("$prefix$line", state.terminal.width) ?? return false
+            "\r\x1b[2K$safe"
+        } else { steer_row(state.editor, state.terminal.width, ui.colors, state.streaming, line) }
+        if state.last != row {
+            state.terminal.painted = true
+            if !live_write(row) { return false }
+            state.last = move row
+        }
+        return true
+    }
+    if state.last != line {
+        if !state.terminal.input_changed || !state.terminal.output_changed { return false }
+        let safe = watch_status(line, state.terminal.width) ?? return false
+        // Set before writing so cleanup also erases a partially written row.
+        state.terminal.painted = true
+        if !live_write("\r\x1b[2K$safe") { return false }
+        state.last = line.clone()
+    }
+    true
+}
+
+// Called by the foreground owner *outside* the queue mutex. Process deadlines
+// and pipe draining never depend on a frame being due. No tool payload here.
+priv fn wait_control(mut state: WatchState, ui: TuiScreen, label: str, began: u64, now: u64, final_poll: bool) -> Option<bool>
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
+{
+    let cancelled = watch_keys(mut state, final_poll) ?? return .None
+    if cancelled || final_poll { return .Some(cancelled) }
+    let elapsed = now.saturating_sub(began)
+    if now < state.draw_after || (!state.overlay && !state.surface.shown && elapsed < 200000000) { return .Some(false) }
+    state.draw_after = now.saturating_add(100000000)
+    let seconds = elapsed / 1000000000
+    let line = if label == "Running bash" { "$label  $seconds s  Esc stop" } else { "$label   Esc stop" }
+    let _ = Activity.sample(.Tool, now, 0, 0)
+    if !watch_draw(mut state, ui, now, line) { return .None }
+    .Some(false)
+}
+
+priv fn watch_preview(mut state: WatchState, ui: TuiScreen, think: [u8], text: [u8]) -> bool
+    needs { ApprovalOS, std.sys.Stdio }
+{
+    if !ui.active || ui.tiny || state.overlay || (think.len == 0 && text.len == 0) { return true }
+    if state.surface.shown {
+        if !scene_leave(mut state.surface, ui, true) { return false }
+        state.preview_shown = false
+        state.last = ""
+    }
+    // A resize may invalidate the layout. Only the editor mutates the
+    // history viewport, so suspend the preview until that layout fits again.
+    let info: [u16; 11] = [0; 11]
+    if ApprovalOS.info(state.terminal.output, mut info) == 0 { return true }
+    let (cols, rows) = reader_dimensions(info) ?? return true
+    if cols < ui.history.width || rows < ui.history.height + 3 {
+        if state.preview_shown {
+            if !live_write("\x1b[2J\x1b[H") { return false }
+            state.preview_shown = false
+            state.last = ""
+        }
+        return true
+    }
+    if state.preview_shown && state.preview_text == text.len && state.preview_think == think.len { return true }
+    let frame = tui_preview(ui, think, text) ?? return true
+    state.preview_shown = true
+    state.preview_text = text.len
+    state.preview_think = think.len
+    state.last = ""
+    tui_write_frame(frame, ui.history.height)
+}
+
+priv fn watch_sample(mut state: WatchState, mut pulse: Pulse, now: u64, final_poll: bool, ui: TuiScreen,
+                     think: [u8], text: [u8]) -> bool
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
+{
+    if state.failed || pulse.cancelled { return false }
+    if !final_poll && now < state.poll_after { return true }
+    state.poll_after = now.saturating_add(30_000_000)
+    let key = watch_keys(mut state, final_poll) ?? { state.failed = true; return false }
+    // A bare Esc on the final receive must still prevent dispatch of a
+    // completed tool batch. There will be no subsequent idle poll.
+    if key {
+        pulse.cancelled = true
+        return false
+    }
+    if state.editor.hurry { return false }
+    if !final_poll && now < state.draw_after { return true }
+    let frame = Activity.sample(activity_phase(pulse, now), now, pulse.sequence, pulse.pieces)
+    if final_poll { return true }
+    state.draw_after = now.saturating_add(90_000_000)
+    if state.overlay && pulse.has_rate && now.saturating_sub(pulse.rate_at) < 2000000000 {
+        let _ = Activity.metric("rate", pulse.rate_tenths)
+    }
+    let line = activity_localized(pulse, now, state.terminal.width.saturating_sub(1), frame, ui.language)
+    if !watch_preview(mut state, ui, think, text) || !watch_draw(mut state, ui, now, line) {
+        state.failed = true
+        return false
+    }
+    true
+}
+
+priv layer ProjectMonitor(ui: TuiScreen): ChatMonitor needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity } {
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64, think: [u8], text: [u8]) -> bool {
+        watch_sample(mut state, mut pulse, now, false, ui, think, text)
+    }
+}
+
+priv fn watch_console() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+}
+
+priv fn watch_post(link: ModelLink, body: [u8], mut stream: ChatStream, ui: TuiScreen) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck,
+            ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
+{
+    let fatal = false
+    watch_post_checked(link, body, mut stream, ui, mut fatal)
+}
+
+// The lead fails on an incomplete reply. A delegated call can instead
+// report a transport problem to the lead, but losing the terminal is fatal.
+priv fn watch_post_checked(link: ModelLink, body: [u8], mut stream: ChatStream, ui: TuiScreen, mut fatal: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck,
+            ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
+{
+    let endpoint = chat_endpoint(link.address) ?? return false
+    let document = ChatDocument { pid: link.pid }
+    let state = WatchState { streaming: true }
+    if !wait_open(mut state) { fatal = true; return false }
+    if state.scenes { let _ = Activity.metric("reply", 0) }
+    let now = std.sys.Clock.now()
+    stream.pulse = Pulse { active: true, started: now, changed: now }
+    let sent = false
+    if watch_sample(mut state, mut stream.pulse, now, false, ui, "", "") {
+        sent = provide { ProjectMonitor(ui) } {
+            chat_transfer(endpoint, body, CHAT_TIMEOUT_NS, mut stream, mut document, mut state)
+        }
+    }
+    let keep = watch_sample(mut state, mut stream.pulse, std.sys.Clock.now(), true, ui, "", "")
+    // Always release the overlay before any approval, tool or reader can own
+    // the keyboard. A final Esc or Ctrl+C must still veto a ready tool call.
+    if !wait_finish(mut state, ui) || state.failed {
+        // Losing control of the console is fatal even after a cancellation.
+        fatal = true
+        stream.pulse.cancelled = false
+        return false
+    }
+    sent && keep
+}
+
+// Keep completed tool results and the operator's request. There is no
+// partial assistant row on an interrupted generation. Close pending tool
+// IDs in order before writing an explicit cancellation into the transcript.
+priv fn cancel_task(mut review: TaskReview, mut log: SessionLog, mut history: Vec<str>,
+                    pending: [ProjectCall], kind: str) -> str
+    needs { ProjectFs, ProjectWrite, std.sys.Stdio }
+{
+    for call in pending {
+        let result = result_row(call.id, "Operation aborted")
+        if !session_message(mut log, result) { return SESSION_ERROR }
+        history.push(move result)
+    }
+    let row = chat_row("user", "[$kind cancelled by the operator. Do not resume that task without a new request.]")
+    if !session_message(mut log, row) { return SESSION_ERROR }
+    history.push(move row)
+    review.cancelled = true
+    if !say("  $kind cancelled", true) { return "Cannot write cancellation status." }
+    ""
+}
+
+test "live status accepts only safe bounded telemetry" {
+    assert watch_status("Думаю 20 tok/s Esc остановить", 100) is .Some(_)
+    assert watch_status("unsafe\x1b[2J", 100) is .None
+    assert watch_status("unsafe\u{202e}text", 100) is .None
+    for width in 0..50 {
+        let text = watch_status("Отвечаю 20 tok/s Esc остановить", width) ?? return
+        assert pulse_cells(text) <= width.saturating_sub(1)
+    }
+}

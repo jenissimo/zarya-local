@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+// Translation text formatting from reader/src/words.rs. Callers supply the
+// current translation and already-formatted values; no dictionary is retained.
+
+// Rust's u64 parser accepts one leading plus, ASCII digits and no whitespace.
+priv fn reader_fill_number(value: str) -> Option<u64> {
+    let at = if value.starts_with("+") { 1u64 } else { 0u64 }
+    if at == value.len() { return .None }
+    let number = 0u64
+    while at < value.len() {
+        let digit = value.byte(at)
+        if digit < '0' || digit > '9' { return .None }
+        let n = (digit - '0').to_u64()
+        if number > 1844674407370955161u64 ||
+           (number == 1844674407370955161u64 && n > 5) { return .None }
+        number = number * 10 + n
+        at += 1
+    }
+    .Some(number)
+}
+
+priv fn reader_fill_form(text: str, values: [str]) -> str {
+    if values.len == 0 { return text.clone() }
+    let n = reader_fill_number(values[0]) ?? return text.clone()
+    let forms = 1u64
+    for i in 0..text.len() { if text.byte(i) == '|' { forms += 1 } }
+    let few = n % 10 >= 2 && n % 10 <= 4 && !(n % 100 >= 12 && n % 100 <= 14)
+    let choice = if forms == 1 { 0u64 }
+        else if forms == 2 { if n == 1 { 0u64 } else { 1u64 } }
+        else if n % 10 == 1 && n % 100 != 11 { 0u64 }
+        else if few { 1u64 } else { 2u64 }
+    let start = 0u64
+    let index = 0u64
+    while index < choice {
+        let at = std.bytes.find_byte(text, start, text.len(), '|')
+        start = at + 1
+        index += 1
+    }
+    let end = std.bytes.find_byte(text, start, text.len(), '|')
+    text[start..end].clone()
+}
+
+// Empty placeholders advance their own counter; numbered placeholders do not.
+// Unknown or malformed placeholders remain literal, just as in the Rust code.
+priv fn reader_fill(text: str, values: [str]) -> str {
+    let selected = reader_fill_form(text, values)
+    let out = std.bytes.Bytes.new()
+    let rest = 0u64
+    let next = 0u64
+    loop {
+        let open = std.bytes.find_byte(selected, rest, selected.len(), '{')
+        if open == selected.len() { break }
+        let close = std.bytes.find_byte(selected, open + 1, selected.len(), '}')
+        if close == selected.len() { break }
+        out.push_str(selected[rest..open])
+        let name = selected[open + 1..close].clone()
+        let index: Option<u64> = if name == "" {
+            let current = next
+            next += 1
+            .Some(current)
+        } else { reader_fill_number(name) }
+        if index is .Some(at) {
+            if at < values.len { out.push_str(values[at]) }
+            else { out.push_str(selected[open..close + 1]) }
+        } else { out.push_str(selected[open..close + 1]) }
+        rest = close + 1
+    }
+    out.push_str(selected[rest..])
+    out.into_str() ?? ""
+}
+
+test "reader fill selects English and Slavic forms" {
+    assert reader_fill("{} item|{} items", ["1"]) == "1 item"
+    assert reader_fill("{} item|{} items", ["0"]) == "0 items"
+    assert reader_fill("{} файл|{} файла|{} файлов", ["1"]) == "1 файл"
+    assert reader_fill("{} файл|{} файла|{} файлов", ["2"]) == "2 файла"
+    assert reader_fill("{} файл|{} файла|{} файлов", ["11"]) == "11 файлов"
+    assert reader_fill("{} файл|{} файла|{} файлов", ["21"]) == "21 файл"
+    assert reader_fill("{} файл|{} файла|{} файлов", ["112"]) == "112 файлов"
+    assert reader_fill("one|few|many|ignored", ["+2"]) == "few"
+    assert reader_fill("one|few|many", ["18446744073709551615"]) == "many"
+    assert reader_fill("one|few|many", ["18446744073709551616"]) == "one|few|many"
+    assert reader_fill("one|many", [" 1"]) == "one|many"
+    assert reader_fill("one|many", []) == "one|many"
+    assert reader_fill("a||c", ["2"]) == ""
+}
+
+test "reader fill keeps unknown and incomplete placeholders" {
+    assert reader_fill("{} {1} {} {0} {}", ["🐈", "я"]) == "🐈 я я 🐈 {}"
+    assert reader_fill("{+1}/{01}/{-1}/{x}", ["a", "b"]) == "b/b/{-1}/{x}"
+    assert reader_fill("{18446744073709551616} {2}", ["x"]) == "{18446744073709551616} {2}"
+    assert reader_fill("before {} tail {broken", ["漢字"]) == "before 漢字 tail {broken"
+    assert reader_fill("{{}}", ["value"]) == "{{}}"
+    assert reader_fill("{}|{}", ["non-number"]) == "non-number|{}"
+}

@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: Apache-2.0
+// A recovery capture has a larger entry budget than ls and must account for
+// unreadable children. Reuse the same path policy and checked handles.
+priv const INVENTORY_BYTES: u64 = 48 * 1024 * 1024
+priv const INVENTORY_ENTRIES: u64 = 8192
+priv const INVENTORY_DEPTH: u64 = 48
+priv const INVENTORY_MANIFEST: u64 = 4 * 1024 * 1024
+
+priv struct SourceFile {
+    name: str
+    identity: Option<PublishId> = .None
+    digest: str
+    mode: u32
+    data: std.bytes.Bytes
+}
+
+// Keep at most one large file from the last protected snapshot in memory.
+// Only an exact byte match can reuse its digest. This never grants access:
+// every caller reads the complete current file through the normal checks.
+priv const RECENT_MIN: u64 = 65536
+
+priv struct PriorContent {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    digest: str = ""
+}
+
+priv fn recent_sha256(recent: PriorContent, data: [u8]) -> [u8; 32] {
+    if data.len >= RECENT_MIN && recent.digest.len() == 64 && std.bytes.eq(recent.bytes.view_of(), data) {
+        let digest = [0u8; 32]
+        let n = std.enc.hex_decode(recent.digest, mut digest) catch { std.Malformed { .. } => 0u64 }
+        if n == 32 { return digest }
+    }
+    std.crypto.sha256(data)
+}
+
+test "Cached digest requires exact bytes including the last byte and length" {
+    let prior = PriorContent {}
+    prior.bytes.resize(RECENT_MIN, 'a')
+    // A distinct sentinel makes an accidental cache miss observable.
+    prior.digest = journal_hash("cache hit")
+    let current = std.bytes.Bytes.new()
+    current.resize(RECENT_MIN, 'a')
+    assert recent_sha256(prior, current.view_of()) == std.crypto.sha256("cache hit")
+    current.resize(RECENT_MIN - 1, 0)
+    current.push_byte('b')
+    assert recent_sha256(prior, current.view_of()) == std.crypto.sha256(current.view_of())
+    current.push_byte('a')
+    assert recent_sha256(prior, current.view_of()) == std.crypto.sha256(current.view_of())
+}
+
+priv struct Inventory {
+    recent: PriorContent = PriorContent {}
+    files: Vec<SourceFile> = []
+    skipped: Vec<str> = []
+    generated: Vec<str> = []
+    bytes: u64 = 0
+    entries: u64 = 0
+}
+
+priv fn inventory_stable(before: [u32], after: [u32], size: u64) -> bool {
+    // BY_HANDLE_FILE_INFORMATION: attributes, last write time, volume,
+    // size, link count and file ID. Reading can change the access time.
+    if !project_attrs(before[0], false) || !project_attrs(after[0], false)
+        || before[10] != 1 || after[10] != 1 || (before[0] & 1) != (after[0] & 1) { return false }
+    for i in 5..13 {
+        if before[i] != after[i] { return false }
+    }
+    ((before[8].to_u64() << 32) | before[9].to_u64()) == size
+}
+
+priv fn inventory_read(project: ProjectRoot, name: str, limit: u64, mut mode: u32)
+    -> Option<std.bytes.Bytes> needs { ProjectFs }
+{
+    let ignored: Option<PublishId> = .None
+    inventory_read_object(project, name, limit, mut mode, mut ignored)
+}
+
+priv fn inventory_read_object(project: ProjectRoot, name: str, limit: u64, mut mode: u32, mut identity: Option<PublishId>)
+    -> Option<std.bytes.Bytes> needs { ProjectFs }
+{
+    let parts = project_parts(name, false) ?? return .None
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, parts, false) || view.size > limit { return .None }
+    let h = view.handles[view.handles.len() - 1]
+    inventory_read_handle(h, view.size, mut mode, mut identity)
+}
+
+priv fn inventory_read_handle(h: u64, size: u64, mut mode: u32, mut identity: Option<PublishId>)
+    -> Option<std.bytes.Bytes> needs { ProjectFs }
+{
+    let before: [u32; 13] = [0; 13]
+    let after: [u32; 13] = [0; 13]
+    if ProjectFs.info(h, mut before) == 0 || !inventory_stable(before, before, size) { return .None }
+    let data = std.bytes.Bytes.new()
+    let capacity = size + 1
+    data.resize(capacity, 0)
+    let at = 0u64
+    while at < capacity {
+        let got = 0u32
+        if ProjectFs.read(h, mut data.slice_mut(at, capacity), (capacity - at).to_u32(), mut got, 0) == 0 {
+            return .None
+        }
+        if got == 0 { break }
+        at += got.to_u64()
+    }
+    if at != size || ProjectFs.info(h, mut after) == 0 || !inventory_stable(before, after, at) {
+        return .None
+    }
+    mode = before[0] & 1
+    identity = .Some(PublishId { volume: before[7], high: before[11], low: before[12] })
+    data.resize(at, 0)
+    .Some(move data)
+}
+
+priv fn inventory_prior(name: str, prior: [str]) -> bool {
+    let prefix = "$name/"
+    for path in prior {
+        if path.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn inventory_tag(data: [u8]) -> bool {
+    let signature = "Signature: 8a477f597d28d172789f06886806bc55"
+    data.len >= signature.len() && data.len <= 4096 && std.bytes.eq(data[..signature.len()], signature)
+}
+
+priv fn inventory_cache(project: ProjectRoot, name: str, prior: [str]) -> bool needs { ProjectFs } {
+    // A marker added during the task must not hide an earlier input.
+    if inventory_prior(name, prior) { return false }
+    let mode = 0u32
+    let tag = inventory_read(project, "$name/CACHEDIR.TAG", 4096, mut mode) ?? return false
+    inventory_tag(tag.view_of())
+}
+
+priv fn inventory_include(project: ProjectRoot, name: str, mut tree: Inventory) -> bool needs { ProjectFs } {
+    let parts = project_parts(name, false) ?? return false
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, parts, false) { return false }
+    inventory_include_handle(view.handles[view.handles.len() - 1], view.size, name, mut tree)
+}
+
+priv fn inventory_include_handle(h: u64, size: u64, name: str, mut tree: Inventory) -> bool needs { ProjectFs } {
+    let remaining = INVENTORY_BYTES - tree.bytes
+    let limit = if remaining < PROJECT_BYTES { remaining } else { PROJECT_BYTES }
+    if size > limit { return false }
+    let mode = 0u32
+    let identity: Option<PublishId> = .None
+    let data = inventory_read_handle(h, size, mut mode, mut identity) ?? return false
+    if data.len() >= 4 && std.bytes.eq(data.view_of()[..4], b"\x7fELF") {
+        tree.generated.push(name.clone())
+        return true
+    }
+    let digest = std.enc.hex_str_in(recent_sha256(tree.recent, data.view_of()), .Lower)
+    tree.bytes += data.len()
+    tree.files.push(SourceFile { name: name.clone(), digest, mode, data, identity })
+    true
+}
+
+priv fn inventory_child(project: ProjectRoot, prior: [str], parent: str, absolute: str, leaf: str, attrs: u32,
+                        depth: u64, mut seen: u64, mut tree: Inventory) needs { ProjectFs }
+{
+    let name = tool_join(parent, leaf)
+    if leaf == "" || leaf.contains("/") || !entry_rule(name, .Valid) {
+        // Invalid names cannot be forwarded to the recovery reader.
+        tree.skipped.push(parent.clone())
+        return
+    }
+    let folder = (attrs & 0x10) != 0
+    // A junction or device is never a known cache, whatever its spelling.
+    if (attrs & 0x440) == 0 {
+        if folder && entry_rule(leaf, .SkipDir) { return }
+        if !folder && entry_rule(leaf, .SkipFile) { return }
+    }
+    if inventory_visit(project, prior, name, absolute, leaf, attrs, depth, mut seen, mut tree) { return }
+    tree.skipped.push(name.clone())
+}
+
+priv fn inventory_visit(project: ProjectRoot, prior: [str], name: str, parent: str, leaf: str, attrs: u32,
+                        depth: u64, mut seen: u64, mut tree: Inventory) -> bool needs { ProjectFs }
+{
+    let folder = (attrs & 0x10) != 0
+    if name.len() > 32767 || !project_attrs(attrs, folder) || !project_name(leaf) { return false }
+    if folder && same_name(leaf, "target") && inventory_cache(project, name, prior) {
+        tree.generated.push(name.clone())
+        return true
+    }
+    // Every ancestor is still open without write or delete sharing on the
+    // traversal stack. Check the new child with the same handle policy.
+    let absolute = secret_join(parent, leaf)
+    let size = 0u64
+    let h = project_open(absolute, project.closed.view_linear(), folder, mut size) ?? return false
+    defer { let _ = ProjectFs.close(h) }
+    if project.exact && !(project_final(h) ?? return false).ends_with("\\$leaf") { return false }
+    if !folder { return inventory_include_handle(h, size, name, mut tree) }
+    inventory_walk(project, prior, name, absolute, h, depth + 1, mut seen, mut tree)
+}
+
+priv fn inventory_walk(project: ProjectRoot, prior: [str], parent: str, absolute: str, h: u64, depth: u64,
+                       mut seen: u64, mut tree: Inventory) -> bool needs { ProjectFs }
+{
+    if depth > INVENTORY_DEPTH { return false }
+    let storage = std.bytes.Bytes.new()
+    storage.resize(65536, 0)
+    loop {
+        if ProjectFs.list(h, 14, mut storage.slice_mut(0, 65536), 65536) == 0 {
+            return ProjectFs.error() == 18
+        }
+        let data = storage.view_of()
+        let at = 0u64
+        loop {
+            if at + 68 > data.len { return false }
+            let next = std.bytes.load_u32_le(data, at).to_u64()
+            let attrs = std.bytes.load_u32_le(data, at + 56)
+            let length = std.bytes.load_u32_le(data, at + 60).to_u64()
+            if length == 0 || length % 2 != 0 || at + 68 + length > data.len { return false }
+            let units: Vec<u16> = []
+            for i in 0..length / 2 { units.push(std.bytes.load_u16_le(data, at + 68 + 2 * i)) }
+            let leaf = std.sys.utf16_slice_to_utf8(units) ?? ""
+            if leaf != "." && leaf != ".." {
+                seen += 1
+                if seen > INVENTORY_ENTRIES {
+                    tree.skipped.push(".")
+                    return true
+                }
+                inventory_child(project, prior, parent, absolute, leaf, attrs, depth, mut seen, mut tree)
+                if seen > INVENTORY_ENTRIES { return true }
+            }
+            if next == 0 { break }
+            if next % 8 != 0 || next < 68 + length || at + next >= data.len { return false }
+            at += next
+        }
+    }
+}
+
+priv fn inventory_order(mut tree: Inventory) -> bool {
+    tree.skipped.sort()
+    tree.skipped.dedup()
+    tree.generated.sort()
+    tree.generated.dedup()
+    tree.files.sort_by(|a: SourceFile, b: SourceFile| -> std.Ordering { std.bytes.cmp(a.name, b.name) })
+    // Reject duplicate JSON keys if the filesystem changed during a scan.
+    for i in 1..tree.files.len() {
+        if tree.files[i - 1].name == tree.files[i].name { return false }
+    }
+    true
+}
+
+priv fn inventory(project: ProjectRoot, prior: [str]) -> Option<Inventory> needs { ProjectFs } {
+    inventory_recent(project, prior, PriorContent {})
+}
+
+priv fn inventory_recent(project: ProjectRoot, prior: [str], move recent: PriorContent) -> Option<Inventory> needs { ProjectFs } {
+    let tree = Inventory { recent: move recent }
+    let seen = 0u64
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, [], true) { return .None }
+    let h = view.handles[view.handles.len() - 1]
+    if !inventory_walk(project, prior, ".", view.path, h, 0, mut seen, mut tree) || !inventory_order(mut tree) { return .None }
+    tree.entries = seen
+    .Some(move tree)
+}
+
+priv fn inventory_skips(mut out: std.bytes.Bytes, tree: Inventory) -> bool {
+    out.push_byte('[')
+    for i in 0..tree.skipped.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str_bytes(mut out, tree.skipped[i])
+        if out.len() > INVENTORY_MANIFEST { return false }
+    }
+    out.push_byte(']')
+    out.len() <= INVENTORY_MANIFEST
+}
+
+priv fn skipped_json(tree: Inventory) -> str {
+    let out = std.bytes.Bytes.new()
+    if !inventory_skips(mut out, tree) { return "" }
+    out.into_str() ?? ""
+}
+
+priv fn tree_json(tree: Inventory) -> Option<str> {
+    // Exactly the compact tuple of sorted maps and skipped paths used by
+    // the existing journal. Generated artifacts are task-local only.
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for pass in 0..2 {
+        out.push_byte('{')
+        for i in 0..tree.files.len() {
+            if i > 0 { out.push_byte(',') }
+            let file = tree.files[i]
+            std.json.push_str_bytes(mut out, file.name)
+            out.push_byte(':')
+            if pass == 0 { std.json.push_str_bytes(mut out, file.digest) }
+            else { out.push_u64(file.mode.to_u64()) }
+            if out.len() > INVENTORY_MANIFEST { return .None }
+        }
+        out.push_str("},")
+    }
+    if !inventory_skips(mut out, tree) { return .None }
+    out.push_byte(']')
+    if out.len() > INVENTORY_MANIFEST { return .None }
+    .Some(out.into_str() ?? return .None)
+}
+
+test "Source manifests sort complete UTF-8 paths and omit generated objects" {
+    let tree = Inventory {}
+    assert inventory_order(mut tree)
+    assert (tree_json(tree) ?? "") == "[{},{},[]]"
+    tree.generated.push("target")
+    tree.skipped.push("я")
+    tree.skipped.push("a")
+    tree.skipped.push("a")
+    tree.files.push(SourceFile { name: "a/я", digest: "aa", mode: 1, data: std.bytes.Bytes.new() })
+    tree.files.push(SourceFile { name: "a.c", digest: "bb", mode: 0, data: std.bytes.Bytes.new() })
+    assert inventory_order(mut tree)
+    assert skipped_json(tree) == "[\"a\",\"я\"]"
+    assert (tree_json(tree) ?? "") == "[{\"a.c\":\"bb\",\"a/я\":\"aa\"},{\"a.c\":0,\"a/я\":1},[\"a\",\"я\"]]"
+    tree.files.push(SourceFile { name: "a.c", digest: "cc", mode: 1, data: std.bytes.Bytes.new() })
+    assert !inventory_order(mut tree)
+}
+
+test "Cache signatures are exact and a previous descendant protects its directory" {
+    assert inventory_tag(b"Signature: 8a477f597d28d172789f06886806bc55\r\n# generated")
+    assert !inventory_tag(b"signature: 8a477f597d28d172789f06886806bc55")
+    assert !inventory_tag(b"Signature: 8a477f597d28d172789f06886806bc5")
+    let prior: Vec<str> = ["nested/target/src/lib", "targeted/x", "target"]
+    assert inventory_prior("nested/target", prior)
+    assert !inventory_prior("target", prior)
+}
+
+test "The manifest limit accounts for JSON delimiters and UTF-8 bytes" {
+    let tree = Inventory {}
+    tree.skipped.push("я")
+    let out = std.bytes.Bytes.new()
+    out.resize(INVENTORY_MANIFEST - 6, 0)
+    assert inventory_skips(mut out, tree)
+    assert out.len() == INVENTORY_MANIFEST
+    out.resize(INVENTORY_MANIFEST - 5, 0)
+    assert !inventory_skips(mut out, tree)
+}
+
+test "Source capture checks the same handle, size, readonly bit, time and links" {
+    let info: [u32; 13] = [0; 13]
+    info[0] = 1
+    info[9] = 12
+    info[10] = 1
+    assert inventory_stable(info, info, 12)
+    assert !inventory_stable(info, info, 13)
+    let changed: [u32; 13] = [0; 13]
+    changed[9] = 12
+    changed[10] = 1
+    changed[0] = 0
+    assert !inventory_stable(info, changed, 12)
+    changed[0] = 1
+    changed[5] = 1
+    assert !inventory_stable(info, changed, 12)
+    changed[5] = 0
+    changed[10] = 2
+    assert !inventory_stable(changed, changed, 12)
+    changed[10] = 1
+    changed[0] = 0x400
+    assert !inventory_stable(changed, changed, 12)
+}

@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+// Match shell.rs::decode on Windows. Each pipe can combine lines from
+// multiple tools. A single legacy-encoded line must not recode its neighbours.
+priv extern service LogText {
+    fn convert(page: u32, flags: u32, @ptr src: [u8], n: i32,
+               @ptr mut dst: [u16], cap: i32) -> i32 = "MultiByteToWideChar"
+    fn classify(kind: u32, @ptr src: [u16], n: i32, @ptr mut flags: [u16]) -> i32 = "GetStringTypeW"
+}
+
+priv fn log_mostly_utf8(text: str) -> bool {
+    let right = 0u64
+    let broken = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let scalar = std.text.decode_char(text, at)
+        if scalar.c == 0xfffd { broken += 1 }
+        else if scalar.c >= 128 { right += 1 }
+        at += scalar.len
+    }
+    right > broken * 4
+}
+
+// CT_CTYPE1 supplies the alphabetic and case flags for both code pages.
+// Count a surrogate pair as one scalar. ASCII contributes to case jumps
+// but is neutral in the letters-minus-signs count.
+priv fn log_sense(units: [u16]) -> i64 needs { LogText } {
+    let n = units.len()
+    if n == 0 || n > 0x7fff_ffff { return 0 }
+    let types = Vec.filled<u16>(n, 0)
+    if LogText.classify(1, units, n.to_i32(), mut types.slice_mut(0, n)) == 0 { return 0 }
+    let score = 0i64
+    let lower = false
+    let at = 0u64
+    while at < n {
+        let u = units[at]
+        let flags = types[at]
+        at += 1
+        if u >= 0xd800 && u <= 0xdbff && at < n && units[at] >= 0xdc00 && units[at] <= 0xdfff {
+            flags = flags | types[at]
+            at += 1
+        }
+        if u >= 128 {
+            if (flags & 0x0100) != 0 { score += 1 } else { score -= 1 }
+        }
+        if lower && (flags & 1) != 0 { score -= 2 }
+        lower = (flags & 2) != 0
+    }
+    score
+}
+
+priv fn log_legacy(line: [u8], page: u32) -> (str, i64) needs { LogText } {
+    let n = line.len()
+    if n == 0 || n > 0x7fff_ffff { return ("", 0) }
+    let wide = Vec.filled<u16>(n, 0)
+    let got = LogText.convert(page, 0, line, n.to_i32(), mut wide.slice_mut(0, n), n.to_i32())
+    if got <= 0 || got.to_u64() > n { return ("", 0) }
+    let units = wide.view_linear()[..got.to_u64()]
+    (std.utf16.utf16_to_utf8_lossy(units), log_sense(units))
+}
+
+priv fn log_foreign(line: [u8], ansi_page: u32, oem_page: u32) -> str needs { LogText } {
+    let lossy = std.text.from_utf8_lossy(line)
+    if log_mostly_utf8(lossy) { return lossy }
+    let (ansi, a) = log_legacy(line, ansi_page)
+    let (oem, b) = log_legacy(line, oem_page)
+    if b > a { oem } else { ansi }
+}
+
+priv fn decode_log_pages(text: [u8], ansi_page: u32, oem_page: u32) -> str needs { LogText } {
+    match (try std.bytes.to_str(text)) {
+        .Ok(valid) => return valid,
+        .Err(_) => {},
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at = 0u64
+    while at < text.len() {
+        let stop = std.bytes.find_byte(text, at, text.len(), 10)
+        if stop < text.len() { stop += 1 }
+        let line = text[at..stop]
+        if std.bytes.is_valid_utf8(line) { out.push_bytes(line) }
+        else { out.push_str(log_foreign(line, ansi_page, oem_page)) }
+        at = stop
+    }
+    out.into_str() ?? ""
+}
+
+priv fn decode_command_log(text: [u8]) -> str needs { LogText } {
+    // CP_ACP and CP_OEMCP refer to the host's actual Windows code pages.
+    decode_log_pages(text, 0, 1)
+}
+
+test "command output decodes mixed lines independently and keeps a final partial line" {
+    provide { std.Unsafe } {
+        provide { LogText } {
+            let data = std.bytes.Bytes.new()
+            data.push_str("тест 🐈\r\n")
+            data.push_bytes(b"\xcf\xf0\xe8\xe2\xe5\xf2\n")
+            data.push_str("\nOK\x00\n")
+            data.push_bytes(b"\x8f\xe0\xa8\xa2\xa5\xe2")
+            assert decode_log_pages(data.view_of(), 1251, 866) == "тест 🐈\r\nПривет\n\nOK\x00\nПривет"
+            assert decode_command_log("") == ""
+            assert decode_command_log("🪐\n\x00") == "🪐\n\x00"
+        }
+    }
+}
+
+test "command output keeps mostly UTF-8 and prefers ANSI on equal scores" {
+    assert !log_mostly_utf8("Язык\u{fffd}")
+    assert log_mostly_utf8("Языки\u{fffd}")
+    provide { std.Unsafe } {
+        provide { LogText } {
+            let data = std.bytes.Bytes.new()
+            data.push_str("Привет")
+            data.push_bytes(b"\xe2\x82")
+            assert decode_command_log(data.view_of()) == "Привет\u{fffd}"
+            assert decode_log_pages(b"\x80", 1251, 866) == "Ђ"
+            assert log_sense([97, 65, 0x410, 0x2500]) == -2
+        }
+    }
+}

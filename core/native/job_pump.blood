@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+// The command starts on the foreground thread. Transfer the two read-side
+// handles and the job together. Only the pump can poll or finish them after
+// the handoff, including on an error path in the dialog.
+priv struct JobTransfer {
+    quiet: u64 = 0
+    patience: u64 = 0
+    pending: Option<ChildLife> = .None
+}
+
+priv struct PumpSlot {
+    id: u32 = 0
+    pins: Vec<u64> = []
+    life: ChildLife = ChildLife {}
+    report: ChildReport = ChildReport { output: std.bytes.Bytes.new() }
+    stop: bool = false
+}
+
+priv struct JobQueue {
+    slots: Vec<PumpSlot> = []
+    wake: u64 = 0
+    quiet_ms: u32 = 2
+    ready: bool = false
+    closing: bool = false
+    failed: bool = false
+    // One exclusively owned, finished environment. active also covers the
+    // interval after the worker removes it and before close returns.
+    retiring: WinSandbox = WinSandbox {}
+    retire_active: bool = false
+}
+
+// Increase the interval on quiet pipes but never intentionally sleep past
+// an active deadline. Reap dying children promptly even on a quiet queue.
+priv fn pump_delay(quiet: u32, remaining: u64, exiting: bool) -> u32 {
+    if exiting { return 2 }
+    let ms = std.num.max(1u64, remaining / 1000000)
+    std.num.min(quiet.to_u64(), ms).to_u32()
+}
+
+priv fn pump_done(queue: JobQueue, unfinished: bool) -> bool {
+    queue.closing && !unfinished && !queue.retire_active
+}
+
+// An unconfirmed process tree may still use paths granted by its wall.
+// The collector owns these pins until it closes the corresponding wall.
+priv fn pump_hold_pins(stop: ChildStop) -> bool { stop == .Unconfirmed }
+
+test "unconfirmed jobs retain pins for wall close" {
+    assert pump_hold_pins(.Unconfirmed)
+    for stop in [ChildStop.None, .Timeout, .Flood, .Descendants, .Cancelled, .Console] {
+        assert !pump_hold_pins(stop)
+    }
+}
+
+test "quiet jobs respect the next deadline and exiting children stay responsive" {
+    assert pump_delay(32, 2000000000, false) == 32
+    assert pump_delay(32, 5200000, false) == 5
+    assert pump_delay(32, 900000, false) == 1
+    assert pump_delay(32, 2000000000, true) == 2
+}
+
+// Never hold a lock during inference, a user prompt or a wait on another
+// thread. Each pass visits every outstanding pipe at most once.
+priv fn pump_step(mut queue: JobQueue) -> u32
+    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.sys.Clock, std.Unsafe }
+{
+    queue.ready = true
+    let delay = 250u32
+    let unfinished = false
+    let quiet = true
+    for i in 0..queue.slots.len() {
+        if queue.slots[i].life.finished { continue }
+        let slot = std.mem.replace(mut queue.slots[i], PumpSlot {})
+        if !slot.life.done && (queue.closing || slot.stop) { child_life_abort(mut slot.life, mut slot.report, false) }
+        let before = slot.life.received
+        if child_life_poll(mut slot.life, mut slot.report) && child_life_reap(mut slot.life, mut slot.report) {
+            slot.report.error = slot.life.result
+            child_trim(mut slot.report)
+            if pump_hold_pins(slot.report.stop) { queue.failed = true }
+            else {
+                project_release(slot.pins)
+                slot.pins.clear()
+            }
+        } else {
+            unfinished = true
+            if slot.life.received != before { quiet = false; delay = 0 }
+            else if delay != 0 {
+                let remaining = slot.life.deadline.saturating_sub(std.sys.Clock.now())
+                let wait = pump_delay(queue.quiet_ms, remaining, slot.life.ended || slot.life.done)
+                delay = std.num.min(delay, wait)
+            }
+        }
+        queue.slots[i] = move slot
+    }
+    queue.quiet_ms = if quiet && unfinished { std.num.min(32u32, queue.quiet_ms * 2) } else { 2u32 }
+    if pump_done(queue, unfinished) { 0xffffffffu32 } else { delay }
+}
+
+priv fn pump_run(bus: std.sync.Mutex<JobQueue>, wake: u64)
+    needs { Psec, ChildPipe, ProjectFs, WinJobs, WinLaunch, std.sys.Clock, std.Unsafe }
+{
+    loop {
+        let retired = bus.with { mut queue => std.mem.replace(mut queue.retiring, WinSandbox {}) }
+        if retired.handle != 0 {
+            psec_release(mut retired)
+            bus.with { mut queue => queue.retire_active = false }
+            continue
+        }
+        let delay = bus.with { mut queue => pump_step(mut queue) }
+        if delay == 0xffffffff { return }
+        if delay != 0 {
+            // Auto-reset event. A wake between observing an empty queue
+            // and entering the wait is remembered by the OS.
+            let status = WinJobs.wait(wake, delay)
+            if status != 0 && status != 258 { ChildPipe.pause(2) }
+        }
+    }
+}
+
+// Only a finished process can be retired. Never block the pump on close when
+// a background process needs its attention; fall back to synchronous close.
+// The raw C state has exactly one owner across this handoff and its DLL
+// reference remains live until psec_release returns.
+priv fn pump_can_retire(queue: JobQueue) -> bool {
+    if !queue.ready || queue.closing || queue.retire_active { return false }
+    for slot in queue.slots { if !slot.life.finished { return false } }
+    true
+}
+
+test "retirement requires an idle running pump and has one slot" {
+    let queue = JobQueue {}
+    assert !pump_can_retire(queue)
+    queue.ready = true
+    assert pump_can_retire(queue)
+    queue.retire_active = true
+    assert !pump_can_retire(queue)
+    queue.retire_active = false
+    queue.slots.push(PumpSlot {})
+    assert !pump_can_retire(queue)
+    queue.slots[0].life.finished = true
+    assert pump_can_retire(queue)
+    queue.closing = true
+    assert !pump_can_retire(queue)
+}
+
+test "pump shutdown waits for retired environment and live jobs" {
+    let queue = JobQueue { ready: true, closing: true, retire_active: true }
+    assert !pump_done(queue, false)
+    queue.retire_active = false
+    assert !pump_done(queue, true)
+    assert pump_done(queue, false)
+}
+
+priv fn pump_retire(bus: std.sync.Mutex<JobQueue>, move wall: Sandbox) needs { Psec, ChildPipe } {
+    let Sandbox { raw } = move wall
+    let accepted = bus.with { mut queue =>
+        if !pump_can_retire(queue) { return false }
+        queue.retire_active = true
+        queue.retiring = std.mem.replace(mut raw, WinSandbox {})
+        let _ = ChildPipe.wake(queue.wake)
+        true
+    }
+    if !accepted { psec_release(mut raw) }
+}
+
+// Do not start another environment until the old profile has been closed.
+// This retains the existing per-command scratch isolation.
+priv fn pump_retire_wait(bus: std.sync.Mutex<JobQueue>) needs { ChildPipe } {
+    loop {
+        let active = bus.with { mut queue => queue.retire_active }
+        if !active { return }
+        ChildPipe.pause(1)
+    }
+}
+
+priv fn pump_enqueue(bus: std.sync.Mutex<JobQueue>, move slot: PumpSlot) needs { ChildPipe } {
+    bus.with { mut queue =>
+        queue.quiet_ms = 2
+        queue.slots.push(std.mem.replace(mut slot, PumpSlot {}))
+        let _ = ChildPipe.wake(queue.wake)
+    }
+}
+
+priv fn pump_collect(bus: std.sync.Mutex<JobQueue>) -> Option<PumpSlot> {
+    bus.with { mut queue =>
+        for i in 0..queue.slots.len() {
+            if queue.slots[i].life.finished {
+                let slot = queue.slots.swap_remove(i) catch { std.NotFound {} => return .None }
+                return .Some(move slot)
+            }
+        }
+        .None
+    }
+}
+
+priv fn pump_pending(bus: std.sync.Mutex<JobQueue>, id: u32, stop: bool) -> bool needs { ChildPipe } {
+    bus.with { mut queue =>
+        for i in 0..queue.slots.len() {
+            if queue.slots[i].id == id && !queue.slots[i].life.finished {
+                if stop && !queue.slots[i].stop { queue.slots[i].stop = true; let _ = ChildPipe.wake(queue.wake) }
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn pump_tail(bus: std.sync.Mutex<JobQueue>, id: u32) -> ChildReport {
+    bus.with { mut queue =>
+        let tail = ChildReport { output: std.bytes.Bytes.new() }
+        for slot in queue.slots {
+            if slot.id != id { continue }
+            tail.output.push_bytes(slot.report.output.view_of())
+            tail.truncated = slot.report.truncated
+            child_trim(mut tail)
+        }
+        tail
+    }
+}

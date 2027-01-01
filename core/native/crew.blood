@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure preparation of an in-process crew request. Reports remain untrusted text.
+priv const CREW_INPUT_LIMIT: u64 = 16384
+priv const CREW_MEMORY_LIMIT: u64 = 1024 * 1024
+priv const CREW_OUTPUT_LIMIT: u64 = 1024 * 1024
+priv const CREW_ENTRIES: u64 = 4096
+priv const CREW_ROOM: u64 = 45000
+
+priv struct CrewRequest { agent: str = "", task: str = "", profile: CrewProfile = CrewProfile {} }
+priv struct CrewMemory {
+    previous: str = ""
+    previous_set: bool = false
+    // Paths observed by the host for this delegation only. Never populated
+    // by parsing a report from the model.
+    published: Vec<str> = []
+    asked: Vec<str> = []
+    changed: Vec<str> = []
+    seen: Map<str, bool> = Map.new()
+    bytes: u64 = 0
+    overflow: bool = false
+}
+
+priv fn crew_known(agent: str) -> bool {
+    agent == "checker" || agent == "worker" || agent == "judge" ||
+    agent == "reviewer" || agent == "scout" || agent == "planner"
+}
+
+// Unknown names fail closed; crew_args rejects them entirely.
+priv fn crew_read_only(agent: str) -> bool { agent != "checker" && agent != "worker" }
+
+priv fn crew_args(root: std.json.DocNode, mut req: CrewRequest) -> str {
+    crew_args_with(root, mut req, [])
+}
+
+priv fn crew_args_with(root: std.json.DocNode, mut req: CrewRequest, profiles: [CrewProfile]) -> str {
+    if !replay_keys(root, ["agent", "task"]) || root.len() != 2 { return "Expected exactly agent and task." }
+    let agent = (root.get("agent") ?? return "Missing agent.").as_str() ?? return "Agent must be a string."
+    let task = (root.get("task") ?? return "Missing task.").as_str() ?? return "Task must be a string."
+    req.profile = CrewProfile {}
+    if !crew_known(agent) {
+        for p in profiles {
+            if p.name == agent {
+                req.profile = CrewProfile { name: p.name.clone(), body: p.body.clone(), tools: p.tools.clone(), gets: p.gets.clone() }
+                break
+            }
+        }
+        if req.profile.name == "" { return "Unknown agent." }
+    }
+    if task.len() == 0 || task.len() > CREW_INPUT_LIMIT || task.contains("\x00") || blank(task) {
+        return "Task must be nonblank and at most 16384 bytes, without NUL."
+    }
+    req.agent = agent
+    req.task = task
+    ""
+}
+
+// Once a history cannot be represented in full, do not silently use a partial one.
+priv fn crew_reserve(mut memory: CrewMemory, text: str) -> bool {
+    if memory.overflow { return false }
+    if text.contains("\x00") || text.len() > CREW_MEMORY_LIMIT ||
+       memory.bytes > CREW_MEMORY_LIMIT - text.len() ||
+       memory.asked.len() + memory.changed.len() >= CREW_ENTRIES {
+        memory.overflow = true
+        return false
+    }
+    memory.bytes += text.len()
+    true
+}
+
+priv fn crew_ask(mut memory: CrewMemory, text: str) {
+    if text.len() >= 6 && std.text.ascii_lower_str(text[..text.floor_char_boundary(6)].clone()) == "/check" { return }
+    if crew_reserve(mut memory, text) { memory.asked.push(text.clone()) }
+}
+
+priv fn crew_change(mut memory: CrewMemory, path: str) {
+    if project_parts(path, false) is .None { memory.overflow = true; return }
+    let name = assigned_name(path)
+    if memory.seen.contains(name) { return }
+    if !crew_reserve(mut memory, name) { return }
+    memory.seen.insert(name.clone(), true)
+    memory.changed.push(move name)
+}
+
+priv fn crew_add(mut out: std.bytes.Bytes, text: [u8]) -> bool {
+    if text.len > CREW_OUTPUT_LIMIT || out.len() > CREW_OUTPUT_LIMIT - text.len { return false }
+    out.push_bytes(text)
+    true
+}
+
+// Matches zarya.fitting: keep the first request up to half the room, then
+// the contiguous newest suffix that fits. Never cut inside a UTF-8 scalar.
+priv fn crew_first_end(text: str) -> u64 {
+    let end = 0u64
+    while end < text.len() {
+        let decoded = std.text.decode_char(text, end)
+        if end + decoded.len > CREW_ROOM / 2 { break }
+        end += decoded.len
+    }
+    end
+}
+
+priv fn crew_requests(mut out: std.bytes.Bytes, memory: CrewMemory, focus: str) -> bool {
+    let count = memory.asked.len()
+    if count == 0 {
+        if !crew_add(mut out, "There is no earlier conversation about this work. Take its promises from the README, the documentation, the help text and the tests.") { return false }
+    } else {
+        if !crew_add(mut out, "The user asked for this, word for word, the oldest request first:\n\n<request>\n") { return false }
+        let first = memory.asked[0].clone()
+        let end = crew_first_end(first)
+        if !crew_add(mut out, first[..end]) || !crew_add(mut out, "\n</request>") { return false }
+        let room = CREW_ROOM - end
+        let start = count
+        while start > 1 {
+            let n = memory.asked[start - 1].len()
+            if n > room { break }
+            room -= n
+            start -= 1
+        }
+        if start > 1 {
+            let omitted = start - 1
+            if !crew_add(mut out, "\n\n<request>\n($omitted requests are left out here)\n</request>") { return false }
+        }
+        for i in start..count {
+            if !crew_add(mut out, "\n\n<request>\n") || !crew_add(mut out, memory.asked[i]) || !crew_add(mut out, "\n</request>") { return false }
+        }
+        if !crew_add(mut out, "\n\nThe author has answered all of it.") { return false }
+    }
+    if memory.changed.len() > 0 {
+        if !crew_add(mut out, "\n\nFiles the author changed: ") { return false }
+        let n = if memory.changed.len() < 60 { memory.changed.len() } else { 60u64 }
+        for i in 0..n {
+            if i > 0 && !crew_add(mut out, ", ") { return false }
+            if !crew_add(mut out, memory.changed[i]) { return false }
+        }
+        if memory.changed.len() > n {
+            let more = memory.changed.len() - n
+            if !crew_add(mut out, " and $more more") { return false }
+        }
+        if !crew_add(mut out, ".") { return false }
+    }
+    if focus != "" && focus != "everything" {
+        if !crew_add(mut out, "\n\nLook at this above all: ") || !crew_add(mut out, focus) { return false }
+    }
+    true
+}
+
+// Replacement is single-pass: report contents never become placeholders.
+priv fn crew_expand(task: str, previous: str, previous_set: bool) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let report = if !previous_set && previous == "" { "(there is no report before this one)" } else { previous.clone() }
+    let at = 0u64
+    while at < task.len() {
+        let hit = std.bytes.find(task, at, task.len(), "{previous}")
+        if !crew_add(mut out, task[at..hit]) { return .None }
+        if hit == task.len() { break }
+        if !crew_add(mut out, report) { return .None }
+        at = hit + 10
+    }
+    .Some(out.into_str() ?? return .None)
+}
+
+priv fn crew_task(request: CrewRequest, memory: CrewMemory) -> Option<str> {
+    if (request.profile.name == "" && (!crew_known(request.agent) || crew_role(request.agent) is .None)) || memory.overflow ||
+       request.task.len() == 0 || request.task.len() > CREW_INPUT_LIMIT ||
+       request.task.contains("\x00") || blank(request.task) || memory.previous.contains("\x00") ||
+       memory.previous.len() > CREW_MEMORY_LIMIT || memory.bytes > CREW_MEMORY_LIMIT - memory.previous.len() { return .None }
+    let focus = crew_expand(request.task, memory.previous, memory.previous_set) ?? return .None
+    let asks = request.agent == "checker" || request.profile.gets == "requests"
+    if !asks && request.agent != "judge" && request.profile.gets != "goal" { return .Some(move focus) }
+    let out = std.bytes.Bytes.new()
+    // A judge outside /goal receives the legacy requests fallback.
+    if !crew_requests(mut out, memory, focus) { return .None }
+    if asks && !crew_add(mut out, "\n\nCheck the finished work: try to break it, repair what breaks, and report.") { return .None }
+    .Some(out.into_str() ?? return .None)
+}
+
+test "crew arguments reject malformed objects and unknown roles" {
+    provide { std.Unsafe } {
+        provide { DetachedSse } {
+            let good = std.json.Doc.new()
+            assert decode(mut good, "{\"agent\":\"worker\",\"task\":\"hello\"}", detached_sink()) == .Ok
+            let req = CrewRequest {}
+            assert crew_args(good.root(), mut req) == "" && req.agent == "worker" && req.task == "hello"
+            let duplicate = std.json.Doc.new()
+            assert decode(mut duplicate, "{\"agent\":\"worker\",\"agent\":\"judge\",\"task\":\"x\"}", detached_sink()) == .Ok
+            assert crew_args(duplicate.root(), mut req) != ""
+            let extra = std.json.Doc.new()
+            assert decode(mut extra, "{\"agent\":\"worker\",\"task\":\"x\",\"extra\":1}", detached_sink()) == .Ok
+            assert crew_args(extra.root(), mut req) != ""
+            let bad = std.json.Doc.new()
+            assert decode(mut bad, "{\"agent\":\"other\",\"task\":\"x\"}", detached_sink()) == .Ok
+            assert crew_args(bad.root(), mut req) != ""
+            assert !crew_read_only("checker") && !crew_read_only("worker") && crew_read_only("judge") && crew_read_only("unknown")
+        }
+    }
+}
+
+test "crew preserves reports and fits original requests" {
+    let memory = CrewMemory {}
+    crew_ask(mut memory, "/check ignored")
+    crew_ask(mut memory, "first")
+    crew_ask(mut memory, "last")
+    crew_change(mut memory, "src/a")
+    crew_change(mut memory, "./src/a")
+    memory.previous = "report {previous}"
+    let expanded = crew_expand("a {previous} b {previous}", memory.previous, true) ?? ""
+    assert expanded == "a report {previous} b report {previous}"
+    let out = std.bytes.Bytes.new()
+    assert crew_requests(mut out, memory, "everything")
+    let text = out.into_str() ?? ""
+    assert text.contains("<request>\nfirst\n</request>") && text.contains("<request>\nlast\n</request>")
+    assert !text.contains("/check") && text.contains("Files the author changed: src/a.")
+    assert !text.contains("Look at this above all")
+    let long = std.text.repeat("ж", 12000)
+    assert crew_first_end(long) == 22500
+}
+
+test "crew fitting and limits fail closed" {
+    let memory = CrewMemory {}
+    crew_ask(mut memory, "first")
+    crew_ask(mut memory, std.text.repeat("a", 45000))
+    crew_ask(mut memory, "last")
+    let out = std.bytes.Bytes.new()
+    assert crew_requests(mut out, memory, "focus")
+    let text = out.into_str() ?? ""
+    assert text.contains("<request>\n(1 requests are left out here)\n</request>")
+    assert text.contains("<request>\nlast\n</request>")
+    assert text.contains("Look at this above all: focus")
+    assert crew_expand("{previous}", "", true) == .Some("")
+    assert crew_expand("{previous}", "", false) == .Some("(there is no report before this one)")
+    let many = std.text.repeat("{previous}", 100)
+    let report = std.text.repeat("x", 20000)
+    assert crew_expand(many, report, true) is .None
+    let full = CrewMemory {}
+    crew_ask(mut full, std.text.repeat("x", CREW_MEMORY_LIMIT + 1))
+    assert full.overflow
+}

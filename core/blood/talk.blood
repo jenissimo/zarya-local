@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+// The host owns the transcript and the last server count. Estimates use
+// three bytes per token, rounding the tool schema and fixed prompts up.
+priv const DENSITY: u64 = 3
+
+priv fn ceil_tokens(n: u64) -> u64 {
+    n / DENSITY + if n % DENSITY == 0 { 0u64 } else { 1u64 }
+}
+
+@repr(C)
+pub struct Context {
+    pub system: u64 = 0
+    pub tools: u64 = 0
+    pub known: u64 = 0
+    pub fresh: u64 = 0
+    pub limit: u64 = 0
+    pub requested: u64 = 0
+    pub calls: u64 = 0
+    pub prompt: u64 = 0
+    pub reserve: u64 = 0
+    pub budget: u64 = 0
+    pub cached: bool = false
+}
+
+// JSON string escaping is additive across complete UTF-8 call IDs. The
+// caller concatenates them without separators, also counting empty IDs.
+@export("zarya_window")
+pub fn window(mut w: Context, ids: [u8]) {
+    w.prompt = w.known.saturating_add(w.fresh)
+    if !w.cached {
+        w.prompt = w.prompt.saturating_add(w.system / DENSITY).saturating_add(ceil_tokens(w.tools))
+    }
+    let fixed = ceil_tokens(w.system.saturating_add(w.tools))
+    w.reserve = std.num.min(w.requested, std.num.min(w.limit / 4, w.limit.saturating_sub(fixed) / 2))
+    w.budget = 0
+    if w.calls == 0 { return }
+    let free = w.limit.saturating_sub(w.prompt)
+    let room = free.saturating_sub(std.num.min(w.limit / 16, 1024))
+    let share = std.num.min(room.saturating_mul(2) / 3, free.saturating_sub(w.requested.saturating_add(128)))
+    let total = std.num.max(share, std.num.max(room / 3, std.num.min(free, 96)))
+    let envelope = "{\"content\":\"\",\"role\":\"tool\",\"tool_call_id\":\"\"},"
+    let overhead = w.calls.saturating_mul(envelope.len()).saturating_add(wire_size(ids))
+    w.budget = total.saturating_mul(DENSITY).saturating_sub(overhead) / w.calls
+}
+
+@repr(C) @derive(Copy)
+pub struct Cost {
+    pub tokens: u64
+    pub result: bool
+}
+
+@repr(u8) @derive(Copy, Eq)
+pub enum FoldKind { Cut, Fits, Summary }
+
+@repr(C) @derive(Copy)
+pub struct FoldPlan {
+    pub fixed_bytes: u64 = 0
+    pub prefix: u64 = 0
+    pub known: u64 = 0
+    pub limit: u64 = 0
+    pub notes: u64 = 0
+    pub start: u64 = 0
+    pub output: u64 = 0
+    pub per_result: u64 = 0
+}
+
+// A tail cannot start at a tool result. For a summary the previous count
+// applies only when the same schemas and the entire prefix are retained.
+@export("zarya_fold")
+pub fn plan_fold(mut p: FoldPlan, kind: FoldKind, entries: [Cost], text: [u8]) -> bool {
+    if kind == .Cut {
+        p.start = entries.len()
+        let remaining = p.limit
+        let i = entries.len()
+        while i > 0 {
+            i -= 1
+            if entries[i].tokens > remaining { break }
+            remaining -= entries[i].tokens
+            if !entries[i].result { p.start = i }
+        }
+        return true
+    }
+    let base = ceil_tokens(p.fixed_bytes)
+    let user_bytes = wire_size(text) + "{\"content\":\"\",\"role\":\"user\"}".len()
+    if kind == .Fits {
+        let size = base.saturating_add(user_bytes / DENSITY)
+        for entry in entries { size = size.saturating_add(entry.tokens) }
+        return size < p.limit
+    }
+    p.start = 0
+    if p.prefix > 0 && p.prefix <= entries.len() {
+        p.start = p.prefix
+        base = p.known
+    }
+    let room = p.limit.saturating_sub(base).saturating_sub(std.num.min(p.limit / 16, 512))
+        .saturating_sub(ceil_tokens(user_bytes))
+    let size = 0u64
+    let fixed = 0u64
+    let count = 0u64
+    for entry in entries[p.start..] {
+        size = size.saturating_add(entry.tokens)
+        if entry.result { count += 1 } else { fixed = fixed.saturating_add(entry.tokens) }
+    }
+    if size < room && room - size >= std.num.min(p.notes, 256) {
+        p.output = std.num.min(p.notes, room - size)
+        p.per_result = std.u64.MAX
+        return true
+    }
+    if count == 0 || fixed >= room { return false }
+    let available = room - fixed
+    p.output = std.num.min(p.notes, available / 3)
+    p.per_result = (available - p.output) / count
+    p.per_result >= 80 && p.output > 0
+}
+
+priv fn replace_content(row: [u8], start: u64, end: u64, encoded: [u8], mut out: [u8]) -> u64 {
+    let length = row.len() - (end - start) + encoded.len()
+    if length > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..start], row[..start])
+    let _ = std.slice.copy_bytes(mut out[start..], encoded)
+    let _ = std.slice.copy_bytes(mut out[start + encoded.len()..], row[end..])
+    length
+}
+
+// The host supplies one canonical JSON tool message. Replace only its
+// content, keeping every other byte, including the original call identifier.
+@export("zarya_excerpt")
+pub fn excerpt(row: [u8], tokens: u64, emergency: bool, mut out: [u8]) -> u64 {
+    let content = std.json.Cursor.new(row).field("content") ?? return 0
+    let start = content.offset()
+    // Decode once and use the parser's byte offset to preserve the suffix.
+    let input = std.json.Pull.new(row[start..])
+    let text = input.read_str() ?? return 0
+    let end = start + input.offset()
+    if emergency {
+        // The emergency view uses the same policy as fresh tool output.
+        // The output area doubles as scratch space until content is escaped.
+        let budget = tokens.saturating_mul(DENSITY).saturating_sub(80)
+        let n = bound(text, budget, false, 0, mut out)
+        if n == 0 { return 0 }
+        let encoded = std.bytes.Bytes.with_capacity(std.json.bytes_encoded_len(out[..n - 1]))
+        std.json.push_str_bytes(mut encoded, out[..n - 1])
+        return replace_content(row, start, end, encoded.view_of(), mut out)
+    }
+    let other = row.len() - (end - start)
+    let limit = std.num.min(tokens.saturating_mul(DENSITY), out.len())
+    let notice = "\n[Output shortened for summary. Read the source again if needed.]\n"
+    let n = std.num.min(tokens, text.len() / 2)
+    loop {
+        let head = text.floor_char_boundary(n)
+        let last = text.len() - n
+        while !text.is_char_boundary(last) { last += 1 }
+        let body = std.bytes.Bytes.with_capacity(head + notice.len() + text.len() - last)
+        body.push_str(text[..head])
+        body.push_str(notice)
+        body.push_str(text[last..])
+        let length = std.json.bytes_encoded_len(body.view_of())
+        if length + other <= limit {
+            let encoded = std.bytes.Bytes.with_capacity(length)
+            std.json.push_str_bytes(mut encoded, body.view_of())
+            return replace_content(row, start, end, encoded.view_of(), mut out)
+        }
+        if n == 0 { return 0 }
+        n /= 2
+    }
+}
+
+test "a counted prompt includes schemas and a cut keeps calls with their results" {
+    let w = Context { system: 10, tools: 4, known: 17, fresh: 3, limit: 40, requested: 12 }
+    window(mut w, "")
+    assert w.prompt == 25 && w.reserve == 10
+    w.cached = true
+    window(mut w, "")
+    assert w.prompt == 20
+    let plan = FoldPlan { limit: 9 }
+    let rows = [Cost { tokens: 5, result: false }, Cost { tokens: 5, result: true }]
+    assert plan_fold(mut plan, .Cut, rows, "") && plan.start == 2
+    plan.limit = 10
+    assert plan_fold(mut plan, .Cut, rows, "") && plan.start == 0
+}
+
+test "a replacement must strictly improve the prompt and preserve reply space" {
+    let rows = [Cost { tokens: 5, result: false }]
+    let plan = FoldPlan { limit: 15 }
+    // {"content":"ab","role":"user"} occupies exactly ten estimated tokens.
+    assert !plan_fold(mut plan, .Fits, rows, "ab")
+    plan.limit = 16
+    assert plan_fold(mut plan, .Fits, rows, "ab")
+    plan.limit = 12
+    plan.notes = 30
+    assert !plan_fold(mut plan, .Summary, rows, "{}")
+}

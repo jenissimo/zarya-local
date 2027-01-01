@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+// This loop owns only its in-memory conversation. It never opens a project
+// session or passes private input to the project prompt or its history.
+priv fn private_live_command(question: str, nested: bool) -> u8 {
+    let cmd = std.text.ascii_lower_str(dialog_trim(question))
+    if cmd == "/exit" || cmd == "/quit" { return 1 }
+    if nested && cmd == "/back" { return 2 }
+    if cmd == "/clear" { return 3 }
+    if task_command(cmd, "/theme") { return 4 }
+    0
+}
+
+// Console menus discard keys already in flight before displaying the choice.
+// Redirected input keeps its single buffered reader and explicit script order.
+priv fn chat_control_interactive(result: ChatControlResult, mut state: ChatControlState, efforts: [str],
+                                keyboard: bool, theme: ThemeState, mut reader: std.io.StdinLineReader,
+                                mut ui: TuiScreen) -> bool
+    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env }
+{
+    if result.kind != .EffortMenu && result.kind != .LanguageMenu {
+        return tui_message(mut ui, if result.kind == .Error { .Fail } else { .Note }, result.message)
+    }
+    if keyboard && !review_input_ready(mut reader) { return false }
+    if !tui_message(mut ui, .Note, chat_control_menu(result, state)) { return false }
+    loop {
+        let line = if keyboard {
+            provide { QuietActivity } { chat_prompt(ChatPast {}, theme, mut ui) catch { ChatInputError { .. } => return false } }
+        } else {
+            read_prompt(mut reader) catch { ChatInputError { .. } => return false }
+        }
+        let input = chat_control_trim(line ?? return true)
+        let chosen = chat_control_pick(result, mut state, efforts, input)
+        if !tui_message(mut ui, if chosen.kind == .Error { .Fail } else { .Note }, chosen.message) { return false }
+        if chosen.kind != .Error { return true }
+    }
+}
+
+priv fn private_live(settings: Options, config: ChatConfig, nested: bool, private_mode: bool,
+                     mut back: bool, mut theme: ThemeState) -> u8
+    needs { ModelAccess, PeerCheck, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env,
+            SseHost, ReaderOS, ApprovalOS, ClipboardOS, WinJobs, std.Unsafe }
+{
+    let ui = TuiScreen { enabled: tui_requested(), language: settings.language, title: ui_private_title(settings.language, private_mode),
+        hint: if nested { "/clear   /theme   /back   /exit" } else { "/clear   /theme   /exit" } }
+    let code = private_dialog(settings, config, nested, private_mode, mut back, mut theme, mut ui)
+    if !tui_close(mut ui) { let _ = tui_close(mut ui); return 1 }
+    code
+}
+
+priv fn private_dialog(settings: Options, config: ChatConfig, nested: bool, private_mode: bool,
+                       mut back: bool, mut theme: ThemeState, mut ui: TuiScreen) -> u8
+    needs { ModelAccess, PeerCheck, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Env,
+            SseHost, ReaderOS, ApprovalOS, ClipboardOS, WinJobs, std.Unsafe }
+{
+    back = false
+    let link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: true }
+    defer ModelAccess.close(mut link)
+    let active = ChatConfig { system: config.system.clone(), max_tokens: config.max_tokens, effort: config.effort.clone() }
+    let controls = ChatControlState { effort: active.effort.clone(), language: settings.language }
+    let efforts = GLIMMER_EFFORTS
+    let reader = chat_reader()
+    let memory = chat_memory(active.system)
+    let past = ChatPast {}
+    if !tui_begin(mut ui) { return 1 }
+    if ui.plain {
+        return provide { BasicLine } {
+            converse(settings.address, settings.model, config, settings.limit, .None, mut reader, nested, mut back, settings.language)
+        }
+    }
+    let notice = ui_privacy(ui.language)
+    if !tui_message(mut ui, .Note, notice) { return 1 }
+    if !ui.enabled && !private_live_banner(nested, private_mode, theme, ui.language) { return 1 }
+    loop {
+        let line = provide { QuietActivity } { chat_prompt(past, theme, mut ui) catch {
+            ChatInputError { .. } => return fail_chat("Invalid or oversized input.")
+        }}
+        let question = line ?? return 0
+        let cmd = private_live_command(question, nested)
+        if cmd == 1 { return 0 }
+        if cmd == 2 { back = true; return 0 }
+        if cmd == 3 {
+            memory = chat_memory(active.system)
+            past = ChatPast {}
+            tui_reset(mut ui)
+            if !tui_add(mut ui, .Note, notice) { return 1 }
+            continue
+        }
+        if cmd == 4 {
+            let trimmed = dialog_trim(question)
+            let name = dialog_trim(trimmed[6..].clone())
+            if !tui_theme(mut ui, mut theme, name) { return 1 }
+            continue
+        }
+        let features = ChatControlFeatures { private_chat: true, nested, terminal: true, full_screen: ui.enabled }
+        if chat_controls_dispatch(question, mut controls, efforts, features) is .Some(control) {
+            if !chat_control_interactive(control, mut controls, efforts, true, theme, mut reader, mut ui) { return 1 }
+            if ui.language != controls.language {
+                ui.language = controls.language
+                ui.title = ui_private_title(ui.language, private_mode)
+                notice = ui_privacy(ui.language)
+                if !ui.enabled && !private_live_banner(nested, private_mode, theme, ui.language) { return 1 }
+            }
+            active.effort = controls.effort.clone()
+            continue
+        }
+        if blank(question) { continue }
+        if !tui_add(mut ui, .User, question) || !tui_paint(mut ui) { return 1 }
+        let user = chat_row("user", question)
+        let turn = Budget {}
+        let issue = ModelAccess.prepare(mut link, settings.model, active.effort, true)
+        if link.cancelled {
+            link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: true }
+            if !tui_message(mut ui, .Note, ENGINE_CANCELLED) { return 1 }
+            continue
+        }
+        if issue != "" { return fail_chat(issue) }
+        let body = chat_body(memory, link, active, settings.model, question, user.len(), mut turn)
+        if turn.answer <= 1 {
+            if !tui_message(mut ui, .Fail, ui_word(controls.language, "Context full. Use /clear or send a shorter message.")) { return 1 }
+            continue
+        }
+        let stream = chat_stream(turn.thoughts)
+        let sent = provide { QuietActivity } { watch_post(link, body.view_of(), mut stream, ui) }
+        if stream.pulse.cancelled {
+            // Release the managed private server as well as the connection.
+            // A new request must prepare a new link; the interrupted turn is
+            // never appended to the in-memory conversation.
+            ModelAccess.close(mut link)
+            link = ModelLink { address: settings.address.clone(), limit: settings.limit, interactive: true }
+            if !tui_message(mut ui, .Note, "  Generation cancelled") { return 1 }
+            continue
+        }
+        if !sent { return fail_chat(ui_word(controls.language, "Local model request failed. Check the server and ZARYA_URL.")) }
+        let .Some(reply) = chat_reply(mut stream) else {
+            return fail_chat("Incomplete or invalid model response. Nothing was added to history.")
+        }
+        if ui.enabled { ui.status = pulse_localized(stream.pulse, std.sys.Clock.now(), 96, true, ui.language) }
+        if !tui_message(mut ui, .Answer, reply) { return 1 }
+        if !dialog_trim(question).starts_with("/") { chat_editor_remember(mut past, question) }
+        chat_record(mut memory, user, reply)
+    }
+}
+
+test "private live commands stay local and back is nested only" {
+    assert private_live_command(" /EXIT ", true) == 1
+    assert private_live_command("/back", true) == 2
+    assert private_live_command("/back", false) == 0
+    assert private_live_command("/clear", false) == 3
+    assert private_live_command(" /theme Frost ", false) == 4
+    assert private_live_command("/theme", true) == 4
+    assert private_live_command("/themepark", true) == 0
+}

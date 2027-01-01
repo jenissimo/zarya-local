@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: Apache-2.0
+// Windows x64 portable launcher. It starts only the adjacent embedded Python;
+// no shell, PATH search, model, network access or project files are involved.
+@repr(C)
+priv struct LaunchStartup {
+    size: u32 = 112
+    reserved: u64 = 0
+    desktop: u64 = 0
+    title: u64 = 0
+    position: [u32; 7] = [0; 7]
+    flags: u32 = 0x100
+    show: u16 = 0
+    reserved_length: u16 = 0
+    extra: u64 = 0
+    input: u64 = 0
+    output: u64 = 0
+    error: u64 = 0
+    attributes: u64 = 0
+}
+@repr(C)
+priv struct LaunchCreated { process: u64 = 0, thread: u64 = 0, pid: u32 = 0, tid: u32 = 0 }
+
+priv extern service LauncherOS {
+    fn module(module: u64, @ptr mut name: [u16], capacity: u32) -> u32 = "GetModuleFileNameW"
+    fn environment() -> u64 = "GetEnvironmentStringsW"
+    fn free_environment(raw: u64) -> i32 = "FreeEnvironmentStringsW"
+    fn console_cp() -> u32 = "GetConsoleCP"
+    fn null_device(@ptr name: [u16], access: u32, share: u32, security: u64, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn handle(which: i32) -> u64 = "GetStdHandle"
+    fn current() -> u64 = "GetCurrentProcess"
+    fn duplicate(parent: u64, original: u64, target: u64, mut copy: u64, access: u32, inherit: i32, options: u32) -> i32 = "DuplicateHandle"
+    fn close(h: u64) -> i32 = "CloseHandle"
+    fn memory(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn release(addr: u64) -> u64 = "LocalFree"
+    fn prepare(addr: u64, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList"
+    fn set(addr: u64, flags: u32, attribute: u64, value: u64, size: u64, previous: u64, used: u64) -> i32 = "UpdateProcThreadAttribute"
+    fn dispose(addr: u64) = "DeleteProcThreadAttributeList"
+    fn start(@ptr exe: [u16], @ptr mut command: [u16], process_security: u64, thread_security: u64,
+             inherit: i32, flags: u32, @ptr env: [u16], @ptr cwd: [u16], mut startup: LaunchStartup,
+             mut made: LaunchCreated) -> i32 = "CreateProcessW"
+    fn wait(h: u64, milliseconds: u32) -> u32 = "WaitForSingleObject"
+    fn status(h: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn error() -> u32 = "GetLastError"
+    fn message(flags: u32, source: u64, code: u32, language: u32, @ptr mut buffer: [u16], size: u32, args: u64) -> u32 = "FormatMessageW"
+}
+
+priv fn launcher_zarya_key(entry: [u16]) -> bool {
+    let prefix: [u16; 6] = [90, 65, 82, 89, 65, 95]
+    if entry.len < prefix.len { return false }
+    for i in 0..prefix.len {
+        let c = entry[i]
+        if c >= 97 && c <= 122 { c -= 32 }
+        if c != prefix[i] { return false }
+    }
+    true
+}
+
+// Only the native display choice crosses the launcher boundary. Match the
+// environment name case-insensitively, but accept exactly one ASCII digit.
+priv fn launcher_tui_entry(entry: [u16]) -> bool {
+    let name: [u16; 10] = [90, 65, 82, 89, 65, 95, 84, 85, 73, 61]
+    if entry.len != 11 { return false }
+    for i in 0..name.len {
+        let c = entry[i]
+        if c >= 97 && c <= 122 { c -= 32 }
+        if c != name[i] { return false }
+    }
+    entry[10] == 48 || entry[10] == 49
+}
+
+// Preserve raw UTF-16 and Windows hidden drive variables (=C:=...) exactly.
+// Case-fold only the ASCII prefix, like Rust's to_ascii_uppercase.
+priv fn launcher_environment() -> Option<Vec<u16>> needs { LauncherOS, std.Unsafe } {
+    let raw = LauncherOS.environment()
+    if raw == 0 { return .None }
+    defer { let _ = LauncherOS.free_environment(raw) }
+    let ptr = std.ffi.Ptr.from_raw<u16>(raw)
+    let result: Vec<u16> = []
+    let entry: Vec<u16> = []
+    let at = 0u64
+    // A corrupt or hostile block must not cause unbounded work.
+    while at < 1048576 {
+        let c = ptr.read_at(at)
+        at += 1
+        if c != 0 { entry.push(c); continue }
+        if entry.len() == 0 {
+            if result.len() == 0 { result.push(0) }
+            result.push(0)
+            return .Some(move result)
+        }
+        if !launcher_zarya_key(entry.view_linear()) || launcher_tui_entry(entry.view_linear()) {
+            for value in entry { result.push(value) }
+            result.push(0)
+        }
+        entry.clear()
+    }
+    .None
+}
+
+priv fn launcher_root() -> Option<Vec<u16>> needs { LauncherOS } {
+    let name = Vec.filled<u16>(32768, 0)
+    let n = LauncherOS.module(0, mut name.slice_mut(0, 32768), 32768).to_u64()
+    if n == 0 || n >= 32768 { return .None }
+    let last = n
+    while last > 0 && name[last - 1] != 92 && name[last - 1] != 47 { last -= 1 }
+    if last == 0 { return .None }
+    // Keep the separator. This also preserves C:\ as a valid drive root.
+    let root: Vec<u16> = []
+    for i in 0..last { root.push(name[i]) }
+    .Some(move root)
+}
+
+priv fn launcher_path(root: [u16], suffix: str) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    for c in root {
+        if c == 0 || c == 34 { return .None }
+        out.push(c)
+    }
+    let tail = std.sys.utf8_to_utf16_nul(suffix)
+    for c in tail { out.push(c) }
+    if out.len() > 32767 { return .None }
+    .Some(move out)
+}
+
+// Both quoted paths end in a fixed filename (not a backslash), so enclosing
+// their raw UTF-16 in quotes is exactly Windows argv quoting, including spaces
+// and unmatched surrogate units. No caller-controlled argument is interpolated.
+priv fn launcher_command(python: [u16], script: [u16], check: bool) -> Option<Vec<u16>> {
+    if python.len < 2 || script.len < 2 || python[python.len - 1] != 0 || script[script.len - 1] != 0 { return .None }
+    let out: Vec<u16> = [34]
+    for c in python[..python.len - 1] { if c == 34 || c == 0 { return .None }; out.push(c) }
+    let middle = std.sys.utf8_to_utf16_nul("\" -I -B -X utf8 \"")
+    for c in middle[..middle.len() - 1] { out.push(c) }
+    for c in script[..script.len - 1] { if c == 34 || c == 0 { return .None }; out.push(c) }
+    let end = std.sys.utf8_to_utf16_nul(if check { "\" app --check" } else { "\" app" })
+    for c in end { out.push(c) }
+    if out.len() > 32767 { return .None }
+    .Some(move out)
+}
+
+priv fn launcher_last_error() -> u32 needs { LauncherOS } {
+    let code = LauncherOS.error()
+    if code == 0 { 31u32 } else { code }
+}
+
+// A detached caller may supply only a subset of the three streams. Keep
+// valid pipes and console handles. Give an absent stream its own NUL handle.
+priv fn launcher_stream(parent: u64, which: i32, mut copy: u64) -> u32 needs { LauncherOS } {
+    let source = LauncherOS.handle(which)
+    if source != 0 && source != std.u64.MAX {
+        if LauncherOS.duplicate(parent, source, parent, mut copy, 0, 1, 2) == 0 { return launcher_last_error() }
+        return 0
+    }
+    let name = std.sys.utf8_to_utf16_nul("NUL")
+    let access = if which == -10 { 0x80000000u32 } else { 0x40000000u32 }
+    let device = LauncherOS.null_device(name, access, 3, 0, 3, 0, 0)
+    if device == 0 || device == std.u64.MAX { return launcher_last_error() }
+    defer { let _ = LauncherOS.close(device) }
+    if LauncherOS.duplicate(parent, device, parent, mut copy, 0, 1, 2) == 0 { return launcher_last_error() }
+    0
+}
+
+// Return an OS error number on failure, 0 when the Python child exited zero,
+// and MAX when it started successfully but returned a nonzero status.
+priv fn launcher_child(check: bool) -> u32 needs { LauncherOS, std.Unsafe } {
+    if std.mem.size_of<LaunchStartup>() != 112 || std.mem.size_of<LaunchCreated>() != 24 { return 87 }
+    let root = launcher_root() ?? return 3
+    let python = launcher_path(root.view_linear(), "runtime\\python.exe") ?? return 87
+    let script = launcher_path(root.view_linear(), "app\\zarya.py") ?? return 87
+    let cwd = root.clone()
+    cwd.push(0)
+    let command = launcher_command(python.view_linear(), script.view_linear(), check) ?? return 87
+    let env = launcher_environment() ?? return 8
+    let parent = LauncherOS.current()
+    let input = 0u64
+    let output = 0u64
+    let error = 0u64
+    let input_status = launcher_stream(parent, -10, mut input)
+    if input_status != 0 { return input_status }
+    defer { let _ = LauncherOS.close(input) }
+    let output_status = launcher_stream(parent, -11, mut output)
+    if output_status != 0 { return output_status }
+    defer { let _ = LauncherOS.close(output) }
+    let error_status = launcher_stream(parent, -12, mut error)
+    if error_status != 0 { return error_status }
+    defer { let _ = LauncherOS.close(error) }
+    let size = 0u64
+    let _ = LauncherOS.prepare(0, 1, 0, mut size)
+    if size == 0 || size > 1048576 { return 87 }
+    let memory = LauncherOS.memory(0x40, size + 24)
+    if memory == 0 { return 8 }
+    defer { let _ = LauncherOS.release(memory) }
+    let slots = std.ffi.MutPtr.from_raw<u64>(memory)
+    slots.write(input)
+    slots.add(1).write(output)
+    slots.add(2).write(error)
+    let list = memory + 24
+    if LauncherOS.prepare(list, 1, 0, mut size) == 0 { return launcher_last_error() }
+    defer LauncherOS.dispose(list)
+    if LauncherOS.set(list, 0, 0x20002, memory, 24, 0, 0) == 0 { return launcher_last_error() }
+    let startup = LaunchStartup { input, output, error, attributes: list }
+    let made = LaunchCreated {}
+    // Preserve detached operation without allocating a new console window.
+    let flags = if LauncherOS.console_cp() == 0 { 0x80408u32 } else { 0x80400u32 }
+    if LauncherOS.start(python, mut command.slice_mut(0, command.len()), 0, 0, 1, flags,
+                        env, cwd, mut startup, mut made) == 0 { return launcher_last_error() }
+    defer { let _ = LauncherOS.close(made.thread); let _ = LauncherOS.close(made.process) }
+    if LauncherOS.wait(made.process, 0xffffffff) != 0 { return launcher_last_error() }
+    let code = 0u32
+    if LauncherOS.status(made.process, mut code) == 0 { return launcher_last_error() }
+    if code == 0 { 0u32 } else { 0xffffffffu32 }
+}
+
+priv fn launcher_error(code: u32) -> str needs { LauncherOS } {
+    if code == 0xffffffffu32 { return "Zarya: Zarya could not finish startup\n" }
+    let wide: [u16; 2048] = [0; 2048]
+    let n = LauncherOS.message(0x1200, 0, code, 0, mut wide, 2048, 0).to_u64()
+    if n == 0 || n >= 2048 { return "Zarya: Windows error $code\n" }
+    while n > 0 && (wide[n - 1] == 10 || wide[n - 1] == 13) { n -= 1 }
+    let detail = std.sys.utf16_slice_to_utf8(wide[..n]) ?? return "Zarya: Windows error $code\n"
+    "Zarya: $detail (os error $code)\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, std.sys.SystemEnv, std.sys.SystemStdio, LauncherOS } {
+        let args = std.os.args()
+        let error = ""
+        if args.len() > 1 || (args.len() == 1 && args[0] != "--check") {
+            error = "Zarya: Usage: Zarya.exe [--check]\n"
+        } else {
+            let code = launcher_child(args.len() == 1)
+            if code == 0 { return 0 }
+            error = launcher_error(code)
+        }
+        let _ = std.sys.Stdio.write_err_bytes_no_sigpipe(error) catch { std.sys.IoError { .. } => {} }
+        if args.len() == 0 && std.sys.Stdio.is_tty(0) {
+            let _ = std.sys.Stdio.write_err_bytes_no_sigpipe("Press Enter to close.\n") catch { std.sys.IoError { .. } => {} }
+            let reader = std.io.StdinLineReader.new(std.io.Options.bounded(65536))
+            let _ = reader.next_line() catch { _ => .None }
+        }
+        1
+    }
+}
+
+test "launcher filters only ASCII case-insensitive Zarya prefix" {
+    assert launcher_zarya_key(std.sys.utf8_to_utf16_nul("zArYa_URL=value"))
+    assert launcher_zarya_key(std.sys.utf8_to_utf16_nul("ZARYA_=value"))
+    assert !launcher_zarya_key(std.sys.utf8_to_utf16_nul("NOT_ZARYA_URL=value"))
+    assert !launcher_zarya_key(std.sys.utf8_to_utf16_nul("=C:=C:\\work"))
+}
+
+test "launcher quotes absolute Unicode paths and fixes Python arguments" {
+    let root = std.sys.utf8_to_utf16_nul("C:\\Путь с пробелами\\")
+    let python = launcher_path(root.view_linear()[..root.len() - 1], "runtime\\python.exe") ?? { assert false; return }
+    let script = launcher_path(root.view_linear()[..root.len() - 1], "app\\zarya.py") ?? { assert false; return }
+    let cmd = launcher_command(python, script, true) ?? { assert false; return }
+    let text = std.sys.utf16_slice_to_utf8(cmd.view_linear()[..cmd.len() - 1]) ?? { assert false; return }
+    assert text == "\"C:\\Путь с пробелами\\runtime\\python.exe\" -I -B -X utf8 \"C:\\Путь с пробелами\\app\\zarya.py\" app --check"
+}
+
+
+test "launcher accepts only explicit native TUI settings" {
+    let zero = std.sys.utf8_to_utf16_nul("zarya_tui=0")
+    let one = std.sys.utf8_to_utf16_nul("ZARYA_TUI=1")
+    let other = std.sys.utf8_to_utf16_nul("ZARYA_TUI=2")
+    let long = std.sys.utf8_to_utf16_nul("ZARYA_TUI=00")
+    let wrong = std.sys.utf8_to_utf16_nul("ZARYA_TUI_EXTRA=0")
+    assert launcher_tui_entry(zero.view_linear()[..zero.len() - 1])
+    assert launcher_tui_entry(one.view_linear()[..one.len() - 1])
+    assert !launcher_tui_entry(other.view_linear()[..other.len() - 1])
+    assert !launcher_tui_entry(long.view_linear()[..long.len() - 1])
+    assert !launcher_tui_entry(wrong.view_linear()[..wrong.len() - 1])
+}

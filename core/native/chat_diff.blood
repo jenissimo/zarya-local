@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+// Read-only comparison against the most recent saved initial checkpoint.
+// No Git, process launch, checkpoint creation or model request is involved.
+priv fn chat_diff_initial(dir: str) -> Option<Snapshot> needs { ProjectFs, SseHost } {
+    let ids = point_ids(dir) ?? return .None
+    let index = ids.len()
+    while index > 0 {
+        index -= 1
+        let point = read_point(dir, ids[index]) ?? return .None
+        if point.kind == "initial" { return restore_read(dir, point.id) }
+    }
+    .None
+}
+
+priv fn chat_diff_object(dir: str, mark: Option<FileMark>) -> Option<std.bytes.Bytes> needs { ProjectFs } {
+    let data = std.bytes.Bytes.new()
+    if mark is .Some(file) {
+        let key = file.digest
+        if !point_hex(key, 64) || store_read("$dir\\objects\\$key", PROJECT_BYTES, mut data) != .Present {
+            return .None
+        }
+        if journal_hash(data.view_of()) != key { return .None }
+    }
+    .Some(move data)
+}
+
+// Returned text is terminal-safe. Caller may display it locally, but must not
+// add it to model history. The checkpoint is not necessarily the last task:
+// unprotected tasks do not produce a recovery initial point.
+priv fn chat_diff(arg: str) -> str needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost } {
+    let task = task_command(arg, "--task")
+    let path = if task { arg[6..].clone() } else { arg.clone() }
+    let requested = dialog_trim(path).replace("\\", "/")
+    let name = std.text.strip_prefix(requested, "./") ?? requested.clone()
+    if requested != "" && (name == "" || extract_parts(name) is .None) { return "Invalid project-relative diff path." }
+    let project = project_root() ?? return "Project unavailable."
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let dir = journal_directory(mut pins, false) ?? return "No accessible saved checkpoint. Use --protect for a future task."
+    if task {
+        // Read only. A missing or busy recovery lock must not be created or
+        // changed by a diff, and there is no fallback to unrelated snapshots.
+        let key = store_name("$dir\\lock") ?? return "Recovery store unavailable."
+        let lock = ProjectFs.open(key, 0x81, 0, 0, 3, 0x00200080, 0)
+        if lock == 0 || lock == std.u64.MAX { return "Recovery store busy or unavailable." }
+        defer { let _ = ProjectFs.close(lock) }
+        if store_metadata(lock, key, false) is .None { return "Recovery store unavailable." }
+        let scan = diff_history_select(dir) ?? return "No verified pair of checkpoints for the latest protected task."
+        let first = restore_read(dir, scan.pair.initial) ?? return "Initial checkpoint unavailable."
+        let last = restore_read(dir, scan.pair.final_id) ?? return "Final checkpoint unavailable."
+        let paths = publication_paths(scan.publications.view_linear(), scan.confirmed.view_linear(), first, last)
+        return chat_diff_render(project, dir, name, first, last, Inventory {}, true, paths)
+    }
+    let before = chat_diff_initial(dir) ?? return "No valid initial checkpoint is available."
+    let current = inventory(project, before.names.view_linear()) ?? return "Cannot inspect the current project."
+    let now = Snapshot { skipped: current.skipped.clone(), generated: current.generated.clone() }
+    for file in current.files {
+        now.names.push(file.name.clone())
+        now.files.insert(file.name.clone(), FileMark { digest: file.digest.clone(), mode: file.mode, size: file.data.len() })
+    }
+    chat_diff_render(project, dir, name, before, now, current, false, Map.new<str, bool>())
+}
+
+priv fn chat_diff_render(project: ProjectRoot, dir: str, name: str, before: Snapshot, now: Snapshot,
+                         current: Inventory, task: bool, recorded: Map<str, bool>) -> str needs { ProjectFs } {
+    // Prefix checks are intentionally bounded: each may call Windows path
+    // comparison for every changed file. Do not let a hostile tree turn a
+    // read-only UI command into millions of unbounded comparisons.
+    if before.generated.len() + before.skipped.len() + now.skipped.len() + now.generated.len() > 128 {
+        return "Comparison incomplete: too many skipped or generated paths."
+    }
+    let out = std.bytes.Bytes.new()
+    let title = if task { "Saved changes during the latest protected task (initial to final)." }
+        else { "Comparing latest saved initial checkpoint with current project (not necessarily the last task)." }
+    if !chat_diff_line(mut out, title) { return "Cannot format comparison." }
+    if task {
+        let _ = chat_diff_line(mut out, "This can include concurrent edits. Excluded files are absent from snapshots.")
+    }
+    if before.skipped.len() > 0 || now.skipped.len() > 0 {
+        let _ = chat_diff_line(mut out, "[Incomplete: some entries were skipped or inaccessible.]")
+    }
+    let all = before.names.clone()
+    for item in now.names { all.push(item.clone()) }
+    all.sort()
+    all.dedup()
+    let selected = name.clone()
+    if name != "" && !before.files.contains(name) && !now.files.contains(name) {
+        // Prefer an exact spelling even in a case-sensitive NTFS directory.
+        // Never pick arbitrarily between case-only renames or aliases.
+        let wanted = std.sys.utf8_to_utf16_nul(name)
+        let found = false
+        for item in all {
+            let actual = std.sys.utf8_to_utf16_nul(item)
+            if actual.len() != wanted.len() { continue }
+            let order = ProjectFs.compare(actual, -1, wanted, -1, 1)
+            if order == 0 { return "Cannot compare checkpoint paths." }
+            if order != 2 { continue }
+            if found { return "Ambiguous path. Use its exact spelling." }
+            selected = item.clone()
+            found = true
+        }
+    }
+    let count = 0u64
+    let clipped = false
+    let uncertain = before.skipped.len() > 0 || now.skipped.len() > 0
+    for item in all {
+        if name != "" && item != selected { continue }
+        if snapshot_omitted(before, item) || snapshot_omitted(now, item) { uncertain = true; continue }
+        let old = before.files.get_cloned(item)
+        let new = now.files.get_cloned(item)
+        if same_version(old, new) { continue }
+        // A checkpoint path may have become sensitive or a reparse point.
+        if extract_source(project, item) == .Failed { uncertain = true; continue }
+        let kind = if old is .None { "A" } else if new is .None { "D" } else { "M" }
+        let source = if !task { "" } else if recorded.contains(item) { "  [Zarya write]" } else { "  [unattributed]" }
+        if !chat_diff_line(mut out, "$kind $item$source") { clipped = true; break }
+        count += 1
+        if name != "" {
+            let old_data = chat_diff_object(dir, old) ?? return "Checkpoint object is missing or damaged."
+            let new_data = std.bytes.Bytes.new()
+            if task {
+                new_data = chat_diff_object(dir, new) ?? return "Checkpoint object is missing or damaged."
+            } else if new is .Some(_) {
+                let found = false
+                for file in current.files {
+                    if file.name == item { new_data.push_bytes(file.data.view_of()); found = true; break }
+                }
+                if !found { return "Current file is unavailable." }
+            }
+            if !chat_diff_text(mut out, old_data.view_of(), new_data.view_of()) { clipped = true }
+        }
+        if count >= CHAT_DIFF_ROWS { clipped = true; break }
+    }
+    if count == 0 {
+        let _ = chat_diff_line(mut out, if uncertain { "No confirmed changes; comparison is incomplete." } else { "No visible changes." })
+    } else if uncertain { let _ = chat_diff_line(mut out, "[Comparison incomplete.]") }
+    if clipped { let _ = chat_diff_line(mut out, "[Comparison truncated.]") }
+    out.into_str() ?? "Cannot format comparison."
+}

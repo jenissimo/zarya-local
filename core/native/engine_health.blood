@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+// QEngine's managed /health describes a candidate, never authority to signal
+// a process. The lease holder also checks the PID file and the actual listener.
+@derive(Copy)
+priv struct EngineHealth {
+    launcher: u32 = 0
+    engine: u32 = 0
+    owner: u32 = 0
+    room: u64 = 0
+    active: bool = false
+    ready: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum EngineProbe { Absent, Invalid, Online }
+
+// Accept extra diagnostics such as "vision", but never a duplicate identity
+// field. Compare decoded keys so escaped spellings cannot bypass the check.
+priv fn health_keys(root: std.json.DocNode) -> bool {
+    if !root.is_object() || root.len() > 128 { return false }
+    let keys = ["zarya_backend", "model", "vector", "status", "loaded",
+                "launcher_pid", "pid", "private_owner", "active", "max_context"]
+    let fields = root.fields()
+    let seen = 0u64
+    while fields.next(root) is .Some(field) {
+        for i in 0..keys.len() {
+            if !std.bytes.eq(field.key(), keys[i]) { continue }
+            let bit = 1u64 << i
+            if (seen & bit) != 0 { return false }
+            seen = seen | bit
+            break
+        }
+    }
+    seen == (1u64 << keys.len()) - 1
+}
+
+priv fn health_pid(node: std.json.DocNode) -> Option<u32> {
+    let n = node.as_u64() ?? return .None
+    if n == 0 || n > 0xffffffff { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn parse_health(data: [u8]) -> Option<EngineHealth> needs { SseHost } {
+    let doc = std.json.Doc.new()
+    if decode(mut doc, data, detached_sink()) != .Ok { return .None }
+    let root = doc.root()
+    if !health_keys(root) { return .None }
+    if (root.get("zarya_backend") ?? return .None).as_str() != .Some("qengine") ||
+       (root.get("model") ?? return .None).as_str() != .Some("muse-sm86") ||
+       (root.get("vector") ?? return .None).as_str() != .Some("muse-project") { return .None }
+    let launcher = health_pid(root.get("launcher_pid") ?? return .None) ?? return .None
+    let engine = health_pid(root.get("pid") ?? return .None) ?? return .None
+    let private = root.get("private_owner") ?? return .None
+    let owner = if private.is_null() { 0u32 } else { health_pid(private) ?? return .None }
+    if owner == launcher || owner == engine { return .None }
+    let room = number(root.get("max_context")) ?? return .None
+    if room == 0 { return .None }
+    let active = number(root.get("active")) ?? return .None
+    let loaded = (root.get("loaded") ?? return .None).as_bool() ?? return .None
+    let status = (root.get("status") ?? return .None).as_str() ?? return .None
+    // "degraded" indicates an unavailable vision encoder. Text is usable.
+    let ready = loaded && (status == "ok" || status == "degraded")
+    .Some(EngineHealth { launcher, engine, owner, room, active: active != 0, ready })
+}
+
+priv layer LoadingMonitor(ui: TuiScreen): ChatMonitor
+    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, std.sys.Clock, Activity }
+{
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64, think: [u8], text: [u8]) -> bool {
+        engine_loading_tick(mut state, false, ui)
+    }
+}
+
+priv fn engine_probe(address: str, mut info: EngineHealth, mut loading: WatchState, ui: TuiScreen) -> EngineProbe
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost, PeerCheck, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, Activity }
+{
+    info = EngineHealth {}
+    let endpoint = chat_endpoint(address) ?? return .Invalid
+    if !address.starts_with("127.0.0.1:") || endpoint.route != "v1/chat/completions" || !address.ends_with("/v1") {
+        return .Invalid
+    }
+    endpoint.route = "health"
+    let document = ChatDocument { limit: 64 * 1024 }
+    let stream = chat_stream(0)
+    // Winsock retries local SYNs before reporting WSAECONNREFUSED.
+    stream.pulse.active = loading.monitor_startup
+    let received = provide { LoadingMonitor(ui) } {
+        chat_transfer(endpoint, "", 5_000_000_000, mut stream, mut document, mut loading)
+    }
+    if !received {
+        return if document.refused { .Absent } else { .Invalid }
+    }
+    info = parse_health(document.data.view_of()) ?? return .Invalid
+    .Online
+}
+
+test "managed health distinguishes public, private, busy and untrusted responses" {
+    provide { std.Unsafe } {
+        provide { DetachedSse } {
+            let valid = r#"{"zarya_backend":"qengine","model":"muse-sm86","vector":"muse-project","status":"ok","loaded":true,"launcher_pid":12,"pid":23,"private_owner":null,"active":0,"max_context":8192}"#
+            let .Some(public) = parse_health(valid) else { assert false; return }
+            assert public.ready && !public.active && public.owner == 0 && public.room == 8192
+            assert public.launcher == 12 && public.engine == 23
+            let busy = valid.replace("null", "99").replace("\"ok\"", "\"degraded\",\"vision\":\"broken\"").replace(":0,", ":1,")
+            let .Some(chat) = parse_health(busy) else { assert false; return }
+            assert chat.ready && chat.active && chat.owner == 99
+            let .Some(stopping) = parse_health(valid.replace("true", "false")) else { assert false; return }
+            assert !stopping.ready
+            for bad in [
+                valid.replace("qengine", "other"), valid.replace("muse-project", "unrelated"),
+                valid.replace("muse-sm86", "different"), valid.replace("8192", "0"),
+                valid.replace("true", "1"), valid.replace(":0,", ":false,"),
+                valid.replace("null", "0"), valid.replace("null", "12"), valid.replace("null", "23"),
+                valid.replace("null", "4294967296"), valid.replace("private_owner", "unknown"),
+                valid.replace("23,", "23,\"p\\u0069d\":23,"), valid.replace("12,", "0,"),
+            ] { assert parse_health(bad) is .None }
+        }
+    }
+}

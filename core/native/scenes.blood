@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+// One transient overlay on an existing terminal owner. Only a line terminal
+// needs a new alternate screen. The full-screen editor already has one.
+priv struct SceneSurface {
+    resume_key: Option<ChatKey> = .None
+    shown: bool = false
+    widths: Vec<u8> = []
+    cols: u64 = 0
+    rows: u64 = 0
+    font_due: u64 = 0
+}
+
+// CONSOLE_FONT_INFOEX.dwFontSize contains two signed 16-bit dimensions.
+// A hidden ConPTY host cannot see the viewer's font. Zero clears a stale
+// automatic measurement without touching manual calibration.
+priv fn scene_font_size(size: u32) -> (u64, u64) {
+    let w = (size & 65535).to_u64()
+    let h = (size >> 16).to_u64()
+    if w == 0 || h == 0 || w > 32767 || h > 32767 || h * 2 < w || h > 4 * w { return (0, 0) }
+    (w, h)
+}
+
+priv fn scene_font(output: u64) -> (u64, u64) needs { ApprovalOS } {
+    let window = ApprovalOS.window()
+    if window == 0 || ApprovalOS.visible(window) == 0 { return (0, 0) }
+    let font: [u32; 21] = [0; 21]
+    font[0] = 84
+    if ApprovalOS.font(output, 0, mut font) == 0 { return (0, 0) }
+    scene_font_size(font[2])
+}
+
+test "Orbit uses positive signed cell dimensions within the projection range" {
+    let (w, h) = scene_font_size((23u32 << 16) | 10)
+    assert w == 10 && h == 23
+    for size in [0u32, 1, 65536, 0x80008000, 0xffff0001, 0x00010003, 0x00050001] {
+        let (x, y) = scene_font_size(size)
+        assert x == 0 && y == 0
+    }
+}
+
+priv fn scene_calibration(value: [u8]) -> bool {
+    if value.len == 0 || value == b"auto" { return true }
+    if value.len > 40 { return false }
+    for b in value {
+        if (b < '0' || b > '9') && b != '.' && b != ',' && b != 'x' && b != 'X' &&
+           b != ' ' && b != 0xc3 && b != 0x97 { return false }
+    }
+    true
+}
+
+test "Orbit forwards only bounded calibration arguments" {
+    assert scene_calibration("10×23") && scene_calibration("2,3") && scene_calibration("auto")
+    assert !scene_calibration("10x23\n") && !scene_calibration("2.3junk")
+    assert !scene_calibration("12345678901234567890123456789012345678901")
+}
+
+priv fn scene_write(text: str, live: bool) -> bool needs { std.sys.Stdio } {
+    if live { live_write(text) } else { reader_write(text) }
+}
+
+priv fn scene_paint(mut surface: SceneSurface, output: u64, ui: TuiScreen, now: u64, live: bool) -> bool
+    needs { Activity, ApprovalOS, std.sys.Stdio }
+{
+    let info: [u16; 11] = [0; 11]
+    if ApprovalOS.info(output, mut info) == 0 { return false }
+    let (cols, rows) = reader_dimensions(info) ?? return false
+    let w = std.num.min(256u64, cols)
+    let h = std.num.min(200u64, rows)
+    if now >= surface.font_due || cols != surface.cols || rows != surface.rows {
+        let (cw, ch) = scene_font(output)
+        Activity.cell(cw, ch)
+        surface.font_due = now.saturating_add(1000000000)
+    }
+    let data = Activity.frame(w, h, now) ?? return false
+    if !ui.active && surface.widths.len() == 0 { surface.widths = tui_widths() }
+    let encoded = if ui.active { scene_frame(data.view_of(), w, h, ui.widths.view_linear()) }
+        else { scene_frame(data.view_of(), w, h, surface.widths.view_linear()) }
+    let frame = encoded ?? return false
+    if !surface.shown {
+        surface.shown = true
+        if !ui.active && !scene_write("\x1b[?1049h", live) { return false }
+    }
+    if cols != surface.cols || rows != surface.rows {
+        if !scene_write("\x1b[2J", live) { return false }
+        surface.cols = cols
+        surface.rows = rows
+    }
+    scene_write("\x1b[?25l\x1b[?7l\x1b[H$frame\x1b[0m\x1b[?7h", live)
+}
+
+priv fn scene_leave(mut surface: SceneSurface, ui: TuiScreen, live: bool) -> bool
+    needs { std.sys.Stdio }
+{
+    if !surface.shown { return true }
+    let reset = "\x1b[0m\x1b[?7h\x1b[?25h"
+    if !ui.active { reset.push("\x1b[?1049l") }
+    else { reset.push("\x1b[2J\x1b[H") }
+    if !scene_write(reset, live) { return false }
+    surface.shown = false
+    // The editor repaints its own screen on return. A live stream can last
+    // for minutes, so restore its background immediately on closing F8.
+    if ui.active && live && !ui.tiny {
+        return tui_paint_committed(ui)
+    }
+    true
+}
+
+priv fn scene_save(host: UiVm) -> bool
+    needs { ChatLua, UiLua, ProjectFs, ProjectWrite, std.sys.Env, ChildPipe, std.sys.Clock }
+{
+    let ok = true
+    for key in [InterfaceKey.Scene, InterfaceKey.Effect, InterfaceKey.Text, InterfaceKey.Tube, InterfaceKey.Juice, InterfaceKey.Orbit] {
+        let (_, name) = interface_names(key)
+        let value = ui_vm_invoke(host, "fx", "take", name) ?? return false
+        if value != "none" && !interface_save(key, value) { ok = false }
+    }
+    ok
+}
+
+priv fn scene_key(key: ChatKey) -> str {
+    match key.key {
+        CHAT_F7 | CHAT_F8 => "close", 27 => "esc", 13 => "enter", 32 => "space",
+        9 => if key.shift { "backtab" } else { "tab" },
+        '1' => "1", '2' => "2", '3' => "3", '4' => "4", '5' => "5", '6' => "6", '7' => "7",
+        READER_LEFT => "left", READER_RIGHT => "right", READER_HOME => "home",
+        READER_UP => "up", READER_DOWN => "down", 'R' | 'r' | 0x41a | 0x43a => "random", _ => "other",
+    }
+}
+
+// Esc belongs to the topmost overlay. Ctrl+C exits the editor from any layer.
+priv fn scene_idle(mut term: ChatTerminal, ui: TuiScreen, mut surface: SceneSurface) -> Option<bool>
+    needs { Activity, ApprovalOS, ReaderOS, WinJobs, std.sys.Clock, std.sys.Stdio, std.Unsafe }
+{
+    loop {
+        let now = std.sys.Clock.now()
+        if !scene_paint(mut surface, term.output, ui, now, false) { return .Some(true) }
+        let event = chat_terminal_poll(mut term, 80) ?? return .None
+        let .Key(key) = event else { continue }
+        if key.key == 3 { return .Some(false) }
+        if key.key == READER_RESIZE { continue }
+        // The animated intro is transparent to the first typed key.
+        if Activity.scene("intro") {
+            if key.key != 27 { surface.resume_key = .Some(key) }
+            return .Some(true)
+        }
+        if !Activity.scene(scene_key(key)) { return .Some(true) }
+    }
+}

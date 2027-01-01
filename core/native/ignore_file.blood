@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+// The only dot-name this internal reader can open. Never return its bytes as
+// a tool result; they are input to the find/grep ignore parser only.
+priv const IGNORE_FILE_NAME: str = ".gitignore"
+
+// The only input from the caller is a regular directory. The ignore file
+// never becomes an ordinary readable path, even for a direct model request.
+priv fn ignore_load(project: ProjectRoot, base: str, mut rules: IgnoreRules) -> bool needs { ProjectFs } {
+    let parent = if base == "" { "." } else { base.clone() }
+    let parts = project_parts(parent, true) ?? return false
+    let view = ProjectView { path: project.path.clone() }
+    defer project_release(view.handles)
+    if !project_enter(project, mut view, parts, true) { return false }
+    let folder = view.path.clone()
+    let path = "$folder\\$IGNORE_FILE_NAME"
+    let missing = false
+    let size = 0u64
+    let h = project_open_status(path, project.closed.view_linear(), false, mut size, mut missing) ?? return missing
+    defer { let _ = ProjectFs.close(h) }
+    if project.exact && !(project_final(h) ?? return false).ends_with("\\$IGNORE_FILE_NAME") { return false }
+    let data = project_contents(h, size, IGNORE_MAX_BYTES - rules.bytes) catch { ProjectLimit {} => .None }
+    let .Some(bytes) = data else { return false }
+    ignore_add(mut rules, base, bytes.view_of())
+}

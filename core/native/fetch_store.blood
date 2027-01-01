@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust-compatible per-project network grants. All paths are pinned and every
+// read-modify-write is serialized on the same <label>.lock used by Rust.
+priv const FETCH_STORE_LIMIT: u64 = 1024 * 1024
+priv const FETCH_STORE_ERROR: str = "Cannot read or update project network permissions. Inspect the file or use /network clear."
+
+priv struct FetchDisk {
+    root: str = ""
+    dir: str = ""
+    path: str = ""
+    present: bool = false
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    names: Vec<str> = []
+}
+
+priv fn fetch_store_paths(mut disk: FetchDisk, create: bool, mut pins: Vec<u64>) -> StoreState
+    needs { ProjectFs, ProjectWrite, std.sys.Env }
+{
+    if !project_scope() { return .Failed }
+    let (project, state) = store_roots(mut pins) ?? return .Failed
+    let label = session_label(project)
+    if label == "" { return .Failed }
+    disk.root = project
+    disk.dir = secret_join(state, "network")
+    disk.path = secret_join(disk.dir, "$label.json")
+    open_store_folder(disk.dir, create, mut pins)
+}
+
+// A duplicate JSON key or an invalid host cannot turn a corrupt file into a
+// grant. Unknown fields are ignored for compatibility with Rust's format.
+priv fn fetch_store_decode(node: std.json.DocNode, root: str) -> Option<Vec<str>> {
+    if !node.is_object() { return .None }
+    let seen = 0u64
+    let it = node.fields()
+    while it.next(node) is .Some(field) {
+        let key = field.key_str()
+        let bit = if key == "project" { 1u64 } else if key == "https_get" { 2u64 } else { 0u64 }
+        if bit != 0 {
+            if (seen & bit) != 0 { return .None }
+            seen = seen | bit
+        }
+    }
+    if seen != 3 || (node.get("project") ?? return .None).as_str() != .Some(root.clone()) { return .None }
+    let list = node.get("https_get") ?? return .None
+    if !list.is_array() { return .None }
+    let names: Vec<str> = []
+    let unique = Map.new<str, bool>()
+    let entries = list.elems()
+    while entries.next(list) is .Some(entry) {
+        let host = entry.as_str() ?? return .None
+        if !fetch_host(host) { return .None }
+        if !unique.contains(host) { unique.insert(host.clone(), true); names.push(host.clone()) }
+    }
+    names.sort()
+    .Some(move names)
+}
+
+priv fn fetch_store_load(mut disk: FetchDisk, tolerate_invalid: bool) -> bool needs { ProjectFs, SseHost } {
+    match store_read(disk.path, FETCH_STORE_LIMIT, mut disk.raw) {
+        .Missing => { disk.present = false; disk.names.clear(); true },
+        .Failed => false,
+        .Present => {
+            disk.present = true
+            let doc = std.json.Doc.new()
+            if decode(mut doc, disk.raw.view_of(), detached_sink()) != .Ok { return tolerate_invalid }
+            // Even explicit clear cannot overwrite a valid identity belonging
+            // to another project, including a duplicated project key.
+            if doc.root().is_object() {
+                let fields = doc.root().fields()
+                while fields.next(doc.root()) is .Some(field) {
+                    if field.key_str() == "project" && field.value.as_str() is .Some(owner) {
+                        if owner != disk.root { return false }
+                    }
+                }
+            }
+            if fetch_store_decode(doc.root(), disk.root) is .Some(names) { disk.names = move names; return true }
+            tolerate_invalid
+        },
+    }
+}
+
+priv fn fetch_store_json(root: str, names: [str]) -> Option<str> {
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"project\":")
+    std.json.push_str_bytes(mut data, root)
+    data.push_str(",\"https_get\":[")
+    for i in 0..names.len {
+        if !fetch_host(names[i]) { return .None }
+        if i > 0 { data.push_byte(',') }
+        std.json.push_str_bytes(mut data, names[i])
+        if data.len() + 2 > FETCH_STORE_LIMIT { return .None }
+    }
+    data.push_str("]}")
+    if data.len() > FETCH_STORE_LIMIT { return .None }
+    .Some(data.into_str() ?? return .None)
+}
+
+// store_publish only permits replacement of usage.json. Here reuse the same
+// verified sibling/ReplaceFileW protocol for this one network JSON file,
+// comparing the previously read bytes before replacement, under its lock.
+priv fn fetch_store_write(disk: FetchDisk, text: str) -> bool needs { ProjectFs, ProjectWrite } {
+    if text.len() > FETCH_STORE_LIMIT { return false }
+    if !disk.present { return store_publish(disk.path, text, false) }
+    let dest = store_name(disk.path) ?? return false
+    let (old_handle, old) = publish_original(dest, disk.raw.view_of()) ?? return false
+    defer { let _ = ProjectFs.close(old_handle) }
+    let random = Vec.filled<u8>(16, 0)
+    if ProjectWrite.random(0, mut random.slice_mut(0, 16), 16, 2) != 0 { return false }
+    let nonce = std.text.to_hex(random)
+    let stage = store_name(secret_join(disk.dir, ".tmp-$nonce")) ?? return false
+    let backup = store_name(secret_join(disk.dir, ".tmp-old-$nonce")) ?? return false
+    let (pin, fresh) = publish_stage(stage, text) ?? return false
+    let installed = false
+    defer {
+        if !installed { publish_cleanup(stage, fresh) }
+        let _ = ProjectFs.close(pin)
+    }
+    installed = publish_install(dest, stage, backup, old, fresh, text)
+    if !installed { return false }
+    let result = publish_pin(dest, fresh) ?? return false
+    ProjectFs.close(result) != 0
+}
+
+priv fn fetch_saved() -> Option<Vec<str>> needs { ProjectFs, ProjectWrite, std.sys.Env, SseHost } {
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let disk = FetchDisk {}
+    match fetch_store_paths(mut disk, false, mut pins) {
+        .Missing => return .Some([]),
+        .Failed => return .None,
+        .Present => {},
+    }
+    if !fetch_store_load(mut disk, false) { return .None }
+    .Some(move disk.names)
+}
+
+// Preflight and commit under the same store policy. Do not retain a
+// filesystem lock during a download. Check again inside the final lock and
+// merge all grants from one redirect chain in a single atomic write.
+priv fn fetch_update(hosts: [str], commit: bool) -> bool
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost }
+{
+    if hosts.len == 0 { return true }
+    for host in hosts { if !fetch_host(host) { return false } }
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let disk = FetchDisk {}
+    if fetch_store_paths(mut disk, true, mut pins) != .Present { return false }
+    let label = session_label(disk.root)
+    let lock = store_lock(secret_join(disk.dir, "$label.lock")) ?? return false
+    defer { let _ = ProjectFs.close(lock) }
+    if !fetch_store_load(mut disk, false) { return false }
+    let previous = disk.names.len()
+    for host in hosts { fetch_add(mut disk.names, host) }
+    if previous == disk.names.len() { return true }
+    disk.names.sort()
+    let text = fetch_store_json(disk.root, disk.names) ?? return false
+    !commit || fetch_store_write(disk, text)
+}
+
+priv fn fetch_store_words(input: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    let at = 0u64
+    let active = false
+    while at < input.len() {
+        let ch = std.text.decode_char(input, at)
+        if std.text.is_whitespace(ch.c) {
+            if active { out.push(input[start..at].clone()); active = false }
+        } else if !active { start = at; active = true }
+        at += ch.len
+    }
+    if active { out.push(input[start..at].clone()) }
+    out
+}
+
+priv fn fetch_store_names(words: [str]) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    for raw in words {
+        let host = std.text.ascii_lower_str(raw)
+        if !fetch_host(host) { return .None }
+        fetch_add(mut names, host)
+    }
+    names.sort()
+    .Some(move names)
+}
+
+priv fn fetch_store_list(names: [str]) -> str {
+    if names.len == 0 { return "—" }
+    let out = ""
+    for i in 0..names.len {
+        if i != 0 { out.push(", ") }
+        out.push(names[i])
+    }
+    out
+}
+
+priv fn fetch_manage(mut grants: FetchGrants, arg: str) -> str
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost }
+{
+    let words = fetch_store_words(arg)
+    let action = if words.len() == 0 { "" } else { words[0].clone() }
+    if action != "" && action != "clear" && action != "session" && action != "revoke" {
+        return "/network  |  /network session HOST…  |  /network revoke HOST…  |  /network clear"
+    }
+    if action == "clear" && words.len() != 1 { return "Use /network clear without hostnames." }
+    if (action == "session" || action == "revoke") && words.len() < 2 { return "Supply one or more exact hostnames." }
+    let selected = fetch_store_names(if words.len() > 1 { words.view_linear()[1..] } else { words.view_linear()[..0] })
+        ?? return "Use exact HTTPS hostnames only, without paths, ports or wildcards."
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let disk = FetchDisk {}
+    if fetch_store_paths(mut disk, true, mut pins) != .Present { return FETCH_STORE_ERROR }
+    let label = session_label(disk.root)
+    let lock = store_lock(secret_join(disk.dir, "$label.lock")) ?? return FETCH_STORE_ERROR
+    defer { let _ = ProjectFs.close(lock) }
+    if !fetch_store_load(mut disk, action == "clear") { return FETCH_STORE_ERROR }
+    if action == "clear" {
+        let empty: Vec<str> = []
+        let text = fetch_store_json(disk.root, empty) ?? return FETCH_STORE_ERROR
+        if !fetch_store_write(disk, text) { return FETCH_STORE_ERROR }
+        grants.task.clear()
+        grants.session.clear()
+        grants.denied.clear()
+        return "Network permissions cleared"
+    }
+    if action == "revoke" {
+        let retained: Vec<str> = []
+        for host in disk.names { if !fetch_has(selected, host) { retained.push(host.clone()) } }
+        if retained.len() != disk.names.len() {
+            let text = fetch_store_json(disk.root, retained) ?? return FETCH_STORE_ERROR
+            if !fetch_store_write(disk, text) { return FETCH_STORE_ERROR }
+        }
+        disk.names = move retained
+        let session: Vec<str> = []
+        for host in grants.session { if !fetch_has(selected, host) { session.push(host.clone()) } }
+        grants.session = move session
+    } else if action == "session" {
+        for host in selected { fetch_add(mut grants.session, host) }
+        grants.session.sort()
+    }
+    let active = fetch_store_list(grants.session)
+    let saved = fetch_store_list(disk.names)
+    "HTTPS GET · session $active\nProject $saved\n/network session HOST…  ·  /network revoke HOST…  ·  /network clear"
+}
+
+test "network store accepts Rust schema and rejects malformed grants" {
+    provide { std.Unsafe } {
+        provide { DetachedSse } {
+            let doc = std.json.Doc.new()
+            assert decode(mut doc, r#"{"project":"C:\\work","https_get":["b.invalid","a.invalid","b.invalid"]}"#, detached_sink()) == .Ok
+            let .Some(names) = fetch_store_decode(doc.root(), "C:\\work") else { assert false; return }
+            assert names.len() == 2 && names[0] == "a.invalid" && names[1] == "b.invalid"
+            assert fetch_store_decode(doc.root(), "C:\\other") is .None
+            let bad: Vec<str> = [
+                r#"{"project":"C:\\work","https_get":["*.invalid"]}"#,
+                r#"{"project":"C:\\work","https_get":["A.invalid"]}"#,
+                r#"{"project":"C:\\work","https_get":[1]}"#,
+                r#"{"project":"C:\\work","https_get":[] ,"https_get":["a.invalid"]}"#,
+                r#"{"project":"C:\\work"}"#,
+            ]
+            for raw in bad {
+                assert decode(mut doc, raw, detached_sink()) == .Ok
+                assert fetch_store_decode(doc.root(), "C:\\work") is .None
+            }
+        }
+    }
+}
+
+test "network management parses distinct canonical exact hostnames" {
+    let words = fetch_store_words("  A.invalid\t b.invalid\u{a0}a.invalid ")
+    let .Some(names) = fetch_store_names(words) else { assert false; return }
+    assert names.len() == 2 && names[0] == "a.invalid" && names[1] == "b.invalid"
+    assert fetch_store_names(["*.invalid"]) is .None
+    let text = fetch_store_json("C:\\work", names) ?? ""
+    assert text == r#"{"project":"C:\\work","https_get":["a.invalid","b.invalid"]}"#
+}
