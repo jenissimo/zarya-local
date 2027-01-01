@@ -1,0 +1,89 @@
+name: Standalone Blood native client
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  posix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            digest: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - runner: macos-15
+            platform: macos-arm64
+            digest: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Acquire pinned build inputs
+        env:
+          BLOOD_PLATFORM: ${{ matrix.platform }}
+          BLOOD_DIGEST: ${{ matrix.digest }}
+        run: |
+          set -eu
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          mkdir "$RUNNER_TEMP/blood"
+          curl --fail --silent --show-error --location --retry 3 \
+            -o "$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-$BLOOD_PLATFORM.tar.gz"
+          printf '%s  %s\n' "$BLOOD_DIGEST" "$archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          curl --fail --silent --show-error --location --retry 3 \
+            -o "$RUNNER_TEMP/luajit-src.crate" 'https://static.crates.io/crates/luajit-src/luajit-src-210.5.12%2Ba4f56a4.crate'
+      - name: Build and verify the Rust-free client
+        run: |
+          python3 -B tools/check_sources.py --index --export-blood out/blood
+          cd out/blood
+          python3 -B zarya.py setup --offline --compiler "$RUNNER_TEMP/blood/bin/blood" \
+            --clang "$(command -v clang)" --luajit-source "$RUNNER_TEMP/luajit-src.crate"
+          mv out/zarya 'out/moved client'
+          python3 -B zarya.py check --offline --full --prefix 'out/moved client'
+          python3 -B tools/trial.py --self-test --prefix 'out/moved client'
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Acquire pinned build inputs
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          $sdk = Join-Path $env:RUNNER_TEMP 'blood'
+          $lua = Join-Path $env:RUNNER_TEMP 'luajit-src.crate'
+          curl.exe --fail --silent --show-error --location --retry 3 --output "$archive" 'https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+            throw 'Blood compiler archive checksum differs'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $sdk
+          curl.exe --fail --silent --show-error --location --retry 3 --output "$lua" 'https://static.crates.io/crates/luajit-src/luajit-src-210.5.12%2Ba4f56a4.crate'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and verify the Rust-free client
+        shell: pwsh
+        run: |
+          python -B tools/check_sources.py --index --export-blood out/blood
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$visualStudio) { throw 'Native Tools installation missing' }
+          $sdk = Join-Path $env:RUNNER_TEMP 'blood\bin\blood.exe'
+          $lua = Join-Path $env:RUNNER_TEMP 'luajit-src.crate'
+          $env:Path = (Join-Path $env:ProgramFiles 'LLVM\bin') + ';' + $env:Path
+          $run = Join-Path $env:RUNNER_TEMP 'zarya-native-ci.cmd'
+          @"
+          @echo off
+          call "$visualStudio\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b %errorlevel%
+          python -B -X utf8 zarya.py setup --compiler "$sdk" --luajit-source "$lua" --offline --test
+          if errorlevel 1 exit /b %errorlevel%
+          python -B -X utf8 zarya.py check --offline
+          "@ | Set-Content -LiteralPath $run -Encoding Ascii
+          Set-Location out/blood
+          & cmd.exe /d /c $run
+          exit $LASTEXITCODE

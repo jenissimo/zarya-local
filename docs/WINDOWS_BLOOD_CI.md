@@ -5,6 +5,13 @@ environment, LLVM tools, a trusted Blood compiler and sandbox-compatible Git
 Bash. Supply the locally pinned LuaJIT source archive. No model weights or
 downloads are needed.
 
+The [hosted native workflow](../.github/workflows/blood-native.yml) builds the
+Windows, Linux and Apple Silicon clients with the SHA-256-pinned
+[Blood v0.0.26 release](https://github.com/anomalyco/blood/releases/tag/v0.0.26).
+The hosted Windows job runs the compiler and offline client tests. Use this
+local driver with compatible Git Bash for the additional PSEC and
+fault-injection suites.
+
 ```powershell
 python -B tools/ci_windows_blood.py `
   --compiler C:\path\to\blood.exe `
