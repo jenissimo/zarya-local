@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [-p TEXT [--json] | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
+priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [-p TEXT [--json] | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. --trust-project includes root AGENTS.md or CLAUDE.md as trusted instructions. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
 
 priv struct ProjectCall {
     id: str
@@ -393,6 +393,10 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
         config.system.push("\n")
         config.system.push(profile.prompt)
     }
+    if settings.flags.trust_project {
+        if !posix_guide_load(project, mut config.system) { return fail_chat(GUIDE_ERROR) }
+        base_system = config.system.clone()
+    }
     let memory = chat_memory(config.system)
     let file = PosixLog { name: settings.record_as.clone() }
     defer posix_log_close(mut file)
@@ -680,7 +684,7 @@ pub fn main() -> u8 {
                 }
             }
             let settings = options("zarya-posix", POSIX_HELP, false) catch { Exit { code } => return code }
-            if settings.address == "" || settings.flags.trust_project ||
+            if settings.address == "" ||
                settings.flags.last || (settings.flags.pick && (!settings.read_only || settings.resume == "")) { return fail_chat(POSIX_HELP) }
             if settings.flags.private_chat || settings.flags.chat {
                 if settings.read_only || settings.flags.events { return fail_chat(POSIX_HELP) }

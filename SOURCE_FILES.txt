@@ -241,6 +241,7 @@ core/posix/files.blood
 core/posix/files.c
 core/posix/filter.blood
 core/posix/filter.c
+core/posix/guide.blood
 core/posix/input.blood
 core/posix/interrupt.blood
 core/posix/interrupt.c

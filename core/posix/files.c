@@ -495,7 +495,7 @@ done:
     closedir(d); return result;
 }
 int64_t zarya_inspect(int32_t root, uint32_t mode, const uint8_t *path, uint64_t path_len, uint8_t *out, uint64_t cap) {
-    if (mode>2 || !path || !path_len || path_len>Z_PATH_MAX || cap>SIZE_MAX || cap>INT64_MAX || (!out && cap)) return -1;
+    if (mode>3 || !path || !path_len || path_len>Z_PATH_MAX || cap>SIZE_MAX || cap>INT64_MAX || (!out && cap)) return -1;
     struct policy policy;
     if (!policy_root(root,&policy)) return -1;
     struct walk w={0};
@@ -504,6 +504,25 @@ int64_t zarya_inspect(int32_t root, uint32_t mode, const uint8_t *path, uint64_t
     if (base<0) return -1;
     w.fd[w.count++]=base;
     int64_t result=-1;
+    if (mode==3) {
+        // Only the two fixed root guides have a distinguishable missing
+        // result. Any unsafe object or changed identity denies the request.
+        const char *name = path_len==9 && !memcmp(path,"AGENTS.md",9) ? "AGENTS.md" :
+                           path_len==9 && !memcmp(path,"CLAUDE.md",9) ? "CLAUDE.md" : NULL;
+        if (!name) goto done;
+        struct stat found;
+        if (fstatat(base,name,&found,AT_SYMLINK_NOFOLLOW)) { if (errno==ENOENT) result=-3; goto done; }
+        int file=open_child(base,base,name,0);
+        if (file<0) goto done;
+        struct stat a,b;
+        if (policy_fd(&policy,file) && fstat(file,&a)==0 && same_id(&found,&a)) {
+            result=read_file(file,out,(size_t)cap);
+            if (fstatat(base,name,&b,AT_SYMLINK_NOFOLLOW) || !same_id(&a,&b)) result=-1;
+        }
+        close(file);
+        if (!walk_ok(&w) || !policy_fd(&policy,base)) result=-1;
+        goto done;
+    }
     if (!(path_len==1 && path[0]=='.')) {
         size_t begin=0;
         for (size_t i=0; i<=path_len; i++) {
