@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ... [--protect]) [-p TEXT [--json] | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. --trust-project includes root AGENTS.md or CLAUDE.md as trusted instructions. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. With --allow-edit, --protect saves one confirmed replacement for undo and redo across restarts. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
+priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ... [--protect]) [-p TEXT [--json] | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. --trust-project includes root AGENTS.md or CLAUDE.md as trusted instructions. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. With --allow-edit, --protect saves confirmed replacements for undo and redo across restarts. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
 
 priv struct ProjectCall {
     id: str
@@ -204,7 +204,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             if !posix_log_commit(mut file, memory, start) {
                 return project_end(mut head, "Cannot save the completed turn. Check the session before continuing.")
             }
-            if undo_eligible && undo.attempts == 1 && undo.path != "" { undo.ready = true }
+            posix_finish_undo(mut undo, undo_eligible)
             if head.events {
                 if !event_line(mut head, .Answer, fields, reply, stream.answer.finish, "") { return 1 }
                 return project_end(mut head, "")
@@ -507,39 +507,34 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                         undo = move saved
                     }
                 }
-                if !undo.ready || undo.undone != redo || !posix_editable(settings.editable.view_linear(), undo.path) {
+                if !undo.ready || undo.undone != redo || !posix_undo_granted(undo, settings.editable.view_linear()) {
                     if !say("Undo or redo is unavailable for this task.", true) { return 1 }
                     continue
                 }
-                if !review_input_ready(mut reader) { return fail_chat("Cannot prepare confirmation.") }
-                // Bind confirmation to the inspected inode, even if another process
-                // replaces the path with identical bytes while the prompt is open.
-                let expected = if redo { undo.before.clone() } else { undo.after.clone() }
-                let fd = ProjectFs.hold(project.fd, undo.path, undo.path.len(), expected, expected.len())
-                if fd < 0 {
-                    if !say("File changed or is unavailable. No undo or redo was performed.", true) { return 1 }
-                    continue
-                }
-                defer { let _ = ProjectFs.release(fd) }
-                if ProjectFs.same_version(fd, undo.fd) != 1 || posix_undo_token(fd) != .Some(undo.token.clone()) {
+                if !posix_undo_current(project, undo) {
                     if !say("File changed or is unavailable. No undo or redo was performed.", true) { return 1 }
                     continue
                 }
                 let label = if redo { "Redo" } else { "Undo" }
-                let path = undo.path
-                if !say("$label the latest single replacement of $path? Type yes to confirm:", true) { return 1 }
+                let count = undo.items.len()
+                for item in undo.items {
+                    let path = item.path
+                    if !say("  $path", true) { return 1 }
+                }
+                if !review_input_ready(mut reader) { return fail_chat("Cannot prepare confirmation.") }
+                if !say("$label replacements in $count file(s)? Type yes to confirm:", true) { return 1 }
                 let answer = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
                 if answer != .Some("yes") {
                     if !say("Cancelled.", true) { return 1 }
                     continue
                 }
-                if posix_undo_token(fd) != .Some(undo.token.clone()) {
+                if !posix_undo_current(project, undo) {
                     if !say("File changed or is unavailable. No undo or redo was performed.", true) { return 1 }
                     continue
                 }
                 if !posix_undo_invalidate(slot) { return fail_chat("Cannot invalidate previous recovery state.") }
                 let affected = false
-                let message = posix_undo_apply(project, settings, mut undo, redo, fd, mut affected)
+                let message = posix_undo_apply(project, settings, mut undo, redo, mut affected)
                 if affected {
                     posix_log_close(mut file)
                     memory = chat_memory(config.system)
@@ -669,7 +664,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
             if cmd == "/help" {
                 if !say(if controls.language == .Russian { "/diff [--task] [ПУТЬ]   сравнить исходник с файлом или результатом задачи" }
                         else { "/diff [--task] [PATH]   compare the original with the current file or saved result" }, true) { return 1 }
-                if !say("/undo   /redo   review the latest single replacement", true) { return 1 }
+                if !say("/undo   /redo   review replacements from the latest task", true) { return 1 }
                 if !say("/recovery PATH BACKUP-NAME   compare an explicit saved copy", true) { return 1 }
                 if !say(if controls.language == .Russian { "/stats   размер истории" } else { "/stats   history size" }, true) { return 1 }
                 if !say("/access   list file rights   /access -N   revoke   /access create|replace PATH   grant", true) { return 1 }

@@ -14,6 +14,7 @@ priv shareable extern service ProjectFs {
                  @ptr data: [u8], size: u64, @ptr mut backup: [u8], room: u64,
                  @ptr mut version: [u8], version_cap: u64, @ptr required_version: [u8], required_len: u64) -> i32 = "zarya_replace_version_held"
     fn same_version(a: i32, b: i32) -> i32 = "zarya_same_version"
+    fn undo_parent(root: i32, @ptr path: [u8], path_len: u64) -> i32 = "zarya_undo_parent"
     fn undo_version(fd: i32, @ptr mut out: [u8], cap: u64) -> i32 = "zarya_undo_version"
     fn recovery_compare(fd: i32, @ptr path: [u8], path_len: u64, @ptr backup: [u8], backup_len: u64) -> i32 = "zarya_recovery_compare"
     fn inspect(fd: i32, mode: u32, @ptr path: [u8], path_len: u64,

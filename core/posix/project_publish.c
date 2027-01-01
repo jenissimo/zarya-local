@@ -283,6 +283,26 @@ static int replace_open_dir(int root, int parent) {
     return fd;
 }
 
+// Before a group exchange, reject an unusable recovery directory on any
+// member. Never create a directory while presenting a plan for approval.
+// A missing directory can still be created by replace_open_dir at swap time.
+int32_t zarya_undo_parent(int32_t root, const uint8_t *path, uint64_t path_len) {
+    struct policy p; struct walk w={0}; char leaf[256]; int ok=0;
+    if (!replace_parent(root,path,path_len,&p,&w,leaf)) goto done;
+    int parent=w.fd[w.count-1];
+    int dir=openat(parent,".zarya-recovery",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (dir<0) ok=errno==ENOENT;
+    else {
+        ok=mount_ok(root,dir) && replace_dir_ok(parent,dir) && replace_gitignore(dir,0) &&
+           replace_dir_ok(parent,dir);
+        if (close(dir)) ok=0;
+    }
+    ok=ok && walk_ok(&w) && policy_fd(&p,parent);
+done:
+    close_walk(&w);
+    return ok;
+}
+
 // Compare an explicitly named retained file with a current project file.
 // This cannot establish that the copy came from that file or task: old
 // stores have no authenticated index and may also contain staging files.

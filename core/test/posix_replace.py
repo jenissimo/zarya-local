@@ -3,6 +3,8 @@
 
     python3 -B core/test/posix_replace.py /absolute/path/to/zarya-posix
 """
+import hashlib
+import json
 import os
 from pathlib import Path
 import select
@@ -48,10 +50,20 @@ class PosixReplace(unittest.TestCase):
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         return [p.read_bytes() for p in folder.iterdir() if p.name != ".gitignore"]
 
-    def protected_command(self, verb, marker, confirm=False):
+    def protected_command(self, verb, marker, confirm=False, paths=None, before_confirm=None, limit=None):
         master, slave = os.openpty()
         try:
-            with subprocess.Popen([str(self.exe), "--allow-edit", self.doc, "--protect", "--interactive"],
+            grants = [part for path in (paths if paths is not None else [self.doc]) for part in ("--allow-edit", path)]
+            command = [str(self.exe), *grants, "--protect", "--interactive"]
+            if limit is not None:
+                # Limit only this child. Make a staging write fail with EFBIG
+                # instead of signalling the test runner or the client.
+                wrapper = ("import os,resource,signal,sys; n=int(sys.argv[1]); "
+                           "signal.signal(signal.SIGXFSZ,signal.SIG_IGN); "
+                           "resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); "
+                           "os.execv(sys.argv[2],sys.argv[2:])")
+                command = [sys.executable, "-B", "-c", wrapper, str(limit), *command]
+            with subprocess.Popen(command,
                                   cwd=self.work, env=dict(self.env, TERM="xterm-256color"),
                                   stdin=slave, stdout=slave, stderr=slave) as proc:
                 output = bytearray()
@@ -71,6 +83,8 @@ class PosixReplace(unittest.TestCase):
                     os.write(master, verb + b"\n")
                     if confirm:
                         wait_for(b"Type yes to confirm:")
+                        if before_confirm is not None:
+                            before_confirm()
                         os.write(master, b"yes\n")
                     wait_for(marker)
                     os.write(master, b"/exit\n")
@@ -165,6 +179,130 @@ class PosixReplace(unittest.TestCase):
         self.assertNotIn("original to current file", str(req[-1]))
         self.assertFalse((self.home / "sessions").exists())
 
+    def make_two_file_task(self):
+        second = "second-multi.txt"
+        other = self.work / second
+        self.path.write_bytes(b"first-before\n")
+        other.write_bytes(b"second-before\n")
+        calls = [call("r1", "read", {"path": self.doc}),
+                 call("w1", "write", {"path": self.doc, "content": "first-after\n"}),
+                 call("r2", "read", {"path": second}),
+                 call("w2", "write", {"path": second, "content": "second-after\n"}), wire.answer(FINAL)]
+        code, out, err, requests = self.execute(
+            ["--allow-edit", self.doc, "--allow-edit", second, "--protect", "-p", "-"], calls)
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(requests), len(calls))
+        self.assertEqual(self.path.read_bytes(), b"first-after\n")
+        self.assertEqual(other.read_bytes(), b"second-after\n")
+        return second, other
+
+    def test_protected_multi_file_diff_undo_and_redo_after_restart(self):
+        second, other = self.make_two_file_task()
+        flags = ["--allow-edit", self.doc, "--allow-edit", second, "--protect", "--interactive"]
+        code, out, err, requests = self.execute(
+            flags, [], f"/diff --task\n/diff {self.doc}\n/diff {second}\n/exit\n")
+        self.assertEqual((code, out, requests), (0, "", []), err)
+        self.assertEqual(err.count("-first-before"), 2, err)
+        self.assertEqual(err.count("+first-after"), 2, err)
+        self.assertEqual(err.count("-second-before"), 2, err)
+        self.assertEqual(err.count("+second-after"), 2, err)
+        self.protected_command(b"/undo", b"Undo completed.", confirm=True, paths=[self.doc, second])
+        self.assertEqual(self.path.read_bytes(), b"first-before\n")
+        self.assertEqual(other.read_bytes(), b"second-before\n")
+        self.protected_command(b"/redo", b"Redo completed.", confirm=True, paths=[self.doc, second])
+        self.assertEqual(self.path.read_bytes(), b"first-after\n")
+        self.assertEqual(other.read_bytes(), b"second-after\n")
+
+    def test_protected_multi_file_refuses_missing_grant_and_confirmation_race(self):
+        second, other = self.make_two_file_task()
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.")
+        self.assertEqual(self.path.read_bytes(), b"first-after\n")
+        self.assertEqual(other.read_bytes(), b"second-after\n")
+
+        def substitute():
+            replacement = self.work / "concurrent-substitute.tmp"
+            replacement.write_bytes(b"second-after\n")
+            os.replace(replacement, other)
+
+        self.protected_command(b"/undo", b"File changed or is unavailable.", confirm=True,
+                               paths=[self.doc, second], before_confirm=substitute)
+        self.assertEqual(self.path.read_bytes(), b"first-after\n")
+        self.assertEqual(other.read_bytes(), b"second-after\n")
+
+    def test_recovery_directory_damage_stops_whole_group_before_exchange(self):
+        second, other = self.make_two_file_task()
+        marker = other.parent / ".zarya-recovery" / ".gitignore"
+        self.protected_command(b"/undo", b"File changed or is unavailable.", confirm=True,
+                               paths=[self.doc, second], before_confirm=lambda: marker.write_bytes(b"damaged"))
+        self.assertEqual(self.path.read_bytes(), b"first-after\n")
+        self.assertEqual(other.read_bytes(), b"second-after\n")
+        marker.write_bytes(b"*\n")
+        self.protected_command(b"/undo", b"Undo completed.", confirm=True, paths=[self.doc, second])
+
+    def test_second_staging_failure_reports_partial_group_and_disables_replay(self):
+        second, other = self.make_two_file_task()
+        paths = [self.doc, second]
+        # "first-before\n" fits in 13 bytes, "second-before\n" needs 14.
+        self.protected_command(b"/undo", b"Stopped at second-multi.txt. Completed 1.",
+                               confirm=True, paths=paths, limit=13)
+        self.assertEqual(self.path.read_bytes(), b"first-before\n")
+        self.assertEqual(other.read_bytes(), b"second-after\n")
+        self.assertIn(b"first-after\n", self.recovery())
+        for command in (b"/undo", b"/redo"):
+            self.protected_command(command, b"Undo or redo is unavailable for this task.", paths=paths)
+
+    def test_duplicate_record_path_rejected_before_approval(self):
+        second, other = self.make_two_file_task()
+        slot, = (self.home / "sessions").glob("*/recovery.slot")
+        record = json.loads(slot.read_bytes()[32:])
+        record[3][1] = record[3][0]
+        payload = json.dumps(record, separators=(",", ":")).encode()
+        slot.write_bytes(hashlib.sha256(payload).digest() + payload)
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.", paths=[self.doc, second])
+        self.assertEqual(self.path.read_bytes(), b"first-after\n")
+        self.assertEqual(other.read_bytes(), b"second-after\n")
+
+    def test_replacement_chain_does_not_undo_an_intervening_external_edit(self):
+        def substitute():
+            rival = self.path.with_name("intervening.txt")
+            rival.write_bytes(b"middle")
+            os.replace(rival, self.path)
+            return wire.http(call("r2", "read", {"path": self.doc}))
+
+        replies = [call("r1", "read", {"path": self.doc}),
+                   call("w1", "write", {"path": self.doc, "content": "middle"}), substitute,
+                   call("w2", "write", {"path": self.doc, "content": "second"}), wire.answer(FINAL)]
+        code, out, err, _ = self.run_calls(replies, "--protect")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(self.path.read_bytes(), b"second")
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.")
+
+    def test_legacy_single_replacement_record_remains_readable(self):
+        original = self.path.read_bytes()
+        replies = [call("r", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": "legacy-after\n"}), wire.answer(FINAL)]
+        code, out, err, _ = self.run_calls(replies, "--protect")
+        self.assertEqual(code, 0, (out, err))
+        slot, = (self.home / "sessions").glob("*/recovery.slot")
+        record = slot.read_bytes()
+        self.assertEqual(record[:32], hashlib.sha256(record[32:]).digest())
+        schema, cwd, mode, entries = json.loads(record[32:])
+        self.assertEqual(schema, 2)
+        self.assertEqual(mode, 0)
+        self.assertEqual(len(entries), 1)
+        path, before, after, token = entries[0]
+        self.assertEqual(path, self.doc)
+        self.assertEqual(before.encode(), original)
+        self.assertEqual(after, "legacy-after\n")
+        legacy = json.dumps([cwd, path, before, after, token, mode], ensure_ascii=False,
+                            separators=(",", ":")).encode("utf-8")
+        slot.write_bytes(hashlib.sha256(legacy).digest() + legacy)
+        self.protected_command(b"/diff --task", b"+legacy-after")
+        self.protected_command(b"/undo", b"Undo completed.", confirm=True)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.protected_command(b"/redo", b"Redo completed.", confirm=True)
+        self.assertEqual(self.path.read_bytes(), b"legacy-after\n")
+
     def test_protected_undo_and_redo_survive_restart(self):
         original = self.path.read_bytes()
         replies = [call("r", "read", {"path": self.doc}),
@@ -193,7 +331,7 @@ class PosixReplace(unittest.TestCase):
         self.assertEqual(len(slots), 1)
         with slots[0].open("r+b") as file:
             file.truncate(slots[0].stat().st_size - 1)
-        self.protected_command(b"/diff --task", b"No saved single replacement")
+        self.protected_command(b"/diff --task", b"No saved replacements")
         self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.")
         self.assertEqual(self.path.read_bytes(), b"replacement")
 
@@ -382,7 +520,14 @@ class PosixReplace(unittest.TestCase):
         wait_for(b"MULTI-DONE")
         self.assertEqual(self.path.read_bytes(), b"second")
         os.write(master, b"/undo\n")
-        wait_for(b"Undo or redo is unavailable for this task.")
+        wait_for(b"Type yes to confirm:")
+        os.write(master, b"yes\n")
+        wait_for(b"Undo completed.")
+        self.assertEqual(self.path.read_bytes(), b"external change")
+        os.write(master, b"/redo\n")
+        wait_for(b"Type yes to confirm:")
+        os.write(master, b"yes\n")
+        wait_for(b"Redo completed.")
         self.assertEqual(self.path.read_bytes(), b"second")
         self.responses.extend(wire.http(x) for x in [call("r4", "read", {"path": self.doc}),
             call("w4", "write", {"path": self.doc, "content": "third"}), wire.answer("SINGLE-DONE")])
