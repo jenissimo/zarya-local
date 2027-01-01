@@ -140,6 +140,19 @@ class PosixFilter(unittest.TestCase):
         self.assertEqual(bodies, [])
         self.assertIn("filter", err.lower())
 
+    def test_filter_events_report_child_status(self):
+        self.require_filter()
+        for opt, expected in [("-l", 0), ("--invalid-option", 1)]:
+            flags = ["--read-only", "--allow-filter", "/usr/bin/wc", "--filter-arg", opt,
+                     "--json", "-p", QUESTION]
+            reply = agent.call("count", "filter", {"program": "wc", "path": self.file.name})
+            code, out, err, _ = self.execute(flags, [reply, wire.answer(FINAL)])
+            self.assertEqual(code, 0, (out, err))
+            row = json.loads(out.splitlines()[3])
+            self.assertEqual(row["type"], "result")
+            self.assertEqual(row["exit"], expected)
+            self.assertIs(row["bad"], expected != 0)
+
     def test_approved_wc_receives_only_file_bytes(self):
         self.require_filter()
         flags = ["--read-only", "--allow-filter", "/usr/bin/wc", "--filter-arg", "-l", "-p", QUESTION]

@@ -300,7 +300,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
         shutil.copy2(library, stage / 'lib' / 'luajit.lib')
     elif agent:
         raise ValueError('The project build requires a Windows LuaJIT library.')
-    inspection = "compact talk edit entries find read search spec".split()
+    inspection = "compact talk edit entries find head read search spec".split()
     for name in MODULES + (PROJECT + WINDOWS if agent else inspection if inspect else []):
         module = CORE / ('windows' if name in WINDOWS else 'blood') / (name + '.blood')
         # An exported C entry point may not be called from a function that
@@ -326,7 +326,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
             shutil.copy2(file, stage)
     stage_language(stage)
     if inspect:
-        for name in 'message replay_rows path_parts inspect grep glob ignore_rules context_fold changes reader_cli reader_view intent_rules draft_review interview index_lower'.split():
+        for name in 'events message replay_rows path_parts inspect grep glob ignore_rules context_fold changes reader_cli reader_view intent_rules draft_review interview index_lower'.split():
             shutil.copy2(CORE / 'native' / (name + '.blood'), stage)
     if agent:
         from blood_themes import stage_themes

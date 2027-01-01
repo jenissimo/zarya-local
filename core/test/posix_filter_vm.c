@@ -213,7 +213,7 @@ int main(void) {
         close(listener); close(output); close(error);
         char *const args[] = {"/zarya-posix", "--read-only", "--allow-filter", "/usr/bin/wc",
                               "--filter-arg", "-l", "--allow-filter", "/usr/bin/cat",
-                              "-p", "check", NULL};
+                              "--json", "-p", "check", NULL};
         execv(args[0], args);
         _exit(121);
     }
@@ -233,7 +233,10 @@ int main(void) {
     if (count < 0) ok = 0;
     else {
         buf[count] = 0;
-        if (!strstr(buf, "FILTER-VM-COMPLETE") || strstr(buf, "\033[31m")) ok = 0;
+        if (!strstr(buf, "FILTER-VM-COMPLETE") || strstr(buf, "\033[31m") ||
+            !strstr(buf, "\"bad\":false,\"exit\":0,") ||
+            !strstr(buf, "\"bad\":true,\"exit\":null,") ||
+            !strstr(buf, "\"trouble\":null,\"type\":\"end\"")) ok = 0;
     }
     if (!ok && lseek(error, 0, SEEK_SET) >= 0) {
         ssize_t n = read(error, buf, sizeof buf - 1);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [-p TEXT | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
+priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [-p TEXT [--json] | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
 
 priv struct ProjectCall {
     id: str
@@ -71,14 +71,34 @@ priv fn inspection_batch(answer: Answer, writable: [str], editable: [str], filte
 
 // A failed or incomplete tool batch terminates the session. Never issue a
 // later request from partially updated history.
+// The sandbox adapter owns the first line. Never infer status from the
+// child output or from a project file that happens to start with "exit=".
+priv fn posix_result_fields(name: str, result: str, ok: bool) -> Fields {
+    if inspecting(name) { return Fields { bad: !ok } }
+    if name != "filter" && name != "bash" { return Fields { bad: result.starts_with("error:") } }
+    if result.starts_with("exit=") {
+        let code = 0u64
+        for i in 5..std.num.min(result.len(), 9) {
+            let b = result.byte(i)
+            if b == 10 && i > 5 && code <= 255 {
+                return Fields { has_exit: true, exit: code.to_i32(), bad: code != 0 }
+            }
+            if b < 48 || b > 57 { break }
+            code = code * 10 + b.to_u64() - 48
+        }
+    }
+    Fields { bad: true }
+}
+
 priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot,
                      mut memory: ChatMemory, user: str, mut file: PosixLog, language: UiLanguage,
                      mut reader: std.io.StdinLineReader, mut review: TaskReview) -> u8
-    needs { std.sys.Stdio, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ApprovalOS, ReaderOS, std.Unsafe }
+    needs { std.sys.Stdio, std.sys.Clock, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ApprovalOS, ReaderOS, std.Unsafe }
 {
     if file.name != "" && file.fd < 0 && !posix_log_open(project, mut file, true, mut memory) {
         return fail_chat("Cannot create this session. Choose a new name and a private state directory.")
     }
+    let head = Head { events: settings.flags.events }
     let assigned = posix_schema(settings)
     let start = memory.history.len()
     let original_bytes = memory.bytes
@@ -98,20 +118,23 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         let turn = Budget {}
         let edits: Vec<ContextReplacement> = []
         if !context_budget(memory.history.view_linear(), schema, memory.bytes + schema.len(), 0, 0, link.limit, mut turn, mut edits) {
-            return fail_chat("Project context full.")
+            return project_end(mut head, "Project context full.")
         }
         posix_fold_versions(mut held, edits.view_linear())
         let body = request_view(memory.history.view_linear(), RequestOptions {
             model: settings.model.clone(), most: std.num.min(config.max_tokens, turn.answer),
             effort: config.effort.clone(), tools: schema.clone(),
         }, edits.view_linear())
-        if body.len() > CHAT_BODY_LIMIT { return fail_chat("Project request too large.") }
+        if body.len() > CHAT_BODY_LIMIT { return project_end(mut head, "Project request too large.") }
         let stream = chat_stream(turn.thoughts)
         stream.language = language
         stream.interactive = settings.task is .None
         stream.allow_tools = true
+        stream.events = head.events
+        let start_ns = if head.events { std.sys.Clock.now() } else { 0u64 }
+        let received = true
         match LineRequest.post(link, body.view_of(), mut stream) {
-            .Failed => return fail_chat("Incomplete project response."),
+            .Failed => { received = false },
             .Cancelled => {
                 // Never replay a partial turn or silently forget completed
                 // file operations. Writable sessions are memory-only.
@@ -123,23 +146,30 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
                     memory.history.truncate(start)
                     memory.bytes = original_bytes
                 }
+                if head.events && !event_line(mut head, .End, Fields { trouble: true }, "Request cancelled.", "", "") { return 1 }
                 return cancelled_line(language, settings.task is .Some(_), attempted_write)
             },
             .Complete => {},
         }
-        if !finish_stream(mut stream) { return fail_chat("Incomplete project response.") }
+        let complete = received && finish_stream(mut stream)
+        if head.events {
+            let reason = if complete { "" } else if !received { "link" } else { "unread" }
+            if !inference_event(mut head, stream, start_ns, std.sys.Clock.now(), reason) { return 1 }
+        }
+        if !complete { return project_end(mut head, "Incomplete project response.") }
+        let fields = Fields { first: stream.answer.stream.context, second: stream.answer.stream.previous.completion }
         if stream.answer.calls.len() == 0 {
-            let reply = chat_reply(mut stream) ?? return fail_chat("No complete answer.")
+            let reply = chat_reply(mut stream) ?? return project_end(mut head, "No complete answer.")
             let final_row = chat_row("assistant", reply)
             memory.bytes += final_row.len()
             memory.history.push(move final_row)
             if review.spec.mode == .Intent || review.spec.mode == .Spec || interview {
                 let decision = if review.spec.mode == .Spec || interview {
                     posix_spec_decision(mut review, reply, mut reader, settings, project, mut held,
-                                        memory.history.len(), mut attempted_write, language) ?? return fail_chat("Cannot confirm SPEC.md. Implementation stopped.")
+                                        memory.history.len(), mut attempted_write, language) ?? return project_end(mut head, "Cannot confirm SPEC.md. Implementation stopped.")
                 } else {
                     if !say(reply, false) { return 1 }
-                    intent_decision(mut review, mut reader, language) ?? return fail_chat("Intent ended without a decision.")
+                    intent_decision(mut review, mut reader, language) ?? return project_end(mut head, "Intent ended without a decision.")
                 }
                 if review.cancelled {
                     memory.history.truncate(start)
@@ -152,15 +182,20 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
                 continue
             }
             if !posix_log_commit(mut file, memory, start) {
-                return fail_chat("Cannot save the completed turn. Check the session before continuing.")
+                return project_end(mut head, "Cannot save the completed turn. Check the session before continuing.")
+            }
+            if head.events {
+                if !event_line(mut head, .Answer, fields, reply, stream.answer.finish, "") { return 1 }
+                return project_end(mut head, "")
             }
             return if say(reply, false) { 0 } else { 1 }
         }
         count += stream.answer.calls.len()
-        if count > 128 { return fail_chat("Project tool call limit reached.") }
+        if count > 128 { return project_end(mut head, "Project tool call limit reached.") }
         let batch_start = memory.history.len()
         let batch = inspection_batch(stream.answer, settings.writable.view_linear(), settings.editable.view_linear(), settings.filters.view_linear(), settings.sandbox, interview)
-            ?? return fail_chat(if settings.read_only { "Invalid read-only tool batch." } else { "Invalid project tool batch or unassigned write." })
+            ?? return project_end(mut head, if settings.read_only { "Invalid read-only tool batch." } else { "Invalid project tool batch or unassigned write." })
+        if head.events && !event_line(mut head, .Answer, fields, stream.answer.text.view_of(), stream.answer.finish, "") { return 1 }
         let row = assistant_row(stream.answer, batch.view_linear())
         memory.bytes += row.len()
         memory.history.push(move row)
@@ -175,10 +210,12 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         }
         for i in 0..batch.len() {
             let c = batch[i]
+            if head.events && !event_line(mut head, .Call, Fields {}, c.id, c.name, event_arguments(c)) { return 1 }
+            let began = if head.events { std.sys.Clock.now() } else { 0u64 }
             let ok = false
             let interrupted = false
             let result = if c.question is .Some(question) {
-                let answer = interview_ask(question, mut review, mut reader, language) ?? return fail_chat("Unable to collect the interview answer.")
+                let answer = interview_ask(question, mut review, mut reader, language) ?? return project_end(mut head, "Unable to collect the interview answer.")
                 if review.cancelled {
                     memory.history.truncate(start)
                     memory.bytes = original_bytes
@@ -198,13 +235,13 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
                 attempted_write = true
                 let uncertain = false
                 let reply = posix_create(project, file, mut uncertain)
-                if uncertain { return fail_chat(reply) }
+                if uncertain { return project_end(mut head, reply) }
                 reply
             } else if c.change is .Some(change) {
                 attempted_write = true
                 let uncertain = false
                 let reply = posix_replace(project, change, batch_start, mut held, mut uncertain)
-                if uncertain { return fail_chat(reply) }
+                if uncertain { return project_end(mut head, reply) }
                 reply
             } else if c.name == "read" && settings.editable.len() != 0 {
                 posix_observe(project, c.input, settings.editable.view_linear(), memory.history.len(), mut held, mut ok) catch {
@@ -215,6 +252,11 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
                     ProjectLimit {} => "error: project file or directory exceeds the inspection limit"
                 }
             }
+            if head.events {
+                let status = posix_result_fields(c.name, result, ok)
+                let elapsed = event_seconds(began, std.sys.Clock.now())
+                if !event_line(mut head, .Result, status, result, "", elapsed) { return 1 }
+            }
             if interview && ok && inspecting(c.name) {
                 let _ = spec_step(mut review.spec, .Observed, "", false)
             }
@@ -223,7 +265,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             let key = "$name\x00$args\x00$result"
             trail.push(key.hash())
             trail.push(1)
-            if stalled(trail.view_linear(), 0) { return fail_chat("Repeated inspection with no progress.") }
+            if stalled(trail.view_linear(), 0) { return project_end(mut head, "Repeated inspection with no progress.") }
             let response = result_row(c.id, result)
             memory.bytes += response.len()
             memory.history.push(move response)
@@ -231,6 +273,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             // back to the operator, without another request or a retry.
             if interrupted {
                 let stopped = if language == .Russian { "Сборка отменена. Задача остановлена." } else { "Build cancelled. Task stopped." }
+                if head.events && !event_line(mut head, .End, Fields { trouble: true }, stopped, "", "") { return 1 }
                 if !say(stopped, true) { return 1 }
                 if settings.task is .None { return 0 }
                 return 130
@@ -266,7 +309,7 @@ priv fn inspect_banner(file: PosixLog, read_only: bool, can_edit: bool, sandbox:
 }
 
 priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
-    needs { ModelAccess, std.sys.Stdio, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ReaderOS, ApprovalOS, std.Unsafe }
+    needs { ModelAccess, std.sys.Stdio, std.sys.Clock, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ReaderOS, ApprovalOS, std.Unsafe }
 {
     let schema = posix_schema(settings)
     let prompt = if settings.read_only || (settings.writable.len() == 0 && settings.editable.len() == 0) { INSPECT_PROMPT } else if settings.editable.len() != 0 { REPLACE_PROMPT } else { CREATE_PROMPT }
@@ -443,10 +486,10 @@ pub fn main() -> u8 {
                 }
             }
             let settings = options("zarya-posix", POSIX_HELP, false) catch { Exit { code } => return code }
-            if settings.address == "" || settings.flags.events || settings.flags.trust_project ||
+            if settings.address == "" || settings.flags.trust_project ||
                settings.flags.last || (settings.flags.pick && (!settings.read_only || settings.resume == "")) { return fail_chat(POSIX_HELP) }
             if settings.flags.private_chat || settings.flags.chat {
-                if settings.read_only { return fail_chat(POSIX_HELP) }
+                if settings.read_only || settings.flags.events { return fail_chat(POSIX_HELP) }
                 return private_session(settings)
             }
             if settings.protect || settings.allowed.len() != 0 ||

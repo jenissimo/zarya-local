@@ -4,6 +4,8 @@ The project build adds read, ls, find and grep to the [standalone client](../sta
 
 For English or Russian interface text, set `ZARYA_LANG=en` or `ZARYA_LANG=ru` at startup. The `/lang` menu changes the current session. Private chat inherits the selection and discards its own changes on `/back`. The POSIX client keeps these preferences in memory.
 
+For a single project task, use `--read-only --json -p "Inspect this project"` to stream one JSON object per line on stdout. The shared Windows event format includes inference timings, answers, tool arguments and results, and a final `end` event. Treat the stream as project data, since it may contain file contents. Diagnostics use stderr. Interactive and private chat reject `--json`.
+
 ## Build
 
 On Linux x64 and Apple Silicon the unified launcher selects Blood by default. The existing Rust client can still be built separately from a full checkout with `tools/project.py`. Use a different directory for each installation.

@@ -76,6 +76,37 @@ class PosixProject(unittest.TestCase):
     def call(self, ident, name, args):
         return agent.call(ident, name, args)
 
+    def test_task_events_use_shared_protocol(self):
+        for path, bad in [(self.doc, False), (".env", True)]:
+            args = {"path": path}
+            call = self.call("read-id", "read", args)
+            code, out, err, bodies = self.run_task([call, wire.answer(FINAL)], "--read-only", "--json")
+            self.assertEqual(code, 0, (out, err))
+            rows = [json.loads(line) for line in out.splitlines()]
+            self.assertEqual([e["type"] for e in rows],
+                             ["inference", "answer", "call", "result", "inference", "answer", "end"])
+            self.assertEqual(rows[2], dict(type="call", id="read-id", name="read", args=args))
+            self.assertIs(rows[3]["bad"], bad)
+            self.assertGreaterEqual(rows[3]["seconds"], 0)
+            self.assertEqual(rows[3]["text"], results(bodies[-1])["read-id"])
+            self.assertEqual(rows[5]["text"], FINAL)
+            self.assertIsNone(rows[6]["trouble"])
+            self.assertLessEqual(0, rows[4]["first_delta_s"])
+            self.assertLessEqual(rows[4]["first_delta_s"], rows[4]["wall_s"])
+
+    def test_events_reject_private_and_unassigned_writes(self):
+        for flags in [("--private", "--json"), ("--json", "--chat")]:
+            code, out, _, bodies = self.run_task([], *flags)
+            self.assertNotEqual(code, 0)
+            self.assertEqual((out, bodies), ("", []))
+        call = self.call("bad", "write", {"path": "blocked.txt", "content": "BAD"})
+        code, out, _, _ = self.run_task([call], "--read-only", "--json")
+        self.assertNotEqual(code, 0)
+        rows = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual([e["type"] for e in rows], ["inference", "end"])
+        self.assertTrue(rows[-1]["trouble"])
+        self.assertFalse((self.work / "blocked.txt").exists())
+
     def assert_denied(self, call, forbidden_path=None):
         code, out, err, bodies = self.run_task([call, wire.answer(FINAL)])
         self.assertTrue(bodies)
