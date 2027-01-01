@@ -123,7 +123,7 @@ def project_sources(*, linux=False):
         raise ValueError('Missing checked project publication source.')
     sources = ['files.c', 'session_store.c', 'filter.c', 'build.c']
     if linux:
-        for header in ('supervise_linux.h', 'sandbox_linux.h', 'build_seccomp.h'):
+        for header in ('supervise_linux.h', 'sandbox_linux.h', 'build_seccomp.h', 'build_cgroup.h'):
             path = included.parent / header
             if not path.is_file() or path.is_symlink():
                 raise ValueError('Missing checked Linux sandbox header.')

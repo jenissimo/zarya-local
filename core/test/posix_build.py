@@ -147,6 +147,15 @@ class PosixBuild(unittest.TestCase):
             self.assertNotEqual(code, 0)
             self.assertEqual(bodies, [])
 
+    def test_missing_or_invalid_group_refuses_build_before_model(self):
+        for group in ("", str(self.work), "/sys/fs/cgroup/../tmp", "/sys/fs/cgroup/absent-zarya-fixture"):
+            with self.subTest(group=group):
+                self.env["ZARYA_BUILD_CGROUP"] = group
+                code, out, err, bodies = self.execute(self.sandbox())
+                self.assertNotEqual(code, 0)
+                self.assertIn("ZARYA_BUILD_CGROUP", err)
+                self.assertEqual(bodies, [])
+
     def test_link_inputs_refused_before_command(self):
         alias = self.work / "alias.txt"
         alias.symlink_to(self.host_secret)

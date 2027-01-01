@@ -206,7 +206,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
         config.system.push(rule)
     }
     if settings.sandbox {
-        if !posix_build_probe(project, settings) { return fail_chat("Cannot enable isolated build sandbox. Check bwrap, assigned inputs and namespace support.") }
+        if !posix_build_probe(project, settings) { return fail_chat("Cannot enable isolated build sandbox. Check bwrap, inputs, namespaces and any configured ZARYA_BUILD_CGROUP.") }
         let build_rule = posix_build_prompt(settings.build_inputs.view_linear()) ?? return fail_chat("Invalid build input assignment.")
         // The shared inspect/create prompts normally forbid any shell. This
         // profile offers only the isolated, host-write-free bash tool below.

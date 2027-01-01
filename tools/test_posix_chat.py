@@ -53,7 +53,7 @@ class ObjectValidation(unittest.TestCase):
                 list(posix_chat.project_sources())
             (root / "project_publish.c").write_text("", encoding="ascii")
             self.assertEqual([p.name for p in posix_chat.project_sources()], ["files.c", "session_store.c", "filter.c", "build.c"])
-            linux = ["supervise_linux.h", "sandbox_linux.h", "build_seccomp.h", "supervise_linux.c", "sandbox_linux.c"]
+            linux = ["supervise_linux.h", "sandbox_linux.h", "build_seccomp.h", "build_cgroup.h", "supervise_linux.c", "sandbox_linux.c"]
             for name in linux:
                 with self.assertRaises(ValueError):
                     list(posix_chat.project_sources(linux=True))

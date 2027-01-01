@@ -26,6 +26,7 @@ def build(output, *sources, static=False, defines=()):
 
 def guest(work, root, kernel, client=None):
     build(root / "init", "test/posix_sandbox_vm.c", static=True)
+    build(root / "budget-test", "test/posix_cgroup_vm.c", static=True)
     for name in ("tmp", "dev", "etc"):
         (root / name).mkdir()
     (root / "etc/ld.so.cache").touch()

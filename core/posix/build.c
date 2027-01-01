@@ -5,6 +5,7 @@
 #include <stdint.h>
 #ifdef __linux__
 #include "build_seccomp.h"
+#include "build_cgroup.h"
 #include "supervise_linux.h"
 #include <dirent.h>
 #include <linux/close_range.h>
@@ -24,6 +25,7 @@
 int zarya_build_mounts_ok(int project, const char *const roots[], size_t nroots);
 struct build_run {
     int launcher;
+    struct build_group budget;
     sigset_t caller_mask;
     int fds[BUILD_INPUTS + 2]; // seccomp, status, snapshots
     char numbers[BUILD_INPUTS + 2][16];
@@ -195,7 +197,7 @@ static void launch_build(const void *context, int status) {
     const struct build_run *run = context;
     // The process-pump status pipe is CLOEXEC. Only bwrap receives the
     // policy, own status channel and input snapshots, never the project fd.
-    if (status < 3 || chdir("/") || prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0) ||
+    if (status < 3 || !group_enter(&run->budget) || chdir("/") || prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0) ||
         syscall(SYS_close_range,3u,~0u,CLOSE_RANGE_CLOEXEC)) return;
     for (size_t i=0;i<run->count;i++) {
         if (fcntl(run->fds[i], F_SETFD, 0)) return;
@@ -282,7 +284,12 @@ int64_t zarya_build_run(int32_t project, const unsigned char *bwrap, uint64_t bw
         remember(&run,(int)syscall(SYS_memfd_create,"zarya-status",MFD_CLOEXEC)) &&
         snapshots(&run,bundle,size)) {
         arguments(&run,command);
-        result = run_build(&run,timeout_seconds,out);
+        if (group_start(&run.budget,getenv("ZARYA_BUILD_CGROUP"),256)) {
+            result = run_build(&run,timeout_seconds,out);
+            int status=group_finish(&run.budget);
+            if (status<0) result=-2;
+            else if (status>0 && result!=-5) result=-6;
+        }
     }
     close(run.launcher);
     for (size_t i=0;i<run.count;i++) close(run.fds[i]);

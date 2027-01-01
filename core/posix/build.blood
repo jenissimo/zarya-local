@@ -89,6 +89,7 @@ priv fn posix_build_run(project: ProjectRoot, settings: Options, call: PosixBuil
     if n == -2 { return "error: sandbox isolation unavailable, no fallback" }
     if n == -3 { return "error: sandbox command timed out" }
     if n == -4 { return "error: sandbox command output limit exceeded" }
+    if n == -6 { return "error: sandbox build tree exceeded its memory budget" }
     if n == -5 {
         interrupted = true
         return "error: operator cancelled the build and stopped the task"
