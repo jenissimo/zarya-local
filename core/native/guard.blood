@@ -12,22 +12,21 @@ priv fn check_drive(mut rules: SandboxRules, path: str) {
 
 // Queue only directories already held in pins. Reopening by name after
 // validation would add a second lookup and a window for replacement.
-priv struct CheckFolder { relative: str, handle: u64 }
+priv struct CheckFolder { relative: str, absolute: str, handle: u64 }
 
 priv fn check_sources(project: ProjectRoot, output: str, mut rules: SandboxRules, mut pins: Vec<u64>) -> bool needs { ProjectFs } {
     if !project_location(project.path) { return false }
     let size = 0u64
     let root = project_open(project.path, project.closed.view_linear(), true, mut size) ?? return false
     pins.push(root)
-    let folders: Vec<CheckFolder> = [CheckFolder { relative: ".", handle: root }]
+    let folders: Vec<CheckFolder> = [CheckFolder { relative: ".", absolute: project.path.clone(), handle: root }]
     let n = 0u64
     let count = 0u64
     while n < folders.len() {
         let path = folders[n].relative.clone()
         // Leaf components already passed project_name during enumeration.
         if path.len() > 32767 { return false }
-        let absolute = if path == "." { project.path.clone() } else { secret_join(project.path, path.replace("/", "\\")) }
-        let view = ProjectView { path: absolute }
+        let view = ProjectView { path: folders[n].absolute.clone() }
         let children: Vec<u64> = []
         defer project_release(children)
         let found = project_enumerate(project, mut view, folders[n].handle, true, mut children) catch { ProjectLimit {} => return false }
@@ -46,7 +45,7 @@ priv fn check_sources(project: ProjectRoot, output: str, mut rules: SandboxRules
                     let _ = ProjectFs.close(handle)
                     continue
                 }
-                folders.push(CheckFolder { relative: folder, handle })
+                folders.push(CheckFolder { relative: folder, absolute: secret_join(view.path, leaf), handle })
             } else {
                 if entry_rule(entry, .SkipFile) {
                     let _ = ProjectFs.close(handle)
@@ -135,6 +134,7 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
         let full = output_acquire(project, output, mut space) ?? return OUTPUT_DENIED
         rules.write.push(move full)
     }
+    pump_retire_wait(bus)
     let sandbox = sandbox_open(rules) ?? return "error: PSEC policy unavailable."
     let transfer = if probe { JobTransfer {} } else { JobTransfer { quiet: book.quiet, patience: book.patience } }
     if !probe { book.count += 1 }
@@ -148,7 +148,9 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
         pump_enqueue(bus, PumpSlot { id, life, report, pins: std.mem.replace(mut pins, []) })
         return text
     }
-    sandbox_close(move sandbox)
+    if !probe && report.drained && report.stop == .None {
+        pump_retire(bus, move sandbox)
+    } else { sandbox_close(move sandbox) }
     if report.cancelled { cancelled = true }
     if report.stop == .Unconfirmed || report.stop == .Console { stop = true }
     if !probe { return check_final(mut report, command, mut fields, mut trial) }

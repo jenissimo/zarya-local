@@ -120,7 +120,7 @@ priv fn project_redirect(h: u64, parent: str) -> Option<str> needs { ProjectFs }
     project_target(mut data.slice_mut(0, got.to_u64()), parent)
 }
 
-// Owned only by one protected-path enumeration. A hit requires the same
+// Owned only by one root and protected-path enumeration. A hit requires the same
 // local volume and exact canonical spelling of every ancestor. Cache no
 // leaves, aliases, missing paths or reparse points. Keep the handle chain
 // pinned without write or delete sharing until all lookups have finished.
@@ -207,9 +207,7 @@ priv fn project_resolve_with(path: str, mut pins: ProfilePins, share: bool) -> O
     .None
 }
 
-priv fn project_protected() -> Option<Vec<Vec<u16>>> needs { ProjectFs, std.sys.Env } {
-    let home = std.sys.Env.var("USERPROFILE") ?? return .None
-    if !project_drive(home) { return .None }
+priv fn project_protected(home: str, mut pins: ProfilePins) -> Option<Vec<Vec<u16>>> needs { ProjectFs, std.sys.Env } {
     let state = std.sys.Env.var("ZARYA_HOME") ?? secret_join(home, ".zarya")
     if state == "" { return .None }
     let profiles: Map<str, str> = Map.new()
@@ -229,8 +227,6 @@ priv fn project_protected() -> Option<Vec<Vec<u16>>> needs { ProjectFs, std.sys.
     let protected = windows_secret_paths(move profiles) ?? return .None
     protected.push(state)
     let closed: Vec<Vec<u16>> = []
-    let pins = ProfilePins {}
-    defer project_release(pins.handles)
     for item in protected {
         let full = project_full(item) ?? return .None
         let n = full.len()
@@ -252,11 +248,18 @@ priv struct ProjectRoot {
 priv fn project_root() -> Option<ProjectRoot> needs { ProjectFs, std.sys.Env } {
     let path = project_full(".") ?? return .None
     if path.len() <= 3 { return .None }
-    let resolved = project_resolve(path) ?? return .None
+    let pins = ProfilePins {}
+    defer project_release(pins.handles)
+    // Leave the cache available for the profile's volume when the project
+    // is on another drive, as is common for workspaces on Windows.
+    let home = std.sys.Env.var("USERPROFILE") ?? return .None
+    if !project_drive(home) { return .None }
+    let share = std.text.ascii_lower(path.byte(0)) == std.text.ascii_lower(home.byte(0))
+    let resolved = project_resolve_with(path, mut pins, share) ?? return .None
     let requested = std.sys.utf8_to_utf16_nul(path)
     let actual = std.sys.utf8_to_utf16_nul(resolved)
     if requested.len() != actual.len() || ProjectFs.compare(requested, -1, actual, -1, 1) != 2 { return .None }
-    let closed = project_protected() ?? return .None
+    let closed = project_protected(home, mut pins) ?? return .None
     .Some(ProjectRoot { path, closed })
 }
 

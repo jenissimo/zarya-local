@@ -118,7 +118,8 @@ priv fn sandbox_policy(rules: SandboxRules) -> Option<std.bytes.Bytes> {
 @repr(transparent) @derive(Copy)
 priv struct PsecProc { priv address: u64 }
 
-extern service Psec {
+// The worker closes only transferred environments. No handle is shared.
+shareable extern service Psec {
     fn load(@ptr name: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW"
     fn lookup(module: u64, name: std.ffi.CStr) -> Option<PsecProc> = "GetProcAddress"
     fn unload(module: u64) -> i32 = "FreeLibrary"

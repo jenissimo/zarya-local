@@ -14,7 +14,42 @@ priv struct SourceFile {
     data: std.bytes.Bytes
 }
 
+// Keep at most one large file from the last protected snapshot in memory.
+// Only an exact byte match can reuse its digest. This never grants access:
+// every caller reads the complete current file through the normal checks.
+priv const RECENT_MIN: u64 = 65536
+
+priv struct PriorContent {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    digest: str = ""
+}
+
+priv fn recent_sha256(recent: PriorContent, data: [u8]) -> [u8; 32] {
+    if data.len >= RECENT_MIN && recent.digest.len() == 64 && std.bytes.eq(recent.bytes.view_of(), data) {
+        let digest = [0u8; 32]
+        let n = std.enc.hex_decode(recent.digest, mut digest) catch { std.Malformed { .. } => 0u64 }
+        if n == 32 { return digest }
+    }
+    std.crypto.sha256(data)
+}
+
+test "Cached digest requires exact bytes including the last byte and length" {
+    let prior = PriorContent {}
+    prior.bytes.resize(RECENT_MIN, 'a')
+    // A distinct sentinel makes an accidental cache miss observable.
+    prior.digest = journal_hash("cache hit")
+    let current = std.bytes.Bytes.new()
+    current.resize(RECENT_MIN, 'a')
+    assert recent_sha256(prior, current.view_of()) == std.crypto.sha256("cache hit")
+    current.resize(RECENT_MIN - 1, 0)
+    current.push_byte('b')
+    assert recent_sha256(prior, current.view_of()) == std.crypto.sha256(current.view_of())
+    current.push_byte('a')
+    assert recent_sha256(prior, current.view_of()) == std.crypto.sha256(current.view_of())
+}
+
 priv struct Inventory {
+    recent: PriorContent = PriorContent {}
     files: Vec<SourceFile> = []
     skipped: Vec<str> = []
     generated: Vec<str> = []
@@ -118,7 +153,7 @@ priv fn inventory_include_handle(h: u64, size: u64, name: str, mut tree: Invento
         tree.generated.push(name.clone())
         return true
     }
-    let digest = journal_hash(data.view_of())
+    let digest = std.enc.hex_str_in(recent_sha256(tree.recent, data.view_of()), .Lower)
     tree.bytes += data.len()
     tree.files.push(SourceFile { name: name.clone(), digest, mode, data, identity })
     true
@@ -214,7 +249,11 @@ priv fn inventory_order(mut tree: Inventory) -> bool {
 }
 
 priv fn inventory(project: ProjectRoot, prior: [str]) -> Option<Inventory> needs { ProjectFs } {
-    let tree = Inventory {}
+    inventory_recent(project, prior, PriorContent {})
+}
+
+priv fn inventory_recent(project: ProjectRoot, prior: [str], move recent: PriorContent) -> Option<Inventory> needs { ProjectFs } {
+    let tree = Inventory { recent: move recent }
     let seen = 0u64
     let view = ProjectView { path: project.path.clone() }
     defer project_release(view.handles)

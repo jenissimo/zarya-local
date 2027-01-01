@@ -23,6 +23,10 @@ priv struct JobQueue {
     ready: bool = false
     closing: bool = false
     failed: bool = false
+    // One exclusively owned, finished environment. active also covers the
+    // interval after the worker removes it and before close returns.
+    retiring: WinSandbox = WinSandbox {}
+    retire_active: bool = false
 }
 
 // Increase the interval on quiet pipes but never intentionally sleep past
@@ -31,6 +35,10 @@ priv fn pump_delay(quiet: u32, remaining: u64, exiting: bool) -> u32 {
     if exiting { return 2 }
     let ms = std.num.max(1u64, remaining / 1000000)
     std.num.min(quiet.to_u64(), ms).to_u32()
+}
+
+priv fn pump_done(queue: JobQueue, unfinished: bool) -> bool {
+    queue.closing && !unfinished && !queue.retire_active
 }
 
 test "quiet jobs respect the next deadline and exiting children stay responsive" {
@@ -72,13 +80,19 @@ priv fn pump_step(mut queue: JobQueue) -> u32
         queue.slots[i] = move slot
     }
     queue.quiet_ms = if quiet && unfinished { std.num.min(32u32, queue.quiet_ms * 2) } else { 2u32 }
-    if queue.closing && !unfinished { 0xffffffffu32 } else { delay }
+    if pump_done(queue, unfinished) { 0xffffffffu32 } else { delay }
 }
 
 priv fn pump_run(bus: std.sync.Mutex<JobQueue>, wake: u64)
-    needs { ChildPipe, ProjectFs, WinJobs, WinLaunch, std.sys.Clock, std.Unsafe }
+    needs { Psec, ChildPipe, ProjectFs, WinJobs, WinLaunch, std.sys.Clock, std.Unsafe }
 {
     loop {
+        let retired = bus.with { mut queue => std.mem.replace(mut queue.retiring, WinSandbox {}) }
+        if retired.handle != 0 {
+            psec_release(mut retired)
+            bus.with { mut queue => queue.retire_active = false }
+            continue
+        }
         let delay = bus.with { mut queue => pump_step(mut queue) }
         if delay == 0xffffffff { return }
         if delay != 0 {
@@ -87,6 +101,62 @@ priv fn pump_run(bus: std.sync.Mutex<JobQueue>, wake: u64)
             let status = WinJobs.wait(wake, delay)
             if status != 0 && status != 258 { ChildPipe.pause(2) }
         }
+    }
+}
+
+// Only a finished process can be retired. Never block the pump on close when
+// a background process needs its attention; fall back to synchronous close.
+// The raw C state has exactly one owner across this handoff and its DLL
+// reference remains live until psec_release returns.
+priv fn pump_can_retire(queue: JobQueue) -> bool {
+    if !queue.ready || queue.closing || queue.retire_active { return false }
+    for slot in queue.slots { if !slot.life.finished { return false } }
+    true
+}
+
+test "retirement requires an idle running pump and has one slot" {
+    let queue = JobQueue {}
+    assert !pump_can_retire(queue)
+    queue.ready = true
+    assert pump_can_retire(queue)
+    queue.retire_active = true
+    assert !pump_can_retire(queue)
+    queue.retire_active = false
+    queue.slots.push(PumpSlot {})
+    assert !pump_can_retire(queue)
+    queue.slots[0].life.finished = true
+    assert pump_can_retire(queue)
+    queue.closing = true
+    assert !pump_can_retire(queue)
+}
+
+test "pump shutdown waits for retired environment and live jobs" {
+    let queue = JobQueue { ready: true, closing: true, retire_active: true }
+    assert !pump_done(queue, false)
+    queue.retire_active = false
+    assert !pump_done(queue, true)
+    assert pump_done(queue, false)
+}
+
+priv fn pump_retire(bus: std.sync.Mutex<JobQueue>, move wall: Sandbox) needs { Psec, ChildPipe } {
+    let Sandbox { raw } = move wall
+    let accepted = bus.with { mut queue =>
+        if !pump_can_retire(queue) { return false }
+        queue.retire_active = true
+        queue.retiring = std.mem.replace(mut raw, WinSandbox {})
+        let _ = ChildPipe.wake(queue.wake)
+        true
+    }
+    if !accepted { psec_release(mut raw) }
+}
+
+// Do not start another environment until the old profile has been closed.
+// This retains the existing per-command scratch isolation.
+priv fn pump_retire_wait(bus: std.sync.Mutex<JobQueue>) needs { ChildPipe } {
+    loop {
+        let active = bus.with { mut queue => queue.retire_active }
+        if !active { return }
+        ChildPipe.pause(1)
     }
 }
 

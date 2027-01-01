@@ -18,6 +18,7 @@ priv struct JournalPoint {
 }
 
 priv struct Journal {
+    recent: PriorContent = PriorContent {}
     dir: str = ""
     task_id: str = ""
     session_row: str = ""
@@ -109,7 +110,7 @@ priv fn journal_stored(path: str, expected: [u8], mut scratch: std.bytes.Bytes) 
     defer { let _ = ProjectFs.close(h) }
     let before = store_metadata(h, name, false) ?? return .Failed
     if before.size != expected.len { return .Failed }
-    let capacity = std.num.min(expected.len + 1, 131072u64)
+    let capacity = std.num.min(expected.len + 1, 524288u64)
     if scratch.len() < capacity { scratch.resize(capacity, 0) }
     if !publish_compare(h, expected, mut scratch.slice_mut(0, capacity)) { return .Failed }
     if store_metadata(h, name, false) != .Some(before) { return .Failed }
@@ -182,8 +183,8 @@ priv fn journal_publish(dir: str, tree: Inventory, manifest: str, point: Journal
     !start || store_append("$dir\\events.jsonl", "$first\n")
 }
 
-// Drop raw contents after publication. Never keep an unbounded list of older
-// trees or file bodies while waiting for user or model input.
+// Snapshots only retain metadata. The task journal separately owns one
+// bounded comparison buffer for the most recent capture.
 priv struct FileMark {
     digest: str
     size: u64
@@ -207,7 +208,7 @@ priv fn journal_capture(mut journal: Journal, kind: str) -> Option<Snapshot>
     needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock }
 {
     let project = project_root() ?? return .None
-    let tree = inventory(project, journal.prior.view_linear()) ?? return .None
+    let tree = inventory_recent(project, journal.prior.view_linear(), std.mem.replace(mut journal.recent, PriorContent {})) ?? return .None
     let manifest = tree_json(tree) ?? return .None
     let hash = journal_hash(manifest)
     let point = if kind == "before" { journal.before.clone() }
@@ -232,6 +233,19 @@ priv fn journal_capture(mut journal: Journal, kind: str) -> Option<Snapshot>
         saved.names.push(file.name.clone())
         saved.files.insert(file.name.clone(), FileMark { digest: file.digest.clone(), size: file.data.len(), mode: file.mode,
                                                         identity: file.identity.clone() })
+    }
+    let largest = RECENT_MIN - 1
+    let best = tree.files.len()
+    for i in 0..tree.files.len() {
+        let size = tree.files[i].data.len()
+        if size > largest && size <= PROJECT_BYTES {
+            largest = size
+            best = i
+        }
+    }
+    if best < tree.files.len() {
+        journal.recent.digest = tree.files[best].digest.clone()
+        journal.recent.bytes = std.mem.replace(mut tree.files[best].data, std.bytes.Bytes.new())
     }
     journal.prior = saved.names.clone()
     .Some(move saved)

@@ -93,6 +93,24 @@ class Recovery(unittest.TestCase):
             self.assertEqual(point["bytes"], sum(map(len, contents.values())))
         return points
 
+    def test_large_snapshot_same_size_edit_across_comparison_boundary(self):
+        prefix = b"unchanged line\n" * 40000
+        old = {self.file: prefix + b"tail-x"}
+        new = {self.file: prefix + b"tail-y"}
+        self.doc.write_bytes(old[self.file])
+        edit = changes.edit(self.file, ("tail-x", "tail-y"))
+        self.responses.extend([
+            wire.http(agent.call("read-1", "read", {"path": self.file, "limit": 1})),
+            wire.http(agent.call("edit-1", *edit)),
+            wire.http(wire.answer(agent.FINAL)),
+        ])
+        out, err = self.run_client("--protect", "--json")
+        self.assertFalse(self.responses)
+        results = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual([r["bad"] for r in results if r["type"] == "result"], [False, False], err)
+        self.assertEqual(self.doc.read_bytes(), new[self.file])
+        self.check_store(dict(initial=old, before=old, after=new, final=new))
+
     def test_protected_edit_and_hybrid_extraction(self):
         # Two paths share an object. The edit changes bytes without changing length.
         (self.work / "copy.txt").write_bytes(self.original)
