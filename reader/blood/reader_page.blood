@@ -139,7 +139,7 @@ priv fn reader_frame(sheet: ReaderSheet, page: ReaderPage, file: str, height: u6
         let _ = reader_safe(mut out, text[at..], room.saturating_sub(x))
     } else {
         let annotate = if review { "c comment  w whole   " } else { "" }
-        reader_title(mut out, " q close   / find   n/N   $annotate l links   b back   v source   [ ] headings", width)
+        reader_title(mut out, " q close   / find   n/N   $annotate l links   b back   r reload   v source   [ ] headings", width)
     }
     out
 }

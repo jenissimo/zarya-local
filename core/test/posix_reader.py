@@ -131,6 +131,10 @@ class PosixReader(unittest.TestCase):
     def test_pty_search_headings_source_and_quit(self):
         self.open_reader()
         self.expect("› Уникальный поиск ЖУК", "/ЖУК\r")
+        self.expect("› Начало обзора", "b")
+        self.expect("› Уникальный поиск ЖУК", "n")
+        self.expect("Начало обзора", "[")
+        self.expect("› Уникальный поиск ЖУК", "b")
         self.expect("Начало обзора", "[")
         self.expect("Последняя глава", "]")
         self.expect("## Последняя глава", "v")
@@ -140,6 +144,23 @@ class PosixReader(unittest.TestCase):
         self.open_reader()
         self.expect("Find", "/")
         self.close_reader("\x03")
+
+    def test_pty_explicit_reload_keeps_position_and_rejects_invalid_file(self):
+        self.open_reader()
+        self.expect("› Уникальный поиск ЖУК", "/ЖУК\r")
+        self.path.write_text(DOCUMENT.replace("Уникальный поиск ЖУК", "Обновлённый текст"), encoding="utf-8")
+        frame = self.expect("Document reloaded", "r")
+        self.assertIn("› Обновлённый текст".encode(), CSI.sub(b"", frame))
+        self.path.write_bytes(b"\xff")
+        frame = self.expect("Cannot reload document", "r")
+        self.assertIn("› Обновлённый текст".encode(), CSI.sub(b"", frame))
+        self.path.unlink()
+        outside = self.work.parent / "reload-outside.txt"
+        outside.write_text("Outside must not appear", encoding="utf-8")
+        self.path.symlink_to(outside)
+        frame = self.expect("Cannot reload document", "r")
+        self.assertIn("› Обновлённый текст".encode(), CSI.sub(b"", frame))
+        self.close_reader("q")
 
     def test_pty_resize_arrows_and_escape(self):
         self.open_reader()

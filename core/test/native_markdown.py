@@ -143,6 +143,14 @@ class Markdown(unittest.TestCase):
             self.assertTrue(app.alive(), app.screen())
             app.key("/ЖУК\r")
             self.expect(app, "› Уникальный поиск ЖУК")
+            app.key("b")
+            self.expect(app, "› Заголовок обзора")
+            app.key("n")
+            self.expect(app, "› Уникальный поиск ЖУК")
+            app.key("[")
+            self.expect(app, "Заголовок обзора")
+            app.key("b")
+            self.expect(app, "› Уникальный поиск ЖУК")
             app.key("[")
             self.expect(app, "Заголовок обзора")
             app.key("]")
@@ -154,6 +162,25 @@ class Markdown(unittest.TestCase):
             self.assertIn("\x1b[?1049h", "".join(observed))
             self.assertEqual(self.requests, [])
             self.assertFalse(self.files())
+
+    def test_real_conpty_reload_keeps_position_and_rejects_invalid_utf8(self):
+        import console
+        self.doc.write_text("# First\n\nOriginal target\n", encoding="utf8")
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Original target")
+            app.key("/target\r")
+            self.expect(app, "› Original target")
+            self.doc.write_text("# First\n\nUpdated target\n", encoding="utf8")
+            app.key("r")
+            self.expect(app, "Document reloaded")
+            self.assertIn("› Updated target", app.screen())
+            self.doc.write_bytes(b"\xff")
+            app.key("r")
+            self.expect(app, "Cannot reload document")
+            self.assertIn("› Updated target", app.screen())
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
 
     def test_project_reader_command_returns_without_starting_a_task(self):
         import console

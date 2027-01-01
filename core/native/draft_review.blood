@@ -2,7 +2,7 @@
 // Each invocation owns notes against one immutable source. A comment alone
 // never counts as acceptance, even when it quotes a command or the document.
 priv fn draft_review_input(mut review: TaskReview, text: str, mut reader: std.io.StdinLineReader, language: UiLanguage) -> Option<str>
-    needs { std.sys.Stdio, ApprovalOS, ReaderOS, std.Unsafe }
+    needs { ProjectFs, std.sys.Stdio, ApprovalOS, ReaderOS, std.Unsafe }
 {
     let notes = ReaderReview {}
     if !review_input_ready(mut reader) { return .None }

@@ -59,7 +59,7 @@ def environment(bash):
     return env
 
 
-def pipeline(compiler, luajit_source, bash):
+def pipeline(compiler, luajit_source, bash, *, legacy=None):
     if sys.platform != 'win32' or platform.machine().lower() not in ('amd64', 'x86_64'):
         raise ValueError('Run this regression on Windows x64')
     if sys.flags.optimize:
@@ -67,6 +67,8 @@ def pipeline(compiler, luajit_source, bash):
     compiler = regular(compiler, 'Blood compiler')
     luajit_source = regular(luajit_source, 'LuaJIT source archive')
     bash = regular(bash, 'Git Bash')
+    if legacy is not None:
+        legacy = regular(legacy, 'Previous client')
     # --index verifies both inventory and worktree bytes against staged Git
     # objects, before filtering out Rust. No old output or executable enters.
     reviewed = check_sources.reviewed_sources(index=True)
@@ -100,6 +102,9 @@ def pipeline(compiler, luajit_source, bash):
         # native_check covers the tools suite, scripted bench, reader frozen
         # corpus and the full native + PSEC groups; setup already runs smoke.
         run([src / 'zarya.py', 'check', '--prefix', prefix, '--offline', '--wall'], src, timeout=3600)
+        if legacy is not None:
+            for script in ('native_sessions.py', 'native_recovery.py'):
+                run([src / 'core/test' / script, exe, legacy], src, timeout=600)
         # The optional Terminal fragment is tested outside the user's profile.
         # shader.py uses D3D11 WARP and needs no physical GPU.
         for script in ('shader_install.py', 'shader.py'):
@@ -132,8 +137,9 @@ def main():
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--luajit-source', type=Path, required=True)
     parser.add_argument('--bash', type=Path, required=True)
+    parser.add_argument('--legacy', type=Path, help='Trusted previous Windows client with its original Lua files')
     args = parser.parse_args()
-    pipeline(args.compiler, args.luajit_source, args.bash)
+    pipeline(args.compiler, args.luajit_source, args.bash, legacy=args.legacy)
 
 
 if __name__ == '__main__':

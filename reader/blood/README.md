@@ -10,6 +10,8 @@ Build the [Windows project client](../../core/native/README.md) with `--agent`. 
 | PgUp, PgDn, Home, End | Move by page or jump to an edge. |
 | Left, Right, `[`, `]` | Jump between headings in Markdown. |
 | `/`, Enter, `n`, `N` | Search text and cycle through matching rows. |
+| `b` | Return to the position before a search, heading jump or followed link. |
+| `r` | Reload a project file, retaining its source-line position. Review snapshots cannot be reloaded. |
 | `v` | Toggle numbered source at the current block. |
 | `c`, Enter | In Spec review, keep a local comment on this block or source line. |
 | Esc | Cancel the active input field or leave the reader. |
@@ -43,7 +45,7 @@ For each new block, `fit` gives an action and a zero-based old index. Action 0 m
 
 ## Comparison checks
 
-[Word and note tests](../../core/test/native_reader.py) and [block tests](../../core/test/native_blocks.py) compile the current Rust comparison functions with small adapters using local `rustc`. Rust is used only as a reference for these tests. Blood compares actual words in each bag and complete visual keys. The old implementation hashes them. A collision in the Rust hashes can yield a different match.
+[Word and note tests](../../core/test/native_reader.py) and [block tests](../../core/test/native_blocks.py) normally compare against checked-in, frozen Rust reference corpora and need no Rust installation or source tree. Setting `ZARYA_RUST_ORACLE=1` additionally compiles the current Rust comparison functions with local `rustc`; that optional cross-check requires the legacy source tree. Blood compares actual words in each bag and complete visual keys. The old implementation hashes them. A collision in the Rust hashes can yield a different match.
 
 ## Terminal layout and sections
 

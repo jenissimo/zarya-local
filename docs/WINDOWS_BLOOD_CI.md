@@ -25,3 +25,8 @@ The checks use temporary projects and local scripted HTTP servers. Optional
 real Bun tests, the legacy hybrid-client comparison and live Rust-oracle
 comparisons are not enabled. This driver does not validate actual GPU
 inference, audio hardware, a packaged Windows ZIP or behavior on Linux/macOS.
+
+To verify an upgrade and rollback against a trusted Windows installation, add
+`--legacy` with the path to its executable. Keep the original Lua directory
+alongside that executable. The tests exchange disposable sessions between
+clients and check recovery snapshots with loopback fixtures.

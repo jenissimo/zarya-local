@@ -3,11 +3,26 @@
 // capability is available in the reader. Review decisions stay in the caller.
 priv fn reader_find_page(mut page: ReaderPage, sheet: ReaderSheet, back: bool) {
     if reader_search(sheet, page.query, page.focus, back) is .Some(index) {
+        if index != page.focus { reader_remember(mut page, sheet) }
         page.focus = index
     } else { page.message = "No matches" }
 }
 
 priv const READER_VISITS: u64 = 64
+
+priv fn reader_project_text(project: ProjectRoot, file: str) -> Option<str> needs { ProjectFs } {
+    let maybe = project_read(project, file) catch { ProjectLimit {} => return .None }
+    let bytes = maybe ?? return .None
+    if bytes.len() > READER_MD_BYTES { return .None }
+    let text = bytes.into_str() ?? return .None
+    .Some(text.replace("\r\n", "\n"))
+}
+
+priv fn reader_remember(mut page: ReaderPage, sheet: ReaderSheet) {
+    let visit = reader_visit(sheet, page) ?? return
+    if page.back.len() >= READER_VISITS { let _ = page.back.try_remove(0) }
+    page.back.push(visit)
+}
 
 // Save the original source line and row within its block, not raw row indices:
 // source toggles and width changes may rebuild all rendered rows.
@@ -58,9 +73,7 @@ priv fn reader_links_key(mut page: ReaderPage, sheet: ReaderSheet, key: u32) {
         page.mode = 0
         page.links = []
         let .Some(row) = destination else { page.message = "Link is not an available heading"; return }
-        let visit = reader_visit(sheet, page) ?? { page.message = "Cannot follow link"; return }
-        if page.back.len() >= READER_VISITS { let _ = page.back.try_remove(0) }
-        page.back.push(visit)
+        reader_remember(mut page, sheet)
         page.focus = row
         page.top = row
     }
@@ -105,9 +118,11 @@ priv fn reader_type(mut page: ReaderPage, sheet: ReaderSheet, key: u32, text: st
     let _ = reader_field_key(mut page.edit, ReaderFieldKey { code, char: key }, sheet.room - padding)
 }
 
-priv fn reader_loop(mut term: ReaderTerminal, file: str, text: str, review: bool, mut notes: ReaderReview) -> bool
-    needs { std.sys.Stdio, ApprovalOS, std.Unsafe }
+priv fn reader_loop(mut term: ReaderTerminal, file: str, initial: str, review: bool, mut notes: ReaderReview,
+                    project: Option<ProjectRoot>) -> bool
+    needs { ProjectFs, std.sys.Stdio, ApprovalOS, std.Unsafe }
 {
+    let text = initial.clone()
     let page = ReaderPage {}
     let sheet = ReaderSheet {}
     let source = false
@@ -158,12 +173,33 @@ priv fn reader_loop(mut term: ReaderTerminal, file: str, text: str, review: bool
             READER_HOME | 'g' => page.focus = 0,
             READER_END | 'G' => page.focus = sheet.rows.len() - 1,
             '[' | ']' | READER_LEFT | READER_RIGHT => if !source {
-                page.focus = reader_heading(sheet, page.focus, key == '[' || key == READER_LEFT)
+                let destination = reader_heading(sheet, page.focus, key == '[' || key == READER_LEFT)
+                if destination != page.focus { reader_remember(mut page, sheet) }
+                page.focus = destination
             },
             '/' => page.mode = 1,
             'n' | 'N' => reader_find_page(mut page, sheet, key == 'N'),
             'l' => reader_links_begin(mut page, sheet),
             'b' => reader_go_back(mut page, sheet),
+            'r' => {
+                if project is .Some(root) {
+                    if reader_project_text(root, file) is .Some(candidate) {
+                        if reader_sheet(candidate, width, source) is .Some(next) {
+                            let visit = reader_visit(sheet, page)
+                            text = move candidate
+                            sheet = move next
+                            if visit is .Some(saved) {
+                                page.back.push(saved)
+                                reader_go_back(mut page, sheet)
+                            }
+                            page.back = []
+                            page.message = "Document reloaded"
+                            continue
+                        }
+                    }
+                    page.message = "Cannot reload document"
+                } else { page.message = "Reload unavailable for this snapshot" }
+            },
             'v' => source = !source,
             'c' => if review { page.mode = 2 },
             'w' => if review { page.mode = 4 },
@@ -194,17 +230,37 @@ test "reader links navigation return and review do not submit comments" {
     assert page.mode == 0 && page.links.len() == 0
 }
 
+test "reader search history returns through reflow and remains bounded" {
+    let text = "# First\n\nA long line with the target word and more text.\n\n# Last\n"
+    let sheet = reader_sheet(text, 20, false) ?? { assert false; return }
+    let page = ReaderPage { query: "target" }
+    reader_find_page(mut page, sheet, false)
+    assert sheet.parts[sheet.rows[page.focus].block].line == 3 && page.back.len() == 1
+    let narrower = reader_sheet(text, 12, false) ?? { assert false; return }
+    reader_go_back(mut page, narrower)
+    assert narrower.parts[narrower.rows[page.focus].block].line == 1 && page.back.len() == 0
+    for _ in 0..70 { reader_remember(mut page, narrower) }
+    assert page.back.len() == READER_VISITS
+}
+
 // Preserve the old boolean interface for existing callers; dialog callers
 // additionally need to stop if console ownership cannot be restored.
 priv fn reader_show(file: str, text: str, review: bool, mut notes: ReaderReview) -> bool
-    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+    needs { ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
     let fatal = false
     reader_show_checked(file, text, review, mut notes, mut fatal)
 }
 
 priv fn reader_show_checked(file: str, text: str, review: bool, mut notes: ReaderReview, mut fatal: bool) -> bool
-    needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+    needs { ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    reader_show_project(file, text, review, mut notes, mut fatal, .None)
+}
+
+priv fn reader_show_project(file: str, text: str, review: bool, mut notes: ReaderReview, mut fatal: bool,
+                            project: Option<ProjectRoot>) -> bool
+    needs { ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) {
         let sheet = reader_sheet(text, 88, false) ?? return false
@@ -217,7 +273,7 @@ priv fn reader_show_checked(file: str, text: str, review: bool, mut notes: Reade
         if terminal.input != 0 && !reader_close(mut terminal) { fatal = true }
         return false
     }
-    let shown = reader_loop(mut terminal, file, text, review, mut notes)
+    let shown = reader_loop(mut terminal, file, text, review, mut notes, project)
     if !reader_close(mut terminal) {
         let _ = reader_close(mut terminal)
         fatal = true
@@ -230,12 +286,9 @@ priv fn reader_show_checked(file: str, text: str, review: bool, mut notes: Reade
 priv fn reader_project_at(project: ProjectRoot, file: str, mut fatal: bool) -> bool
     needs { ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
-    let maybe = project_read(project, file) catch { ProjectLimit {} => return false }
-    let bytes = maybe ?? return false
-    if bytes.len() > READER_MD_BYTES { return false }
-    let text = bytes.into_str() ?? return false
+    let text = reader_project_text(project, file) ?? return false
     let notes = ReaderReview {}
-    reader_show_checked(file, text.replace("\r\n", "\n"), false, mut notes, mut fatal)
+    reader_show_project(file, text, false, mut notes, mut fatal, .Some(project))
 }
 
 priv const READER_ISSUE: str = "Cannot display document. Choose a readable project-relative UTF-8 text file up to 1 MiB within the layout limits."
