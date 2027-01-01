@@ -68,6 +68,17 @@ class PosixProgress(unittest.TestCase):
         for marker in (wire.HIDDEN.encode(), b"\x1b[6n", ARGUMENT.encode(), b"UNTRUSTED-49", b"call-49"):
             self.assertNotIn(marker, output)
 
+    def assert_terminal_restored(self):
+        after = termios.tcgetattr(self.master)
+        before = self.original_mode.copy()
+        if sys.platform == "darwin":
+            # XNU reports PENDIN as transient input-queue state, not a user
+            # terminal setting. All configurable flags remain exact checks.
+            pendin = getattr(termios, "PENDIN", 0x20000000)
+            after[3] &= ~pendin
+            before[3] &= ~pendin
+        self.assertEqual(after, before)
+
     def request(self, question):
         conn, _ = self.server.accept()
         self.addCleanup(conn.close)
@@ -125,8 +136,7 @@ class PosixProgress(unittest.TestCase):
         self.assertFalse(before[3] & termios.ICANON)
         os.kill(self.client.pid, signal.SIGTERM)
         self.assertEqual(self.client.wait(timeout=5), -signal.SIGTERM)
-        after = termios.tcgetattr(self.master)
-        self.assertEqual(after, self.original_mode)
+        self.assert_terminal_restored()
 
     def test_editor_interrupt_discards_draft_and_queued_input(self):
         self.terminal("--read-only", "--interactive")
@@ -189,7 +199,7 @@ class PosixProgress(unittest.TestCase):
         self.read_until(rb"HISTORY-OK")
         os.write(self.master, b"/exit\n")
         self.assertEqual(self.client.wait(timeout=5), 0)
-        self.assertEqual(termios.tcgetattr(self.master), self.original_mode)
+        self.assert_terminal_restored()
 
     def test_project_silent_timer_token_rate_and_interrupt_during_tool_call(self):
         self.terminal("--read-only", "--interactive")

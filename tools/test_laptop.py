@@ -66,7 +66,7 @@ class Profiles(unittest.TestCase):
 
     def test_windows_native_build_and_reuse_without_cargo(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             prefix = root / 'install'
             source = root / 'source.crate'
             args = argparse.Namespace(target=root/'target', download=False,
@@ -82,7 +82,7 @@ class Profiles(unittest.TestCase):
                 l.prepare_client(args, prefix, windows())
                 self.assertEqual((prefix/'start.py').read_bytes(), (l.ROOT/'tools/start.py').read_bytes())
                 native.assert_called_once()
-                smoke.assert_called_once_with(prefix.resolve())
+                smoke.assert_called_once_with(prefix)
                 l.prepare_client(args, prefix, windows())
                 self.assertEqual(native.call_count, 1)
                 self.assertEqual(smoke.call_count, 2)
@@ -158,7 +158,7 @@ class Profiles(unittest.TestCase):
 
     def test_windows_prepare_uses_native_client_and_preserves_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             prefix = root/'client'
             prefix.mkdir()
             (prefix/'zarya.exe').write_bytes(b'client')

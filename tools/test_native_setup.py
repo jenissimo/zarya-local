@@ -15,7 +15,7 @@ import native_setup as native
 class NativeSetup(unittest.TestCase):
     def test_two_offline_build_steps_and_optional_tests(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             compiler = root / "blood.exe"
             source = root / "pinned.crate"
             prefix = root / "result"
@@ -38,7 +38,7 @@ class NativeSetup(unittest.TestCase):
             self.assertEqual(first[:3], [native.sys.executable, "-B", "-S"])
             self.assertTrue(first[3].endswith("tools\\build_luajit.py") or first[3].endswith("tools/build_luajit.py"))
             self.assertIn("--source", first)
-            self.assertEqual(Path(first[first.index("--source") + 1]), source.resolve())
+            self.assertEqual(Path(first[first.index("--source") + 1]), source)
             self.assertTrue(second[3].endswith("tools\\blood_chat.py") or second[3].endswith("tools/blood_chat.py"))
             for flag in ("--agent", "--compiler", "--luajit", "--prefix", "--test"):
                 self.assertIn(flag, second)
