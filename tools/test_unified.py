@@ -3,6 +3,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import signal
 import sys
 from types import SimpleNamespace
 import tempfile
@@ -66,6 +67,45 @@ class Unified(unittest.TestCase):
                 env = popen.call_args.kwargs["env"]
                 self.assertNotIn("ZARYA_PROTECT", env)
                 self.assertEqual(env["ZARYA_URL"], "http://127.0.0.1:31415/v1")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX foreground process group")
+    def test_preview_ctrl_c_leaves_engine_running_and_restores_handler(self):
+        session = SimpleNamespace(plan=SimpleNamespace(context=8192))
+        previous = signal.getsignal(signal.SIGINT)
+        with patch.object(z, "client_executable", return_value=Path("zarya-posix")), \
+             patch.object(z, "Server") as server, patch.object(z.subprocess, "Popen") as popen:
+            handle = server.return_value.__enter__.return_value.handle_request
+
+            def interrupt():
+                self.assertNotEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+                signal.raise_signal(signal.SIGINT)
+
+            handle.side_effect = interrupt
+            for status in (0, 130, -signal.SIGINT):
+                with self.subTest(status=status):
+                    child = popen.return_value = Mock(returncode=status)
+                    child.poll.side_effect = [None, status, status]
+                    handle.reset_mock()
+                    args = ["-p", "hello"] if status else []
+                    self.assertEqual(z.run_client(session, Path(), args, preview=True), 130 if status else 0)
+                    handle.assert_called_once()
+                    child.send_signal.assert_not_called()
+                    child.terminate.assert_not_called()
+                    self.assertIs(signal.getsignal(signal.SIGINT), previous)
+            popen.side_effect = OSError
+            with self.assertRaises(OSError):
+                z.run_client(session, Path(), [], preview=True)
+            self.assertIs(signal.getsignal(signal.SIGINT), previous)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX foreground process group")
+    def test_second_ctrl_c_can_stop_stalled_preview_backend(self):
+        previous = signal.getsignal(signal.SIGINT)
+        with self.assertRaises(KeyboardInterrupt), z.preview_interrupts(True) as rearm:
+            signal.raise_signal(signal.SIGINT)
+            rearm()
+            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+        self.assertIs(signal.getsignal(signal.SIGINT), previous)
 
     def test_blood_export_never_invokes_missing_posix_reference_build(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(z, "ROOT", Path(tmp)), \

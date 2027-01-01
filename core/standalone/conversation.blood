@@ -20,6 +20,27 @@ priv service ModelAccess {
     fn close(mut link: ModelLink)
 }
 
+priv enum LineResult { Complete, Failed, Cancelled }
+
+priv service LineRequest {
+    fn post(link: ModelLink, body: [u8], mut stream: ChatStream) -> LineResult
+}
+
+priv layer BasicLine: LineRequest needs { std.sys.Net, std.sys.Clock, std.sys.Poll, SseHost, PeerCheck } {
+    fn post(link: ModelLink, body: [u8], mut stream: ChatStream) -> LineResult {
+        if post_chat(link, body, mut stream) { .Complete } else { .Failed }
+    }
+}
+
+priv fn cancelled_line(language: UiLanguage, scripted: bool, changed: bool) -> u8 needs { std.sys.Stdio } {
+    let text = if changed {
+        if language == .Russian { "Запрос отменён. Выполненные операции с файлами не отменены. Проверь изменения." }
+        else { "Request cancelled. Previous file operations were not undone. Check your changes." }
+    } else if language == .Russian { "Запрос отменён." } else { "Request cancelled." }
+    if !say(text, true) { return 1 }
+    if scripted { 130 } else { 0 }
+}
+
 // Shared tool-free conversation state. A request remains provisional until
 // the caller has received and validated the complete assistant response.
 priv struct ChatMemory {
@@ -69,7 +90,7 @@ priv fn chat_control_console(result: ChatControlResult, mut state: ChatControlSt
 
 priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task: Option<str>,
                  mut reader: std.io.StdinLineReader, nested: bool, mut back: bool, language: UiLanguage) -> u8
-    needs { ModelAccess, PeerCheck, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost }
+    needs { ModelAccess, LineRequest, std.sys.Stdio, SseHost }
 {
     let link = ModelLink { address: address.clone(), limit }
     defer ModelAccess.close(mut link)
@@ -117,8 +138,14 @@ priv fn converse(address: str, model: str, config: ChatConfig, limit: u64, task:
             continue
         }
         let stream = chat_stream(turn.thoughts)
-        if !post_chat(link, body.view_of(), mut stream) {
-            return fail_chat("Local model request failed. Check the server and ZARYA_URL.")
+        match LineRequest.post(link, body.view_of(), mut stream) {
+            .Failed => return fail_chat("Local model request failed. Check the server and ZARYA_URL."),
+            .Cancelled => {
+                let code = cancelled_line(controls.language, task is .Some(_), false)
+                if code != 0 { return code }
+                continue
+            },
+            .Complete => {},
         }
         let .Some(reply) = chat_reply(mut stream) else {
             return fail_chat("Incomplete or invalid model response. Nothing was added to history.")
@@ -352,7 +379,7 @@ priv fn options(program: str, help: str, chat_only: bool) -> Options
 }
 
 priv fn private_session(settings: Options) -> u8
-    needs { ModelAccess, PeerCheck, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ChatLua }
+    needs { ModelAccess, LineRequest, std.sys.Stdio, SseHost, ChatLua }
 {
     let config = chat_config(PROMPT_SOURCE, settings.model, settings.effort, 98304)
         ?? return fail_chat("Invalid Lua prompt or model settings.")

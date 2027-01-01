@@ -121,7 +121,7 @@ def project_sources(*, linux=False):
     included = blood_chat.CORE / 'posix' / 'project_publish.c'
     if not included.is_file() or included.is_symlink():
         raise ValueError('Missing checked project publication source.')
-    sources = ['files.c', 'session_store.c', 'filter.c', 'build.c']
+    sources = ['files.c', 'session_store.c', 'filter.c', 'build.c', 'interrupt.c']
     if linux:
         for header in ('supervise_linux.h', 'sandbox_linux.h', 'build_seccomp.h', 'build_cgroup.h'):
             path = included.parent / header

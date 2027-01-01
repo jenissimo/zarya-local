@@ -160,7 +160,7 @@ def regression(exe, *, kernel=None, bwrap=None):
     if sys.flags.optimize:
         raise ValueError('Run the regression without Python optimization')
     root = Path(__file__).resolve().parents[1]
-    cases = [('files', [])] + [(name, [str(exe)]) for name in ('project', 'sessions', 'create', 'replace')]
+    cases = [('files', [])] + [(name, [str(exe)]) for name in ('project', 'sessions', 'create', 'replace', 'interrupt')]
     if sys.platform == 'linux':
         cases += [('sandbox', []), ('filter', [str(exe)]),
                   ('build', [str(exe)] + (['--bwrap', str(bwrap)] if bwrap else []))]

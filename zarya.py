@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 
@@ -67,6 +69,34 @@ def client_executable(prefix, *, preview=False, legacy=False):
     return exe
 
 
+@contextmanager
+def preview_interrupts(preview):
+    if not preview or os.name != "posix":
+        yield None
+        return
+    # The terminal already signals both processes. A caught handler resets on
+    # exec (unlike SIG_IGN), so only Blood acts on Ctrl+C and closes the stream.
+    # If a backend stalls before noticing the disconnect, a second interrupt
+    # during the same request must still allow the operator to stop the app.
+    interrupted = False
+
+    def handle(signum, frame):
+        nonlocal interrupted
+        if interrupted:
+            raise KeyboardInterrupt
+        interrupted = True
+
+    def rearm():
+        nonlocal interrupted
+        interrupted = False
+
+    previous = signal.signal(signal.SIGINT, handle)
+    try:
+        yield rearm
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def run_client(session, prefix, args, port=0, *, cwd=None, bash=None, preview=False, legacy=False):
     """HTTP handlers, model initialization and inference stay on one thread."""
     if any(s in ("-m","--model") or s.startswith("--model=") for s in args):
@@ -74,7 +104,7 @@ def run_client(session, prefix, args, port=0, *, cwd=None, bash=None, preview=Fa
     exe = client_executable(prefix, preview=preview, legacy=legacy)
     from onboard import native_blood
     blood = not preview and native_blood(prefix)
-    with Server(session, port) as server:
+    with Server(session, port) as server, preview_interrupts(preview) as rearm:
         server.timeout = .15
         env = client_env(server.server_port, session.plan.context)
         if blood:
@@ -88,7 +118,11 @@ def run_client(session, prefix, args, port=0, *, cwd=None, bash=None, preview=Fa
         child = subprocess.Popen([str(exe), *args],env=env,cwd=cwd)
         try:
             while child.poll() is None:
+                if rearm is not None:
+                    rearm()
                 server.handle_request()
+            if preview and os.name == "posix" and child.returncode == -signal.SIGINT:
+                return 130
             return child.returncode
         finally:
             if child.poll() is None:

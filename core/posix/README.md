@@ -96,7 +96,9 @@ Use `-p` for one task. For an ongoing read-only conversation, start at a termina
 
 Use `/private` or `/incognito` for a separate conversation without tools or project messages. Inside it, `/new` and `/clear` clear only private history. Use `/back` to discard that conversation and return to the previous project and effort setting. Use `/exit` to leave the client. Lines starting with a slash are treated as local commands in both parts of this interactive project session.
 
-The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid or interrupted model response ends the session. Linux can optionally run fixed filters or isolated build commands as described below. The client has no downloads, managed inference or project plug-ins.
+Press Ctrl+C while waiting for a model response to cancel the current task. The client closes the socket, drops the partial reply and returns to interactive input. In single-task mode it exits with code 130. Read-only and private conversations return to the previous completed turn. If a write or edit tool has run, earlier file operations remain in effect and their results stay in memory with a cancellation notice. Check those changes before retrying. Ctrl+C at idle exits the client. With the unified launcher, a second Ctrl+C during the same stalled server request stops the application.
+
+The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid response or an unexpected network failure ends the session. Linux can optionally run fixed filters or isolated build commands as described below. The client has no downloads, managed inference or project plug-ins.
 
 ## Creating and editing assigned files
 

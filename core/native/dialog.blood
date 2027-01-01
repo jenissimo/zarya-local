@@ -600,7 +600,9 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 let local_theme = theme_initial(true, .None, "")
                 private_live(settings, chat, true, true, mut back, mut local_theme)
             } else {
-                converse(settings.address, settings.model, chat, settings.limit, .None, mut reader, true, mut back, settings.language)
+                provide { BasicLine } {
+                    converse(settings.address, settings.model, chat, settings.limit, .None, mut reader, true, mut back, settings.language)
+                }
             }
             if result != 0 || !back { return result }
             // Input pasted into the private chat must never turn into a

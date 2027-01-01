@@ -63,7 +63,9 @@ priv fn private_dialog(settings: Options, config: ChatConfig, nested: bool, priv
     let past = ChatPast {}
     if !tui_begin(mut ui) { return 1 }
     if ui.plain {
-        return converse(settings.address, settings.model, config, settings.limit, .None, mut reader, nested, mut back, settings.language)
+        return provide { BasicLine } {
+            converse(settings.address, settings.model, config, settings.limit, .None, mut reader, nested, mut back, settings.language)
+        }
     }
     let notice = ui_privacy(ui.language)
     if !tui_message(mut ui, .Note, notice) { return 1 }

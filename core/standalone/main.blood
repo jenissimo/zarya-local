@@ -8,7 +8,7 @@ pub fn main() -> u8 {
         provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live,
                   std.sys.Clock.Live, ChatLua, DetachedSse, ExternalAccess } {
             let settings = options("zarya-chat", CHAT_HELP, true) catch { Exit { code } => return code }
-            private_session(settings)
+            provide { BasicLine } { private_session(settings) }
         }
     }
 }

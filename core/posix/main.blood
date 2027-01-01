@@ -66,13 +66,15 @@ priv fn inspection_batch(answer: Answer, writable: [str], editable: [str], filte
 // later request from partially updated history.
 priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot,
                      mut memory: ChatMemory, user: str, task: str, mut file: PosixLog, language: UiLanguage) -> u8
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua, PosixStore }
+    needs { std.sys.Stdio, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore }
 {
     if file.name != "" && file.fd < 0 && !posix_log_open(project, mut file, true, mut memory) {
         return fail_chat("Cannot create this session. Choose a new name and a private state directory.")
     }
     let schema = posix_schema(settings)
     let start = memory.history.len()
+    let original_bytes = memory.bytes
+    let attempted_write = false
     let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
     memory.bytes += user.len()
     memory.history.push(user.clone())
@@ -94,9 +96,24 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         if body.len() > CHAT_BODY_LIMIT { return fail_chat("Project request too large.") }
         let stream = chat_stream(turn.thoughts)
         stream.allow_tools = true
-        if !post_chat(link, body.view_of(), mut stream) || !finish_stream(mut stream) {
-            return fail_chat("Incomplete project response.")
+        match LineRequest.post(link, body.view_of(), mut stream) {
+            .Failed => return fail_chat("Incomplete project response."),
+            .Cancelled => {
+                // Never replay a partial turn or silently forget completed
+                // file operations. Writable sessions are memory-only.
+                if attempted_write {
+                    let stop = chat_row("assistant", "Request cancelled by the operator. Check earlier file operations before resuming.")
+                    memory.bytes += stop.len()
+                    memory.history.push(move stop)
+                } else {
+                    memory.history.truncate(start)
+                    memory.bytes = original_bytes
+                }
+                return cancelled_line(language, settings.task is .Some(_), attempted_write)
+            },
+            .Complete => {},
         }
+        if !finish_stream(mut stream) { return fail_chat("Incomplete project response.") }
         if stream.answer.calls.len() == 0 {
             let reply = chat_reply(mut stream) ?? return fail_chat("No complete answer.")
             let final_row = chat_row("assistant", reply)
@@ -128,11 +145,13 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             } else if c.filter_index is .Some(index) {
                 posix_filter_run(project, settings.filters[index], c.input)
             } else if c.creation is .Some(file) {
+                attempted_write = true
                 let uncertain = false
                 let reply = posix_create(project, file, mut uncertain)
                 if uncertain { return fail_chat(reply) }
                 reply
             } else if c.change is .Some(change) {
+                attempted_write = true
                 let uncertain = false
                 let reply = posix_replace(project, change, batch_start, mut held, mut uncertain)
                 if uncertain { return fail_chat(reply) }
@@ -194,7 +213,7 @@ priv fn inspect_banner(file: PosixLog, read_only: bool, can_edit: bool, sandbox:
 }
 
 priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
-    needs { ModelAccess, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua, PosixStore }
+    needs { ModelAccess, std.sys.Stdio, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore }
 {
     let schema = posix_schema(settings)
     let prompt = if settings.read_only || (settings.writable.len() == 0 && settings.editable.len() == 0) { INSPECT_PROMPT } else if settings.editable.len() != 0 { REPLACE_PROMPT } else { CREATE_PROMPT }
@@ -305,7 +324,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
 pub fn main() -> u8 {
     provide { std.Unsafe } {
         provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live,
-                  std.sys.Clock.Live, ChatLua, DetachedSse, ExternalAccess } {
+                  std.sys.Clock.Live, ChatLua, DetachedSse, ExternalAccess, ForegroundSignal, PosixLine } {
             let settings = options("zarya-posix", POSIX_HELP, false) catch { Exit { code } => return code }
             if settings.address == "" || settings.flags.events || settings.flags.trust_project ||
                settings.flags.last || (settings.flags.pick && (!settings.read_only || settings.resume == "")) { return fail_chat(POSIX_HELP) }

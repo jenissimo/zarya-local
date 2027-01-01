@@ -63,7 +63,7 @@ class PreviewSetup(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 setup.check('check', ['--preview', '--prefix', str(self.prefix), '--offline', '--full'])
                 smoke.assert_called_once_with(exe)
-                expected = ['files', 'project', 'sessions', 'create', 'replace']
+                expected = ['files', 'project', 'sessions', 'create', 'replace', 'interrupt']
                 if system == 'linux':
                     expected += ['sandbox', 'filter', 'build']
                 self.assertEqual(len(run.call_args_list), len(expected))
@@ -92,7 +92,7 @@ class PreviewSetup(unittest.TestCase):
             cases = [call.args[0][5:] for call in run.call_args_list]
             self.assertEqual(cases[-2], [str(exe), '--bwrap', str(self.archive)])
             self.assertEqual(cases[-1], ['--kernel', str(self.source), '--client', str(exe)])
-            self.assertEqual(cases[5], [])
+            self.assertEqual(cases[6], [])
 
     def test_full_regression_stops_on_a_failed_suite(self):
         with patch.object(setup.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'cc')) as run, \

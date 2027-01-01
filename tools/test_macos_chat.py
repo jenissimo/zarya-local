@@ -137,7 +137,7 @@ class MacBuilder(unittest.TestCase):
         by_name = {name: args for args, _, name in calls}
         commands = [args for args, _, name in calls if name == 'Project source compile']
         self.assertEqual([Path(args[args.index('-c') + 1]).name for args in commands],
-                         ['files.c', 'session_store.c', 'filter.c', 'build.c'])
+                         ['files.c', 'session_store.c', 'filter.c', 'build.c', 'interrupt.c'])
         self.assertFalse(any(Path(arg).name in ('supervise_linux.o', 'sandbox_linux.o')
                              for arg in by_name['Chat link']))
         for args in commands:

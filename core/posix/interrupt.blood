@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+priv extern service ForegroundSignal {
+    fn begin() -> i32 = "zarya_interrupt_begin"
+    fn poll() -> i32 = "zarya_interrupt_poll"
+    fn end() -> i32 = "zarya_interrupt_end"
+}
+
+priv layer PosixMonitor: ChatMonitor needs { ForegroundSignal } {
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64, think: [u8], text: [u8]) -> bool {
+        ForegroundSignal.poll() == 0
+    }
+}
+
+priv layer PosixLine: LineRequest
+    needs { ForegroundSignal, std.sys.Net, std.sys.Clock, std.sys.Poll, SseHost, PeerCheck }
+{
+    fn post(link: ModelLink, body: [u8], mut stream: ChatStream) -> LineResult {
+        let endpoint = chat_endpoint(link.address) ?? return .Failed
+        let document = ChatDocument { pid: link.pid }
+        let state = WatchState {}
+        let now = std.sys.Clock.now()
+        // Poll even when no HTTP headers or SSE chunks have arrived.
+        stream.pulse = Pulse { active: true, started: now, changed: now }
+        if ForegroundSignal.begin() != 0 { return .Failed }
+        let received = provide { PosixMonitor } {
+            chat_transfer(endpoint, body, CHAT_TIMEOUT_NS, mut stream, mut document, mut state)
+        }
+        let stopped = ForegroundSignal.end()
+        if stopped > 0 { return .Cancelled }
+        if stopped < 0 || !received { return .Failed }
+        .Complete
+    }
+}
