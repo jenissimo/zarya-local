@@ -98,15 +98,22 @@ priv fn store_lock(path: str) -> Option<u64> needs { ProjectFs, ChildPipe, std.s
     }
 }
 
-priv fn store_read(path: str, limit: u64, mut data: std.bytes.Bytes) -> StoreState needs { ProjectFs } {
-    data.resize(0, 0)
-    let name = store_name(path) ?? return .Failed
-    let h = ProjectFs.open(name, 0x81, 1, 0, 3, 0x00200000, 0)
+priv fn store_open_read(name: [u16], mut h: u64) -> StoreState needs { ProjectFs } {
+    h = ProjectFs.open(name, 0x81, 1, 0, 3, 0x00200000, 0)
     if h == std.u64.MAX {
         if ProjectFs.error() == 2 { return .Missing }
         return .Failed
     }
     if h == 0 { return .Failed }
+    .Present
+}
+
+priv fn store_read(path: str, limit: u64, mut data: std.bytes.Bytes) -> StoreState needs { ProjectFs } {
+    data.resize(0, 0)
+    let name = store_name(path) ?? return .Failed
+    let h = 0u64
+    let opened = store_open_read(name, mut h)
+    if opened != .Present { return opened }
     defer { let _ = ProjectFs.close(h) }
     let before = store_metadata(h, name, false) ?? return .Failed
     if before.size > limit || before.size >= 0xffffffff { return .Failed }

@@ -125,13 +125,19 @@ priv fn publish_pin(path: [u16], id: PublishId) -> Option<u64> needs { ProjectFs
 
 priv fn publish_matches(h: u64, expected: [u8]) -> bool needs { ProjectFs } {
     let buf: [u8; 8192] = [0; 8192]
+    publish_compare(h, expected, mut buf)
+}
+
+priv fn publish_compare(h: u64, expected: [u8], mut buf: [u8]) -> bool needs { ProjectFs } {
+    if buf.len == 0 || buf.len > 0xffffffff { return false }
+    let capacity = buf.len.to_u32()
     let at = 0u64
     loop {
         let n = 0u32
-        if ProjectFs.read(h, mut buf, 8192, mut n, 0) == 0 { return false }
+        if ProjectFs.read(h, mut buf, capacity, mut n, 0) == 0 { return false }
         if n == 0 { return at == expected.len }
         let end = at + n.to_u64()
-        if n > 8192 || end > expected.len || !std.bytes.eq(buf[..n.to_u64()], expected[at..end]) { return false }
+        if n > capacity || end > expected.len || !std.bytes.eq(buf[..n.to_u64()], expected[at..end]) { return false }
         at = end
     }
 }

@@ -99,11 +99,21 @@ priv fn journal_usage(data: [u8]) -> Option<(u64, u64)> needs { SseHost } {
     .Some((used, total))
 }
 
-priv fn journal_stored(path: str, expected: [u8]) -> StoreState needs { ProjectFs } {
-    let data = std.bytes.Bytes.new()
-    let state = store_read(path, expected.len, mut data)
-    if state == .Present && !std.bytes.eq(data.view_of(), expected) { return .Failed }
-    state
+// Keep one bounded comparison buffer per publication. Even on a reused
+// point read every object through EOF under a writer-excluding handle.
+priv fn journal_stored(path: str, expected: [u8], mut scratch: std.bytes.Bytes) -> StoreState needs { ProjectFs } {
+    let name = store_name(path) ?? return .Failed
+    let h = 0u64
+    let opened = store_open_read(name, mut h)
+    if opened != .Present { return opened }
+    defer { let _ = ProjectFs.close(h) }
+    let before = store_metadata(h, name, false) ?? return .Failed
+    if before.size != expected.len { return .Failed }
+    let capacity = std.num.min(expected.len + 1, 131072u64)
+    if scratch.len() < capacity { scratch.resize(capacity, 0) }
+    if !publish_compare(h, expected, mut scratch.slice_mut(0, capacity)) { return .Failed }
+    if store_metadata(h, name, false) != .Some(before) { return .Failed }
+    .Present
 }
 
 priv fn journal_publish(dir: str, tree: Inventory, manifest: str, point: JournalPoint, reused: bool,
@@ -132,7 +142,7 @@ priv fn journal_publish(dir: str, tree: Inventory, manifest: str, point: Journal
         if count != 0 || used != 0 || !store_unused(dir) { return false }
     }
     if !reused && count >= JOURNAL_POINTS { return false }
-    let prior = journal_stored(path, manifest)
+    let prior = journal_stored(path, manifest, mut data)
     if prior == .Failed || (reused && prior != .Present) { return false }
     let size = point.raw.len()
     if prior == .Missing { size += manifest.len() }
@@ -146,14 +156,14 @@ priv fn journal_publish(dir: str, tree: Inventory, manifest: str, point: Journal
             continue
         }
         index.insert(key.clone(), i)
-        let object = journal_stored("$dir\\objects\\$key", file.data.view_of())
+        let object = journal_stored("$dir\\objects\\$key", file.data.view_of(), mut data)
         if object == .Failed || (reused && object != .Present) { return false }
         if object == .Missing {
             fresh.push(i)
             size += file.data.len()
         }
     }
-    if reused { return journal_stored(record, point.raw) == .Present }
+    if reused { return journal_stored(record, point.raw, mut data) == .Present }
     if size > JOURNAL_BYTES - used { return false }
     // Reserve first. A crash may consume quota but cannot publish a partial point.
     let next = std.bytes.Bytes.new()

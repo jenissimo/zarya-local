@@ -248,6 +248,22 @@ class Recovery(unittest.TestCase):
         self.assertEqual(plan["ready"] + plan["conflicts"] + plan["unchanged"], [])
         self.assertEqual(plan["skipped"], previous["final"]["skipped"])
 
+    def test_streamed_object_checks_boundaries_and_tail_before_inference(self):
+        chunk = 128 * 1024
+        payload = bytes(range(256)) * 1024 + b"tail"
+        (self.work / "large.bin").write_bytes(payload)
+        (self.work / "empty.txt").write_bytes(b"")
+        self.responses.append(wire.http(wire.answer(agent.FINAL)))
+        self.run_client("--protect")
+        obj = self.store / "objects" / digest(payload)
+        self.assertEqual(obj.read_bytes(), payload)
+        self.assertEqual((self.store / "objects" / digest(b"")).read_bytes(), b"")
+        for offset in (chunk - 1, chunk, len(payload) - 1):
+            with self.subTest(offset=offset):
+                damaged = bytearray(payload)
+                damaged[offset] ^= 1
+                self.check_rejection(obj, bytes(damaged))
+
     def test_corrupt_objects_trees_and_full_store_fail_before_inference(self):
         self.responses.append(wire.http(wire.answer(agent.FINAL)))
         self.run_client("--protect")
