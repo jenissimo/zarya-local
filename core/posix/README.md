@@ -138,11 +138,11 @@ Use `/spec TASK` to review a complete Markdown draft before implementation. The 
 
 By default the approved document stays in the conversation. An opt-in saved session can include it. With `--allow-write SPEC.md` approval creates the file. With `--allow-edit SPEC.md` the model must first read the full original, and approval replaces it with a recovery copy of the original. A failed publication stops implementation. Approval covers the displayed revision only. During implementation the client rejects further file tool changes to SPEC.md in this task. All other changes still require their own startup grants.
 
-An interactive terminal shows elapsed time and the current response phase. Without token counts from the server the indicator reports chunks. Redirected output and single requests omit this status line.
+An interactive terminal shows elapsed time and the current response phase. Without token counts from the server the indicator reports chunks. While the project assistant answers, the status line shows the latest text that fits beside the counters. Use /thoughts open to preview reasoning there and /thoughts fold to hide it. The setting lasts for the current process. Private chat shows counters only. Redirected output and single requests omit this status line.
 
 Press Ctrl+C while waiting for a model response to cancel the current task. The client closes the socket, drops the partial reply and returns to interactive input. In single-task mode it exits with code 130. Read-only and private conversations return to the previous completed turn. If a write or edit tool has run, earlier file operations remain in effect and their results stay in memory with a cancellation notice. Check those changes before retrying. Ctrl+C at idle exits the client. With the unified launcher, a second Ctrl+C during the same stalled server request stops the application.
 
-The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid response or an unexpected network failure ends the session. Linux can optionally run fixed filters or isolated build commands as described below. The client has no downloads, managed inference or project plug-ins.
+The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid response or an unexpected network failure ends the session. Linux can optionally run fixed filters or isolated build commands as described below. The client has no downloads or managed inference. Only single project requests support external Lua tool profiles.
 
 ## Reading a project document offline
 

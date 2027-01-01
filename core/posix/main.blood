@@ -131,6 +131,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         let stream = chat_stream(turn.thoughts)
         stream.language = language
         stream.interactive = settings.task is .None
+        if stream.interactive { stream.preview = if review.thoughts_open { .Expanded } else { .Text } }
         stream.allow_tools = true
         stream.events = head.events
         let start_ns = if head.events { std.sys.Clock.now() } else { 0u64 }
@@ -405,7 +406,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
         let task = line ?? return 0
         let trimmed = dialog_trim(task)
         if trimmed == "" { continue }
-        let review = TaskReview {}
+        let review = TaskReview { thoughts_open: controls.thoughts_open }
         if task_command(trimmed, "/spec") || task_command(trimmed, "/interview") {
             let interview = task_command(trimmed, "/interview")
             let offset = if interview { 10u64 } else { 5u64 }
@@ -485,11 +486,13 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                        else { "/intent TASK   review a plan   /build TASK   run directly" }, true) { return 1 }
                 if !say(if controls.language == .Russian { "/reader ПУТЬ   открыть файл проекта без обращения к модели" }
                        else { "/reader PATH   read a project file offline" }, true) { return 1 }
+                if !say(if controls.language == .Russian { "/thoughts open|fold   показывать или скрывать ход мысли в строке состояния" }
+                       else { "/thoughts open|fold   show or hide thoughts in the status line" }, true) { return 1 }
                 if !say(ui_help(controls.language, "/lang          interface language"), true) { return 1 }
                 if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
                 continue
             }
-            let features = ChatControlFeatures { read_only: true }
+            let features = ChatControlFeatures { read_only: true, thoughts: true }
             if chat_controls_dispatch(trimmed, mut controls, efforts, features) is .Some(control) && control.kind != .Help {
                 if !chat_control_console(control, mut controls, efforts, mut reader) { return 1 }
                 config.effort = controls.effort.clone()

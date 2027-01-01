@@ -2,6 +2,7 @@
 // Only the current task owns an approval. Session replay supplies messages only.
 priv struct TaskReview {
     profile: ToolProfile = ToolProfile {}
+    thoughts_open: bool = false
     spec: SpecState = SpecState {}
     leave: bool = false
     cancelled: bool = false

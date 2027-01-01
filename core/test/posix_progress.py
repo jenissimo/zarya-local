@@ -107,6 +107,36 @@ class PosixProgress(unittest.TestCase):
         self.finish()
         self.assertIn(CLEAR + b"Request cancelled.", self.output)
 
+    def test_preview_is_bounded_sanitized_and_thoughts_are_opt_in(self):
+        self.terminal("--read-only", "--interactive")
+        os.write(self.master, b"/thoughts open\nshow-49\n")
+        conn, _ = self.request("show-49")
+        with conn:
+            thought = wire.event({"reasoning_content": "думать\x1b[6n\nтеперь"})
+            partial = wire.event({"content": "prefix-49 " + "猫" * 3000 + "\nживой 🐈"})
+            end = wire.event({"content": FINAL.decode()}) + wire.STOP + wire.DONE
+            conn.sendall(wire.http(thought, f"Content-Length: {len(thought+partial+end)}"))
+            self.read_until(re.escape("думать\\u001b[6n теперь".encode()))
+            self.assertNotIn(b"\x1b[6n", self.output)
+            conn.sendall(partial)
+            self.read_until(re.escape("живой 🐈".encode()))
+            self.assertNotIn(b"prefix-49", self.output)
+            line = self.output.rsplit(CLEAR, 1)[-1].decode("utf-8")
+            self.assertIn("Ctrl+C stop", line)
+            self.assertLessEqual(len(line) + line.count("猫") + line.count("🐈"), 119)
+            conn.sendall(end)
+        self.read_until(FINAL)
+        os.write(self.master, b"/thoughts fold\nhide-49\n")
+        conn, _ = self.request("hide-49")
+        with conn:
+            first = wire.event({"reasoning_content": HIDDEN, "zarya_tokens": 89})
+            end = wire.event({"content": "finished-49"}) + wire.STOP + wire.DONE
+            conn.sendall(wire.http(first, f"Content-Length: {len(first+end)}"))
+            self.read_until(rb"Thinking [^\r\n]*89 tok")
+            conn.sendall(end)
+        self.read_until(b"finished-49")
+        self.finish()
+
     def test_private_chunks_do_not_become_tokens_or_rate(self):
         self.terminal("--private")
         os.write(self.master, b"private-49\n")
