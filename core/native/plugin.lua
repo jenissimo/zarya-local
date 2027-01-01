@@ -143,11 +143,37 @@ local function register(t)
   order[#order+1] = t.name
   tools[t.name] = { def = def, run = t.run }
 end
+-- A module owns one handler per event, in profile load order. Arguments
+-- are trees decoded by the adapter. Never give a hook the live tool args.
+local modules, active = {}, nil
+local events = {task=true, call=true, result=true, finish=true, settled=true}
+local function snapshot(value)
+  if type(value) ~= "table" then return value end
+  local out = {}
+  for k,v in pairs(value) do out[k] = snapshot(v) end
+  return out
+end
+local function emit(event, value)
+  local notes = {}
+  for _,handlers in ipairs(modules) do
+    if handlers[event] then
+      local note = handlers[event](snapshot(value))
+      if type(note) == "string" and string.find(note, "%S") then notes[#notes+1] = note end
+    end
+  end
+  return table.concat(notes, "\n")
+end
 local function environment()
+  local handlers = {}
+  modules[#modules+1] = handlers
   local api = { tool = register, rule = rule, prompt = function(f)
     assert(not sealed and type(f) == "function")
     build = f
   end }
+  api.on = function(event, f)
+    assert(not sealed and events[event] and type(f) == "function")
+    handlers[event] = f
+  end
   for _, name in ipairs { "read", "ls", "find", "grep", "write", "edit" } do
     local op = name
     api[name] = function(args)
@@ -250,6 +276,23 @@ return function(op, name, data)
     for i, key in ipairs(order) do list[i] = { name = key, about = tools[key].def.description } end
     if not build then return table.concat(rules, "\n") end
     return build(list, copy(rules))
+  elseif op == "task" or op == "settled" then
+    emit(op, data)
+    return ""
+  elseif op == "final" then
+    return emit("finish", {text=data, finish=name, running={}})
+  elseif op == "before" then
+    assert(not running and not active and pending[1][1] == name)
+    active = {name=name, args=pending[1][2]}
+    return emit("call", active)
+  elseif op == "outcome" then
+    assert(not running and active)
+    local value = active
+    active = nil
+    value.seconds = assert(tonumber(name))
+    value.bad = data:sub(1,1) == "1"
+    value.text = data:sub(2)
+    return emit("result", value)
   elseif op == "check" then
     assert(not running and #pending < 32)
     local tool = assert(tools[name])
@@ -265,7 +308,7 @@ return function(op, name, data)
     local entry = table.remove(pending, 1)
     assert(name == entry[1])
     running = coroutine.create(tools[name].run)
-    return advance(entry[2])
+    return advance(active and snapshot(entry[2]) or entry[2])
   elseif op == "reply" then
     assert(running)
     return advance({text=data, bad=name == "bad"})

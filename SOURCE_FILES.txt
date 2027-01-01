@@ -389,6 +389,7 @@ core/test/native_fold.py
 core/test/native_gloss.py
 core/test/native_goal.py
 core/test/native_guides.py
+core/test/native_hooks.py
 core/test/native_ignore.py
 core/test/native_images.py
 core/test/native_input.py

@@ -149,7 +149,15 @@ A project task gets a fresh LuaJIT state. Files load in directory order, then by
 
 Only use code you trust. These profiles are not a general sandbox for untrusted programs. Their environment excludes FFI, dynamic loading, direct process and filesystem access, and Lua bytecode. Profiles are limited to 32 files (128 KiB each, 512 KiB total), 32 tools, 16 MiB of Lua allocations, 32 project operations per call and 128 per task. The instruction counter checks the time between blocks of Lua instructions. It cannot interrupt a running native library call. Invalid profiles stop the task before its first model request. A runtime failure disables further profile execution in that task. Writes already made remain subject to normal recovery.
 
-The offline checks exercise profiles against a scripted loopback server, including the engine's three benchmark fixtures. The supplied token counters and timings are synthetic.
+Tool profiles can register `zarya.on(event, fn)` during load. Each file has one handler per event. Files run in load order. Handlers run synchronously without project operations and receive independent copies.
+
+* `task` receives the task text before the first model request.
+* `call` receives `{name,args}` for an eligible profile tool. Returning text refuses that call.
+* `result` receives `{name,args,text,bad,seconds}` including refusals by a handler. Returned text adds a labelled note. It cannot change the status or establish read evidence.
+* `finish` receives `{text,finish,running}` after background jobs stop and pending user decisions take priority. Returning text requests another turn, up to three per task. Hooks receive no model reasoning.
+* `settled` receives `done`, `cancelled` or `error` after job cleanup if the VM is still usable.
+
+Only these five events are supported. The profile lifetime is one project task. Hook errors stop the task. The offline checks exercise profiles against a scripted loopback server, including the engine's three benchmark fixtures. The supplied token counters and timings are synthetic.
 
 ## Managed QEngine on Windows
 
