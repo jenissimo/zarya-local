@@ -39,7 +39,8 @@ REQUIRED = set(PINS) | {
     "core/posix/filter.blood", "core/posix/filter.c", "core/posix/sandbox_linux.c",
     "core/posix/sandbox_linux.h", "core/posix/supervise_linux.c", "core/posix/supervise_linux.h",
     "core/native/image_attach.blood", "core/native/image_paste.blood", "core/native/clipboard_win.c",
-    "tools/posix_setup.py",
+    "tools/posix_setup.py", "core/posix/profiles.blood", "core/native/plugin.blood",
+    "core/native/plugin_vm.c", "core/native/plugin.lua",
     "core/posix/create.blood", "core/posix/replace.blood", "core/posix/project_publish.c",
     "core/posix/session.blood", "core/native/replay_rows.blood", "reader/blood/reader_blocks.blood",
 }
@@ -127,9 +128,16 @@ def check_index(root, files):
             raise ValueError(f"Staged content differs from reviewed source {name}")
 
 
+# These paths require the legacy Rust session archive or Cargo even though
+# their file extensions are shared with the standalone build.
+REFERENCE_ONLY = {"tools/blood_client.py", "tools/project.py", "tools/test_reference.py",
+                  "core/blood/reference.md"}
+
+
 def rust_input(name):
     path = PurePosixPath(name.casefold())
-    return (path.suffix in {".rs", ".rlib", ".rmeta"} or ".cargo" in path.parts
+    return (path.as_posix() in REFERENCE_ONLY or path.parts[:2] in {("core", "client"), ("core", "host")}
+            or path.suffix in {".rs", ".rlib", ".rmeta"} or ".cargo" in path.parts
             or path.name in {"cargo.lock", "cargo.toml", "rust-toolchain", "rust-toolchain.toml"})
 
 

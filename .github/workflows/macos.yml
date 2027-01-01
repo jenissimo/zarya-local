@@ -38,7 +38,7 @@ jobs:
           python3 -B tools/project.py check --offline --prefix "out/moved client"
       - name: Test engine and optionally exercise the relocated reference client
         env:
-          ZE_BENCH_PREFIX: ${{ hashFiles('core/Cargo.toml') != '' && '../out/moved client' || '' }}
+          ZE_REFERENCE_PREFIX: ${{ hashFiles('core/Cargo.toml') != '' && '../out/moved client' || '' }}
         run: |
           cd engine
           python3 -B -m unittest discover -s tests

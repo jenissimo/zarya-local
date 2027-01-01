@@ -24,7 +24,7 @@ def installed(prefix):
     from onboard import native_blood
     path = prefix.resolve(strict=True)
     if not native_blood(path) or not (path / "zarya.exe").is_file():
-        raise ValueError("Expected a native installation. For a legacy client run tools/project.py directly.")
+        raise ValueError("Expected a native Blood installation. Check the selected prefix.")
     return path
 
 

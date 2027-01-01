@@ -11,7 +11,9 @@ class SourceChecks(unittest.TestCase):
     def test_blood_export_only_contains_reviewed_build_inputs(self):
         files = {name: b"old" for name in (
             "core/main.rs", "reader/file.RS", "reader/vendor/sample/Cargo.toml", "core/Cargo.lock",
-            "core/.cargo/config.toml", "rust-toolchain.toml", "reader/extra.rlib")}
+            "core/.cargo/config.toml", "rust-toolchain.toml", "reader/extra.rlib",
+            "tools/project.py", "tools/blood_client.py", "tools/test_reference.py",
+            "core/blood/REFERENCE.md", "core/client/main.blood", "core/host/abi.rs")}
         files.update({inventory.MANIFEST: b"full inventory", "LICENSES/Cargo-MIT.txt": b"license",
                       "core/native/main.blood": b"source", "tools/test_build_luajit.py": b"test"})
         exported = inventory.blood_sources(files)
@@ -19,6 +21,9 @@ class SourceChecks(unittest.TestCase):
         self.assertEqual(sorted(exported), expected)
         self.assertEqual(exported[inventory.MANIFEST].decode("ascii").splitlines(), expected)
         self.assertEqual(files[inventory.MANIFEST], b"full inventory")
+        self.assertEqual(inventory.blood_sources(exported), exported)
+        self.assertFalse(inventory.rust_input("tools/test_setup.py"))
+        self.assertFalse(inventory.rust_input("core/native/plugin_vm.c"))
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "blood inputs"
             inventory.write_sources(root, exported)

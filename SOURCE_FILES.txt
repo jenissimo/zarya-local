@@ -27,6 +27,7 @@ core/agents/scout.md
 core/agents/worker.md
 core/blood/MEASUREMENTS.md
 core/blood/README.md
+core/blood/REFERENCE.md
 core/blood/activity.blood
 core/blood/agent.blood
 core/blood/args.blood
@@ -894,6 +895,7 @@ tools/test_onboard.py
 tools/test_posix_chat.py
 tools/test_posix_luajit.py
 tools/test_posix_setup.py
+tools/test_reference.py
 tools/test_setup.py
 tools/test_sources.py
 tools/test_trial.py

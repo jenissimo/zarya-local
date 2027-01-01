@@ -51,7 +51,7 @@ jobs:
       - name: Test engine and optionally exercise the reference client
         working-directory: engine
         env:
-          ZE_BENCH_PREFIX: ${{ hashFiles('core/Cargo.toml') != '' && '../out/test install' || '' }}
+          ZE_REFERENCE_PREFIX: ${{ hashFiles('core/Cargo.toml') != '' && '../out/test install' || '' }}
         run: python -B -m unittest discover -s tests
       - name: Test document reader
         if: hashFiles('reader/Cargo.toml') != ''

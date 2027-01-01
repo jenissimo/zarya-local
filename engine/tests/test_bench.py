@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline graders and optional scripted Rust + LuaJIT integration on loopback.
+"""Offline graders and optional scripted Blood + LuaJIT integration on loopback.
 
 Set ZE_BENCH_PREFIX to an existing installation to enable the integration test.
 Streaming fixture follows Zarya core/test/console.py at b1a127730908cace35785be8b000aea1527ba2e6.
@@ -92,6 +92,21 @@ class Bench(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "configuration"):
                 bench.run(Path("."), **args)
 
+    @unittest.skipIf(os.name == "nt", "Windows installations share the same executable name")
+    def test_standalone_never_falls_back_to_reference(self):
+        with TemporaryDirectory() as tmp, patch.object(bench, "_client", return_value=([], 1, 0.0)) as launch:
+            prefix = Path(tmp)
+            (prefix / "zarya").touch()
+            args = (prefix, 1234, "test", 8192, "deps-v1", 10)
+            with self.assertRaisesRegex(ValueError, "Missing installed"):
+                bench.run(*args)
+            launch.assert_not_called()
+            bench.run(*args, reference=True)
+            self.assertEqual(launch.call_args.args[0].name, "zarya")
+            (prefix / "zarya-posix").touch()
+            bench.run(*args)
+            self.assertEqual(launch.call_args.args[0].name, "zarya-posix")
+
     def test_fresh_environment(self):
         seen = []
 
@@ -116,9 +131,11 @@ class Bench(unittest.TestCase):
             self.assertEqual((prefix / "local-model.json").read_bytes(), b"invalid")
             self.assertFalse(seen[0].exists())
 
-    @unittest.skipUnless(os.environ.get("ZE_BENCH_PREFIX"), "Set ZE_BENCH_PREFIX to test the installed client")
+    @unittest.skipUnless(os.environ.get("ZE_BENCH_PREFIX") or os.environ.get("ZE_REFERENCE_PREFIX"),
+                         "Set ZE_BENCH_PREFIX to test the installed client")
     def test_loopback_client(self):
-        prefix = Path(os.environ["ZE_BENCH_PREFIX"])
+        reference = not os.environ.get("ZE_BENCH_PREFIX")
+        prefix = Path(os.environ["ZE_REFERENCE_PREFIX" if reference else "ZE_BENCH_PREFIX"])
         for name in bench.TASKS:
             with self.subTest(task=name):
                 case, calls = bench._CASES[name], []
@@ -155,7 +172,7 @@ class Bench(unittest.TestCase):
                     thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
                     thread.start()
                     try:
-                        result = bench.run(prefix, server.server_port, "bench-scripted", 4096, name, 12)
+                        result = bench.run(prefix, server.server_port, "bench-scripted", 4096, name, 12, reference=reference)
                     finally:
                         server.shutdown()
                         thread.join()

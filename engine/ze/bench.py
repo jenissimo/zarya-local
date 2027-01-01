@@ -208,7 +208,7 @@ def _client(program, task, work, env, seconds):
             events.append((time.monotonic(), line))
 
     began = time.monotonic()
-    grants = ["--protect"] if os.name == "nt" else ["--allow-write", task.output]
+    grants = ["--protect"] if program.name != "zarya-posix" else ["--allow-write", task.output]
     cmd = [program, *grants, "--json", "--effort", "xhigh", "-p", task.prompt]
     with subprocess.Popen(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
@@ -228,7 +228,7 @@ def _client(program, task, work, env, seconds):
     return events, code, time.monotonic() - began
 
 
-def run(prefix: Path, port: int, model: str, context: int, task: str, seconds: int) -> dict:
+def run(prefix: Path, port: int, model: str, context: int, task: str, seconds: int, *, reference=False) -> dict:
     """Launch one xhigh attempt on the caller's already-running loopback server."""
     if (task not in _CASES or type(port) is not int or not 1 <= port <= 65535
             or type(context) is not int or not 1 <= context <= 2**31 - 1
@@ -236,7 +236,9 @@ def run(prefix: Path, port: int, model: str, context: int, task: str, seconds: i
             or not isinstance(model, str) or not model or len(model) > 256 or not model.isprintable()):
         raise ValueError("Invalid benchmark configuration")
     case = _CASES[task]
-    program = Path(prefix).resolve() / ("zarya.exe" if os.name == "nt" else "zarya-posix")
+    # Legacy CI supplies an explicit reference prefix. A missing standalone
+    # binary must never silently redirect a normal benchmark to a Rust build.
+    program = Path(prefix).resolve() / ("zarya.exe" if os.name == "nt" else "zarya" if reference else "zarya-posix")
     if not program.is_file():
         raise ValueError("Missing installed Zarya client")
     with tempfile.TemporaryDirectory(prefix="ze-bench-") as tmp:
