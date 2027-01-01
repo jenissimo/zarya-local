@@ -114,6 +114,10 @@ priv fn tui_paint(mut ui: TuiScreen) -> bool needs { ApprovalOS, std.sys.Stdio }
     if !ui.active { return true }
     if !tui_fit(mut ui) { return false }
     if ui.tiny { return reader_write("\x1b[0m\x1b[2J\x1b[H\x1b[?25h") }
+    tui_paint_committed(ui)
+}
+
+priv fn tui_paint_committed(ui: TuiScreen) -> bool needs { std.sys.Stdio } {
     let status = if ui.status == "" { ui.hint.clone() } else { ui.status.clone() }
     let frame = tui_frame_with_header(ui.history, ui.widths.view_linear(), ui.colors, ui.title, status, ui.selection, ui.header.view_of()) ?? return false
     tui_write_frame(frame, ui.history.height)

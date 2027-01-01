@@ -100,9 +100,7 @@ priv fn scene_leave(mut surface: SceneSurface, ui: TuiScreen, live: bool) -> boo
     // The editor repaints its own screen on return. A live stream can last
     // for minutes, so restore its background immediately on closing F8.
     if ui.active && live && !ui.tiny {
-        let status = if ui.status == "" { ui.hint.clone() } else { ui.status.clone() }
-        let grid = tui_frame_with_header(ui.history, ui.widths.view_linear(), ui.colors, ui.title, status, ui.selection, ui.header.view_of()) ?? return false
-        return tui_write_frame(grid, ui.history.height)
+        return tui_paint_committed(ui)
     }
     true
 }

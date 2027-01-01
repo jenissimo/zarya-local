@@ -429,6 +429,9 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         }, edits.view_linear(), image_index, image_wire)
         if body.len() > CHAT_BODY_LIMIT { return "Project request exceeds the local server body limit." }
         let stream = chat_stream(turn.thoughts)
+        if live && ui.enabled && ui.active && !ui.tiny {
+            stream.preview = if ui.history.thoughts_open { .Expanded } else { .Text }
+        }
         stream.allow_tools = true
         stream.events = head.events
         if !settings.read_only { stream.argument_limit = CHANGE_ARGS }

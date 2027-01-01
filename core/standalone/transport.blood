@@ -201,21 +201,32 @@ priv service PeerCheck {
 // deadline and require no terminal service. The project console supplies
 // its own observer only for the duration of an interactive POST.
 priv service ChatMonitor {
-    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64) -> bool
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64, think: [u8], text: [u8]) -> bool
 }
 
 priv layer QuietMonitor: ChatMonitor {
-    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64) -> bool { true }
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64, think: [u8], text: [u8]) -> bool { true }
+}
+
+// The monitor borrows only the visible decoded channels. Tool arguments,
+// raw SSE, request messages and incomplete UTF-8 stay in the transport.
+priv fn chat_tick(mut state: WatchState, mut stream: ChatStream, now: u64) -> bool needs { ChatMonitor } {
+    if !stream.pulse.active { return true }
+    match stream.preview {
+        .Off => ChatMonitor.tick(mut state, mut stream.pulse, now, "", ""),
+        .Text => ChatMonitor.tick(mut state, mut stream.pulse, now, "", stream.answer.text.view_of()),
+        .Expanded => ChatMonitor.tick(mut state, mut stream.pulse, now, stream.answer.think.view_of(), stream.answer.text.view_of()),
+    }
 }
 
 priv fn chat_ready(mut poll: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>, deadline: u64,
-                   mut state: WatchState, mut pulse: Pulse) -> bool
+                   mut state: WatchState, mut stream: ChatStream) -> bool
     needs { std.sys.Poll, std.sys.Clock, ChatMonitor }
 {
-    if !pulse.active { return chat_wait(mut poll, mut ready, deadline) }
+    if !stream.pulse.active { return chat_wait(mut poll, mut ready, deadline) }
     loop {
         let now = std.sys.Clock.now()
-        if now >= deadline || !ChatMonitor.tick(mut state, mut pulse, now) { return false }
+        if now >= deadline || !chat_tick(mut state, mut stream, now) { return false }
         let wait = std.num.min(40_000_000u64, deadline - now)
         match (try std.sys.Poll.wait(mut poll, mut ready, .Some(wait))) {
             .Ok(n) => { if n > 0 { return true } },
@@ -276,14 +287,14 @@ priv fn chat_transfer(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
     let sent = 0u64
     while sent < size + body.len() {
         let now = std.sys.Clock.now()
-        if now >= deadline || (stream.pulse.active && !ChatMonitor.tick(mut state, mut stream.pulse, now)) { return false }
+        if now >= deadline || !chat_tick(mut state, mut stream, now) { return false }
         let header_at = std.num.min(sent, size)
         let body_at = sent - header_at
         match (try std.sys.Net.send_vectored2(fd, head[header_at..size], body[body_at..])) {
             .Ok(n) => { if n == 0 { return false }; sent += n },
             .Err(e) => {
                 if e.is_interrupted() { continue }
-                if !(e.kind is .WouldBlock) || !chat_ready(mut poll, mut ready, deadline, mut state, mut stream.pulse) { return false }
+                if !(e.kind is .WouldBlock) || !chat_ready(mut poll, mut ready, deadline, mut state, mut stream) { return false }
             },
         }
     }
@@ -293,7 +304,7 @@ priv fn chat_transfer(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
     let part = std.bytes.Bytes.new()
     while !frame.complete {
         let now = std.sys.Clock.now()
-        if now >= deadline || (stream.pulse.active && !ChatMonitor.tick(mut state, mut stream.pulse, now)) { return false }
+        if now >= deadline || !chat_tick(mut state, mut stream, now) { return false }
         part.clear()
         match (try std.sys.Net.recv_upto(fd, mut part, 32 * 1024)) {
             .Ok(n) => {
@@ -322,7 +333,7 @@ priv fn chat_transfer(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
             },
             .Err(e) => {
                 if e.is_interrupted() { continue }
-                if !(e.kind is .WouldBlock) || !chat_ready(mut poll, mut ready, deadline, mut state, mut stream.pulse) { return false }
+                if !(e.kind is .WouldBlock) || !chat_ready(mut poll, mut ready, deadline, mut state, mut stream) { return false }
             },
         }
     }

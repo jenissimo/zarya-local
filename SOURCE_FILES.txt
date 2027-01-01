@@ -213,6 +213,7 @@ core/native/tui_history.blood
 core/native/tui_juice.blood
 core/native/tui_markdown.blood
 core/native/tui_mouse.blood
+core/native/tui_preview.blood
 core/native/tui_replay.blood
 core/native/tui_selection.blood
 core/native/turn.blood
@@ -420,6 +421,7 @@ core/test/native_paste.py
 core/test/native_plugin_dialog.py
 core/test/native_plugin_files.py
 core/test/native_plugins.py
+core/test/native_preview.py
 core/test/native_private_live.py
 core/test/native_publication.py
 core/test/native_publish_race.py

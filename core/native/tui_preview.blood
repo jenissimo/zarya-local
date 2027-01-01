@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+// Bound work per repaint independently of the length of the model response.
+priv const TUI_PREVIEW_BYTES: u64 = 8192
+
+priv fn tui_preview_tail(data: [u8]) -> Option<str> {
+    let start = data.len.saturating_sub(TUI_PREVIEW_BYTES)
+    if start > 0 {
+        while start < data.len && (data[start] & 0xc0u8) == 0x80u8 { start += 1 }
+    }
+    .Some(std.bytes.to_str(data[start..]) ?? return .None)
+}
+
+priv fn tui_preview(ui: TuiScreen, think: [u8], text: [u8]) -> Option<str> {
+    if ui.tiny || ui.selection.active || (think.len == 0 && text.len == 0) ||
+       ui.history.top != tui_history_bottom(ui.history) { return .None }
+    let width = ui.history.width
+    let height = ui.history.height
+    let widths = ui.widths.view_linear()
+    let live = TuiHistory { width, height, thoughts_open: ui.history.thoughts_open }
+    if think.len > 0 {
+        let thought = if live.thoughts_open { tui_preview_tail(think) ?? return .None } else { "" }
+        if !tui_history_add(mut live, .Think, thought, widths) { return .None }
+    }
+    if text.len > 0 {
+        let answer = tui_preview_tail(text) ?? return .None
+        if !tui_history_add(mut live, .Answer, answer, widths) { return .None }
+    }
+    // The trailing inter-block spacer would hide the newest line on short screens.
+    live.rows = live.rows.saturating_sub(1)
+    live.top = tui_history_bottom(live)
+    let status = if ui.status == "" { ui.hint.clone() } else { ui.status.clone() }
+    let grid = tui_grid(ui.history, widths, ui.colors, ui.title, status) ?? return .None
+    let preview = tui_grid(live, widths, ui.colors, "", "") ?? return .None
+    // Keep navigation tied to committed history. Only move body rows, leaving
+    // the header, status and separate input editor alone.
+    let used = std.num.min(height, live.rows)
+    let available = std.num.min(height, ui.history.rows)
+    let keep = std.num.min(available, height - used)
+    let skip = (available - keep) * width
+    if skip > 0 {
+        for i in 0..keep * width { grid[width + i] = grid[width + skip + i] }
+    }
+    for i in 0..used * width { grid[(keep + 1) * width + i] = preview[width + i] }
+    let count = grid.len()
+    tui_stamp(mut grid.slice_mut(0, count), width, ui.header.view_of())
+    tui_encode(grid.view_linear(), width, widths)
+}
+
+test "stream preview keeps history intact, folds thoughts and sanitizes controls" {
+    let ui = TuiScreen { widths: Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8), status: "streaming" }
+    assert tui_history_resize(mut ui.history, 48, 8, ui.widths.view_linear())
+    assert tui_history_add(mut ui.history, .User, "question", ui.widths.view_linear())
+    assert tui_preview(ui, "", "") is .None
+    let .Some(frame) = tui_preview(ui, "secret", "safe\x1b]0;bad\x07") else { assert false; return }
+    assert frame.contains("question") && frame.contains("streaming")
+    assert frame.contains("Thoughts (folded)") && !frame.contains("secret")
+    assert frame.contains("safe?]0;bad?") && !frame.contains("\x1b]0;bad")
+    ui.history.thoughts_open = true
+    let .Some(open) = tui_preview(ui, "secret", "") else { assert false; return }
+    assert open.contains("secret") && ui.history.blocks.len() == 1 && ui.history.top == 0
+}
+
+test "stream preview cuts only at UTF-8 boundaries and shows the latest wide glyph" {
+    let data = std.bytes.Bytes.new()
+    data.push_str("猫")
+    data.resize(TUI_PREVIEW_BYTES + 1, 97)
+    let .Some(tail) = tui_preview_tail(data.view_of()) else { assert false; return }
+    assert tail.len() == TUI_PREVIEW_BYTES - 2 && tail.starts_with("aaa")
+    data.push_str("\n猫end")
+    let ui = TuiScreen { widths: Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8) }
+    ui.widths[0x732b / 4] = 0x95u8
+    assert tui_history_resize(mut ui.history, 16, 1, ui.widths.view_linear())
+    let .Some(frame) = tui_preview(ui, "", data.view_of()) else { assert false; return }
+    assert frame.contains("猫end") && !frame.contains("aaa")
+}

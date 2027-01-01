@@ -66,7 +66,7 @@ priv fn parse_health(data: [u8]) -> Option<EngineHealth> needs { SseHost } {
 priv layer LoadingMonitor(ui: TuiScreen): ChatMonitor
     needs { ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, std.sys.Clock, Activity }
 {
-    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64) -> bool {
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64, think: [u8], text: [u8]) -> bool {
         engine_loading_tick(mut state, false, ui)
     }
 }

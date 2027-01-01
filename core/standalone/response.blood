@@ -3,7 +3,12 @@
 // response. The caller publishes a reply only after HTTP and SSE both finish.
 priv const CHAT_EVENT_LIMIT: u64 = 256 * 1024
 
+// A request must opt in at its call site. Private, background and health
+// requests keep the default, including those sharing a terminal monitor.
+priv enum StreamPreview { Off, Text, Expanded }
+
 priv struct ChatStream {
+    preview: StreamPreview = .Off
     answer: Answer
     line: std.bytes.Bytes
     thoughts: u64

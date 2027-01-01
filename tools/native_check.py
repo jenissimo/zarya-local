@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # No Cargo, legacy exe, developer worktree data or model weights. The
 # reader comparisons use fixed reference data. Live comparisons run separately.
 EDITOR = ("access_parity agent blocks changes compact console controls crew crew_live diff events fold gloss goal guides ignore images input language laptop live markdown network "
-          "plugin_files plugin_dialog plugins hooks "
+          "plugin_files plugin_dialog plugins hooks preview "
           "private_live radio reader reader_jump reader_notes rhythm roles scenes orbit fx arrival crt juice search stats steer templates terminal themes thoughts tui tui_restore workflow").split()
 ENGINE = "engine_stop engine scene_engine model crew_engine worker collect safety sessions iterations recovery undo_history publication undo_parity".split()
 WALL = "access approval child_life crew_wall evidence intent interrupt judge output sandbox spec workers".split()

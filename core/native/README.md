@@ -207,7 +207,9 @@ Use `/lang` to choose a language, or enter `/lang ru` or `/lang en`. The choice 
 
 On startup, an interactive Windows project checks `ZARYA_LANG` first, then `interface.lang` in the user store. When the latter is absent the client can import `lang` from the previous client's `settings.json`. A saved selection goes only to `interface.lang`. The two clients can then use different languages. Private chat and `--no-session` keep changes in memory. Returning from private chat restores the project's choice.
 
-In the full-screen project terminal, /thoughts open and /thoughts fold show or collapse completed reasoning blocks from the lead. A bare /thoughts toggles the setting. The display starts folded. Folding only changes the display. Saved project messages can still contain reasoning. Private chat and line mode do not offer this display.
+In the full-screen project terminal, `/thoughts open` and `/thoughts fold` show or collapse the lead's reasoning during generation and after completion. A bare `/thoughts` toggles the setting. The display starts folded. Folding only changes the display. Saved project messages can still contain reasoning.
+
+While the lead is answering, the editor previews up to the latest 8 KiB of each visible channel above the input row. Tool arguments stay out of this preview. Returning from F8 shows the latest draft. If the window becomes too small for the current layout, the preview pauses until the layout fits again. The draft stays outside conversation history and is discarded on cancellation or connection failure. Only completed responses enter history. Private chat, line mode and delegated requests keep their existing progress indicators.
 
 Use /goal TEXT with the built-in project tools to start a task with an independent read-only judge. Intent and Spec approvals still apply. The judge sees the operator's goal and the previous finding, and must inspect the project before its report can count. A successful inspection alone cannot establish the quality of its evidence. The judge cannot run commands. Check any requested performance or runtime claims separately.
 
