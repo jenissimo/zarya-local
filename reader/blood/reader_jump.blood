@@ -73,13 +73,23 @@ priv fn reader_jump_decode(anchor: str) -> str {
     out.into_str() ?? anchor.clone()
 }
 
-// Resolve only #heading in the current sheet. No link is opened implicitly;
-// `#fn-*`, external URLs and paths return None. Empty and invalid ranges are
-// not a navigation action. The returned row is the first row of the heading.
+// Resolve a heading or footnote in the current sheet. External URLs and paths
+// return None. The returned row is the first row of the destination block.
 priv fn reader_jump_heading(sheet: ReaderSheet, target: str) -> Option<u64> {
     if sheet.source || !target.starts_with("#") || target.len() <= 1 || target.len() > READER_INLINE_LINK_LIMIT { return .None }
     let wanted = reader_jump_decode(target[1..].clone())
-    if wanted == "" || wanted.starts_with("fn-") { return .None }
+    if wanted == "" { return .None }
+    if wanted.starts_with("fn-") {
+        let foot = wanted[3..].clone()
+        if foot == "" { return .None }
+        for i in 0..sheet.parts.len() {
+            if sheet.parts[i].foot == foot {
+                for row in 0..sheet.rows.len() { if sheet.rows[row].block == i { return .Some(row) } }
+                return .None
+            }
+        }
+        return .None
+    }
     let blocks: Vec<ReaderSectionBlock> = []
     for part in sheet.parts {
         let heading = part.kind == 0 && part.level >= 1 && part.level <= 6
@@ -124,4 +134,14 @@ test "jump rejects malformed span ranges and source mode" {
     assert reader_jump_choices(sheet, 0) is .None
     let source = reader_sheet("# a", 40, true) ?? { assert false; return }
     assert reader_jump_choices(source, 0) is .None && reader_jump_heading(source, "#a") is .None
+}
+
+test "footnote references navigate to their first definition" {
+    let sheet = reader_sheet("See [^кот] and [^missing].\n\n[^кот]: First line\n    continuation\n\n[^кот]: duplicate\n", 40, false) ?? { assert false; return }
+    let choices = reader_jump_choices(sheet, 0) ?? { assert false; return }
+    assert choices.len() == 2
+    let row = reader_jump_heading(sheet, choices[0].target) ?? { assert false; return }
+    assert sheet.parts[sheet.rows[row].block].line == 3
+    assert reader_jump_heading(sheet, "#fn-%D0%BA%D0%BE%D1%82") == .Some(row)
+    assert reader_jump_heading(sheet, choices[1].target) is .None
 }

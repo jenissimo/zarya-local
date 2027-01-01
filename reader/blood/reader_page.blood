@@ -12,6 +12,9 @@ priv struct ReaderPage {
     links: Vec<ReaderJump> = []
     link_at: u64 = 0
     back: Vec<ReaderVisit> = []
+    note_text: str = ""
+    note_title: str = ""
+    note_top: u64 = 0
 }
 
 priv fn reader_seek_line(sheet: ReaderSheet, n: u64) -> u64 {
@@ -95,8 +98,18 @@ priv fn reader_frame(sheet: ReaderSheet, page: ReaderPage, file: str, height: u6
     let out = "\x1b[1;96m"
     let mode = if sheet.source { "source" } else { "Markdown" }
     reader_title(mut out, " ZARYA  /  $mode  /  $file", width)
+    let note_rows = if page.mode == 6 { reader_rows(page.note_text, sheet.room, false) } else { [] }
     for r in page.top..page.top + height {
         out.push("\r\n")
+        if page.mode == 6 {
+            let n = page.note_top + r - page.top
+            if n < note_rows.len() {
+                out.push("  ")
+                let row = note_rows[n]
+                reader_title(mut out, page.note_text[row.from..row.to], sheet.room)
+            }
+            continue
+        }
         if r >= sheet.rows.len() { continue }
         let row = sheet.rows[r]
         let focus = page.focus == r
@@ -109,12 +122,14 @@ priv fn reader_frame(sheet: ReaderSheet, page: ReaderPage, file: str, height: u6
     let range = if from == to { "$from" } else { "$from-$to" }
     let index = page.focus + 1
     let total = sheet.rows.len()
-    let notes = if review { "   $n notes" } else { "" }
+    let notes = if review { "   $n notes" } else { "   $n local notes" }
     let info = if page.message != "" { page.message.clone() } else if page.query != "" { let q = page.query; "/$q" } else { "" }
     out.push("\r\n\x1b[36m")
     reader_title(mut out, " L$range   $index/$total$notes   $info", width)
     out.push("\r\n\x1b[1m")
-    if page.mode == 3 {
+    if page.mode == 6 {
+        reader_title(mut out, page.note_title, width)
+    } else if page.mode == 3 {
         if page.link_at < page.links.len() {
             let label = page.links[page.link_at].label
             let index = page.link_at + 1
@@ -138,7 +153,7 @@ priv fn reader_frame(sheet: ReaderSheet, page: ReaderPage, file: str, height: u6
         out.push("\x1b[93m▏\x1b[0m")
         let _ = reader_safe(mut out, text[at..], room.saturating_sub(x))
     } else {
-        let annotate = if review { "c comment  w whole   " } else { "" }
+        let annotate = if review { "c comment  w whole   " } else { "c note  w whole  a notes   " }
         reader_title(mut out, " q close   o open   b back   / find   n/N   $annotate l links   r reload   v source   [ ] headings", width)
     }
     out

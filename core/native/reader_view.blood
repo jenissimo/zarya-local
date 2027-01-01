@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Offline viewer and Spec annotation mode. No model, URL opener or write
-// capability is available in the reader. Review decisions stay in the caller.
+// Offline viewer and Spec annotation mode. Ordinary notes stay in memory and
+// never enter review feedback. Review decisions stay in the caller.
 priv fn reader_find_page(mut page: ReaderPage, sheet: ReaderSheet, back: bool) {
     if reader_search(sheet, page.query, page.focus, back) is .Some(index) {
         if index != page.focus { reader_remember(mut page, sheet) }
@@ -12,6 +12,71 @@ priv const READER_VISITS: u64 = 64
 priv const READER_DOCUMENTS: u64 = 8
 priv struct ReaderPrevious { file: str, text: str, visit: ReaderVisit }
 priv struct ReaderLocalLink { path: str, anchor: str }
+priv struct ReaderLocalNote { file: str, note: ReaderReviewNote }
+
+priv fn reader_local_count(notes: Vec<ReaderLocalNote>, file: str) -> u64 {
+    let n = 0u64
+    for note in notes { if note.file == file { n += 1 } }
+    n
+}
+
+priv fn reader_local_index(notes: Vec<ReaderLocalNote>, file: str, index: u64) -> Option<u64> {
+    let n = 0u64
+    for i in 0..notes.len() {
+        if notes[i].file == file {
+            if n == index { return .Some(i) }
+            n += 1
+        }
+    }
+    .None
+}
+
+priv fn reader_local_add(mut notes: Vec<ReaderLocalNote>, file: str, text: str, sheet: ReaderSheet,
+                         focus: u64, whole: bool, comment: str) -> bool {
+    if notes.len() >= 16 || focus >= sheet.rows.len() { return false }
+    let block = sheet.rows[focus].block
+    if block >= sheet.parts.len() { return false }
+    let candidate = ReaderReview {}
+    let a = sheet.parts[block].line
+    let b = sheet.parts[block].end
+    let ok = if whole { reader_review_whole(mut candidate, comment) }
+             else { reader_review_note(mut candidate, text, "$a-$b $comment") }
+    if !ok { return false }
+    let total = candidate.bytes
+    for old in notes { total += old.note.quote.len() + old.note.comment.len() }
+    if total > 65536 { return false }
+    let note = candidate.notes.try_remove(0) ?? return false
+    notes.push(ReaderLocalNote { file: file.clone(), note })
+    true
+}
+
+// A note may still be read or deleted after a reload, but its old line number
+// is not treated as a verified destination unless the original quote matches.
+priv fn reader_local_matches(note: ReaderReviewNote, text: str) -> bool {
+    if note.whole { return true }
+    let check = ReaderReview {}
+    let a = note.from
+    let b = note.to
+    if !reader_review_note(mut check, text, "$a-$b x") { return false }
+    check.notes[0].quote == note.quote
+}
+
+priv fn reader_local_display(mut page: ReaderPage, notes: Vec<ReaderLocalNote>, file: str, text: str) -> bool {
+    let count = reader_local_count(notes, file)
+    if count == 0 { return false }
+    page.link_at = std.num.min(page.link_at, count - 1)
+    let at = reader_local_index(notes, file, page.link_at) ?? return false
+    let note = notes[at].note
+    let status = if note.whole { "whole document" } else if reader_local_matches(note, text) {
+        let a = note.from; let b = note.to; "lines $a-$b"
+    } else { "source changed" }
+    let index = page.link_at + 1
+    page.note_title = " Note $index/$count ($status)  Tab next  j/k scroll  Enter go  d delete  Esc close"
+    page.note_text = note.comment.clone()
+    page.note_top = 0
+    page.mode = 6
+    true
+}
 
 // Only relative project paths are supported. Reject URL syntax, query strings,
 // backslashes and parent components even after percent decoding.
@@ -106,7 +171,7 @@ priv fn reader_links_key(mut page: ReaderPage, sheet: ReaderSheet, key: u32) {
         let destination = reader_jump_heading(sheet, target)
         page.mode = 0
         page.links = []
-        let .Some(row) = destination else { page.message = "Link is not an available heading"; return }
+        let .Some(row) = destination else { page.message = "Link destination unavailable"; return }
         reader_remember(mut page, sheet)
         page.focus = row
         page.top = row
@@ -159,6 +224,7 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
     let text = initial.clone()
     let file = initial_file.clone()
     let documents: Vec<ReaderPrevious> = []
+    let local: Vec<ReaderLocalNote> = []
     let page = ReaderPage {}
     let sheet = ReaderSheet {}
     let source = false
@@ -186,7 +252,8 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
             }
         }
         reader_window(mut page, sheet.rows.len(), height)
-        let frame = reader_frame(sheet, page, file, height, review, reader_review_count(notes))
+        let count = if review { reader_review_count(notes) } else { reader_local_count(local, file) }
+        let frame = reader_frame(sheet, page, file, height, review, count)
         if !reader_paint(frame) { return false }
         let key = reader_key(mut term) ?? return false
         if key == 3 { return true }
@@ -194,6 +261,32 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
         page.message = ""
         let open_path = ""
         let open_anchor = ""
+        if page.mode == 6 {
+            if key == 27 { page.mode = 0 }
+            else if key == 9 {
+                page.link_at = (page.link_at + 1) % reader_local_count(local, file)
+                let _ = reader_local_display(mut page, local, file, text)
+            } else if key == READER_DOWN || key == 'j' {
+                let rows = reader_rows(page.note_text, sheet.room, false)
+                page.note_top = std.num.min(page.note_top + 1, rows.len().saturating_sub(1))
+            } else if key == READER_UP || key == 'k' { page.note_top = page.note_top.saturating_sub(1) }
+            else if key == 'd' {
+                if reader_local_index(local, file, page.link_at) is .Some(at) { let _ = local.try_remove(at) }
+                if !reader_local_display(mut page, local, file, text) { page.mode = 0; page.message = "Note deleted" }
+            } else if key == 13 {
+                if reader_local_index(local, file, page.link_at) is .Some(at) {
+                    let note = local[at].note
+                    if note.whole { page.mode = 0 }
+                    else if reader_local_matches(note, text) {
+                        reader_remember(mut page, sheet)
+                        page.focus = reader_seek_line(sheet, note.from)
+                        page.top = page.focus
+                        page.mode = 0
+                    } else { page.message = "Source changed; note not relocated" }
+                }
+            }
+            continue
+        }
         if page.mode == 3 {
             if key == 13 && page.link_at < page.links.len() && !page.links[page.link_at].target.starts_with("#") {
                 let target = page.links[page.link_at].target.clone()
@@ -237,6 +330,15 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
                 }
             }
             page.message = "Cannot open document"
+            continue
+        }
+        if !review && (page.mode == 2 || page.mode == 4) && key == 13 {
+            let value = reader_field_text(page.edit)
+            if reader_local_add(mut local, file, text, sheet, page.focus, page.mode == 4, value) {
+                page.mode = 0
+                page.edit = ReaderField {}
+                page.message = "Note kept until reader closes"
+            } else { page.message = "Note limit or empty source/comment. Esc to cancel." }
             continue
         }
         if page.mode != 0 {
@@ -294,8 +396,12 @@ priv fn reader_loop(mut term: ReaderTerminal, initial_file: str, initial: str, r
                 } else { page.message = "Reload unavailable for this snapshot" }
             },
             'v' => source = !source,
-            'c' => if review { page.mode = 2 },
-            'w' => if review { page.mode = 4 },
+            'c' => page.mode = 2,
+            'w' => page.mode = 4,
+            'a' => if !review {
+                page.link_at = 0
+                if !reader_local_display(mut page, local, file, text) { page.message = "No notes for this document" }
+            },
             _ => {},
         }
         page.focus = std.num.min(page.focus, sheet.rows.len() - 1)
@@ -311,7 +417,7 @@ test "reader links navigation return and review do not submit comments" {
     assert page.mode == 3 && page.links.len() == 2
     reader_links_key(mut page, sheet, READER_DOWN)
     reader_links_key(mut page, sheet, 13)
-    assert page.mode == 0 && page.message == "Link is not an available heading" && page.back.len() == 0
+    assert page.mode == 0 && page.message == "Link destination unavailable" && page.back.len() == 0
     reader_links_begin(mut page, sheet)
     reader_links_key(mut page, sheet, 13)
     assert sheet.parts[sheet.rows[page.focus].block].line == 5 && page.back.len() == 1
@@ -334,6 +440,30 @@ test "reader search history returns through reflow and remains bounded" {
     assert narrower.parts[narrower.rows[page.focus].block].line == 1 && page.back.len() == 0
     for _ in 0..70 { reader_remember(mut page, narrower) }
     assert page.back.len() == READER_VISITS
+}
+
+test "ordinary notes stay scoped to documents and detect changed source" {
+    let text = "# Title\n\nOriginal line\n"
+    let sheet = reader_sheet(text, 40, false) ?? { assert false; return }
+    let local: Vec<ReaderLocalNote> = []
+    let row = reader_seek_line(sheet, 3)
+    assert reader_local_add(mut local, "a.md", text, sheet, row, false, "remember this")
+    assert reader_local_add(mut local, "b.md", text, sheet, 0, true, "whole note")
+    assert reader_local_count(local, "a.md") == 1 && reader_local_count(local, "b.md") == 1
+    assert reader_local_matches(local[0].note, text)
+    assert !reader_local_matches(local[0].note, "# Title\n\nChanged line\n")
+    let page = ReaderPage {}
+    assert reader_local_display(mut page, local, "a.md", text)
+    assert page.mode == 6 && page.note_text == "remember this" && page.note_title.contains("lines 3-3")
+    assert reader_local_display(mut page, local, "a.md", "# Title\n\nChanged line\n")
+    assert page.note_title.contains("source changed")
+    let frame = reader_frame(sheet, page, "a.md", 4, false, 1)
+    assert frame.contains("remember this") && frame.contains("source changed")
+    page.note_text = "unsafe\x1b]0;bad\x07"
+    let safe = reader_frame(sheet, page, "a.md", 4, false, 1)
+    assert !safe.contains("\x1b]") && !safe.contains("\x07")
+    assert !reader_local_add(mut local, "a.md", text, sheet, row, false, "  ")
+    assert local.len() == 2
 }
 
 // Preserve the old boolean interface for existing callers; dialog callers

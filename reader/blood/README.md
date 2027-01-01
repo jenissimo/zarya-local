@@ -10,16 +10,20 @@ Build the [Windows project client](../../core/native/README.md) with `--agent`. 
 | PgUp, PgDn, Home, End | Move by page or jump to an edge. |
 | Left, Right, `[`, `]` | Jump between headings in Markdown. |
 | `/`, Enter, `n`, `N` | Search text and cycle through matching rows. |
-| `l`, arrows, Enter | Follow a heading or a project-relative document link. External URLs and parent paths are unavailable. |
+| `l`, arrows, Enter | Follow a heading, footnote or project-relative document link. External URLs and parent paths are unavailable. |
 | `b` | Return to the position before a search, heading jump or followed link. |
 | `o`, path, Enter | Open another project-relative file; `b` returns to the previous document after its local navigation history. Up to eight prior documents are kept in memory. |
 | `r` | Reload a project file, retaining its source-line position. Review snapshots cannot be reloaded. |
 | `v` | Toggle numbered source at the current block. |
-| `c`, Enter | In Spec review, keep a local comment on this block or source line. |
+| `c`, Enter | Keep a comment on this block or source line. |
+| `w`, Enter | Keep a whole-document comment. |
+| `a` | Outside Spec review, browse this document's notes; Tab cycles, `j`/`k` scroll, Enter returns to an unchanged source range, and `d` deletes. |
 | Esc | Cancel the active input field or leave the reader. |
 | `q` | Leave the reader when outside an input field. |
 
 In [Spec review](../../core/native/README.md#spec-and-interview), open `/reader` without a filename. It shows the verified snapshot even if another program subsequently changes the file. Use `/send` or write general feedback after closing the reader. Pending notes prevent approval. `/clear` discards them. `/view` and `/note` also work at the line prompt.
+
+Outside Spec review, notes stay in memory until the reader closes; they are not saved to disk or sent to a model. Notes remain available when navigating among documents in that reader session. If a document is reloaded after a change, notes remain readable, but their original line ranges are only navigable while the quoted source still matches. A session holds up to 16 notes and 64 KiB of note text and quoted source.
 
 The viewer accepts project-relative UTF-8 text up to 1 MiB under the project read policy. It limits Markdown to 8,192 blocks, source mode to 65,536 lines and layout to 131,072 rows. Bytes per row are bounded to prevent pathological runs of combining marks. It supports a subset of Markdown, with styled inline text, lists, code blocks, front matter and tables. It displays diagrams and wireframes as code. Reference links, complex nested containers, HTML and delimiter rules may differ from the Rust reader. Use source mode to inspect the original syntax. [Windows integration tests](../../core/test/native_markdown.py) exercise redirected output, path restrictions, terminal navigation, comment submission and changed files.
 

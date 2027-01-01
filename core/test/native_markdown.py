@@ -163,6 +163,30 @@ class Markdown(unittest.TestCase):
             self.assertEqual(self.requests, [])
             self.assertFalse(self.files())
 
+    def test_real_conpty_local_note_refuses_to_jump_after_source_changes(self):
+        import console
+        self.doc.write_text("# Original source\n\nOrdinary paragraph.\n", encoding="utf8")
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Original source")
+            app.key("c")
+            self.expect(app, "Comment")
+            app.key("LOCAL-NOTE\r")
+            self.expect(app, "Note kept until reader closes")
+            self.doc.write_text("# Changed source\n\nOrdinary paragraph.\n", encoding="utf8")
+            app.key("r")
+            self.expect(app, "Document reloaded")
+            app.key("a")
+            self.expect(app, "LOCAL-NOTE")
+            app.key("\r")
+            self.expect(app, "Source changed; note not relocated")
+            app.key("d")
+            self.expect(app, "Note deleted")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+        self.assertEqual(self.requests, [])
+        self.assertFalse(self.files())
+
     def test_real_conpty_reload_keeps_position_and_rejects_invalid_utf8(self):
         import console
         self.doc.write_text("# First\n\nOriginal target\n", encoding="utf8")

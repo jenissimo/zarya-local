@@ -12,6 +12,7 @@ priv struct ReaderPart {
     kind: u8
     level: u8 = 0
     prefix: str = ""
+    foot: str = ""
     lang: str = ""
     body: ReaderInline = ReaderInline {}
     columns: Vec<u8> = []
@@ -19,7 +20,7 @@ priv struct ReaderPart {
 }
 @derive(Copy)
 priv struct ReaderMdLine { from: u64, to: u64 }
-priv struct ReaderMdLead { body: str, prefix: str = "", item: bool = false, indent: u64 = 0 }
+priv struct ReaderMdLead { body: str, prefix: str = "", foot: str = "", item: bool = false, indent: u64 = 0 }
 @derive(Copy)
 priv struct ReaderMdSlice { from: u64, to: u64 }
 
@@ -55,6 +56,7 @@ priv fn reader_md_lead(line: str) -> ReaderMdLead {
         while at < line.len() && spaces < 3 && line.byte(at) == 32 { at += 1; spaces += 1 }
     }
     let item = false
+    let foot = ""
     if at + 1 < line.len() && (line.byte(at) == '-' || line.byte(at) == '+' || line.byte(at) == '*') &&
        (line.byte(at + 1) == 32 || line.byte(at + 1) == 9) {
         reader_md_prefix_add(mut prefix, "• ")
@@ -87,6 +89,7 @@ priv fn reader_md_lead(line: str) -> ReaderMdLead {
     } else if at + 4 <= line.len() && line[at..].starts_with("[^") {
         let close = std.bytes.find(line, at + 2, line.len(), "]:")
         if close < line.len() && close > at + 2 {
+            if close - (at + 2) <= READER_INLINE_LINK_LIMIT - 4 { foot = line[at + 2..close].clone() }
             reader_md_prefix_add(mut prefix, "[")
             let stop = line.floor_char_boundary(std.num.min(close, at + 2 + (256 - prefix.len())))
             reader_md_prefix_add(mut prefix, line[at + 2..stop].clone())
@@ -97,7 +100,7 @@ priv fn reader_md_lead(line: str) -> ReaderMdLead {
             indent = at
         }
     }
-    ReaderMdLead { body: line[at..].clone(), prefix, item, indent }
+    ReaderMdLead { body: line[at..].clone(), prefix, foot, item, indent }
 }
 
 // Carry the current list item across indented continuation lines, including
@@ -490,7 +493,7 @@ priv fn reader_markdown(source: str) -> Option<Vec<ReaderPart>> {
             i += 1
         }
         let content = text.into_str() ?? return .None
-        parts.push(ReaderPart { line: first + 1, end: i, kind: 1, prefix: reader_md_decorate(lead.prefix, alert, spoiler), body: reader_inline(content) })
+        parts.push(ReaderPart { line: first + 1, end: i, kind: 1, prefix: reader_md_decorate(lead.prefix, alert, spoiler), foot: lead.foot, body: reader_inline(content) })
     }
     .Some(move parts)
 }

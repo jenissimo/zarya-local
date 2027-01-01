@@ -620,6 +620,8 @@ Assignments limit project writes only. File tools can still read other accessibl
 
 Run `zarya --reader README.md` offline, or type `/reader README.md` at the project prompt. Use a path relative to the current project. The [Blood reader](../../reader/blood/README.md) renders Markdown, searches text and can switch to numbered source. In Spec review, `/reader` always reuses the displayed revision. Press l on a block to list links, use the arrows to select one, then Enter to jump or Esc to dismiss. Press b to return. The project reader follows headings and permitted relative document links. Press o to open a project file or r to reload it. Spec review keeps the displayed revision and permits only links within that document. External URLs stay in the link list without opening a browser. Exit the reader with q or Esc. Only the decision prompt can send your notes or approve the draft.
 
+In an ordinary reader session, press `c` to note the current block or `w` to note the whole document. Press `a` to browse or delete its notes. These notes remain in memory until the reader closes; they are not written to disk or sent to a model. When source changes on reload, a note remains readable, but its original range is navigable only if the quoted lines still match. Spec comments remain separate and follow the review workflow.
+
 ## Editing and limits
 
 The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. The previous reader supports diagrams and other features described in the reference tree.
