@@ -10,10 +10,14 @@ checks still run. No external network, model, or real project is used.
 """
 import argparse
 import json
+import os
 from pathlib import Path
+import select
 import shlex
+import signal
 import subprocess
 import sys
+import time
 import unittest
 
 import blood_chat as wire
@@ -242,6 +246,67 @@ class PosixBuild(unittest.TestCase):
                 code, out, err, bodies = self.execute(flags, [forged])
                 self.assertNotEqual(code, 0, (out, err))
                 self.assertEqual(len(bodies), 1)
+
+    def wait_for_sleep(self, client):
+        # Observe only descendants of our disposable client. Sending SIGINT
+        # on the model request alone would race with namespace creation.
+        deadline = time.monotonic() + 6
+        while client.poll() is None and time.monotonic() < deadline:
+            pending = [client.pid]
+            for pid in pending:
+                root = Path("/proc") / str(pid)
+                try:
+                    if (root / "comm").read_text().strip() == "sleep":
+                        fd = os.pidfd_open(pid)
+                        self.addCleanup(os.close, fd)
+                        return fd
+                    children = (root / "task" / str(pid) / "children").read_text()
+                    pending.extend(map(int, children.split()))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+            time.sleep(.02)
+        self.fail("sandbox descendant did not start")
+
+    def interrupt_build(self, interactive):
+        args = self.sandbox()
+        if interactive:
+            args = [*args[:-2], "--interactive"]
+        call = agent.call("slow", "bash", {"command": "sleep 45 & wait", "timeout": 30})
+        self.responses.extend([wire.http(call), wire.http(wire.answer(FINAL))])
+        with subprocess.Popen([str(self.exe), *args], cwd=self.work, env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              start_new_session=True) as client:
+            try:
+                if interactive:
+                    client.stdin.write(("/lang ru\n" + QUESTION + "\n").encode())
+                    client.stdin.flush()
+                child = self.wait_for_sleep(client)
+                os.killpg(client.pid, signal.SIGINT)
+                later = b"Next task\n/exit\n" if interactive else None
+                out, err = client.communicate(later, timeout=5)
+            finally:
+                if client.poll() is None:
+                    client.kill()
+                    client.wait()
+        self.assertEqual(client.returncode, 0 if interactive else 130, (out, err))
+        self.assertIn("Сборка отменена".encode() if interactive else b"Build cancelled", out + err)
+        if interactive:
+            self.assertIn("Ctrl+C для отмены".encode(), out + err)
+        poller = select.poll()
+        poller.register(child, select.POLLIN)
+        self.assertTrue(poller.poll(2000), "sandbox descendant survived cancellation")
+        self.assertEqual(len(self.requests), 2 if interactive else 1)
+        if interactive:
+            body = self.requests[1][2]
+            self.assertEqual(body["messages"][-1]["content"], "Next task")
+            self.assertIn("operator cancelled", fixture.results(body)["slow"])
+            self.assertIn(FINAL.encode(), out)
+
+    def test_interrupted_task_exits_130_without_retry(self):
+        self.interrupt_build(False)
+
+    def test_interrupted_interactive_build_returns_to_prompt(self):
+        self.interrupt_build(True)
 
     def test_bash_and_write_cannot_share_a_batch(self):
         target = self.work / "must-not-exist.txt"

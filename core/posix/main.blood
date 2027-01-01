@@ -65,7 +65,7 @@ priv fn inspection_batch(answer: Answer, writable: [str], editable: [str], filte
 // A failed or incomplete tool batch terminates the session. Never issue a
 // later request from partially updated history.
 priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot,
-                     mut memory: ChatMemory, user: str, task: str, mut file: PosixLog) -> u8
+                     mut memory: ChatMemory, user: str, task: str, mut file: PosixLog, language: UiLanguage) -> u8
     needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, PeerCheck, SseHost, ProjectFs, ChatLua, PosixStore }
 {
     if file.name != "" && file.fd < 0 && !posix_log_open(project, mut file, true, mut memory) {
@@ -118,8 +118,13 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         for i in 0..batch.len() {
             let c = batch[i]
             let ok = false
+            let interrupted = false
             let result = if c.build is .Some(call) {
-                posix_build_run(project, settings, call)
+                if settings.task is .None {
+                    let status = if language == .Russian { "Сборка в песочнице · Ctrl+C для отмены" } else { "Sandbox build · Ctrl+C to cancel" }
+                    if !say(status, true) { return 1 }
+                }
+                posix_build_run(project, settings, call, mut interrupted)
             } else if c.filter_index is .Some(index) {
                 posix_filter_run(project, settings.filters[index], c.input)
             } else if c.creation is .Some(file) {
@@ -150,6 +155,14 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             let response = result_row(c.id, result)
             memory.bytes += response.len()
             memory.history.push(move response)
+            // Bash runs alone. Close its tool call before handing control
+            // back to the operator, without another request or a retry.
+            if interrupted {
+                let stopped = if language == .Russian { "Сборка отменена. Задача остановлена." } else { "Build cancelled. Task stopped." }
+                if !say(stopped, true) { return 1 }
+                if settings.task is .None { return 0 }
+                return 130
+            }
         }
     }
 }
@@ -218,7 +231,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
     }
     if settings.task is .Some(task) {
         if blank(task) { return fail_chat(POSIX_HELP) }
-        return inspect_turn(settings, config, project, mut memory, chat_row("user", task), task, mut file)
+        return inspect_turn(settings, config, project, mut memory, chat_row("user", task), task, mut file, settings.language)
     }
     let reader = chat_reader()
     let controls = ChatControlState { effort: config.effort.clone(), language: settings.language }
@@ -284,7 +297,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
             if !say("Context full. Use /new or send a shorter message.", true) { return 1 }
             continue
         }
-        let result = inspect_turn(settings, config, project, mut memory, user, task, mut file)
+        let result = inspect_turn(settings, config, project, mut memory, user, task, mut file, controls.language)
         if result != 0 { return result }
     }
 }

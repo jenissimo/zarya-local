@@ -134,6 +134,8 @@ File locks are advisory. Keep the state directory away from other writers. An in
 
 ## Running an isolated Linux build
 
+During an active build, Ctrl+C stops the task and discards its disposable workspace. In interactive mode the prompt returns without a model retry. The next request includes the tool cancellation. Earlier changes made with the separate file tools remain in the project. In single-task mode the client exits with code 130.
+
 This preview assumes a trusted distribution toolchain. It exposes read-only directories under /usr including bin, lib64, available include and libexec, and individual library directories excluding modules and wsl. Keep private data out of those trees. The launcher rejects nested mounts and overlap with the project, home or configured credential paths. Use ext4, XFS or tmpfs for these paths. On WSL use a project in the Linux filesystem.
 
 Each call takes up to 128 assigned inputs of up to 8 MiB each, with 16 MiB total including framing. The default timeout is 30 seconds and the maximum is 120. Output is limited to 64 KiB per stream. Temporary filesystems allow 128 MiB in /tmp and 256 MiB in /work. File size is capped at 64 MiB. The process limits cover 128 MiB of address space per process and 64 threads per real user ID. Busy accounts may fail the startup check. These limits do not impose an aggregate memory budget across the entire build. Use a separately resource-limited VM or cgroup for untrusted workloads.

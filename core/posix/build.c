@@ -8,6 +8,8 @@
 #include "supervise_linux.h"
 #include <dirent.h>
 #include <linux/close_range.h>
+#include <signal.h>
+#include <sys/signalfd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +24,7 @@
 int zarya_build_mounts_ok(int project, const char *const roots[], size_t nroots);
 struct build_run {
     int launcher;
+    sigset_t caller_mask;
     int fds[BUILD_INPUTS + 2]; // seccomp, status, snapshots
     char numbers[BUILD_INPUTS + 2][16];
     char *names[BUILD_INPUTS];
@@ -201,6 +204,7 @@ static void launch_build(const void *context, int status) {
     struct rlimit files = {256,256}, processes = {64,64}, bytes = {67108864,67108864};
     if (setrlimit(RLIMIT_NOFILE,&files) || setrlimit(RLIMIT_NPROC,&processes) ||
         setrlimit(RLIMIT_FSIZE,&bytes)) return;
+    if (sigprocmask(SIG_SETMASK,&run->caller_mask,NULL)) return;
     char *env[] = {"PATH=/usr/bin:/bin","LC_ALL=C",NULL};
     syscall(SYS_execveat,run->launcher,"",run->args,env,AT_EMPTY_PATH);
 }
@@ -221,9 +225,28 @@ static int confirmed(int fd, int code) {
 static int64_t run_build(struct build_run *run, uint32_t seconds, unsigned char *out) {
     unsigned char first[BUILD_STREAM], second[BUILD_STREAM];
     struct zarya_supervise_result result;
-    if (zarya_supervise_isolated_linux(launch_build, run, (uint64_t)seconds*1000,
-            UINT64_C(128)*1024*1024, -1, first, sizeof first, second, sizeof second,
-            &result, NULL, 0)) return -1;
+    // This client launches synchronously on a single thread. Keep SIGINT
+    // blocked until the supervisor has stopped and reaped the launcher.
+    // The signal descriptor is private to the host and closed on exec.
+    sigset_t interrupts, saved;
+    sigemptyset(&interrupts);
+    sigaddset(&interrupts,SIGINT);
+    if (sigprocmask(SIG_BLOCK,&interrupts,&saved)) return -1;
+    run->caller_mask = saved;
+    int cancel = signalfd(-1,&interrupts,SFD_NONBLOCK|SFD_CLOEXEC);
+    int failure = cancel < 0 || zarya_supervise_isolated_linux(launch_build, run, (uint64_t)seconds*1000,
+            UINT64_C(128)*1024*1024, cancel, first, sizeof first, second, sizeof second,
+            &result, NULL, 0);
+    int interrupted = 0;
+    if (cancel >= 0) {
+        struct signalfd_siginfo event;
+        ssize_t n;
+        do { n=read(cancel,&event,sizeof event); } while (n<0 && errno==EINTR);
+        interrupted = n==(ssize_t)sizeof event && event.ssi_signo==SIGINT;
+        close(cancel);
+    }
+    if (sigprocmask(SIG_SETMASK,&saved,NULL) || failure || result.kind==ZARYA_RUN_HOST_ERROR) return -1;
+    if (interrupted || result.kind==ZARYA_RUN_CANCELLED) return -5;
     if (result.kind == ZARYA_RUN_TIMEOUT) return -3;
     if (result.kind == ZARYA_RUN_OUTPUT_LIMIT) return -4;
     if (result.kind != ZARYA_RUN_EXITED || !result.exec_confirmed ||

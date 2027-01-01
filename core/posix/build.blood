@@ -68,7 +68,7 @@ priv fn posix_build_probe(project: ProjectRoot, settings: Options) -> bool needs
     std.bytes.eq(out.slice(0, size.to_u64()), b"exit=0\nstdout:\n\nstderr:\n")
 }
 
-priv fn posix_build_run(project: ProjectRoot, settings: Options, call: PosixBuild) -> str needs { ProjectFs } {
+priv fn posix_build_run(project: ProjectRoot, settings: Options, call: PosixBuild, mut interrupted: bool) -> str needs { ProjectFs } {
     let bundle = std.bytes.Bytes.new()
     for raw in settings.build_inputs.view_linear() {
         let path = posix_build_path(raw) ?? return "error: invalid build input"
@@ -89,6 +89,10 @@ priv fn posix_build_run(project: ProjectRoot, settings: Options, call: PosixBuil
     if n == -2 { return "error: sandbox isolation unavailable, no fallback" }
     if n == -3 { return "error: sandbox command timed out" }
     if n == -4 { return "error: sandbox command output limit exceeded" }
+    if n == -5 {
+        interrupted = true
+        return "error: operator cancelled the build and stopped the task"
+    }
     if n < 1 || n > BUILD_OUTPUT_LIMIT.to_i64() { return "error: sandbox command failed" }
     posix_filter_text(out.slice(0, n.to_u64())) ?? "error: unsafe or non-text sandbox output"
 }
