@@ -67,8 +67,8 @@ priv fn chat_action(input: ChatKey) -> Option<EditorInput> {
     }
 }
 
-priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeColors, mut ui: TuiScreen) -> Option<str>
-    needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, Activity } fails { ChatInputError }
+priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeColors, mut ui: TuiScreen, mut images: str, language: UiLanguage) -> Option<str>
+    needs { ImagePaste, ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, Activity } fails { ChatInputError }
 {
     let draft = std.mem.replace(mut ui.unsent, ChatDraft {})
     draft.place = past.entries.len()
@@ -137,8 +137,31 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
             }
         }
         if event.key == 3 { return .None }
+        if event.key == CHAT_PASTE {
+            if overflow { continue }
+            let before = image_count(images)
+            let .Some(ok) = ImagePaste.attach(mut images, mut draft) else { continue }
+            let count = image_count(images)
+            let note = if !ok {
+                if language == .Russian { "Не удалось прикрепить содержимое буфера. Проверь формат, размер и доступ к файлам." }
+                else { "Cannot attach clipboard image. Check format, size and project access." }
+            } else if count > before {
+                if language == .Russian { "Изображений прикреплено: $count · /image off" }
+                else { "Clipboard image attached · $count selected · /image off" }
+            } else if language == .Russian { "Пути из буфера вставлены" } else { "Clipboard paths inserted" }
+            if !ui.enabled && !reader_write("\r\x1b[2K") { fail ChatInputError {} }
+            if !tui_message(mut ui, if ok { .Note } else { .Fail }, note) { fail ChatInputError {} }
+            dirty = ui.enabled
+            continue
+        }
         if event.key == 27 {
             draft = chat_editor_start(past)
+            if images != "" {
+                images = ""
+                if !ui.enabled && !reader_write("\r\x1b[2K") { fail ChatInputError {} }
+                if !tui_message(mut ui, .Note, ui_word(language, "Image cleared.")) { fail ChatInputError {} }
+                dirty = ui.enabled
+            }
             overflow = false
             continue
         }
@@ -157,6 +180,13 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
 priv fn chat_prompt(past: ChatPast, theme: ThemeState, mut ui: TuiScreen) -> Option<str>
     needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env, Activity } fails { ChatInputError }
 {
+    let images = ""
+    provide { NoImagePaste } { chat_prompt_edit(past, theme, mut ui, mut images, .English)? }
+}
+
+priv fn chat_prompt_edit(past: ChatPast, theme: ThemeState, mut ui: TuiScreen, mut images: str, language: UiLanguage) -> Option<str>
+    needs { ImagePaste, ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env, Activity } fails { ChatInputError }
+{
     let palette = theme_current(theme) ?? fail ChatInputError {}
     let old = ui.colors
     ui.colors = palette.colors
@@ -171,7 +201,7 @@ priv fn chat_prompt(past: ChatPast, theme: ThemeState, mut ui: TuiScreen) -> Opt
             fail ChatInputError {}
         }
     }
-    let result = chat_prompt_loop(mut term, past, palette.colors, mut ui) catch { ChatInputError {} => {
+    let result = chat_prompt_loop(mut term, past, palette.colors, mut ui, mut images, language) catch { ChatInputError {} => {
         let _ = chat_terminal_close(mut term)
         fail ChatInputError {}
     }}

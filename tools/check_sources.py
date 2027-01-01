@@ -35,7 +35,8 @@ REQUIRED = set(PINS) | {
     "core/posix/build.blood", "core/posix/build.c", "core/posix/build_cgroup.h", "core/posix/build_seccomp.h",
     "core/posix/filter.blood", "core/posix/filter.c", "core/posix/sandbox_linux.c",
     "core/posix/sandbox_linux.h", "core/posix/supervise_linux.c", "core/posix/supervise_linux.h",
-    "core/native/image_attach.blood", "tools/posix_setup.py",
+    "core/native/image_attach.blood", "core/native/image_paste.blood", "core/native/clipboard_win.c",
+    "tools/posix_setup.py",
     "core/posix/create.blood", "core/posix/replace.blood", "core/posix/project_publish.c",
     "core/posix/session.blood", "core/native/replay_rows.blood", "reader/blood/reader_blocks.blood",
 }

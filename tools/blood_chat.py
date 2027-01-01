@@ -241,7 +241,11 @@ def stage_plugins(stage):
     subprocess.run([cc, '/nologo', '/utf-8', '/std:c11', '/O2', '/MD', '/c',
                     native / 'plugin_vm.c', '/Fo' + str(obj)], cwd=stage, check=True,
                    stdin=subprocess.DEVNULL)
-    subprocess.run([librarian, '/out:' + str(stage / 'lib/zarya_plugins.lib'), obj],
+    clip = stage / 'lib/clipboard_win.obj'
+    subprocess.run([cc, '/nologo', '/utf-8', '/std:c11', '/O2', '/MD', '/W4', '/WX', '/c',
+                    native / 'clipboard_win.c', '/Fo' + str(clip)], cwd=stage, check=True,
+                   stdin=subprocess.DEVNULL)
+    subprocess.run([librarian, '/out:' + str(stage / 'lib/zarya_plugins.lib'), obj, clip],
                    cwd=stage, check=True, stdin=subprocess.DEVNULL)
     dispatcher = (native / 'plugin.lua').read_text(encoding='utf-8')
     goal = (native / 'goal_host.lua').read_text(encoding='utf-8')

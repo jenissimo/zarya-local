@@ -58,6 +58,7 @@ python -B core/test/native_tui.py out/native/zarya.exe
 python -B core/test/native_tui_restore.py out/native/zarya.exe
 # Test a disposable build with an in-memory predicate replacing clipboard writes
 python -B core/test/native_tui_copy.py --compiler "$compiler" --luajit out/lua/lua51.lib
+python -B core/test/native_paste.py --compiler "$compiler" --luajit out/lua/lua51.lib
 python -B core/test/native_live.py out/native/zarya.exe
 python -B core/test/native_model.py out/native/zarya.exe
 python -B core/test/native_steer.py out/native/zarya.exe
@@ -184,7 +185,9 @@ Enter `/help` to see the commands for the current mode. Use /effort to choose a 
 
 In a project terminal, use `/image FILE` to select one project image for the next task. Use `/image` to check the selection or `/image off` to clear it. The client takes a snapshot when selected. PNG, JPEG, GIF, WebP and BMP signatures are recognized up to 8 MiB. The local server must accept vision input. It handles decoding and can reject the request. For Glimmer, the client reserves up to 1,024 image positions plus the start and end markers. The serialized request must also fit the separate HTTP limit.
 
-In a typed project request, attach project images with `@diagram.png` or `@"folder/two words.jpg"`. Up to eight images can accompany a task, including the selection from `/image`. The context reservation applies per image. A rejected attachment stops the request. Clipboard paste and image input through the read tool are still pending.
+In a typed project request, attach project images with `@diagram.png` or `@"folder/two words.jpg"`. Up to eight images can accompany a task, including the selection from `/image` and any pasted images. The context reservation applies per image. A rejected mention stops the request. Image input through the read tool is still pending.
+
+At the Windows project prompt, press Alt+V to attach a copied picture or paste a selection of up to eight project files. PNG and bitmap clipboard images stay in memory and are limited to 16,777,216 pixels and 8 MiB encoded. For files, the client snapshots images immediately and inserts other readable files as quoted relative paths in the draft. Those names become part of the question. A failed list leaves the existing draft and attachments unchanged. Use `/image off` to drop attachments. Esc clears both the draft and pending images when no text selection is active. Private prompts ignore Alt+V.
 
 The primary agent and the independent judge for an active `/goal` can see the images during this task. An unconfirmed visual goal ends when the task ends. Attach the images again to start a new attempt. The journal records an omission notice. Typed filenames and descriptions in model replies may remain visible. Starting a new conversation, resuming one or entering private chat clears the selection.
 
@@ -240,7 +243,7 @@ When you select a different theme, a color wave crosses the chat over 520 ms. Th
 
 Completed answers with Markdown headings, code, lists, links or tables can use the document reader's formatting and the active theme. If the bounded parser cannot format a message, the screen shows plain text instead. Selection copies visible text. The session journal keeps the original Markdown. Reflow and theme changes do not contact the model.
 
-While editing a prompt, scroll the conversation with the mouse wheel or drag across the visible history to select text. Hold Alt when starting a drag for rectangular selection if the terminal forwards that gesture. Ctrl+C copies the selection to the Windows clipboard (up to 64 KiB of UTF-8). Esc clears the selection and keeps your draft. Ctrl+C without a selection exits at the prompt. Copying is an explicit export, including in private chat. Windows clipboard history, sync and other applications may retain what you copy. The client never reads the clipboard.
+While editing a prompt, scroll the conversation with the mouse wheel or drag across the visible history to select text. Hold Alt when starting a drag for rectangular selection if the terminal forwards that gesture. Ctrl+C copies the selection to the Windows clipboard (up to 64 KiB of UTF-8). Esc clears the selection and keeps your draft. Ctrl+C without a selection exits at the prompt. Copying is an explicit export, including in private chat. Windows clipboard history, sync and other applications may retain what you copy. Only Alt+V at the project prompt requests clipboard contents.
 
 Page Up and Page Down scroll a page. Hold Ctrl to jump to the previous or next question. Ctrl+Home goes to the first cached row and Ctrl+End follows new replies. Home and End without modifiers still edit the draft. The reader and review dialogs use their own controls.
 

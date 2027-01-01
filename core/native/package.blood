@@ -6,7 +6,7 @@ Package {
     caps: [.Env, .Stdio, .Net, .Clock, .Scheduler]
     ffi: Ffi {
         symbols: [
-            "@indirect", "zv_abi", "zpl_open", "zpl_step", "zpl_close",
+            "@indirect", "zv_abi", "zpl_open", "zpl_step", "zpl_close", "zarya_clip_picture",
             "luaL_newstate", "luaL_openlibs", "lua_close", "luaL_loadbufferx",
             "lua_pushlstring", "lua_pushnumber", "lua_pcall", "lua_tolstring",
             "lua_tonumber", "lua_type", "lua_pushvalue", "lua_settop", "memcpy",
@@ -39,7 +39,7 @@ Package {
         ]
         windows: Link {
             lib_dirs: ["lib"]
-            libs: ["luajit", "zarya_radio", "zarya_plugins", "winmm", "avrt", "ws2_32", "bcrypt", "iphlpapi", "user32"]
+            libs: ["luajit", "zarya_radio", "zarya_plugins", "winmm", "avrt", "ws2_32", "bcrypt", "iphlpapi", "user32", "gdi32", "gdiplus", "ole32"]
         }
     }
 }

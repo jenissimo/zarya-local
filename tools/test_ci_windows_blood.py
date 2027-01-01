@@ -67,7 +67,7 @@ class WindowsBloodCI(unittest.TestCase):
                 library = Path(command[command.index('--output') + 1])
                 self.assertFalse(library.exists())
                 library.write_bytes(b'fresh archive')
-            if str(command[4]).endswith(('native_tui_copy.py', 'native_fetch_stop.py', 'native_append.py',
+            if str(command[4]).endswith(('native_tui_copy.py', 'native_paste.py', 'native_fetch_stop.py', 'native_append.py',
                                           'native_publish_race.py', 'native_undo_interrupt.py')):
                 self.assertEqual(Path(command[command.index('--luajit') + 1]).read_bytes(), b'fresh archive')
                 if str(command[4]).endswith('native_undo_interrupt.py'):
@@ -81,7 +81,7 @@ class WindowsBloodCI(unittest.TestCase):
         with patch.dict(os.environ, {'ZARYA_URL': 'http://foreign', 'ZARYA_TEST_BUN': 'foreign',
                                      'ZE_BENCH_PREFIX': 'foreign', 'HTTP_PROXY': 'foreign'}):
             self.run_pipeline(run)
-        self.assertEqual(len(calls), 11)
+        self.assertEqual(len(calls), 12)
         self.assertTrue(str(calls[0][0][4]).endswith('check_sources.py'))
         self.assertTrue(str(calls[1][0][4]).endswith('release.py'))
         self.assertIn('setup', calls[2][0])

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Invoked only by an explicit local user action. Clipboard contents are never
-// read and are never included in a model request or conversation history.
+// Text selection writes only. Picture reads require an explicit Alt+V in
+// the project prompt and are excluded from the private prompt layer.
 priv const TUI_COPY_LIMIT: u64 = 1024 * 1024
 
 priv extern service ClipboardOS {
+    fn picture(@ptr mut out: [u8], capacity: u64) -> i64 = "zarya_clip_picture"
     fn window() -> u64 = "GetConsoleWindow"
     fn alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc"
     fn lock(handle: u64) -> u64 = "GlobalLock"

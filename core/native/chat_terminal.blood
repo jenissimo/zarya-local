@@ -4,6 +4,7 @@
 priv const CHAT_DELETE: u32 = 0x110009
 priv const CHAT_MOUSE: u32 = 0x11000a
 priv const CHAT_F8: u32 = 0x11000b
+priv const CHAT_PASTE: u32 = 0x11000c
 
 @derive(Copy, Eq)
 priv struct ChatKey {
@@ -117,6 +118,10 @@ priv fn chat_terminal_event(down: u32, vk: u32, scalar: u32, control: u32) -> Op
     let ctrl = (control & 0x0cu32) != 0
     let alt = (control & 3u32) != 0
     let shift = (control & 0x10u32) != 0
+    // Only an explicit Alt modifier. Keep AltGr printable input intact.
+    if down != 0 && alt && !ctrl && !shift && (vk == 86 || scalar == 'v' || scalar == 'V') {
+        return .Some(ChatKey { key: CHAT_PASTE })
+    }
     let special: Option<u32> = if vk == 119 && down != 0 { .Some(CHAT_F8) }
         else if vk == 9 && down != 0 { .Some(9) }
         else if vk == 46 && down != 0 { .Some(CHAT_DELETE) } else { reader_special(vk, control) }
@@ -131,7 +136,7 @@ priv fn chat_terminal_event(down: u32, vk: u32, scalar: u32, control: u32) -> Op
 
 priv fn chat_terminal_repeat(mut term: ChatTerminal, key: ChatKey, count: u32) -> Option<ChatKey> {
     // Never replay decisions or termination keys from a single record.
-    if count > 1 && key.key != 13 && key.key != 3 && key.key != 27 && key.key != CHAT_F8 {
+    if count > 1 && key.key != 13 && key.key != 3 && key.key != 27 && key.key != CHAT_F8 && key.key != CHAT_PASTE {
         term.repeated = key
         term.remaining = std.num.min(count, 128u32) - 1
     }

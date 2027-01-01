@@ -105,6 +105,7 @@ core/native/chat_prompt.blood
 core/native/chat_terminal.blood
 core/native/check.blood
 core/native/child.blood
+core/native/clipboard_win.c
 core/native/collect.blood
 core/native/compact_cmd.blood
 core/native/context_fold.blood
@@ -143,6 +144,7 @@ core/native/guides.blood
 core/native/ignore_file.blood
 core/native/ignore_rules.blood
 core/native/image_attach.blood
+core/native/image_paste.blood
 core/native/incident.blood
 core/native/inspect.blood
 core/native/intent.blood
@@ -347,6 +349,8 @@ core/test/blood_tools.py
 core/test/chart.lua
 core/test/chart.py
 core/test/client_session.py
+core/test/clipboard_stub.c
+core/test/clipboard_win_test.c
 core/test/console.py
 core/test/download.lua
 core/test/gpu_meter.py
@@ -402,6 +406,7 @@ core/test/native_markdown.py
 core/test/native_model.py
 core/test/native_network.py
 core/test/native_output.py
+core/test/native_paste.py
 core/test/native_plugin_dialog.py
 core/test/native_plugin_files.py
 core/test/native_plugins.py

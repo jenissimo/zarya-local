@@ -86,7 +86,7 @@ def pipeline(compiler, luajit_source, bash):
         run([src / 'tools/build_luajit.py', '--source', luajit_source, '--output', library], src)
         if library.is_symlink() or not library.is_file():
             raise ValueError('Fault tests require the freshly built LuaJIT library')
-        for name in ('native_tui_copy', 'native_fetch_stop', 'native_append',
+        for name in ('native_tui_copy', 'native_paste', 'native_fetch_stop', 'native_append',
                      'native_publish_race', 'native_undo_interrupt'):
             args = [src / 'core/test' / (name + '.py'), '--compiler', compiler, '--luajit', library]
             if name == 'native_undo_interrupt':
