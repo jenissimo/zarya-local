@@ -14,7 +14,7 @@
 
 ## Первый запуск без видеокарты
 
-Нужны Python 3.11+ и Git. Для Windows x64 [подготовьте Blood и архив LuaJIT](docs/WINDOWS.md#developer-build), LLVM, MSVC и Windows SDK. Для Linux x64 и Apple Silicon есть [отдельная инструкция по сборке Blood без Rust](core/posix/README.md). В ней используются готовые объектные файлы и локальный архив LuaJIT. Прежний клиент на этих платформах требует Rust 1.88+, Cargo, Bash и системный компилятор.
+Нужны Python 3.11+ и Git. Для Windows x64 [подготовьте Blood и архив LuaJIT](docs/WINDOWS.md#developer-build), LLVM, MSVC и Windows SDK. Для Linux x64 и Apple Silicon [подготовьте объектные файлы Blood или локальный компилятор](core/posix/README.md#build) и архив LuaJIT. По умолчанию на всех трёх платформах используется Blood.
 
 ~~~powershell
 python zarya.py setup
@@ -31,7 +31,7 @@ python zarya.py setup
 Если профиль подходит, после сборки выполните `python zarya.py prepare --download`. Для сборки и загрузки в один шаг есть `python zarya.py setup --download`. Перейдите в доверенный тестовый проект и подставьте абсолютный путь к клону в команду.
 
 ~~~sh
-python /path/to/zarya-local/zarya.py run -- --protect -p "Какими командами здесь запускают тесты?"
+python /path/to/zarya-local/zarya.py run -- --read-only -p "Какими командами здесь запускают тесты?"
 ~~~
 
 Движок запустится локально и остановится при выходе из клиента. Агент может выполнять команды с вашими правами. Флаг `--protect` даёт [ограниченную возможность отката](docs/RECOVERY.md). Для изоляции процессов нужна отдельная среда.
@@ -127,6 +127,8 @@ Set-Location C:\path\to\disposable-project
 ~~~
 
 Для чата в Windows уберите `-p` и текст задания. Для передачи результатов программе есть `--json`. Запуск без заданной модели выводит подсказку. Доступные режимы описаны в [настройке модели](docs/MODELS.md).
+
+В Linux и macOS укажите путь к `out/zarya/zarya-posix`. После задания `ZARYA_URL` и `ZARYA_MODEL` запустите клиент с `--read-only`. Для создания нового файла можно выдать `--allow-write ИМЯ`, для изменения существующего — `--allow-edit ИМЯ`. Подробнее в [инструкции POSIX](core/posix/README.md).
 
 ## Перед работой с настоящими файлами
 

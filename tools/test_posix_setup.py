@@ -100,6 +100,33 @@ class PreviewSetup(unittest.TestCase):
             setup.regression(self.prefix / 'zarya-posix')
         self.assertEqual(run.call_count, 1)
 
+    def test_install_stages_fresh_native_objects_then_releases_temporary_tree(self):
+        for target in ("linux-x64", "macos-arm64"):
+            with self.subTest(target=target), patch.object(setup, "preview_target", return_value=target), \
+                 patch.object(setup.posix_chat, "emit") as emit, patch.object(setup, "setup_preview") as link:
+                compiler, clang = self.root / "blood", self.root / "clang"
+                setup.install(self.root, self.prefix, compiler=compiler, clang=clang, luajit=self.archive)
+                staged = emit.call_args.args[3]
+                emit.assert_called_once_with(compiler, clang, target, staged, project=True)
+                link.assert_called_once_with(staged, self.prefix, luajit=self.archive, luajit_source=None)
+                self.assertFalse(staged.parent.exists())
+
+    def test_install_checks_prefix_before_invoking_compiler(self):
+        self.prefix.mkdir()
+        with patch.object(setup, "preview_target", return_value="linux-x64"), \
+             patch.object(setup.posix_chat, "emit") as emit, self.assertRaises(ValueError):
+            setup.install(self.root, self.prefix, compiler=Path("cc"), clang=Path("clang"), luajit=self.archive)
+        emit.assert_not_called()
+
+    def test_default_project_objects_follow_host_architecture(self):
+        for target in ("linux-x64", "macos-arm64"):
+            objects = self.root / "out/inspect" / target
+            objects.mkdir(parents=True)
+            with patch.object(setup, "preview_target", return_value=target), \
+                 patch.object(setup, "setup_preview") as link:
+                setup.install(self.root, self.root/"out/zarya", luajit_source=self.source)
+                link.assert_called_once_with(objects, self.root/"out/zarya", luajit=None, luajit_source=self.source)
+
     def test_linux_static_archive_publishes_only_after_smoke(self):
         self.manifest()
         observed = []

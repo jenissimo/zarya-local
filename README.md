@@ -2,7 +2,7 @@
 
 [Working with short contexts, project trust and test results](docs/HARNESS.md)
 
-Zarya is a terminal coding agent for a local model. On this branch Windows x64 uses the [Blood and LuaJIT client](core/native/README.md). The Rust host remains available for comparison and other platforms.
+Zarya is a terminal coding agent for a local model. The default client uses Blood and LuaJIT on [Windows x64](core/native/README.md), [Linux x64 and Apple Silicon](core/posix/README.md). The Rust reference client is available separately in a full checkout.
 
 **Source preview.** One checkout contains the client, the document reader and [Zarya Engine](engine/README.md). The 16 GiB profiles are experimental.
 
@@ -14,7 +14,7 @@ With NVIDIA on Windows x64, try `python zarya.py app` after setup. The [first-ru
 
 ## Try the client in a temporary project
 
-Use Python 3.11+ and Git. Windows x64 requires a compatible Blood compiler, LuaJIT sources, LLVM, MSVC and the Windows SDK. On Linux x64 and Apple Silicon, the [POSIX Blood preview](core/posix/README.md) uses precompiled Blood objects and local LuaJIT sources. Follow its separate setup instructions to build without Rust. The reference client on those platforms requires Rust 1.88+, Cargo and Bash. On Linux install a C compiler and Make.
+Use Python 3.11+ and Git. Windows x64 requires a compatible Blood compiler, LuaJIT sources, LLVM, MSVC and the Windows SDK. On Linux x64 and Apple Silicon, [prepare local Blood objects or supply a native compiler](core/posix/README.md#build) and the pinned LuaJIT archive before setup. On Linux install GCC, binutils and Make.
 
 Run from the top of this checkout.
 
@@ -35,7 +35,7 @@ On Windows x64 with NVIDIA or on Apple Silicon, run `python zarya.py plan` from 
 If the plan fits, run `python zarya.py prepare --download` after setup. To build and provision in one step, use `python zarya.py setup --download`. From a trusted, disposable project, substitute the absolute path to your checkout and run
 
 ~~~sh
-python /path/to/zarya-local/zarya.py run -- --protect -p "List the test commands for this project."
+python /path/to/zarya-local/zarya.py run -- --read-only -p "List the test commands for this project."
 ~~~
 
 This launches the engine on loopback and stops it when the client exits. The agent can run commands with your permissions. [Recovery](docs/RECOVERY.md) provides limited undo and does not isolate processes.
@@ -156,11 +156,11 @@ Set-Location C:\path\to\disposable-project
 **Linux inside an isolated workspace**
 
 ~~~sh
-client="$(pwd)/out/zarya/zarya"
+client="$(pwd)/out/zarya/zarya-posix"
 export ZARYA_URL=http://127.0.0.1:18089/v1
 export ZARYA_MODEL=muse-sm86
 cd /path/to/disposable-project
-"$client" --protect --effort xhigh -p 'Find a boundary case, add a regression test, fix the bug and run the tests.'
+"$client" --read-only --effort xhigh -p 'Inspect the project and explain how to run its tests.'
 ~~~
 
 On Windows, omit `-p` for interactive mode. Use `--help` to list options. Headless mode takes a single task and supports `--json` for event output. Review the actual diff and test evidence before accepting a change. Use `--iterations` in the same directory to list recovery points.

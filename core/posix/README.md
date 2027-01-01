@@ -6,6 +6,19 @@ For English or Russian interface text, set `ZARYA_LANG=en` or `ZARYA_LANG=ru` at
 
 ## Build
 
+On Linux x64 and Apple Silicon the unified launcher selects Blood by default. The existing Rust client can still be built separately from a full checkout with `tools/project.py`. Use a different directory for each installation.
+
+With a compatible local Blood compiler, LLVM Clang and the pinned LuaJIT source archive, run these commands from the repository root.
+
+~~~sh
+python3 -B zarya.py setup --offline --compiler /trusted/bin/blood --clang /trusted/bin/clang --luajit-source /trusted/luajit-src.crate
+python3 -B zarya.py doctor
+python3 -B zarya.py check --offline
+python3 -B zarya.py reader README.md
+~~~
+
+The compiler route emits temporary project objects for the current architecture. If you already have trusted project objects, pass `--objects DIR` instead of the two compiler flags. With all inputs in their default locations, `python3 zarya.py setup` uses `out/inspect/linux-x64` or `out/inspect/macos-arm64` and `out/luajit-src.crate`. It creates `out/zarya/zarya-posix` after a local test. Supply `--prefix DIR` on each command to use another installation. The earlier explicit `--preview --prefix DIR` syntax is still accepted.
+
 Use the same pinned Blood compiler, standard library, LLVM Clang and LuaJIT source archive as the standalone build. Choose a new output directory. Generate objects for the target you need. Both steps require the explicit project flag. The linker checks the metadata and object architecture. Only consume build products you trust.
 
 ~~~powershell

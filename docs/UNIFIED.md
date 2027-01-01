@@ -4,9 +4,9 @@
 
 ## Проверка из чистого клона
 
-В экспорте `tools/check_sources.py --export-blood` исходников Rust нет. На Linux x64 и Apple Silicon используйте [инструкцию Blood](../core/posix/README.md) и `python3 zarya.py setup --preview --help`. После установки проверьте клиент через `python3 zarya.py check --preview --prefix DIR --offline`. Обычная сборка через Cargo на этих системах доступна только в полном клоне.
+На Windows x64, Linux x64 и Apple Silicon команды установки, проверки и запуска используют Blood. Прежняя сборка через Cargo доступна отдельно через `tools/project.py` в полном клоне. Для неё нужен отдельный каталог.
 
-Для Windows x64 подготовьте [Blood, LuaJIT и инструменты сборки](WINDOWS.md#developer-build). Для других платформ нужны Rust 1.88+, Cargo, Bash и системный компилятор. Понадобятся Python 3.11+ и Git.
+Понадобятся Python 3.11+ и Git. Для Windows x64 подготовьте [Blood, LuaJIT и инструменты сборки](WINDOWS.md#developer-build). На Linux x64 и Apple Silicon используйте [инструкцию Blood](../core/posix/README.md#build). Сложите подготовленные объекты в `out/inspect/linux-x64` или `out/inspect/macos-arm64`, а архив LuaJIT — в `out/luajit-src.crate`. Для локальной компиляции вместо готовых объектов передайте `--compiler ПУТЬ --clang ПУТЬ`.
 
 ~~~sh
 python tools/check_sources.py
@@ -21,7 +21,7 @@ python zarya.py plan
 | Mac с Apple Silicon и 16 ГиБ | llama.cpp Metal, IQ2_XS, без драфтера, 4096 |
 | NVIDIA 24 ГиБ с собственной сборкой sm86/sm89 | Native INT4 и Meta DFlash2 |
 
-Выполните `python zarya.py setup`. На Windows x64 сборка из подготовленных файлов проходит без сети. На других платформах Cargo может загрузить зависимости. Сборка создаёт out/zarya и проверяет локальный диалог с имитацией ответа. Для повторной проверки выполните `python zarya.py demo`.
+Выполните `python zarya.py setup`. Сборка из подготовленных локальных файлов создаёт out/zarya и проверяет диалог с имитацией ответа. Для повторной проверки выполните `python zarya.py demo`. Для другой установки указывайте `--prefix DIR` при сборке и запуске.
 
 Для Linux доступен клиент с доверенным внешним сервером на loopback. Используйте `python zarya.py setup` и [инструкцию по подключению](../README.ru.md). Установщик переносимого движка поддерживает только Windows x64 и macOS arm64.
 
@@ -40,7 +40,7 @@ python zarya.py bench --single --out out/first-run.json
 Для работы перейдите в **доверенный** проект и вызовите скрипт по полному пути из клона. Всё после `--` получает агент.
 
 ~~~sh
-python /path/to/zarya.py run -- --protect -p "Summarize this project and identify its test command."
+python /path/to/zarya.py run -- --read-only -p "Summarize this project and identify its test command."
 ~~~
 
 Клиент получает фактический размер контекста, ID модели и адрес собственного сервера на свободном порту 127.0.0.1. Произвольный адрес из переменной окружения не подставляется. После выхода клиента процесс сервера или нативный контекст закрывается. Этот API рассчитан на доверенную машину. При обычной работе агент может читать файлы и исполнять команды с правами пользователя. Флаг `--protect` даёт ограниченное восстановление, не гарантирует изоляцию. Недоверенные задачи запускайте в отдельном изолированном окружении.

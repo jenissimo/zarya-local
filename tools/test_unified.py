@@ -42,7 +42,7 @@ class Unified(unittest.TestCase):
             for action in ("check", "demo", "doctor"):
                 options = ["--preview", "--prefix", "chosen"]
                 self.assertEqual(z.main([action, *options]), 0)
-                check.assert_called_with(action, options)
+                check.assert_called_with(action, options, default_prefix=z.CLIENT)
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 z.main(["run", "--preview"])
             legacy.assert_not_called()
@@ -119,33 +119,65 @@ class Unified(unittest.TestCase):
             select.assert_not_called()
             server.assert_not_called()
 
-    def test_blood_export_never_invokes_missing_posix_reference_build(self):
+    def test_posix_defaults_never_fall_back_to_cargo_or_a_legacy_binary(self):
+        import posix_setup
         with tempfile.TemporaryDirectory() as tmp, patch.object(z, "ROOT", Path(tmp)), \
-             patch.object(z, "windows_native", return_value=False), \
+             patch.object(z, "CLIENT", Path(tmp)/"out/zarya"), patch.object(z, "windows_native", return_value=False), \
+             patch.object(posix_setup, "preview_target", return_value="linux-x64"), \
              patch.object(z.subprocess, "call") as build, patch.object(z, "select") as choose:
-            for command in ("setup", "setup --download", "build", "check", "demo", "doctor", "run --download"):
-                with self.subTest(command=command), self.assertRaisesRegex(ValueError, "--preview"):
+            for reference in (False, True):
+                if reference:
+                    (z.ROOT / "core").mkdir()
+                    (z.ROOT / "core/Cargo.toml").touch()
+                for command in ("setup", "setup --download", "build"):
+                    with self.subTest(command=command), self.assertRaisesRegex(ValueError, "--objects"):
+                        z.main(command.split())
+            z.CLIENT.mkdir()
+            (z.CLIENT / "zarya").touch()
+            for command in ("check", "demo", "doctor", "run --download", "reader notes.md"):
+                with self.subTest(command=command), self.assertRaisesRegex(ValueError, "zarya-posix"):
                     z.main(command.split())
             build.assert_not_called()
             choose.assert_not_called()
 
-    def test_one_command_setup(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(z, "ROOT", Path(tmp)):
-            (z.ROOT / "core").mkdir()
-            (z.ROOT / "core/Cargo.toml").touch()
-            self.check_reference_setup()
+    def test_posix_setup_and_download_order(self):
+        import posix_setup
+        order = []
+        with patch.dict(os.environ, {}, clear=True), patch.object(z, "windows_native", return_value=False), \
+             patch.object(posix_setup, "install", side_effect=lambda *a, **kw: order.append("install")) as build, \
+             patch.object(z, "select", side_effect=lambda a: order.append("select")), \
+             patch.object(z, "acquire_native", side_effect=lambda *a: order.append("acquire")), \
+             patch.object(z, "prepare_selected", side_effect=lambda *a: order.append("prepare") or 0), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(z.main(["setup", "--download", "--objects", "objs", "--luajit", "lib.a"]), 0)
+            self.assertEqual(order, ["install", "select", "acquire", "prepare"])
+            self.assertEqual(build.call_args.args, (z.ROOT, z.CLIENT))
+            self.assertEqual(build.call_args.kwargs["objects"], Path("objs"))
+            self.assertIsNone(build.call_args.kwargs["luajit_source"])
+            order.clear()
+            for args in (["--compiler", "cc"], ["--clang", "clang"], ["--download", "--offline"],
+                         ["--objects", "dir", "--compiler", "c"], ["--luajit", "lib", "--luajit-source", "src"]):
+                with self.assertRaises(SystemExit):
+                    z.main(["setup", *args])
+            build.side_effect = ValueError("smoke failed")
+            with self.assertRaisesRegex(ValueError, "smoke failed"):
+                z.main(["setup", "--download"])
+            self.assertEqual(order, [])
 
-    def check_reference_setup(self):
-        with patch.dict(os.environ, {}, clear=True), patch.object(z, "windows_native", return_value=False), patch.object(z, "select") as choose, \
-             patch.object(z.subprocess, "call", return_value=0) as build, \
-             patch.object(z.cli, "run", return_value=0) as prepare:
-            choose.return_value.backend = "cuda"
-            self.assertEqual(z.main(["setup","--download"]),0)
-            build.assert_called_once()
-            self.assertIn("setup",build.call_args.args[0])
-            opts=prepare.call_args.args[0]
-            self.assertEqual(opts.action,"prepare")
-            self.assertTrue(opts.download)
+    def test_posix_defaults_for_reader_and_run(self):
+        import posix_setup
+        with patch.object(z, "windows_native", return_value=False), \
+             patch.object(posix_setup, "preview_executable", return_value=Path("zarya-posix")) as resolve, \
+             patch.object(z.subprocess, "call", return_value=0) as launch, \
+             patch.object(z, "run", return_value=0) as run:
+            self.assertEqual(z.main(["reader", "doc.md"]), 0)
+            resolve.assert_called_once_with(z.CLIENT)
+            launch.assert_called_once_with(["zarya-posix", "--reader", "doc.md"])
+            self.assertEqual(z.main(["run", "--", "-p", "--preview"]), 0)
+            options, flags = run.call_args.args
+            self.assertTrue(options.preview)
+            self.assertEqual(options.prefix, z.CLIENT.resolve())
+            self.assertEqual(flags, ["-p", "--preview"])
 
     def test_windows_build_and_setup_download_order(self):
         import native_setup
@@ -248,7 +280,9 @@ class Unified(unittest.TestCase):
                 self.assertIn(backend,output.getvalue())
                 self.assertIn(target,output.getvalue())
 
-    def test_model_override_and_failed_start(self):
+    @patch.object(z, "PROGRAM", "zarya.exe")
+    @patch.object(z, "windows_native", return_value=True)
+    def test_model_override_and_failed_start(self, windows):
         s=SimpleNamespace(plan=SimpleNamespace(context=4096))
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp)
@@ -263,8 +297,9 @@ class Unified(unittest.TestCase):
                     z.run_client(s,base,[])
                 server.return_value.__exit__.assert_called_once()
 
+    @patch.object(z, "PROGRAM", "zarya.exe")
     def test_ctrl_c_reaps_client(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(z, "windows_native", return_value=os.name == "nt"):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(z, "windows_native", return_value=True):
             base=Path(tmp)
             (base/z.PROGRAM).touch()
             (base/"native-blood.txt").write_bytes(b"zarya-blood-v1\n")
@@ -291,8 +326,10 @@ class Unified(unittest.TestCase):
             (base/"work").mkdir()
             (base/"home").mkdir()
             with patch.dict(os.environ,{"ZARYA_HOME":str(base/"home")}),contextlib.chdir(base/"work"):
-                legacy = not (prefix / "native-blood.txt").exists()
-                self.assertEqual(z.run_client(session,prefix,["--json","-p","Reply Ready."],legacy=legacy),0)
+                posix = (prefix / "zarya-posix").is_file()
+                legacy = not posix and not (prefix / "native-blood.txt").exists()
+                flags = ["--read-only" if posix else "--json", "-p", "Reply Ready."]
+                self.assertEqual(z.run_client(session, prefix, flags, legacy=legacy), 0)
                 self.assertFalse(list(Path.cwd().iterdir()))
         self.assertEqual(len(got),1)
         self.assertEqual(got[0]["model"],z.MODEL)

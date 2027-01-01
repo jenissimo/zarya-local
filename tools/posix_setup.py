@@ -177,10 +177,11 @@ def regression(exe, *, kernel=None, bwrap=None):
                        cwd=root, env=env, check=True, timeout=300, stdin=subprocess.DEVNULL)
 
 
-def check(action, options):
+def check(action, options, *, default_prefix=None):
     parser = argparse.ArgumentParser(prog=f'zarya.py {action}', allow_abbrev=False)
-    parser.add_argument('--preview', required=True, action='store_true')
-    parser.add_argument('--prefix', required=True, type=Path, help='Trusted POSIX preview installation')
+    parser.add_argument('--preview', required=default_prefix is None, action='store_true', help='Compatibility flag for explicit preview installations')
+    parser.add_argument('--prefix', required=default_prefix is None or '--preview' in options,
+                        default=default_prefix, type=Path, help='Trusted POSIX Blood installation')
     if action == 'check':
         parser.add_argument('--offline', action='store_true', help='Preview checks are always offline')
         parser.add_argument('--full', action='store_true',
@@ -264,6 +265,27 @@ def setup_preview(objects, prefix, *, luajit=None, luajit_source=None):
         for folder in (destination, parent):
             sync_directory(folder)
     return installed
+
+
+def install(root, prefix, *, objects=None, compiler=None, clang=None, luajit=None, luajit_source=None):
+    """Use explicit local compilers or a previously verified cross-build."""
+    target = preview_target()
+    if bool(compiler) != bool(clang) or (compiler and objects):
+        raise ValueError('Choose --objects or supply --compiler and --clang together')
+    output = Path(root) / 'out'
+    if prefix == output / 'zarya':
+        output.mkdir(exist_ok=True)
+    posix_chat.new_path(Path(prefix).expanduser())
+    if compiler:
+        with tempfile.TemporaryDirectory(prefix='zarya-posix-compile-') as folder:
+            built = Path(folder) / target
+            posix_chat.emit(compiler.expanduser(), clang.expanduser(), target, built, project=True)
+            return setup_preview(built, prefix, luajit=luajit, luajit_source=luajit_source)
+    objects = objects or output / 'inspect' / target
+    if not objects.expanduser().is_dir():
+        raise ValueError(f'Missing {target} Blood objects at {objects}. Use --objects DIR or '
+                         '--compiler PATH --clang PATH. See core/posix/README.md.')
+    return setup_preview(objects, prefix, luajit=luajit, luajit_source=luajit_source)
 
 
 def main(argv=None):

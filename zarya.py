@@ -26,12 +26,11 @@ import model_cache
 USAGE = """Zarya — local source preview
 
   python zarya.py setup [--offline]          Build the client and test without weights
-  python zarya.py setup --preview --help     Install a Blood project client on Linux or macOS
+  python zarya.py setup --help               Show Blood compiler and LuaJIT options
   python zarya.py setup --download           Build the client and provision the selected model
   python zarya.py app [--prefix DIR] [--check]   Windows first run for an installed client
-  python zarya.py reader [--preview] [--prefix DIR] FILE   Read a project document offline
-  python zarya.py check --preview --prefix DIR --offline   Check a POSIX Blood client
-  python zarya.py run --preview --prefix DIR -- --read-only   Start a POSIX Blood client
+  python zarya.py reader [--prefix DIR] FILE   Read a project document offline
+  python zarya.py run [--prefix DIR] -- --read-only   Start a read-only project
   python zarya.py check --offline            Check an installed client
   python zarya.py plan                       Inspect hardware, no download
   python zarya.py prepare --download         Verify or install selected engine assets
@@ -43,8 +42,8 @@ USAGE = """Zarya — local source preview
 directory, with access to project files and commands. Use a trusted project.
 Pass --library and --library-sha256 to select a trusted native Glimmer build.
 Read docs/UNIFIED.md before downloading weights or running an agent.
-On Windows x64, setup/build use Blood. The flags --compiler and --luajit-source select
-local inputs. For the legacy Rust builder use python tools/project.py directly.
+Setup uses Blood on Windows x64, Linux x64 and Apple Silicon. On POSIX supply
+--objects DIR or --compiler PATH and --clang PATH. See core/posix/README.md.
 """
 
 
@@ -58,7 +57,7 @@ def client_env(port, context):
 
 
 def client_executable(prefix, *, preview=False, legacy=False):
-    if preview:
+    if preview or (not legacy and not windows_native()):
         from posix_setup import preview_executable
         return preview_executable(prefix)
     exe = prefix.resolve() / PROGRAM
@@ -102,9 +101,10 @@ def run_client(session, prefix, args, port=0, *, cwd=None, bash=None, preview=Fa
     """HTTP handlers, model initialization and inference stay on one thread."""
     if any(s in ("-m","--model") or s.startswith("--model=") for s in args):
         raise ValueError("This launcher controls the local model")
+    preview = preview or (not legacy and not windows_native())
     exe = client_executable(prefix, preview=preview, legacy=legacy)
     from onboard import native_blood
-    blood = not preview and native_blood(prefix)
+    blood = not preview and not legacy and native_blood(prefix)
     with Server(session, port) as server, preview_interrupts(preview) as rearm:
         server.timeout = .15
         env = client_env(server.server_port, session.plan.context)
@@ -185,8 +185,6 @@ def prepare_selected(args, profile):
 
 def run(a, args):
     # Resolve the selected installation before downloads or model loading.
-    if not a.preview:
-        require_client_sources()
     client_executable(a.prefix, preview=a.preview)
     if a.preview and not args:
         args = ["--read-only"]
@@ -207,22 +205,23 @@ def windows_native():
     return sys.platform == "win32" and platform.machine().lower() in ("amd64", "x86_64")
 
 
-def require_client_sources():
-    if not windows_native() and not (ROOT / "core/Cargo.toml").is_file():
-        raise ValueError("This Blood export has no reference client. On Linux x64 or Apple Silicon "
-                         "use python3 zarya.py setup --preview --help, then pass --preview --prefix DIR "
-                         "to doctor, demo, check or run.")
-
-
 def native_build(action, options):
-    import native_setup
     parser = argparse.ArgumentParser(prog=f"zarya.py {action}", allow_abbrev=False)
-    parser.add_argument("--compiler", type=Path, help="Blood compiler; defaults to ZARYA_BLOOD_COMPILER or PATH")
-    parser.add_argument("--luajit-source", type=Path,
-                        default=Path(os.environ.get("ZARYA_LUAJIT_SOURCE", str(ROOT / "out/luajit-src.crate"))))
+    windows = windows_native()
+    if windows:
+        parser.add_argument("--compiler", type=Path, help="Blood compiler; defaults to ZARYA_BLOOD_COMPILER or PATH")
+        parser.add_argument("--test", action="store_true", help="Run native Blood unit tests during build")
+    else:
+        inputs = parser.add_mutually_exclusive_group()
+        inputs.add_argument("--objects", type=Path, help="Trusted project objects (default out/inspect/TARGET)")
+        inputs.add_argument("--compiler", type=Path, help="Compile fresh project objects with this Blood compiler")
+        parser.add_argument("--clang", type=Path, help="LLVM clang executable used with --compiler")
+    lua = parser.add_mutually_exclusive_group()
+    lua.add_argument("--luajit-source", type=Path, help="Pinned local source archive (default out/luajit-src.crate)")
+    if not windows:
+        lua.add_argument("--luajit", type=Path, help="Trusted native static LuaJIT library")
     parser.add_argument("--prefix", type=Path, default=CLIENT)
     parser.add_argument("--offline", action="store_true", help="Build offline (always enabled)")
-    parser.add_argument("--test", action="store_true", help="Run native Blood unit tests during build")
     parser.add_argument("--download", action="store_true", help="After setup, provision selected model")
     args, remaining = parser.parse_known_args(options)
     if args.download and action != "setup":
@@ -235,9 +234,20 @@ def native_build(action, options):
         parsed.prefix = args.prefix
     elif remaining:
         parser.error("unrecognized arguments: " + " ".join(remaining))
-    prefix = native_setup.build_client(ROOT, args.compiler, args.luajit_source, args.prefix, tests=args.test)
-    if action == "setup":
-        native_setup.smoke(prefix)
+    if args.luajit_source is None and not getattr(args, "luajit", None):
+        args.luajit_source = Path(os.environ.get("ZARYA_LUAJIT_SOURCE", str(ROOT / "out/luajit-src.crate")))
+    if windows:
+        import native_setup
+        prefix = native_setup.build_client(ROOT, args.compiler, args.luajit_source, args.prefix, tests=args.test)
+        if action == "setup":
+            native_setup.smoke(prefix)
+    else:
+        import posix_setup
+        if bool(args.compiler) != bool(args.clang):
+            parser.error("supply --compiler and --clang together")
+        exe = posix_setup.install(ROOT, args.prefix, objects=args.objects, compiler=args.compiler,
+                                  clang=args.clang, luajit=args.luajit, luajit_source=args.luajit_source)
+        print(f"Installed POSIX Blood client at {exe}", flush=True)
     if parsed is not None:
         paths(parsed)
         selected = select(parsed)
@@ -259,17 +269,16 @@ def main(argv):
         args = parser.parse_args(options)
         if args.preview and args.prefix is None:
             parser.error("--preview requires --prefix pointing to a trusted installation")
-        if not args.preview and not windows_native():
-            parser.error("Use --preview --prefix DIR for the POSIX project client")
-        exe = client_executable((args.prefix or CLIENT).expanduser(), preview=args.preview)
-        with preview_interrupts(args.preview):
+        posix = args.preview or not windows_native()
+        exe = client_executable((args.prefix or CLIENT).expanduser(), preview=posix)
+        with preview_interrupts(posix):
             return subprocess.call([str(exe), "--reader", args.file])
     if action == "setup" and "--preview" in options:
         import posix_setup
         return posix_setup.main(options)
-    if action in ("check", "demo", "doctor") and "--preview" in options:
+    if action in ("check", "demo", "doctor") and ("--preview" in options or not windows_native()):
         import posix_setup
-        return posix_setup.check(action, options)
+        return posix_setup.check(action, options, default_prefix=CLIENT)
     if action=="app":
         import onboard
         parser = argparse.ArgumentParser(prog="zarya.py app", allow_abbrev=False)
@@ -280,22 +289,8 @@ def main(argv):
     if action in ("doctor", "demo", "check") and windows_native():
         import native_check
         return native_check.main(action, options)
-    if action in ("setup", "build") and windows_native():
+    if action in ("setup", "build"):
         return native_build(action, options)
-    if action in ("setup", "check", "demo", "doctor", "build"):
-        require_client_sources()
-    if action=="setup" and "--download" in options:
-        # Keep a single profile selection for provisioning and interactive use.
-        parsed=cli.parser().parse_args(["prepare",*options])
-        paths(parsed)
-        selected=select(parsed)
-        code=main(["setup","--prefix",str(parsed.prefix or CLIENT)])
-        if code:
-            return code
-        acquire_native(parsed,selected)
-        return cli.run(parsed)
-    if action in ("setup","check","demo","doctor","build"):
-        return subprocess.call([sys.executable,"-B",str(ROOT/"tools/project.py"),action,*options])
     if action not in ("plan","prepare","serve","bench","run"):
         raise ValueError(USAGE)
     client=[]
@@ -312,6 +307,7 @@ def main(argv):
     if action == "run":
         if a.preview and a.prefix is None:
             parser.error("--preview requires --prefix pointing to a trusted installation")
+        a.preview = a.preview or not windows_native()
         a.prefix = (a.prefix or CLIENT).expanduser().resolve()
     paths(a)
     if action=="run":

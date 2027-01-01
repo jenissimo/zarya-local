@@ -215,6 +215,7 @@ class FirstRun(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("zarya_launcher_test", ROOT / "zarya.py")
         launcher = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(launcher)
+        launcher.PROGRAM = "zarya.exe"
         (self.home / launcher.PROGRAM).touch()
         session = Mock()
         session.plan.context = 8192
@@ -224,7 +225,7 @@ class FirstRun(unittest.TestCase):
         process.poll.return_value = 0
         process.returncode = 0
         # platform.machine() may start its own Windows subprocess on a cold cache.
-        with patch.object(launcher, "windows_native", return_value=os.name == "nt"), \
+        with patch.object(launcher, "windows_native", return_value=True), \
              patch.object(launcher, "Server") as serve, patch.object(launcher.subprocess, "Popen", return_value=process) as popen:
             serve.return_value.__enter__.return_value = server
             self.blood_marker()
