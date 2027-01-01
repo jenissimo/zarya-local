@@ -261,29 +261,44 @@ priv fn chat_transfer(endpoint: ChatEndpoint, body: [u8], timeout_ns: u64,
     let head: [u8; 4096] = [0; 4096]
     let size = http_request_head(endpoint.host, endpoint.route, post, body.len(), post, mut head)
     if size == 0 || size > head.len() { return false }
-    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    let began = std.sys.Clock.now()
+    let deadline = began.saturating_add(timeout_ns)
     let dial = if post { std.num.min(timeout_ns, 3_000_000_000u64) } else { timeout_ns }
-    let timeout = std.os.Timespec { sec: (dial / 1_000_000_000).to_i64(), nsec: (dial % 1_000_000_000).to_i64() }
-    let fd: std.os.Fd = match (try std.sys.Net.connect(endpoint.socket, .Some(timeout))) {
-        .Ok(socket) => move socket,
+    let pending = false
+    let fd: std.os.Fd = match (try std.sys.Net.connect_start(endpoint.socket)) {
+        .Ok(result) => match result {
+            .Connected { fd } => move fd,
+            .InProgress { fd } => { pending = true; move fd },
+        },
         .Err(err) => {
             document.refused = err.kind is .Other { code } && code == std.os.ECONNREFUSED
             return false
         },
     }
     defer std.sys.Net.close_quiet(move fd)
+    // Keep the nonblocking socket and reuse the writable registration for
+    // sending the request. Writability alone does not prove connect success.
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let token = std.sys.Token { raw: 1 }
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Writable)) catch { std.sys.IoError { .. } => return false }
+    if pending {
+        if !chat_ready(mut poll, mut ready, began.saturating_add(dial), mut state, mut stream) { return false }
+        match (try std.sys.Net.connect_finish(fd)) {
+            .Ok(_) => {},
+            .Err(err) => {
+                document.refused = err.kind is .Other { code } && code == std.os.ECONNREFUSED
+                return false
+            },
+        }
+    }
     // Check the actual server-side connection before exposing any prompt
     // bytes. A successful /health request used a different socket.
     if document.pid != 0 {
         let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => return false }
         if !PeerCheck.accepted(endpoint.socket.port().to_u32(), port.to_u32(), document.pid) { return false }
     }
-    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => return false }
-    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
-    defer { let _ = try std.sys.Poll.close(mut poll) }
-    let token = std.sys.Token { raw: 1 }
-    let ready: Vec<std.sys.PollEvent> = []
-    std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Writable)) catch { std.sys.IoError { .. } => return false }
     let sent = 0u64
     while sent < size + body.len() {
         let now = std.sys.Clock.now()
