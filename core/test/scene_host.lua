@@ -34,6 +34,33 @@ assert(table.concat(chars):find('SCENES', 1, true))
 assert(host('scene', 'esc', '') == 'open')
 assert(host('scene', 'esc', '') == 'closed')
 assert(host('scene', 'orbit', '') == 'open')
+local function ratio(expected)
+  local raw = frame(130, 32)
+  local row = ffi.cast('const zarya_cell*',raw)
+  local text = {}
+  for x=0,129 do
+    local ch = tonumber(row[31*130+x].ch)
+    text[#text+1] = ch < 128 and string.char(ch) or '?'
+  end
+  assert(table.concat(text):find(expected..'  ?  F8 / Esc',1,true),table.concat(text))
+end
+assert(host('scene','cell','10 23') == 'ok')
+ratio('2.30')
+assert(host('scene','cell','10 41') == 'error')
+assert(host('scene','cell','0 23') == 'error')
+assert(host('scene','cell','65535 65535') == 'error')
+ratio('2.30')
+assert(host('scene','left','') == 'open')
+assert(host('scene','cell','8 16') == 'ok')
+ratio('2.25')
+assert(host('fx','take','orbit_cell_aspect') == '2.25')
+assert(host('scene','orbit','auto') == 'open')
+assert(host('fx','take','orbit_cell_aspect') == 'auto')
+ratio('2.00')
+assert(host('scene','cell','9 18') == 'ok')
+assert(host('scene','cell','0 0') == 'ok')
+ratio('2.00')
+assert(host('fx','take','orbit_cell_aspect') == 'none')
 frame(1, 1); frame(256, 200); frame(40, 14)
 for _, bad in ipairs { '', '0 1 3', '1 201 3', '257 1 3', '1 1 -3', '1 1 2 3', '1 1 1' } do
   assert(host('frame', '', bad) == 'error', bad)

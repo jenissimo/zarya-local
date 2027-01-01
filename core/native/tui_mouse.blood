@@ -41,7 +41,7 @@ priv fn tui_mouse(mut ui: TuiScreen, event: ChatKey) -> bool {
     tui_selection_press(mut ui.selection, frame.view_linear()[w..w * (h + 1)], w, h, event.x, y, mode)
 }
 
-priv fn tui_copy_selection(mut ui: TuiScreen) needs { ClipboardOS, std.Unsafe } {
+priv fn tui_copy_selection(mut ui: TuiScreen) needs { ClipboardOS, ApprovalOS, std.Unsafe } {
     ui.status = match tui_selection_text(ui.selection) {
         .TooLarge => "Selection over 64 KiB",
         .None => "Nothing selected",

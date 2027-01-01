@@ -259,8 +259,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         let letters = interface_saved(.Text)
         let tube = if ui.crt { interface_saved(.Tube) } else { "" }
         let juice = interface_saved(.Juice)
-        if last != "" || intro != "" || letters != "" || tube != "" || juice != "" {
+        let orbit = interface_saved(.Orbit)
+        if last != "" || intro != "" || letters != "" || tube != "" || juice != "" || orbit != "" {
             let restored = ui_vm_invoke(extensions, "fx", "restore", "$last $intro") == .Some("ok")
+            if restored && orbit != "" { let _ = ui_vm_invoke(extensions, "fx", "restore_orbit", orbit) }
             if restored && juice != "" { let _ = ui_vm_invoke(extensions, "fx", "restore_juice", juice) }
             if restored && tube != "" { let _ = ui_vm_invoke(extensions, "crt", "restore", tube) }
             if restored && letters != "" { let _ = ui_vm_invoke(extensions, "fx", "restore_text", letters) }
@@ -312,7 +314,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 if keyboard { control.message.push("/fx            intro gallery, /fx text for letters, /fx calm or /fx full\n") }
                 if keyboard { control.message.push("/fx juice      screen reactions: full, soft or off\n") }
                 if ui.crt { control.message.push("/crt           Windows Terminal picture tube, presets and controls\n") }
-                if keyboard && motion { control.message.push("/matrix        F7 digital rain\n/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n") }
+                if keyboard && motion { control.message.push("/matrix        F7 digital rain\n/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n/orbit 10x23   set cell size, /orbit auto resets it\n") }
                 if healthy {
                     let extra = ui_vm_invoke(extensions, "commands", "", "") ?? ""
                     if extra.starts_with("/") { control.message.push(extra) }
@@ -445,11 +447,13 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         }
         if task_command(input, "/orbit") || task_command(input, "/matrix") {
             let stage = if task_command(input, "/orbit") { "orbit" } else { "matrix" }
-            let message = if cmd != "/$stage" { "Use /$stage without arguments." }
+            let arg = if stage == "orbit" { dialog_trim(cmd[6..].clone()) } else { "" }
+            let message = if stage == "matrix" && cmd != "/matrix" { "Use /matrix without arguments." }
                 else if !keyboard { "Scenes require an interactive terminal." }
                 else if !allowed_motion { "Scenes disabled by ZARYA_MOTION=0." }
                 else if !motion { "Scenes disabled by /fx calm." }
-                else if healthy && ui_vm_invoke(extensions, "scene", stage, "") == .Some("open") { continue }
+                else if healthy && scene_calibration(arg) && ui_vm_invoke(extensions, "scene", stage, arg) == .Some("open") { continue }
+                else if arg != "" { "Use /orbit 10x23, /orbit 2.3 or /orbit auto" }
                 else { "Scenes unavailable." }
             if !tui_message(mut ui, .Note, message) { return 1 }
             continue

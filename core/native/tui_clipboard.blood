@@ -5,7 +5,6 @@ priv const TUI_COPY_LIMIT: u64 = 1024 * 1024
 
 priv extern service ClipboardOS {
     fn picture(@ptr mut out: [u8], capacity: u64) -> i64 = "zarya_clip_picture"
-    fn window() -> u64 = "GetConsoleWindow"
     fn alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc"
     fn lock(handle: u64) -> u64 = "GlobalLock"
     fn unlock(handle: u64) -> i32 = "GlobalUnlock"
@@ -29,9 +28,9 @@ priv fn tui_copy_units(text: str) -> Option<Vec<u16>> {
     .Some(std.sys.utf8_to_utf16_nul(normalized))
 }
 
-priv fn tui_copy(text: str) -> bool needs { ClipboardOS, std.Unsafe } {
+priv fn tui_copy(text: str) -> bool needs { ClipboardOS, ApprovalOS, std.Unsafe } {
     let units = tui_copy_units(text) ?? return false
-    let window = ClipboardOS.window()
+    let window = ApprovalOS.window()
     // OpenClipboard(NULL) followed by EmptyClipboard loses the owner and
     // SetClipboardData then fails. Never clear the clipboard in that case.
     if window == 0 { return false }

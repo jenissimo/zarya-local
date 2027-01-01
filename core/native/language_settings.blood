@@ -2,7 +2,7 @@
 // Operator configuration is outside the project. Never rewrite a legacy
 // settings object or read it when opening an isolated private session.
 @derive(Copy, Eq)
-priv enum InterfaceKey { Language, Theme, Motion, Effect, Scene, Text, Tube, Juice }
+priv enum InterfaceKey { Language, Theme, Motion, Effect, Scene, Text, Tube, Juice, Orbit }
 
 priv fn interface_names(key: InterfaceKey) -> (str, str) {
     match key {
@@ -14,6 +14,7 @@ priv fn interface_names(key: InterfaceKey) -> (str, str) {
         .Text => ("interface.text", "fx_text"),
         .Tube => ("interface.crt", "crt"),
         .Juice => ("interface.juice", "fx_juice"),
+        .Orbit => ("interface.orbit", "orbit_cell_aspect"),
     }
 }
 
@@ -39,6 +40,12 @@ priv fn interface_valid(key: InterfaceKey, value: str) -> bool {
         .Motion => value == "full" || value == "calm",
         .Tube => interface_tube(value),
         .Juice => value == "full" || value == "soft" || value == "off",
+        .Orbit => {
+            if value == "auto" { return true }
+            if value.len() > 40 { return false }
+            let ratio = std.num.parse_f64(value) catch { std.Malformed {} => return false }
+            ratio.is_finite() && ratio >= 0.5 && ratio <= 4.0
+        },
         .Effect => value == "random" || value == "decrypt" || value == "matrix" || value == "beams"
             || value == "vhstape" || value == "synthgrid" || value == "burn" || value == "laseretch"
             || value == "blackhole" || value == "unstable" || value == "slice" || value == "spotlights" || value == "pour",
@@ -76,7 +83,9 @@ priv fn interface_saved(key: InterfaceKey) -> str
     if store_read(secret_join(root, "settings.json"), 65536, mut data) != .Present { return "" }
     let doc = std.json.Doc.new()
     if decode(mut doc, data.view_of(), detached_sink()) != .Ok || !doc.root().is_object() { return "" }
-    let value = (doc.root().get(legacy) ?? return "").as_str() ?? return ""
+    let node = doc.root().get(legacy) ?? return ""
+    let value = if key == .Orbit && node.is_number() { std.bytes.to_str(node.raw_bytes()) ?? return "" }
+        else { node.as_str() ?? return "" }
     if key == .Language && ui_language(value) is .Some(lang) {
         return if lang == .Russian { "ru" } else { "en" }
     }

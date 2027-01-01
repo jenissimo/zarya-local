@@ -52,7 +52,11 @@ local function build()
   if type(engine) ~= 'table' then return false end
   local settings = {effect=prefs.effect, last_scene=prefs.last_scene, fx_text=prefs.fx_text}
   settings.crt, settings.fx_juice = prefs.crt, prefs.fx_juice
+  settings.orbit_cell_aspect = prefs.orbit_cell_aspect
   engine.setting = function(name, value)
+    if name == 'orbit_cell_aspect' and value ~= nil then
+      prefs[name], changes[name] = value, tostring(value)
+    end
     if name == 'crt' and value ~= nil then prefs.crt, changes.crt = value, pack_crt(value) end
     if value ~= nil then settings[name] = value end
     if value ~= nil and (name == 'last_scene' or name == 'effect' or name == 'fx_text' or name == 'fx_juice') then
@@ -258,13 +262,19 @@ local function dispatch(action, name, data)
     return 'open'
   end
   if action == 'fx' then
-    if name == 'take' and (data == 'effect' or data == 'last_scene' or data == 'fx_text' or data == 'fx_juice' or data == 'crt') then
+    if name == 'take' and (data == 'effect' or data == 'last_scene' or data == 'fx_text' or data == 'fx_juice' or data == 'crt' or data == 'orbit_cell_aspect') then
       local value = changes[data]
       changes[data] = nil
       return value or 'none'
     end
     if opened then return 'error' end
     if name == 'language' then return build() and 'ok' or 'error' end
+    if name == 'restore_orbit' then
+      local ratio = tonumber(data)
+      if data ~= 'auto' and not (ratio and ratio >= 0.5 and ratio <= 4) then return 'error' end
+      prefs.orbit_cell_aspect = ratio or 'auto'
+      return build() and 'ok' or 'error'
+    end
     if name == 'juice' or name == 'restore_juice' then
       if data ~= 'full' and data ~= 'soft' and data ~= 'off' and (data ~= '' or name == 'restore_juice') then return 'error' end
       if not juice_loaded then
@@ -300,8 +310,17 @@ local function dispatch(action, name, data)
     return 'open'
   end
   if action == 'scene' then
+    if name == 'cell' and opened then
+      local w,h = data:match('^(%d+) (%d+)$')
+      w,h = tonumber(w),tonumber(h)
+      if w == 0 and h == 0 then core.app.cell_aspect = nil
+      elseif w and w > 0 and w <= 32767 and h <= 32767 and h*2 >= w and h <= w*4 then
+        core.app.cell_aspect = h/w
+      else return 'error' end
+      return 'ok'
+    end
     if name:match('^[1-7]$') and fx ~= 'crt' then name = 'other' end
-    if data ~= '' then return 'error' end
+    if data ~= '' and name ~= 'orbit' then return 'error' end
     if name == 'state' then return opened and 'open' or 'closed' end
     if name == 'animated' then return prefs.fx_text and prefs.fx_text ~= 'plain' and 'open' or 'closed' end
     if name == 'juice' then return prefs.fx_juice ~= 'off' and 'open' or 'closed' end
@@ -313,7 +332,11 @@ local function dispatch(action, name, data)
       fx = nil
       matrix = name == 'matrix' or name == 'matrix_load'
       loading_since = name == 'matrix_load' and true or nil
-      if name == 'open' then core.emit('open_scenes') else core.run(matrix and 'matrix' or 'orbit', '') end
+      if name == 'open' then core.emit('open_scenes')
+      else
+        local ok, message = core.run(matrix and 'matrix' or 'orbit', data)
+        if not ok or message then opened = false; return 'error' end
+      end
       opened, menu = true, false
       return 'open'
     end

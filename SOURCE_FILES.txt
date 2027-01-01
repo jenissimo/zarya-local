@@ -414,6 +414,7 @@ core/test/native_live.py
 core/test/native_markdown.py
 core/test/native_model.py
 core/test/native_network.py
+core/test/native_orbit.py
 core/test/native_output.py
 core/test/native_paste.py
 core/test/native_plugin_dialog.py

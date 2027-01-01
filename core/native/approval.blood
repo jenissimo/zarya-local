@@ -8,6 +8,9 @@ priv extern service ApprovalOS {
     fn handle(which: i32) -> Option<ApprovalHandle> = "GetStdHandle"
     fn mode(h: u64, mut bits: u32) -> i32 = "GetConsoleMode"
     fn info(h: u64, @ptr mut data: [u16]) -> i32 = "GetConsoleScreenBufferInfo"
+    fn window() -> u64 = "GetConsoleWindow"
+    fn visible(window: u64) -> i32 = "IsWindowVisible"
+    fn font(h: u64, maximum: i32, @ptr mut data: [u32]) -> i32 = "GetCurrentConsoleFontEx"
     fn flush(h: u64) -> i32 = "FlushConsoleInputBuffer"
     fn read(h: u64, @ptr mut event: [u32], n: u32, mut got: u32) -> i32 = "ReadConsoleInputW"
 }
