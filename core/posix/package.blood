@@ -6,7 +6,7 @@ Package {
     caps: [.Env, .Stdio, .Net, .Clock]
     ffi: Ffi {
         symbols: [
-            "@indirect", "zarya_root", "zarya_inspect", "zarya_release", "zarya_publish_new",
+            "@indirect", "zpl_open", "zpl_step", "zpl_close", "zarya_profiles", "zarya_root", "zarya_inspect", "zarya_release", "zarya_publish_new",
             "zarya_hold_version", "zarya_replace_version_named",
             "zarya_filter_run", "zarya_build_run",
             "zarya_interrupt_begin", "zarya_interrupt_poll", "zarya_interrupt_end",

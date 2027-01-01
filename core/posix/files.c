@@ -533,3 +533,72 @@ done:
 }
 
 #include "project_publish.c"
+
+// Profiles come only from explicitly named, external, operator-owned
+// directories. Keep the directory open throughout enumeration and copying.
+static int profile_order(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+int64_t zarya_profiles(int root, const char *src, uint64_t len, char *out, uint64_t cap) {
+    char path[Z_PATH_MAX+1], cwd[Z_PATH_MAX+1], actual[Z_PATH_MAX+1];
+    if (!src || !out || !len || len>Z_PATH_MAX || memchr(src,0,len) || !fd_path(root,cwd)) return -1;
+    memcpy(path,src,len); path[len]=0;
+    if (!clean_absolute(path)) return -1;
+    int fd=open("/", O_RDONLY|O_CLOEXEC|O_DIRECTORY);
+    if (fd<0) return -1;
+    struct stat dir={0}, check, project;
+    if (fstat(root,&project)) { close(fd); return -1; }
+    char *save=NULL;
+    for (char *p=strtok_r(path+1,"/",&save); p; p=strtok_r(NULL,"/",&save)) {
+        int next=openat(fd,p,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        close(fd);
+        if (next<0) return -1;
+        fd=next;
+        if (fstat(fd,&dir) || same_id(&dir,&project) || (dir.st_uid && dir.st_uid!=geteuid()) ||
+            ((dir.st_mode&0022) && !(dir.st_mode&S_ISVTX))) { close(fd); return -1; }
+    }
+    if (dir.st_uid!=geteuid() || (dir.st_mode&0022) || !fd_path(fd,actual) ||
+        within(cwd,actual) || within(actual,cwd)) { close(fd); return -1; }
+    DIR *d=fdopendir(fd);
+    if (!d) { close(fd); return -1; }
+    int64_t status=-1;
+    char *names[32];
+    size_t count=0, scanned=0, used=0;
+    for (;;) {
+        errno=0;
+        struct dirent *e=readdir(d);
+        if (!e) { if (errno) goto done; break; }
+        if (++scanned>16384) goto done;
+        size_t n=strlen(e->d_name);
+        if (n<4 || strcmp(e->d_name+n-4,".lua")) continue;
+        if (count==32 || !(names[count]=strdup(e->d_name))) goto done;
+        ++count;
+    }
+    qsort(names,count,sizeof names[0],profile_order);
+    for (size_t i=0;i<count;i++) {
+        struct stat a,b;
+        if (fstatat(fd,names[i],&a,AT_SYMLINK_NOFOLLOW) || !S_ISREG(a.st_mode) || a.st_nlink!=1 ||
+            a.st_uid!=geteuid() || (a.st_mode&0022) || a.st_size<0 || a.st_size>131072 ||
+            (uint64_t)a.st_size>=cap-used) goto done;
+        int file=openat(fd,names[i],O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
+        if (file<0) goto done;
+        if (fstat(file,&b) || !unchanged(&a,&b)) { close(file); goto done; }
+        size_t left=(size_t)a.st_size;
+        while (left) {
+            ssize_t got=read(file,out+used,left);
+            if (got<0 && errno==EINTR) continue;
+            if (got<=0 || memchr(out+used,0,(size_t)got)) { close(file); goto done; }
+            used+=(size_t)got; left-=(size_t)got;
+        }
+        int ok=!fstat(file,&b) && unchanged(&a,&b);
+        close(file);
+        if (!ok) goto done;
+        out[used++]=0;
+    }
+    if (!fstat(fd,&check) && unchanged(&dir,&check) && fd_path(fd,path) && !strcmp(path,actual))
+        status=(int64_t)used;
+done:
+    for (size_t i=0;i<count;i++) free(names[i]);
+    closedir(d);
+    return status;
+}

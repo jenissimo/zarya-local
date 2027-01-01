@@ -173,7 +173,7 @@ def project_sources(*, linux=False):
     included = blood_chat.CORE / 'posix' / 'project_publish.c'
     if not included.is_file() or included.is_symlink():
         raise ValueError('Missing checked project publication source.')
-    sources = ['files.c', 'session_store.c', 'filter.c', 'build.c', 'interrupt.c', 'reader_tty.c']
+    sources = ['files.c', 'session_store.c', 'filter.c', 'build.c', 'interrupt.c', 'reader_tty.c', 'plugin_vm.c']
     if linux:
         for header in LINUX_HEADERS:
             path = included.parent / header
@@ -181,7 +181,7 @@ def project_sources(*, linux=False):
                 raise ValueError('Missing checked Linux sandbox header.')
         sources.extend(['supervise_linux.c', 'sandbox_linux.c'])
     for name in sources:
-        source = blood_chat.CORE / 'posix' / name
+        source = blood_chat.CORE / ('native' if name == 'plugin_vm.c' else 'posix') / name
         if not source.is_file() or source.is_symlink():
             raise ValueError('Missing trusted POSIX project source.')
         yield source

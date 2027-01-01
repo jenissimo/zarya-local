@@ -326,7 +326,10 @@ def stage_sources(stage, library, agent=False, inspect=False):
             shutil.copy2(file, stage)
     stage_language(stage)
     if inspect:
-        for name in 'events message replay_rows path_parts inspect grep glob ignore_rules context_fold changes reader_cli reader_view intent_rules draft_review interview index_lower'.split():
+        adapter = (CORE / 'native/plugin.lua').read_text(encoding='utf-8')
+        (stage / 'profile_adapter.blood').write_text(
+            f'priv const PLUGIN_ADAPTER: str = {literal(adapter)}\n', encoding='utf-8')
+        for name in 'plugin events message replay_rows path_parts inspect grep glob ignore_rules context_fold changes reader_cli reader_view intent_rules draft_review interview index_lower'.split():
             shutil.copy2(CORE / 'native' / (name + '.blood'), stage)
     if agent:
         from blood_themes import stage_themes

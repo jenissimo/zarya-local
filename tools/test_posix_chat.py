@@ -52,13 +52,15 @@ class ObjectValidation(unittest.TestCase):
     def test_publication_include_required_before_compiling_project(self):
         root = self.root / "posix"
         root.mkdir()
+        (self.root / "native").mkdir()
+        (self.root / "native/plugin_vm.c").touch()
         for name in ("files.c", "session_store.c", "filter.c", "build.c", "interrupt.c", "reader_tty.c"):
             (root / name).write_text("", encoding="ascii")
         with patch.object(posix_chat.blood_chat, "CORE", self.root):
             with self.assertRaises(ValueError):
                 list(posix_chat.project_sources())
             (root / "project_publish.c").write_text("", encoding="ascii")
-            self.assertEqual([p.name for p in posix_chat.project_sources()], ["files.c", "session_store.c", "filter.c", "build.c", "interrupt.c", "reader_tty.c"])
+            self.assertEqual([p.name for p in posix_chat.project_sources()], ["files.c", "session_store.c", "filter.c", "build.c", "interrupt.c", "reader_tty.c", "plugin_vm.c"])
             linux = ["supervise_linux.h", "sandbox_linux.h", "build_seccomp.h", "build_cgroup.h", "supervise_linux.c", "sandbox_linux.c"]
             for name in linux:
                 with self.assertRaises(ValueError):
@@ -356,7 +358,7 @@ class MacLink(unittest.TestCase):
         self.meta(True)
         posix_chat.link_macos(self.objects, self.archive, self.output, project=True)
         sources = [Path(args[args.index('-c') + 1]).name for args, _, desc in calls if desc == 'Project source compile']
-        self.assertEqual(sources, ['files.c', 'session_store.c', 'filter.c', 'build.c', 'interrupt.c', 'reader_tty.c'])
+        self.assertEqual(sources, ['files.c', 'session_store.c', 'filter.c', 'build.c', 'interrupt.c', 'reader_tty.c', 'plugin_vm.c'])
         linked = next(args for args, _, desc in calls if desc == 'Chat link')
         self.assertIn('-mmacosx-version-min=15.0', linked)
         self.assertTrue(any(arg.endswith('files.o') for arg in linked))

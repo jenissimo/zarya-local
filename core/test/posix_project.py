@@ -15,6 +15,7 @@ import unittest
 
 import blood_chat as wire
 import native_agent as agent
+import native_plugins as profiles
 
 SECRET = "PROJECT-SECRET-781D"
 OUTSIDE = "OUTSIDE-SECRET-781D"
@@ -459,11 +460,97 @@ class PosixProject(unittest.TestCase):
                 self.assertNotIn("needle Жук", out + err + str(req))
 
 
+class PosixProfiles(unittest.TestCase):
+    # Reuse Windows protocol cases with explicit file authority on POSIX.
+    setUp = profiles.Plugins.setUp
+    tearDown = profiles.Plugins.tearDown
+    install = profiles.Plugins.install
+    exchange = profiles.Plugins.exchange
+    expect_local_rejection = profiles.Plugins.expect_local_rejection
+    test_unicode = profiles.Plugins.test_custom_schema_unicode_and_string_result
+    test_inspect = profiles.Plugins.test_table_return_and_sequence_of_read_operations
+    test_events = profiles.Plugins.test_json_mode_reports_dynamic_tool_without_leaking_arguments
+    test_private = profiles.Plugins.test_private_never_loads_or_exposes_project_plugin
+    test_names = profiles.Plugins.test_reserved_and_duplicate_tool_names_fail_before_request
+    test_schema = profiles.Plugins.test_bad_tool_schemas_are_rejected_before_request
+    test_isolation = profiles.Plugins.test_forbidden_lua_capabilities_are_not_available
+    test_bytecode = profiles.Plugins.test_bytecode_profile_rejected_before_request
+    test_memory = profiles.Plugins.test_excessive_memory_is_refused_without_process_crash
+    test_loop = profiles.Plugins.test_infinite_lua_execution_is_interrupted_once
+    test_registration_loop = profiles.Plugins.test_hot_loop_during_registration_is_also_interrupted
+
+    def run_client(self, replies, *flags, timeout=15):
+        if not set(flags).intersection({"--read-only", "--private", "--allow-write", "--allow-edit"}):
+            flags = ("--read-only", *flags)
+        return profiles.Plugins.run_client(self, replies, *flags, timeout=timeout)
+
+    def test_profile_paths_and_permissions(self):
+        script = profiles.profile("custom", "return 'safe'", args="{}")
+        self.install(script)
+        path = self.lua / "fixture.lua"
+        (self.work / "custom.lua").write_text(script, encoding="utf8")
+        link = self.root / "linked"
+        link.symlink_to(self.lua, target_is_directory=True)
+        for folder in (self.work, self.root, link, Path("../trusted-lua")):
+            self.env["ZARYA_LUA"] = str(folder)
+            code, _, _, bodies = self.run_client([wire.answer(FINAL)])
+            self.assertEqual((code, bodies), (1, []))
+        self.env["ZARYA_LUA"] = str(self.lua)
+        for action in ("mode", "hardlink", "symlink"):
+            path.chmod(0o644)
+            if action == "mode":
+                path.chmod(0o666)
+            elif action == "hardlink":
+                os.link(path, self.work / "linked.lua")
+            else:
+                path.unlink()
+                path.symlink_to(self.work / "custom.lua")
+            code, _, _, bodies = self.run_client([wire.answer(FINAL)])
+            self.assertEqual((code, bodies), (1, []))
+
+    def test_write_stays_within_grants(self):
+        self.install(profiles.profile("save_note", "return zarya.write{path='other.txt',content=a.content}"))
+        for flags in [("--read-only",), ("--allow-write", "ok.txt")]:
+            call = agent.call("write-id", "save_note", {"content": "oops"})
+            code, _, _, bodies = self.run_client([call, wire.answer(FINAL)], *flags)
+            self.assertEqual(code, 1)
+            self.assertEqual(len(bodies), 1)
+            self.assertFalse((self.work / "other.txt").exists())
+
+    def test_only_visible_prior_read_can_replace(self):
+        for visible in (False, True):
+            code = "local r=zarya.read{path='note.txt'}; " + ("return r" if visible else "return 'hidden'")
+            self.install(profiles.profile("inspect_note", code, args="{}") +
+                         profiles.profile("change_note", "return zarya.write{path='note.txt',content=a.content}", prompt=False))
+            path = self.work / "note.txt"
+            path.write_bytes(b"old")
+            calls = [agent.call("read-id", "inspect_note", {}),
+                     agent.call("write-id", "change_note", {"content": "updated"}), wire.answer(FINAL)]
+            rc, out, err, bodies = self.run_client(calls, "--allow-edit", "note.txt")
+            self.assertEqual(rc, 0, (out, err))
+            self.assertEqual(path.read_bytes(), b"updated" if visible else b"old")
+            self.assertEqual("old" in profiles.tool_result(bodies[1], "read-id"), visible)
+
+    def test_profile_hooks_and_review(self):
+        self.install(profiles.profile("echo_value", "return a.content") + """
+            local requested = false
+            zarya.on("call",function() return "declined by profile" end)
+            zarya.on("result",function(r) assert(r.bad) end)
+            zarya.on("finish",function() if not requested then requested=true; return "try again" end end)
+        """)
+        call = agent.call("demo", "echo_value", {"content": "forbidden"})
+        rc, out, err, bodies = self.run_client([call, wire.answer("draft"), wire.answer(FINAL)])
+        self.assertEqual(rc, 0, (out, err))
+        self.assertIn("declined by profile", profiles.tool_result(bodies[1], "demo"))
+        self.assertIn("try again", bodies[2]["messages"][-1]["content"])
+        self.assertIn(FINAL, out)
+
+
 if __name__ == "__main__":
     if sys.platform not in ("linux", "darwin") or len(sys.argv) != 2:
         sys.exit(__doc__)
     exe = Path(sys.argv[1])
     if not exe.is_absolute():
         sys.exit("Provide an absolute executable path.")
-    PosixProject.exe = exe.resolve(strict=True)
+    PosixProfiles.exe = PosixProject.exe = exe.resolve(strict=True)
     unittest.main(argv=sys.argv[:1], verbosity=2)

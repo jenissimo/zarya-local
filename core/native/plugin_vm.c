@@ -2,9 +2,22 @@
 // LuaJIT profile VM. The caller must serialize access and pass only handles
 // returned by zpl_open. The trusted adapter must sandbox each plugin and must
 // propagate hook errors out of coroutine.resume; see the contract below.
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <stdint.h>
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <stdint.h>
+static uint64_t z_ticks(void) { return GetTickCount64(); }
+#else
+#include <time.h>
+static uint64_t z_ticks(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) return UINT64_MAX;
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+#endif
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,7 +66,7 @@ typedef struct {
     int dispatcher;
     int bad;
     unsigned ticks;
-    ULONGLONG started;
+    uint64_t started;
 } ProfileVM;
 
 typedef struct {
@@ -102,7 +115,7 @@ static void z_hook(lua_State *L, lua_Debug *ar) {
     if (!vm) return;
     vm->ticks++;
     if (vm->bad || vm->ticks >= Z_INSTRUCTION_TICKS ||
-        GetTickCount64() - vm->started >= Z_DEADLINE_MS) {
+        z_ticks() - vm->started >= Z_DEADLINE_MS) {
         vm->bad = 1;
         lua_pushboolean(L, 0);
         (void)lua_error(L);
@@ -167,10 +180,10 @@ uint64_t zpl_open(const uint8_t *trusted_adapter, uint64_t size) {
         free(vm);
         return 0;
     }
-    vm->started = GetTickCount64();
+    vm->started = z_ticks();
     OpenArgs args = {vm, trusted_adapter, (size_t)size};
     int status = lua_cpcall(vm->L, z_open_call, &args);
-    if (status || vm->bad || GetTickCount64() - vm->started >= Z_DEADLINE_MS) {
+    if (status || vm->bad || z_ticks() - vm->started >= Z_DEADLINE_MS) {
         lua_close(vm->L);
         free(vm);
         return 0;
@@ -193,9 +206,9 @@ int64_t zpl_step(uint64_t handle, const uint8_t *op, uint64_t olen,
                      (size_t)olen, (size_t)nlen, (size_t)dlen,
                      output, (size_t)cap, -1};
     vm->ticks = 0;
-    vm->started = GetTickCount64();
+    vm->started = z_ticks();
     int status = lua_cpcall(vm->L, z_step_call, &args);
-    if (status || vm->bad || GetTickCount64() - vm->started >= Z_DEADLINE_MS) {
+    if (status || vm->bad || z_ticks() - vm->started >= Z_DEADLINE_MS) {
         vm->bad = 1;
         return -1;
     }

@@ -254,6 +254,7 @@ core/posix/interrupt.blood
 core/posix/interrupt.c
 core/posix/main.blood
 core/posix/package.blood
+core/posix/profiles.blood
 core/posix/project_publish.c
 core/posix/reader_tty.blood
 core/posix/reader_tty.c

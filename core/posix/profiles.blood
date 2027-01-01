@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only a one-shot project request can enter this host. No executable,
+// directory or extra file capability can be supplied by the profile.
+priv fn plugin_sources(raw: str) -> Option<Vec<str>> needs { ProjectFs } {
+    if raw == "" || raw.len() > 32767 || raw.starts_with(":") || raw.ends_with(":") || raw.contains("::") { return .None }
+    let project = project_root() ?? return .None
+    defer { let _ = project_close(project) }
+    let all: Vec<str> = []
+    let total = 0u64
+    let dirs = 0u64
+    for path in std.text.split(raw, ":") {
+        dirs += 1
+        if dirs > 32 { return .None }
+        let cap = 524288 + 32 - total
+        let buf = std.bytes.Bytes.new()
+        buf.resize(cap, 0)
+        let n = ProjectFs.profiles(project.fd, path, path.len(), mut buf.slice_mut(0, cap), cap)
+        if n < 0 || n.to_u64() > cap { return .None }
+        let start = 0u64
+        for i in 0..n.to_u64() {
+            if buf.view_of()[i] != 0 { continue }
+            let text = std.bytes.to_str(buf.view_of()[start..i]) ?? return .None
+            total += text.len()
+            if total > 524288 || all.len() >= 32 { return .None }
+            all.push(text.clone())
+            start = i + 1
+        }
+        if start != n.to_u64() { return .None }
+    }
+    if all.len() == 0 { return .None }
+    .Some(move all)
+}
+
+priv fn profile_call(id: str, name: str, args: str) -> ProjectCall {
+    ProjectCall { id: id.clone(), name: name.clone(), args: args.clone(), input: ToolInput {} }
+}
+
+priv const PROFILE_ERROR: str = "Lua tool failed or exceeded a limit. Check any earlier file operations."
+
+priv fn profile_run(vm: u64, name: str, settings: Options, project: ProjectRoot,
+                    batch_start: u64, proof: u64, mut held: Vec<PosixVersion>,
+                    mut attempted: bool, mut actions: u64, mut bad: bool) -> Option<str>
+    needs { PluginApi, SseHost, ProjectFs, std.sys.Stdio }
+{
+    let veto = plugin_step(vm, "before", name, "", 4096) ?? return .None
+    if veto != "" {
+        if plugin_step(vm, "skip", name, "", 1) != .Some("") { return .None }
+        bad = true
+        return .Some("error: $veto")
+    }
+    let response = plugin_step(vm, "run", name, "", 524288) ?? return .None
+    let failed = ""
+    let steps = 0u64
+    loop {
+        let end = response.find("\n") ?? return .None
+        let op = response[..end].clone()
+        let data = response[end+1..].clone()
+        if op == "ok" || op == "bad" || op == "direct" {
+            bad = op == "bad" || failed != ""
+            return .Some(if failed != "" { failed.clone() } else { data.clone() })
+        }
+        actions += 1
+        steps += 1
+        if actions > 128 || steps > 32 || (!inspecting(op) && op != "write" && op != "edit") { return .None }
+        let inner = new_answer()
+        let key = std.bytes.Bytes.new()
+        key.push_str(op)
+        let args = std.bytes.Bytes.new()
+        args.push_str(data)
+        inner.calls.push(SseCall { id: "operation", name: key, args })
+        let batch = inspection_batch(inner, settings.writable.view_linear(), settings.editable.view_linear(), [], false, false) ?? return .None
+        let c = batch[0]
+        let ok = false
+        let uncertain = false
+        let value = if !inspecting(op) && failed != "" {
+            "error: a previous operation failed"
+        } else if c.creation is .Some(file) {
+            attempted = true
+            posix_create(project, file, mut uncertain)
+        } else if c.change is .Some(edit) {
+            attempted = true
+            posix_replace(project, edit, batch_start, mut held, mut uncertain)
+        } else if op == "read" && settings.editable.len() != 0 {
+            posix_observe(project, c.input, settings.editable.view_linear(), proof, mut held, mut ok) catch {
+                ProjectLimit {} => "error: project file exceeds the inspection limit"
+            }
+        } else {
+            tool_inspect(project, op, c.input, mut ok) catch {
+                ProjectLimit {} => "error: project file or directory exceeds the inspection limit"
+            }
+        }
+        if uncertain { return .None }
+        let status = posix_result_fields(op, value, ok)
+        if status.bad && failed == "" { failed = value.clone() }
+        response = plugin_step(vm, "reply", if status.bad { "bad" } else { "ok" }, value, 524288) ?? return .None
+        // Only an unchanged, visible read can authorize a subsequent replacement.
+        if op == "read" && !status.bad {
+            let path = c.input.path
+            if failed == "" && response == "direct\n$value" { return .Some("Read $path\n$value") }
+            let canonical = posix_create_name(path) ?? ""
+            if posix_take_version(mut held, canonical) is .Some(old) { let _ = ProjectFs.release(old.fd) }
+        }
+    }
+}

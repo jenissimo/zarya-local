@@ -108,7 +108,7 @@ class Bench(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.object(bench, "_client", fake), \
                 patch.dict(os.environ, dict(ZARYA_EFFORT="low", LUA_INIT="unsafe", HF_TOKEN="secret")):
             prefix = Path(tmp)
-            (prefix / ("zarya.exe" if os.name == "nt" else "zarya")).touch()
+            (prefix / ("zarya.exe" if os.name == "nt" else "zarya-posix")).touch()
             (prefix / "local-model.json").write_bytes(b"invalid")
             result = bench.run(prefix, 1234, "test", 8192, "deps-v1", 10)
             self.assertTrue(result["timeout"])
@@ -116,7 +116,7 @@ class Bench(unittest.TestCase):
             self.assertEqual((prefix / "local-model.json").read_bytes(), b"invalid")
             self.assertFalse(seen[0].exists())
 
-    @unittest.skipUnless(os.environ.get("ZE_BENCH_PREFIX"), "Set ZE_BENCH_PREFIX to test the Rust client")
+    @unittest.skipUnless(os.environ.get("ZE_BENCH_PREFIX"), "Set ZE_BENCH_PREFIX to test the installed client")
     def test_loopback_client(self):
         prefix = Path(os.environ["ZE_BENCH_PREFIX"])
         for name in bench.TASKS:
@@ -161,6 +161,11 @@ class Bench(unittest.TestCase):
                         thread.join()
                 self.assertTrue(result["passed"], result)
                 self.assertEqual(len(calls), 3)
+                for request in calls:
+                    self.assertEqual({item["function"]["name"] for item in request["tools"]},
+                                     {case.read, case.save})
+                    self.assertIn(case.read, request["messages"][0]["content"])
+                    self.assertIn(case.save, request["messages"][0]["content"])
                 self.assertEqual(result["calls"], 2)
                 self.assertEqual(result["decode_tps"], 200)
                 self.assertEqual(result["cached_tokens"], 80)

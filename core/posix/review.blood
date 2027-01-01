@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Only the current task owns an approval. Session replay supplies messages only.
 priv struct TaskReview {
+    profile: ToolProfile = ToolProfile {}
     spec: SpecState = SpecState {}
     leave: bool = false
     cancelled: bool = false

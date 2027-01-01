@@ -6,6 +6,25 @@ For English or Russian interface text, set `ZARYA_LANG=en` or `ZARYA_LANG=ru` at
 
 For a single project task, use `--read-only --json -p "Inspect this project"` to stream one JSON object per line on stdout. The shared Windows event format includes inference timings, answers, tool arguments and results, and a final `end` event. Treat the stream as project data, since it may contain file contents. Diagnostics use stderr. Interactive and private chat reject `--json`.
 
+## External tool profiles
+
+For one project request, set ZARYA_LUA to an absolute directory outside the project. Separate multiple directories with a colon. The profile replaces the default tool list. A minimal example in a file named inspect.lua follows.
+
+~~~lua
+zarya.tool {
+  name = "read_notes", description = "Read notes.txt",
+  run = function() return zarya.read {path = "notes.txt"} end,
+}
+~~~
+
+~~~sh
+ZARYA_LUA="$HOME/zarya-tools" zarya-posix --read-only --json -p "Summarize my notes"
+~~~
+
+Use trusted directories owned by your account. Symlinks, hard-linked scripts and group- or world-writable profiles are rejected. The client loads up to 32 text files ending in .lua in bytewise name order within each directory, with a limit of 128 KiB per file and 512 KiB in total. The shared LuaJIT adapter limits memory and instruction count. Operations use the same read, ls, find, grep, write and edit checks as direct calls. Grant creation or replacement explicitly. Only a full read returned directly to the model in a previous request can authorize replacement.
+
+Private chat ignores ZARYA_LUA. Unset it before using interactive project mode, journals, filters or builds. A plugin error can occur after a successful file operation. Inspect the project and recovery copies before retrying.
+
 ## Build
 
 On Linux x64 and Apple Silicon the unified launcher selects Blood by default. The existing Rust client can still be built separately from a full checkout with `tools/project.py`. Use a different directory for each installation.
