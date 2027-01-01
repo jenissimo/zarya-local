@@ -155,13 +155,43 @@ def preview_executable(prefix):
     return exe
 
 
+def regression(exe, *, kernel=None, bwrap=None):
+    """Exercise an already validated preview with temporary projects and a local model."""
+    if sys.flags.optimize:
+        raise ValueError('Run the regression without Python optimization')
+    root = Path(__file__).resolve().parents[1]
+    cases = [('files', [])] + [(name, [str(exe)]) for name in ('project', 'sessions', 'create', 'replace')]
+    if sys.platform == 'linux':
+        cases += [('sandbox', []), ('filter', [str(exe)]),
+                  ('build', [str(exe)] + (['--bwrap', str(bwrap)] if bwrap else []))]
+        if kernel:
+            cases.append(('sandbox', ['--kernel', str(kernel), '--client', str(exe)]))
+    for case, args in cases:
+        script = root / 'core/test' / f'posix_{case}.py'
+        print(f'POSIX Blood regression · {script.name}', flush=True)
+        subprocess.run([sys.executable, '-B', '-X', 'utf8', str(script), *args],
+                       cwd=root, check=True, timeout=300, stdin=subprocess.DEVNULL)
+
+
 def check(action, options):
     parser = argparse.ArgumentParser(prog=f'zarya.py {action}', allow_abbrev=False)
     parser.add_argument('--preview', required=True, action='store_true')
     parser.add_argument('--prefix', required=True, type=Path, help='Trusted POSIX preview installation')
     if action == 'check':
         parser.add_argument('--offline', action='store_true', help='Preview checks are always offline')
+        parser.add_argument('--full', action='store_true',
+                            help='Also run project and session tests, and Linux sandbox probes. Requires cc.')
+        parser.add_argument('--kernel', type=Path, help='Trusted Linux kernel for additional offline QEMU checks')
+        parser.add_argument('--bwrap', type=Path, help='Trusted Bubblewrap executable for Linux build tests')
     args = parser.parse_args(options)
+    if action == 'check':
+        for key in ('kernel', 'bwrap'):
+            path = getattr(args, key)
+            if path is not None:
+                if not args.full or sys.platform != 'linux':
+                    parser.error(f'--{key} requires --full on Linux')
+                if not path.is_absolute() or not path.is_file() or (key == 'bwrap' and not os.access(path, os.X_OK)):
+                    parser.error(f'--{key} requires an absolute path to a trusted local file')
     exe = preview_executable(args.prefix)
     print(f'POSIX Blood preview at {exe}', flush=True)
     if action == 'doctor':
@@ -172,6 +202,8 @@ def check(action, options):
             print(f'Scripted local model asked the client to read probe.txt and replied {ANSWER}.')
         else:
             print('Offline project read and loopback checks passed.')
+            if args.full:
+                regression(exe, kernel=args.kernel, bwrap=args.bwrap)
     return 0
 
 

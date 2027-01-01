@@ -54,6 +54,52 @@ class PreviewSetup(unittest.TestCase):
         with open(src, 'rb') as source, open(dest, 'xb') as target:
             target.write(source.read())
 
+    def test_full_regression_runs_each_script_with_its_own_interface(self):
+        exe = self.prefix / 'zarya-posix'
+        for system in ('linux', 'darwin'):
+            with self.subTest(system=system), patch.object(setup.sys, 'platform', system), \
+                 patch.object(setup, 'preview_executable', return_value=exe), \
+                 patch.object(setup, 'smoke') as smoke, patch.object(setup.subprocess, 'run') as run, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                setup.check('check', ['--preview', '--prefix', str(self.prefix), '--offline', '--full'])
+                smoke.assert_called_once_with(exe)
+                expected = ['files', 'project', 'sessions', 'create', 'replace']
+                if system == 'linux':
+                    expected += ['sandbox', 'filter', 'build']
+                self.assertEqual(len(run.call_args_list), len(expected))
+                for case, call in zip(expected, run.call_args_list):
+                    cmd = call.args[0]
+                    self.assertEqual(Path(cmd[4]).name, f'posix_{case}.py')
+                    self.assertEqual(cmd[5:], [] if case in ('files', 'sandbox') else [str(exe)])
+                    self.assertTrue(call.kwargs['check'])
+                    self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
+
+    def test_optional_guest_and_bwrap_are_explicit_and_linux_only(self):
+        exe = self.prefix / 'zarya-posix'
+        base = ['--preview', '--prefix', str(self.prefix)]
+        extras = ['--kernel', str(self.source), '--bwrap', str(self.archive)]
+        with patch.object(setup, 'preview_executable', return_value=exe) as get, \
+             patch.object(setup, 'smoke'), patch.object(setup.os, 'access', return_value=True), \
+             patch.object(setup.subprocess, 'run') as run, contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for system, invalid in [('linux', extras), ('darwin', ['--full', *extras]),
+                                    ('linux', ['--full', '--kernel', 'relative'])]:
+                with patch.object(setup.sys, 'platform', system), self.assertRaises(SystemExit):
+                    setup.check('check', base + invalid)
+            get.assert_not_called()
+            with patch.object(setup.sys, 'platform', 'linux'):
+                setup.check('check', base + ['--full', *extras])
+            cases = [call.args[0][5:] for call in run.call_args_list]
+            self.assertEqual(cases[-2], [str(exe), '--bwrap', str(self.archive)])
+            self.assertEqual(cases[-1], ['--kernel', str(self.source), '--client', str(exe)])
+            self.assertEqual(cases[5], [])
+
+    def test_full_regression_stops_on_a_failed_suite(self):
+        with patch.object(setup.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'cc')) as run, \
+             contextlib.redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+            setup.regression(self.prefix / 'zarya-posix')
+        self.assertEqual(run.call_count, 1)
+
     def test_linux_static_archive_publishes_only_after_smoke(self):
         self.manifest()
         observed = []

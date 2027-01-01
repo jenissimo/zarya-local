@@ -54,9 +54,12 @@ To install the project preview in a new directory, use the source tree correspon
 python3 -B zarya.py setup --preview --objects out/inspect/linux-x64 --luajit /trusted/path/libluajit.a --prefix out/preview
 python3 -B zarya.py doctor --preview --prefix out/preview
 python3 -B zarya.py check --preview --offline --prefix out/preview
+python3 -B zarya.py check --preview --offline --full --prefix out/preview
 python3 -B zarya.py run --preview --prefix out/preview -- --read-only
 out/preview/zarya-posix --version
 ~~~
+
+The optional `--full` check requires a C compiler and runs the filesystem, project, session, creation and replacement suites. On Linux it also probes process isolation, filtering and builds. Read the skip reports. Linux without Landlock ABI 3 cannot demonstrate filter enforcement on the host. Add `--kernel /trusted/path/vmlinuz` for a separate run with the installed client inside a networkless QEMU guest. Add `--bwrap /usr/bin/bwrap` to exercise isolated builds on a compatible Linux host. Both flags require trusted local files and absolute paths.
 
 This route also accepts `--luajit-source` with the pinned local archive. On Apple Silicon use the `macos-arm64` project objects on macOS 15 or later. The installer checks architecture and profile, links, runs a two-request read-only test against a local scripted server, then publishes a new directory. No weights or Cargo are needed. Use trusted inputs because object metadata alone cannot prove their source revision. The existing launcher stays in place.
 
