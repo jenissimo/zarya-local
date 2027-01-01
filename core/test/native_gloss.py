@@ -79,7 +79,7 @@ class Gloss(unittest.TestCase):
         app.key("/gloss\r")
         self.expect(app, "Which document?")
         self.expect(app, "1. new.md")
-        self.assertIn("2. old.md", app.screen())
+        self.expect(app, "2. old.md")
         self.assertNotIn("secret.md", app.screen())
         app.key("1\r")
         self.expect(app, "NEW_DOCUMENT_817")
