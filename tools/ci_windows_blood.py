@@ -8,6 +8,7 @@ Requires the Windows x64 SDK/LLVM and a sandbox-compatible Git Bash. All
 inputs are local. No model weights or network downloads are requested.
 """
 import argparse
+import ctypes
 import os
 from pathlib import Path
 import platform
@@ -59,7 +60,29 @@ def environment(bash):
     return env
 
 
-def pipeline(compiler, luajit_source, bash, *, legacy=None):
+def psec_version_supported():
+    try:
+        library = ctypes.WinDLL('processmodel.dll', winmode=0x800)  # System32 only
+    except OSError as error:
+        if error.winerror == 126:
+            return False
+        raise
+    try:
+        supported = library.IsProcessSecurityEnvironmentVersionSupported
+        library.CreateProcessSecurityEnvironment
+        library.CloseProcessSecurityEnvironment
+    except AttributeError:
+        return False
+    supported.argtypes = (ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint32))
+    supported.restype = ctypes.c_int32
+    available, minor = ctypes.c_uint8(), ctypes.c_uint32()
+    status = supported(1, ctypes.byref(available), ctypes.byref(minor))
+    if status < 0:
+        raise OSError(f'Windows PSEC version query returned 0x{status & 0xffffffff:08x}')
+    return bool(available.value and minor.value >= 1)
+
+
+def pipeline(compiler, luajit_source, bash, *, legacy=None, allow_missing_psec=False):
     if sys.platform != 'win32' or platform.machine().lower() not in ('amd64', 'x86_64'):
         raise ValueError('Run this regression on Windows x64')
     if sys.flags.optimize:
@@ -101,7 +124,13 @@ def pipeline(compiler, luajit_source, bash, *, legacy=None):
             raise ValueError('Fresh native build did not produce the expected client')
         # native_check covers the tools suite, scripted bench, reader frozen
         # corpus and the full native + PSEC groups; setup already runs smoke.
-        run([src / 'zarya.py', 'check', '--prefix', prefix, '--offline', '--wall'], src, timeout=3600)
+        checks = [src / 'zarya.py', 'check', '--prefix', prefix, '--offline']
+        if not allow_missing_psec or psec_version_supported():
+            checks.append('--wall')
+        else:
+            print('::warning::Windows System32 lacks PSEC v1.1; full PSEC suites require a compatible Windows host.',
+                  flush=True)
+        run(checks, src, timeout=3600)
         if legacy is not None:
             for script in ('native_sessions.py', 'native_recovery.py'):
                 run([src / 'core/test' / script, exe, legacy], src, timeout=600)
@@ -138,8 +167,11 @@ def main():
     parser.add_argument('--luajit-source', type=Path, required=True)
     parser.add_argument('--bash', type=Path, required=True)
     parser.add_argument('--legacy', type=Path, help='Trusted previous Windows client with its original Lua files')
+    parser.add_argument('--allow-missing-psec', action='store_true',
+                        help='Continue the remaining suites when Windows lacks the PSEC v1.1 API')
     args = parser.parse_args()
-    pipeline(args.compiler, args.luajit_source, args.bash, legacy=args.legacy)
+    pipeline(args.compiler, args.luajit_source, args.bash, legacy=args.legacy,
+             allow_missing_psec=args.allow_missing_psec)
 
 
 if __name__ == '__main__':

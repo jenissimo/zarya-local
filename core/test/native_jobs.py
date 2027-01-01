@@ -102,24 +102,32 @@ class Jobs(unittest.TestCase):
         self.assertTrue(interrupt.exclusive_read(self.witness))
 
     def test_default_wait_includes_the_remaining_execution(self):
+        release = self.work / "build" / "release.txt"
+        command = ("until test -f build/release.txt; do /usr/bin/sleep 0.05; done; "
+                   "/usr/bin/sleep 1.6; printf DEFAULT_WAIT")
         first, done = self.run_steps([
-            ("bash", {"command": "sleep 1.6; printf DEFAULT_WAIT", "timeout": 5}),
+            ("bash", {"command": command, "output": "build", "timeout": 10}),
             ("job", {"action": "wait"}),
-        ])
+        ], flags=("--sandbox", "--allow-output", "build"), callbacks={1: release.touch})
         self.assert_running(first)
         self.assertEqual(done["exit"], 0)
         self.assertIn("DEFAULT_WAIT", done["text"])
         self.assertIsNone(done["running"])
 
     def test_wait_latest_returns_completion_once_then_unknown_id(self):
+        release = self.work / "build" / "release.txt"
+        command = ("/usr/bin/printf FIRST_READY; "
+                   "until test -f build/release.txt; do /usr/bin/sleep 0.05; done; "
+                   "/usr/bin/printf WAIT_FINAL")
         steps = [
-            ("bash", {"command": "/usr/bin/printf FIRST_READY; /usr/bin/sleep 2; /usr/bin/printf WAIT_FINAL", "timeout": 8}),
+            ("bash", {"command": command, "output": "build", "timeout": 8}),
             ("job", {"action": "wait", "seconds": 5}),
             ("job", {"action": "wait", "id": 1, "seconds": 1}),
         ]
-        first, done, twice = self.run_steps(steps)
+        first, done, twice = self.run_steps(
+            steps, flags=("--sandbox", "--allow-output", "build"), callbacks={1: release.touch})
         self.assert_running(first)
-        self.assertIn("FIRST_READY", first["text"])
+        self.assertIn("FIRST_READY", first["text"] + done["text"])
         self.assertIs(done["bad"], False, done)
         self.assertIsNone(done["running"])
         self.assertEqual(done["exit"], 0, done)

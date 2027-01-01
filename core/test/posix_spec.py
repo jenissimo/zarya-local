@@ -176,7 +176,7 @@ class PosixSpec(unittest.TestCase):
         os.write(self.master, b"/cancel\n/exit\n")
         self.assertEqual(self.client.wait(timeout=5), 0)
         # The project line editor can own raw input between prompts.
-        self.assertEqual(termios.tcgetattr(slave), attrs)
+        self.assertEqual(fixture.terminal_settings(termios.tcgetattr(slave)), fixture.terminal_settings(attrs))
         self.assertEqual(len(self.requests), 2)
         second = self.requests[1][2]
         self.check_review(second)

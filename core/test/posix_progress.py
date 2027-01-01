@@ -22,6 +22,7 @@ import unittest
 import blood_chat as wire
 import native_agent as agent
 import posix_interrupt as interrupt
+import posix_project as project
 
 
 FINAL = b"COMPLETED-ANSWER-49"
@@ -69,15 +70,8 @@ class PosixProgress(unittest.TestCase):
             self.assertNotIn(marker, output)
 
     def assert_terminal_restored(self):
-        after = termios.tcgetattr(self.master)
-        before = self.original_mode.copy()
-        if sys.platform == "darwin":
-            # XNU reports PENDIN as transient input-queue state, not a user
-            # terminal setting. All configurable flags remain exact checks.
-            pendin = getattr(termios, "PENDIN", 0x20000000)
-            after[3] &= ~pendin
-            before[3] &= ~pendin
-        self.assertEqual(after, before)
+        self.assertEqual(project.terminal_settings(termios.tcgetattr(self.master)),
+                         project.terminal_settings(self.original_mode))
 
     def request(self, question):
         conn, _ = self.server.accept()

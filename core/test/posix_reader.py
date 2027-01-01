@@ -126,7 +126,7 @@ class PosixReader(unittest.TestCase):
         while select.select([self.master], [], [], 0)[0]:
             tail += os.read(self.master, 65536)
         self.assertIn(b"\x1b[?1049l", tail)
-        self.assertEqual(termios.tcgetattr(self.slave), self.original)
+        self.assertEqual(project.terminal_settings(termios.tcgetattr(self.slave)), project.terminal_settings(self.original))
 
     def test_pty_search_headings_source_and_quit(self):
         self.open_reader()
@@ -202,7 +202,7 @@ class PosixReader(unittest.TestCase):
         self.open_reader()
         self.client.send_signal(signal.SIGTERM)
         self.assertEqual(self.client.wait(timeout=5), -signal.SIGTERM)
-        self.assertEqual(termios.tcgetattr(self.slave), self.original)
+        self.assertEqual(project.terminal_settings(termios.tcgetattr(self.slave)), project.terminal_settings(self.original))
 
 
 if __name__ == "__main__":

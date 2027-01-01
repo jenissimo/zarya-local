@@ -24,6 +24,15 @@ FINAL = "Готово, проверено 🐈"
 QUESTION = "Проверь дерево проекта 🐾"
 
 
+def terminal_settings(attrs):
+    """Ignore only Darwin's transient PENDIN state when comparing settings."""
+    result = attrs.copy()
+    if sys.platform == "darwin":
+        import termios
+        result[3] &= ~getattr(termios, "PENDIN", 0x20000000)
+    return result
+
+
 def tools(request):
     return {item["function"]["name"] for item in request.get("tools", [])}
 

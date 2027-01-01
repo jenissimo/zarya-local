@@ -113,7 +113,7 @@ jobs:
           @echo off
           call "$visualStudio\VC\Auxiliary\Build\vcvars64.bat"
           if errorlevel 1 exit /b %errorlevel%
-          python -B -X utf8 tools\ci_windows_blood.py --compiler "$sdk" --luajit-source "$lua" --bash "$bash"
+          python -B -X utf8 tools\ci_windows_blood.py --compiler "$sdk" --luajit-source "$lua" --bash "$bash" --allow-missing-psec
           "@ | Set-Content -LiteralPath $run -Encoding Ascii
           & cmd.exe /d /c $run
           exit $LASTEXITCODE
