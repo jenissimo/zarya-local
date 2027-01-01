@@ -113,6 +113,10 @@ function matrix(){
  line('От запуска до выхода',r=>r.wall_ms);
  line('Создание процесса',r=>r.spawned_ms,2);
  line('До первого запроса',r=>r.arrivals_ms[0]);
+ if(h.event_clock){
+  const gaps=[0,1].map(client=>stat(valid.flatMap(pair=>pair[client].result_to_request_ms??[]),$('stat').value));
+  values('От наблюдения результата до следующего запроса',gaps,2);
+ }
  line('Первый фрагмент модели¹',r=>h.live?r.metrics.ttft_ms:null);
  line('Все запросы к модели',r=>r.metrics.model_ms);
  line('Подготовка запроса',r=>r.metrics.prompt_ms);

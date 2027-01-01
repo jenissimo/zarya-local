@@ -6,6 +6,7 @@ import argparse
 from collections import defaultdict, deque
 import json
 import math
+from pathlib import PureWindowsPath
 
 
 # Public reports may include built-in tool labels only. Model-supplied and
@@ -15,6 +16,21 @@ _TOOLS = frozenset({
     "agent", "subagent", "access", "ask_user", "choose_workflow", "start_intent",
     "show_document", "chart",
 })
+
+_PROGRAMS = frozenset({
+    "bash", "bjq", "bsort", "bwc", "cat", "cmd", "find", "findstr", "git",
+    "ls", "powershell", "pwsh", "python", "python3", "rg", "uniq", "wc", "where",
+})
+
+
+def _bash_kind(args):
+    if not isinstance(args, dict):
+        return None
+    argv = args.get("argv")
+    if isinstance(argv, list) and argv and isinstance(argv[0], str):
+        name = PureWindowsPath(argv[0]).name.casefold().removesuffix(".exe")
+        return name if name in _PROGRAMS else "other argv"
+    return "shell command" if isinstance(args.get("command"), str) else None
 
 
 def _count(*values):
@@ -83,13 +99,16 @@ def summarize(events: list[dict]) -> dict:
             if not isinstance(name, str) or name not in _TOOLS:
                 name = "unknown"
             # Result events carry no ID. A helper may finish inside an outer call.
-            pending[event.get("inner") is True].append(name)
+            program = _bash_kind(event.get("args")) if name == "bash" else None
+            pending[event.get("inner") is True].append((name, program))
         elif kind == "result":
             queue = pending[event.get("inner") is True]
-            name = queue.popleft() if queue else "unknown"
+            name, program = queue.popleft() if queue else ("unknown", None)
             ms = _ms(event.get("seconds"), 1000)
             bad = event.get("bad")
             row = dict(kind=name, ms=ms, ok=not bad if type(bad) is bool else None)
+            if program is not None:
+                row["program"] = program
             results.append(row)
             tools[name].append(ms)
             steps.append(row)
@@ -139,6 +158,16 @@ def _selftest():
     assert out["tools"] == {"read": 100, "agent": 400} and out["failed_tools"] == 1
     assert out["reminders"] == 1 and out["preservation_unverified"]
     assert "private" not in json.dumps(out)
+    shell = summarize([
+        dict(type="call", name="bash", args={"argv": ["X:/private/bin/bjq.exe", "private"]}),
+        dict(type="result", seconds=.1, bad=False),
+        dict(type="call", name="bash", args={"command": "private script"}),
+        dict(type="result", seconds=.2, bad=False),
+        dict(type="call", name="bash", args={"argv": ["private.exe"]}),
+        dict(type="result", seconds=.2, bad=False),
+    ])
+    assert [step["program"] for step in shell["steps"]] == ["bjq", "shell command", "other argv"]
+    assert "private" not in json.dumps(shell)
     replay = summarize([dict(type="inference", timings=dict(predicted_n=0), completion_tokens=1)])
     assert replay["generated_tokens"] == 0 and replay["decode_tps"] is None and replay["ttft_ms"] is None
 

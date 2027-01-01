@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -174,6 +175,22 @@ def verify_session(home):
         for e in map(json.loads, records[0].read_bytes().splitlines()))
 
 
+def observe_output(pipe, output, began, seen):
+    # Optional wall-clock trace. The receiver observes stdout, not the exact
+    # instant the child emitted it, so scheduling can delay a sample.
+    with pipe:
+        for line in pipe:
+            stamp = (time.perf_counter() - began) * 1000
+            try:
+                event = json.loads(line)
+            except ValueError:
+                pass
+            else:
+                if isinstance(event, dict) and event.get("type") == "result":
+                    seen.append(stamp)
+            output.write(line)
+
+
 def run(args, index, pair, original, reference):
     exe = args.clients[index]
     script = replay_calls(args.utilities, reference)
@@ -214,14 +231,21 @@ def run(args, index, pair, original, reference):
             resources.callback(gpu.finish)
             gpu.sample()
         timed_out = False
+        result_at = []
+        observer = None
         first_output = None
         output = project / "summary.json"
         with (root / "stdout").open("wb") as out, (root / "stderr").open("wb") as err:
             start_ns = time.time_ns()
             start = time.perf_counter()
-            with subprocess.Popen(cmd, cwd=project, env=env, stdout=out, stderr=err,
+            destination = subprocess.PIPE if args.event_clock else out
+            with subprocess.Popen(cmd, cwd=project, env=env, stdout=destination, stderr=err,
                                   stdin=subprocess.DEVNULL) as proc:
                 spawned = (time.perf_counter() - start) * 1000
+                if args.event_clock:
+                    observer = threading.Thread(target=observe_output, args=(proc.stdout, out, start, result_at),
+                                                daemon=True)
+                    observer.start()
                 meter = Meter(proc)
                 next_gpu = start + .2
                 if args.counters_only:
@@ -254,6 +278,10 @@ def run(args, index, pair, original, reference):
                         pass
                 elapsed = (time.perf_counter() - start) * 1000
                 resource = meter.finish()
+            if observer is not None:
+                observer.join(timeout=5)
+                if observer.is_alive():
+                    raise RuntimeError("Benchmark stdout remains open after client exit")
         device = gpu.finish() if gpu else None
         events, valid = [], True
         for line in (root / "stdout").read_bytes().splitlines():
@@ -293,6 +321,10 @@ def run(args, index, pair, original, reference):
             for path in (str(root), root.as_posix()):
                 canonical = canonical.replace(json.dumps(path, ensure_ascii=False)[1:-1], "<TMP>")
             request_hash = digest(canonical.encode())
+        result_to_request_ms = None
+        if args.event_clock and checks.get("script") and len(result_at) == len(script):
+            gaps = [request - result for request, result in zip(arrival[1:len(script)+1], result_at, strict=True)]
+            result_to_request_ms = [round(gap, 3) if gap >= 0 else None for gap in gaps]
         if args.counters_only:
             for field in ("peak_threads", "peak_handles", "peak_tree_ws_bytes", "peak_tree_private_bytes",
                           "sampled_peak_private_bytes", "children_seen", "children_final_cpu",
@@ -307,6 +339,7 @@ def run(args, index, pair, original, reference):
                     first_output_ms=first_output, modified_ms=modified,
                     wall_ms=round(elapsed, 3), spawned_ms=round(spawned, 3), returncode=proc.returncode,
                     profiler=resource, gpu=device, metrics=trace, arrivals_ms=arrival, request_sha256=request_hash,
+                    result_to_request_ms=result_to_request_ms,
                     stdout_bytes=(root / "stdout").stat().st_size, stderr_bytes=(root / "stderr").stat().st_size,
                     state_bytes=sum(p.stat().st_size for p in home.rglob("*") if regular(p)),
                     result_hashes=result_hashes)
@@ -321,6 +354,8 @@ def main():
     cli.add_argument("--pairs", type=int, default=4)
     cli.add_argument("--counters-only", action="store_true",
                      help="No sampling during execution. Collect the client's OS counters after exit.")
+    cli.add_argument("--event-clock", action="store_true",
+                     help="Measure result-observation to next fixture-request gaps using a stdout pipe")
     cli.add_argument("--timeout", type=int, default=240, help="Seconds per attempt")
     cli.add_argument("--model", default="muse-sm86")
     cli.add_argument("--context", type=int, default=8192)
@@ -331,6 +366,8 @@ def main():
     args = cli.parse_args()
     if args.pairs < 1 or args.timeout < 1 or not os.environ.get("ZARYA_BASH"):
         cli.error("Specify ZARYA_BASH, at least one pair and a positive timeout")
+    if args.event_clock and args.live:
+        cli.error("--event-clock requires the local replay fixture")
     if args.spec and not args.live:
         cli.error("--spec requires --live")
     if args.context < 4096:
@@ -362,7 +399,8 @@ def main():
     hashes = {utility.name: digest(utility.read_bytes())}
     metadata = dict(live=bool(args.live), model=args.model, effort="xhigh", context=args.context, pairs=args.pairs,
                     spec_sha256=digest(SPEC) if args.spec else None,
-                    counters_only=args.counters_only, sample_ms=None if args.counters_only else 20,
+                    counters_only=args.counters_only, event_clock=args.event_clock,
+                    sample_ms=None if args.counters_only else 20,
                     shared_lua=bool(args.shared_lua), native_blood=args.blood,
                     sha256=[digest(p.read_bytes()) for p in args.clients],
                     client_bytes=[p.stat().st_size for p in args.clients], utilities=hashes,
