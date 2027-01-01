@@ -79,7 +79,8 @@ fn main() {
 
 
 def reference_source():
-    path = Path(__file__).resolve().parents[2] / "reader" / "src" / "compare.rs"
+    from native_reader import reference_path
+    path = reference_path()
     source = path.read_text(encoding="utf8")
     start = source.index("const PAIRS:")
     end = source.index("fn words(text: &str)", start)

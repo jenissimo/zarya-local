@@ -12,29 +12,11 @@ python -B tools/ci_windows_blood.py --compiler (Get-Command blood.exe).Source --
 
 The driver builds a fresh client without Cargo, runs scripted loopback and sandbox tests and discards the temporary installation. For a quicker check of an installed Blood client use `python zarya.py check --offline --prefix out/zarya`. For Linux and macOS see the [POSIX Blood preview](core/posix/README.md).
 
-### Legacy Rust comparison
+### Engine and compatibility checks
 
-Use a new client prefix. On macOS use `python3`.
+Run `python -B engine/tools/release.py` from the repository root. Run `python -B -m unittest discover -s tests` from `engine/`. Set `ZE_BENCH_PREFIX` to the absolute installation directory to run the three scripted tool scenarios with the built Blood client. These tests require no GPU or model download.
 
-~~~sh
-python -B tools/check_sources.py
-python tools/project.py build --prefix out/candidate
-python tools/project.py check --prefix out/candidate
-cargo test --locked --manifest-path reader/Cargo.toml -- --test-threads=2
-python -B engine/tools/release.py
-~~~
-
-Then run the engine suite from `engine/`. Set `ZE_BENCH_PREFIX` to the client installation so that the three scripted tool-call scenarios exercise the actual Rust client. In PowerShell use the following commands.
-
-~~~powershell
-Set-Location engine
-$env:ZE_BENCH_PREFIX = (Resolve-Path '../out/candidate').Path
-python -B -m unittest discover -s tests
-~~~
-
-In a POSIX shell run `cd engine` and then `ZE_BENCH_PREFIX=../out/candidate python3 -B -m unittest discover -s tests`. These tests use a scripted server and require no GPU or model download. Pillow is optional for the in-memory image test.
-
-The check runs locked Rust tests, a scripted session with the installed client and integration tests using local loopback servers. Cargo can fetch dependencies on the first run. With a populated Cargo cache add `--offline` to both commands. Use a fresh prefix each time. Additional options for `check` include `--lua lua` and the Windows-only `--wall` for compatible Git Bash. A separate ignored Rust test expects a local archive of private model calls that is excluded from the distribution.
+Use the [Rust reference tree](https://github.com/jenissimo/zarya-local/tree/b126132da895cd5099b636d1fe01f167d1380665) for building the old client. On Windows, pass its executable as `--legacy` to the Blood CI driver for bidirectional tests of saved sessions and recovery. See the [Windows upgrade guide](docs/WINDOWS.md#testing-an-upgrade-and-returning-to-the-previous-client).
 
 * Enforce permissions in the client host. A new tool or extension must respect folder permissions and the chosen isolation boundary.
 * Test both successful and failed commands. Include zero-test runs, filtered output and background completion when relevant.

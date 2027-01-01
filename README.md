@@ -2,7 +2,7 @@
 
 [Working with short contexts, project trust and test results](docs/HARNESS.md)
 
-Zarya is a terminal coding agent for a local model. The default client uses Blood and LuaJIT on [Windows x64](core/native/README.md), [Linux x64 and Apple Silicon](core/posix/README.md). The Rust reference client is available separately in a full checkout.
+Zarya is a terminal coding agent for a local model. The client uses Blood and LuaJIT on [Windows x64](core/native/README.md), [Linux x64 and Apple Silicon](core/posix/README.md). The [previous Rust client](https://github.com/jenissimo/zarya-local/tree/b126132da895cd5099b636d1fe01f167d1380665) is kept for compatibility comparisons.
 
 **Source preview.** One checkout contains the client, the document reader and [Zarya Engine](engine/README.md). The 16 GiB profiles are experimental.
 
@@ -34,7 +34,7 @@ On Windows x64 with NVIDIA or on Apple Silicon, run `python zarya.py plan` from 
 
 **Apple Silicon.** Local inference requires macOS 26.2+ and native arm64 Python 3.11.1+. Choose either the default CPU profile below or [experimental TCQ2 with DFlash2 on Metal](docs/UNIFIED.md#tcq2-и-dflash2-на-metal). Each uses separate weights. The CPU profile uses MLX, mlx-kquant's ARM NEON kernels and Accelerate. It memory-maps IQ2_XS, uses a 4096-token window and runs without a draft model. Generation can be very slow if macOS has to keep reading evicted pages from disk.
 
-From the repository root, use the [local Python environment](docs/UNIFIED.md) to check the CPU profile and ask one question. The `ask` command works without building the Rust client. If weights are missing, add `--download` to `prepare` to fetch them at up to 8,000,000 bytes/s.
+From the repository root, use the [local Python environment](docs/UNIFIED.md) to check the CPU profile and ask one question. The `ask` command works without building the client. If weights are missing, add `--download` to `prepare` to fetch them at up to 8,000,000 bytes/s.
 
 ~~~sh
 .venv/bin/python zarya.py app --check
@@ -48,11 +48,11 @@ To try [hybrid inference](engine/docs/METAL.md), add `--gpu-layers N` to `plan`,
 
 [LayerFit TCQ2](engine/docs/METAL.md) streams packed weights to Metal one layer at a time. The weights and tokenizer require a separate 7.53 GB download. Select `--backend tcq` for `plan`, `prepare`, `ask`, `serve` and `run`. Images use the same Q8_0 projector on the CPU. For text, `--backend tcq --tcq-mapped` gives Metal direct read-only access to all 52 layers. The aligned cache needs an additional 6.29 GB of disk space. Under tighter memory limits, try `--tcq-cache-layers 20` without `--tcq-mapped`.
 
-On macOS the Rust client needs a task after the separator. From a trusted project after setup, replace the checkout path and run
+On macOS pass the project task after the separator. From a trusted project after setup, replace the checkout path and run
 
 ~~~sh
 ROOT=/path/to/zarya-local
-"$ROOT/.venv/bin/python" "$ROOT/zarya.py" run --backend cpu -- --protect -p "List the test commands for this project."
+"$ROOT/.venv/bin/python" "$ROOT/zarya.py" run --backend cpu -- --read-only -p "List the test commands for this project."
 ~~~
 
 All GPU modes on Mac are experimental, including full `--backend metal`. Short hybrid tests with 4, 12 and 20 GPU layers completed on an M1 Pro. An earlier GPU test with a draft model coincided with a kernel panic. Save your work before testing.
@@ -89,7 +89,7 @@ City uses file activity from the read, edit, write and fetch tools. Directories 
 
 If the globe looks tall, press **→** in Orbit to widen it. **←** narrows it. The setting persists. You can also specify a terminal cell's pixel dimensions with `/orbit 10x23` or its height divided by its width with `/orbit 2.3`. Use `/orbit auto` to return to the console's reported proportions. When the terminal hides its font metrics, Orbit assumes a cell twice as tall as it is wide.
 
-The optional Windows [radio](plugins/radio/README.md) composes music in 16 live styles. With `/radio` on, the instruments display eight frequency bands from the audio stream. In `/fx full` each scene also reacts to the music. The Windows Blood project build embeds the synthesizer. The Rust client needs the separate plugin.
+The optional Windows [radio](plugins/radio/README.md) composes music in 16 live styles. With `/radio` on, the instruments display eight frequency bands from the audio stream. In `/fx full` each scene also reacts to the music. The Windows Blood project build embeds the synthesizer.
 
 ### Charts
 
@@ -194,7 +194,7 @@ If the demo reports missing Windows process isolation, see [Security](SECURITY.m
 
 ## Where the boundaries are
 
-* Use trusted tools and an isolated account or container for unfamiliar code. On Windows Blood, shell commands require `--sandbox`, compatible Git Bash and Windows PSEC. If isolation fails, the task stops. Shell access to the project starts read-only. The agent can still edit files through its file tools. See [command checks](core/native/README.md#windows-command-checks) for output permissions. Use a separate container for the legacy Linux example.
+* Use trusted tools and an isolated account or container for unfamiliar code. On Windows Blood, shell commands require `--sandbox`, compatible Git Bash and Windows PSEC. If isolation fails, the task stops. Shell access to the project starts read-only. The agent can still edit files through its file tools. See [command checks](core/native/README.md#windows-command-checks) for output permissions.
 * The client uses plaintext HTTP. The endpoint receives the conversation and tool content. Keep it local and see [security guidance](SECURITY.md) before working with sensitive files.
 * `--protect` is opt-in and stores copies of eligible project files outside the project. A check is tied to a particular version. An unrecognized test report may require manual review. Keep an independent backup.
 

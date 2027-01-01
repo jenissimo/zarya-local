@@ -17,7 +17,7 @@ import tempfile
 import native_blocks
 import native_reader
 
-ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
 
 
 def build_reference(module, directory, compiler):
@@ -60,7 +60,7 @@ def main():
     targets = [destination / "native_reader_oracle.json", destination / "native_blocks_oracle.json"]
     if any(p.exists() or p.is_symlink() for p in targets):
         raise ValueError("Corpora already exist; preserve and review them before regeneration")
-    source_hash = hashlib.sha256((ROOT / "reader/src/compare.rs").read_bytes()).hexdigest()
+    source_hash = hashlib.sha256(native_reader.reference_path().read_bytes()).hexdigest()
     reader = native_reader.cases()
     blocks = native_blocks.samples()
     for path, module, samples, wire in (

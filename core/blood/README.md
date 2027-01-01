@@ -6,9 +6,7 @@ context accounting, editor logic and project checks in this directory. Build the
 Each uses its platform host and static LuaJIT. The [document reader](../../reader/blood/README.md)
 uses Blood. The inference engine runs separately.
 
-The full development checkout keeps historical hybrid builds in REFERENCE.md
-for controlled comparisons. These builds and their Cargo helpers are excluded
-from the standalone distribution.
+The [Rust reference tree](https://github.com/jenissimo/zarya-local/tree/b126132da895cd5099b636d1fe01f167d1380665) keeps historical hybrid builds for controlled comparisons. Install a reference executable in a separate directory.
 
 ### When to compare releases
 

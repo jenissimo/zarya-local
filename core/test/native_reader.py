@@ -3,8 +3,8 @@
 
     python -B core/test/native_reader.py path/to/zarya.exe
 
-Set ZARYA_RUST_ORACLE=1 to additionally compile and compare the current Rust
-reference; this optional cross-check requires rustc, not the ordinary tests.
+Set ZARYA_RUST_ORACLE=1 and ZARYA_RUST_REFERENCE_TREE to a trusted legacy
+checkout to additionally compare its Rust reference with rustc.
 """
 import json
 import os
@@ -45,8 +45,15 @@ fn main() {
 '''
 
 
+def reference_path():
+    tree = os.environ.get("ZARYA_RUST_REFERENCE_TREE")
+    if not tree:
+        raise ValueError("Set ZARYA_RUST_REFERENCE_TREE to a trusted legacy checkout")
+    return Path(tree).resolve(strict=True) / "reader" / "src" / "compare.rs"
+
+
 def reference_source():
-    path = Path(__file__).resolve().parents[2] / "reader" / "src" / "compare.rs"
+    path = reference_path()
     source = path.read_text(encoding="utf8")
     start = source.index("fn words(text: &str)")
     refit = source.index("pub fn refit(", start)

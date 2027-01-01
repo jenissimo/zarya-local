@@ -47,7 +47,7 @@ For each new block, `fit` gives an action and a zero-based old index. Action 0 m
 
 ## Comparison checks
 
-[Word and note tests](../../core/test/native_reader.py) and [block tests](../../core/test/native_blocks.py) normally compare against checked-in, frozen Rust reference corpora and need no Rust installation or source tree. Setting `ZARYA_RUST_ORACLE=1` additionally compiles the current Rust comparison functions with local `rustc`; that optional cross-check requires the legacy source tree. Blood compares actual words in each bag and complete visual keys. The old implementation hashes them. A collision in the Rust hashes can yield a different match.
+[Word and note tests](../../core/test/native_reader.py) and [block tests](../../core/test/native_blocks.py) normally compare against checked-in, frozen Rust reference corpora and need no Rust installation or source tree. To additionally cross-check the legacy functions with local `rustc`, set `ZARYA_RUST_ORACLE=1` and `ZARYA_RUST_REFERENCE_TREE` to a trusted checkout of the preserved reference. Blood compares actual words in each bag and complete visual keys. The old implementation hashes them. A collision in the Rust hashes can yield a different match.
 
 ## Terminal layout and sections
 

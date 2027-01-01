@@ -24,21 +24,7 @@ jobs:
       - name: Test offline setup and linking helpers
         working-directory: out/blood/tools
         run: python3 -B -m unittest test_posix_chat test_posix_luajit test_macos_chat test_posix_setup
-      - name: Compile Rust, embedded LuaJIT and the reader
-        if: hashFiles('core/Cargo.toml') != ''
-        run: |
-          rustc -vV | grep -F 'host: aarch64-apple-darwin'
-          python3 -B tools/project.py build --prefix "out/test install"
-          lipo "out/test install/zarya" -verify_arch arm64
-      - name: Check the relocated client with a scripted local model
-        if: hashFiles('core/Cargo.toml') != ''
-        run: |
-          mv "out/test install" "out/moved client"
-          python3 -B tools/project.py doctor --prefix "out/moved client"
-          python3 -B tools/project.py check --offline --prefix "out/moved client"
-      - name: Test engine and optionally exercise the relocated reference client
-        env:
-          ZE_REFERENCE_PREFIX: ${{ hashFiles('core/Cargo.toml') != '' && '../out/moved client' || '' }}
+      - name: Test engine without a GPU
         run: |
           cd engine
           python3 -B -m unittest discover -s tests

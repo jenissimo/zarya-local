@@ -73,7 +73,6 @@ python -B core/test/native_markdown.py out/native/zarya.exe
 python -B core/test/native_reader_jump.py out/native/zarya.exe
 python -B core/test/native_reader_notes.py out/native/zarya.exe
 # Compare 467 saved cases without a second client or compiler.
-# For an optional live reference check set ZARYA_RUST_ORACLE=1 and supply rustc.
 python -B core/test/native_reader.py out/native/zarya.exe
 python -B core/test/native_blocks.py out/native/zarya.exe
 python -B core/test/native_safety.py out/native/zarya.exe
@@ -96,7 +95,7 @@ The integration tests use a temporary Windows project, real junctions and hard l
 
 ### Verify the build without Rust sources
 
-Run the following from a clean checkout. Use a new destination each time. The first command verifies the complete Git index before exporting the build inputs. It omits Rust source files, Cargo manifests, lockfiles and configuration. Third-party notices stay in the export. The Windows ZIP builder uses this same filtered source set.
+Run the following from a clean checkout. Use a new destination each time. The first command verifies the complete Git index before exporting the build inputs. The export contains the reviewed standalone client sources and retains third-party notices. The Windows ZIP builder uses the same source inventory.
 
 ~~~powershell
 python -B tools/check_sources.py --index --export-blood out/blood-src
@@ -106,7 +105,7 @@ python -B zarya.py setup --compiler "$compiler" --luajit-source "$crate" --prefi
 python -B zarya.py check --prefix out/native --offline --wall
 ~~~
 
-Use absolute paths for the Blood compiler and the pinned LuaJIT archive. The wall tests require sandbox-compatible Git Bash. Comparisons with the legacy executable remain separate. This export is a build fixture. The old workflows and documentation in it may still refer to files omitted from the export.
+Use absolute paths for the Blood compiler and the pinned LuaJIT archive. The wall tests require sandbox-compatible Git Bash. Comparisons with the legacy executable remain separate.
 
 ## Use
 
@@ -623,7 +622,7 @@ Run `zarya --reader README.md` offline, or type `/reader README.md` at the proje
 
 ## Editing and limits
 
-The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. The [hybrid agent](../blood/README.md) still has the richer terminal UI, additional permissions and reader features such as diagram rendering.
+The `--read-only` option omits both editing tools and rejects calls even if the model invents them. Both `--private` and `--chat` select the tool-free conversation path. The previous reader supports diagrams and other features described in the reference tree.
 
 An existing file needs a complete read in an earlier response before `write`, or a previous successful write in the same task. A partial or clipped result grants no permission to overwrite the entire file. A targeted `edit` can select a unique block directly. After an observation, both tools check the SHA-256 digest of the original bytes. Write refuses to empty a populated file. Each change is limited to 1 MiB of accumulated JSON arguments and 8 MiB of resulting text. Large calls must arrive in fragments within the event limit. Schema errors reject a multi-call response before any writes. File operations then commit individually, so a later filesystem error does not undo an earlier success.
 

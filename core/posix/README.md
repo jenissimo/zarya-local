@@ -27,7 +27,7 @@ Each interactive task starts a fresh profile VM from the source bytes loaded at 
 
 ## Build
 
-On Linux x64 and Apple Silicon the unified launcher selects Blood by default. The existing Rust client can still be built separately from a full checkout with `tools/project.py`. Use a different directory for each installation.
+On Linux x64 and Apple Silicon the unified launcher selects Blood. Use a different directory for each installation.
 
 With a compatible local Blood compiler, LLVM Clang and the pinned LuaJIT source archive, run these commands from the repository root.
 

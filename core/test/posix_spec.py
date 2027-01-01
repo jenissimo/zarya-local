@@ -171,11 +171,12 @@ class PosixSpec(unittest.TestCase):
         self.assertIn(b"\x1b[?1049h", frame)
         self.expect("Note saved locally", "wMore examples\r")
         self.assertIn(b"\x1b[?1049l", self.expect("(1 notes)", "q"))
-        self.assertEqual(termios.tcgetattr(slave), attrs)
         self.assertEqual(len(self.requests), 1)
         self.assertIn(b"Revised plan", self.expect("(0 notes)", "/send\n"))
         os.write(self.master, b"/cancel\n/exit\n")
         self.assertEqual(self.client.wait(timeout=5), 0)
+        # The project line editor can own raw input between prompts.
+        self.assertEqual(termios.tcgetattr(slave), attrs)
         self.assertEqual(len(self.requests), 2)
         second = self.requests[1][2]
         self.check_review(second)

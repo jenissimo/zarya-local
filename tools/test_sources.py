@@ -32,13 +32,13 @@ class SourceChecks(unittest.TestCase):
                 inventory.write_sources(root, exported)
             self.assertEqual((root / "core/native/main.blood").read_bytes(), b"source")
 
-    def test_a_partial_rust_tree_still_requires_both_lockfiles(self):
+    def test_inventory_rejects_legacy_rust_inputs(self):
         with tempfile.TemporaryDirectory() as folder:
             manifest = Path(folder) / inventory.MANIFEST
             for legacy in ["core/src/main.rs", "core/Cargo.toml", "reader/Cargo.lock"]:
                 names = sorted(inventory.REQUIRED | {legacy})
                 manifest.write_text("\n".join(names) + "\n", encoding="ascii")
-                with self.subTest(legacy=legacy), self.assertRaisesRegex(ValueError, "core/Cargo.lock"):
+                with self.subTest(legacy=legacy), self.assertRaisesRegex(ValueError, "Legacy Rust inputs"):
                     inventory.check(manifest.parent)
 
     def test_manifest_paths(self):

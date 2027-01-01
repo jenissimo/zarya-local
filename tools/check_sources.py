@@ -44,7 +44,6 @@ REQUIRED = set(PINS) | {
     "core/posix/create.blood", "core/posix/replace.blood", "core/posix/project_publish.c",
     "core/posix/session.blood", "core/native/replay_rows.blood", "reader/blood/reader_blocks.blood",
 }
-RUST_LOCKS = {"core/Cargo.lock", "reader/Cargo.lock"}
 SUFFIXES = set(".md .txt .lua .py .rs .blood .toml .lock .h .c .cpp .cu .cuh .inc .css .html .js "
                ".mmd .cmd .ps1 .json .sha256 .yml .yaml .QEngine".split())
 DOTFILES = {".gitignore", ".gitattributes"}
@@ -162,8 +161,9 @@ def reviewed_sources(root=ROOT, *, index=False):
     names = source(root, MANIFEST).decode("ascii").splitlines()
     if names != sorted(names) or len(set(n.casefold() for n in names)) != len(names):
         raise ValueError("Sort the inventory and remove duplicate or case-colliding paths")
-    required = REQUIRED | RUST_LOCKS if any(map(rust_input, names)) else REQUIRED
-    if missing := required.difference(names):
+    if legacy := [name for name in names if rust_input(name)]:
+        raise ValueError(f"Legacy Rust inputs belong in the reference tree: {legacy}")
+    if missing := REQUIRED.difference(names):
         raise ValueError(f"Required sources missing {sorted(missing)}")
     files = {name: source(root, name) for name in names}
     if files["tools/models.json"] != files["engine/ze/models.json"]:

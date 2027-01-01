@@ -46,7 +46,7 @@ The reference model ID is `muse-sm86`. The local deployment uses DFlash2. These 
 
 ## Existing managed installation on Windows
 
-If you already have the Zarya-specific managed QEngine deployment, clear `ZARYA_URL` and point the client at its existing root and release. The managed path requires the launcher, health and ownership fields, steering metadata, control vector, two model directories, Python environment and server DLL expected by [servers.lua](../core/lua/servers.lua) and [qengine.rs](../core/src/qengine.rs). A stock inference server should use the HTTP path above.
+If you already have the Zarya-specific managed QEngine deployment, clear `ZARYA_URL` and point the client at its existing root and release. The managed path requires the launcher, health and ownership fields, steering metadata, control vector, two model directories, Python environment and server DLL expected by [servers.lua](../core/lua/servers.lua) and [the Blood engine adapter](../core/native/engine.blood). A stock inference server should use the HTTP path above.
 
 ~~~powershell
 Remove-Item Env:ZARYA_URL -ErrorAction SilentlyContinue
@@ -62,6 +62,6 @@ A deployed `releases/<name>/bin/lua` layout takes precedence over these environm
 
 Use a trusted model that accepts image content and a disposable project containing a small image. For example, run `zarya --protect -p "Read the number in @card.png and describe the symbol below it."` The client can also attach a picture when the model uses the `read` tool. Check the result with a known input. A server listing an image modality alone does not prove that the encoder is ready.
 
-The [client](../core/src/agent.rs) attaches up to eight images per input via `@path`. Use `@"a path with spaces.png"` for a quoted path. The native [reader](../core/src/tools.rs) recognizes PNG, JPEG, WebP, BMP and GIF signatures and caps each file at 8 MiB. The server must decode the format. Images travel as data URLs and may be retained with conversations or server logs. The client's image path does not attach videos.
+The [Windows client](../core/native/README.md) attaches up to eight images per input via `@path`. Use `@"a path with spaces.png"` for a quoted path. The native [image loader](../core/native/image_attach.blood) recognizes PNG, JPEG, WebP, BMP and GIF signatures and caps each file at 8 MiB. The server must decode the format. Images travel as data URLs and may be retained with conversations or server logs. The client's image path does not attach videos.
 
 For Glimmer the reference [QEngine documentation](https://github.com/bpx03/QEngine/blob/v2.7.1/docs/advanced.md#image-input) describes a built-in image encoder, Pillow for decoding, host storage for vision weights and temporary use of the GPU cache. Keep the fourth model shard. The [engine's single-card 16 GB mode](https://github.com/bpx03/QEngine/blob/v2.7.1/docs/models/muse-glimmer-1.5.md#what-it-needs) can omit the draft assistant. The managed Windows deployment described above still expects the assistant directory. The native Glimmer loader expects the published packed INT4 checkpoint. It cannot load a GSQ GGUF by changing the file name.

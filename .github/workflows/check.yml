@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Exercise the Linux child process policy without Cargo or a model
+      - name: Exercise the Linux child process policy without a model
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fsyntax-only core/posix/filter.c core/posix/build.c core/test/posix_filter_vm.c
           python3 -B core/test/posix_sandbox.py --require-landlock
@@ -36,26 +36,9 @@ jobs:
       - name: Test installation and launch without Rust sources
         working-directory: out/blood
         run: python -B -X utf8 -m unittest discover -s tools
-      - name: Show reference toolchain
-        if: hashFiles('core/Cargo.toml') != ''
-        run: |
-          rustc --version
-          cargo --version
-          python --version
-      - name: Build locked reference client
-        if: hashFiles('core/Cargo.toml') != ''
-        run: python tools/project.py build --prefix "out/test install"
-      - name: Test launcher, client and recovery without a GPU
-        if: hashFiles('core/Cargo.toml') != ''
-        run: python tools/project.py check --offline --prefix "out/test install"
-      - name: Test engine and optionally exercise the reference client
+      - name: Test engine without a GPU
         working-directory: engine
-        env:
-          ZE_REFERENCE_PREFIX: ${{ hashFiles('core/Cargo.toml') != '' && '../out/test install' || '' }}
         run: python -B -m unittest discover -s tests
-      - name: Test document reader
-        if: hashFiles('reader/Cargo.toml') != ''
-        run: cargo test --locked --manifest-path reader/Cargo.toml -- --test-threads=2
       - name: Test standalone Lua hooks
         if: runner.os == 'Linux'
         run: |
