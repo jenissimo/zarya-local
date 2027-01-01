@@ -182,6 +182,8 @@ core/native/replay_rows.blood
 core/native/report_detail.blood
 core/native/reports.blood
 core/native/restore.blood
+core/native/role_files.blood
+core/native/role_profile.blood
 core/native/scene_frame.blood
 core/native/scene_host.lua
 core/native/scenes.blood
@@ -414,6 +416,7 @@ core/test/native_reader_oracle.json
 core/test/native_reader_oracle_generate.py
 core/test/native_recovery.py
 core/test/native_rhythm.py
+core/test/native_roles.py
 core/test/native_safety.py
 core/test/native_sandbox.py
 core/test/native_scene_engine.py

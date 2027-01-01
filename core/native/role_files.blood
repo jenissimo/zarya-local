@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+// Trusted, non-recursive user roles. The caller receives no absolute paths.
+priv fn role_directory(raw: str) -> Option<str> {
+    if raw.len() > 32767 { return .None }
+    let clean = raw.replace("/", "\\")
+    let end = clean.len()
+    while end > 3 && clean.byte(end - 1) == '\\' { end -= 1 }
+    let path = clean[..end].clone()
+    if !psec_path(path, false) { return .None }
+    .Some(move path)
+}
+
+// project_protected appends STATE last, first its logical name, then its
+// resolved name only if different. Exempt only that suffix for STATE\agents.
+// Earlier entries must still win, even if a credential root equals STATE.
+priv fn role_home_safe(project: ProjectRoot, state: str) -> bool needs { ProjectFs } {
+    if !project_local(state) || (plugin_overlaps(project.path, state) ?? return false) { return false }
+    let logical = project_full(state) ?? return false
+    let wide = std.sys.utf8_to_utf16_nul(logical)
+    let closed = project.closed.view_linear()
+    let n = closed.len
+    if n == 0 { return false }
+    n -= 1
+    if closed[n].len() != wide.len() || ProjectFs.compare(closed[n].view_linear(), -1, wide, -1, 1) != 2 { return false }
+    if ProjectFs.compare(closed[n].view_linear(), -1, wide, -1, 0) != 2 {
+        if n == 0 { return false }
+        n -= 1
+        if closed[n].len() != wide.len() || ProjectFs.compare(closed[n].view_linear(), -1, wide, -1, 0) != 2 { return false }
+    }
+    profile_outside(secret_join(state, "agents"), closed[..n])
+}
+
+priv fn role_files(project: ProjectRoot) -> Option<Vec<str>> needs { std.sys.Env, ProjectFs } {
+    let profile = std.sys.Env.var("USERPROFILE") ?? return .None
+    let state = role_directory(std.sys.Env.var("ZARYA_HOME") ?? secret_join(profile, ".zarya")) ?? return .None
+    let home = secret_join(state, "agents")
+    let selected = std.sys.Env.var("ZARYA_AGENTS")
+    let default_folder = selected is .None
+    let folder = role_directory(selected ?? home.clone()) ?? return .None
+    if program_same(folder, home) {
+        if !role_home_safe(project, state) { return .None }
+    } else if !plugin_safe_dir(project, folder) { return .None }
+
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    if template_pin_home(project.path, mut pins) != .Present { return .None }
+    let result: Vec<str> = []
+    match template_pin_home(folder, mut pins) {
+        .Missing => {
+            if !default_folder { return .None }
+            return .Some(move result)
+        },
+        .Failed => return .None,
+        .Present => {},
+    }
+    let seen = 0u64
+    let names = profile_names(pins[pins.len() - 1], ".md", mut seen) ?? return .None
+    let total = 0u64
+    for item in names.view_linear() {
+        let full = secret_join(folder, item.name)
+        let text = plugin_read(full, item.id, item.created, mut total) ?? return .None
+        if text.contains("\x00") { return .None }
+        let stem = item.name[..item.name.len() - 3].clone()
+        result.push("$stem\n$text")
+    }
+    .Some(move result)
+}
+
+test "role directories require absolute paths without traversal or streams" {
+    assert role_directory("C:/user/state/agents/") == .Some("C:\\user\\state\\agents")
+    for bad in ["", ".", "agents", "C:\\", "C:\\a\\..\\b", "C:\\a\\b:ads", "\\\\host\\roles", "C:\\a\x00b"] {
+        assert role_directory(bad) is .None
+    }
+}

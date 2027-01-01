@@ -53,7 +53,7 @@ priv fn crew_run(request: CrewRequest, settings: Options, config: ChatConfig, li
                  mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen,
                  bus: std.sync.Mutex<JobQueue>, mut book: JobBook, mut memory: CrewMemory,
                  mut status: Fields, mut stop: bool, mut cancelled: bool, mut result: str) -> str
-    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
+    needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, PeerCheck, EngineOS, Activity }
 {
     result = "error: cannot prepare this role within the request and history limits."
@@ -61,14 +61,17 @@ priv fn crew_run(request: CrewRequest, settings: Options, config: ChatConfig, li
     // previous agent's briefing. Only the trusted VM supplies its case.
     let assignment = if request.agent == "judge" && review.goal_vm != 0 {
         review.goal_case.clone()
+    } else if request.profile.gets == "goal" && review.goal_vm != 0 {
+        plugin_step(review.goal_vm, "case", "", "", 131072) ?? return GOAL_ERROR
     } else { crew_task(request, memory) ?? return "" }
     if assignment == "" { return "" }
-    let role = crew_role(request.agent) ?? return ""
-    let inspect = settings.read_only || crew_read_only(request.agent)
-    let shell = settings.sandbox && !inspect
-    let schema = if inspect { INSPECT_SCHEMA } else if shell { CREW_SANDBOX_SCHEMA } else { AGENT_SCHEMA }
+    let role = if request.profile.name != "" { request.profile.body.clone() } else { crew_role(request.agent) ?? return "" }
+    let inspect = settings.read_only || crew_inspector(request)
+    let shell = settings.sandbox && !inspect && role_permits(request.profile, "bash")
+    let schema = role_schema(request.profile, inspect, shell)
+    if schema == "[]" { result = "error: no requested tools are available for this role."; return "" }
     let rule = if inspect { "You may only inspect files. Do not change anything." }
-        else if shell { "Use edit and write for changes. Bash is an isolated synchronous check without project writes or network access." }
+        else if shell { "Use only the listed tools. Bash is an isolated synchronous check without project writes or network access." }
         else { "Use only the listed file tools. Read an existing file in full before replacing it." }
     let agent = request.agent
     let independent = agent == "judge" && review.goal_vm != 0
@@ -134,7 +137,7 @@ priv fn crew_run(request: CrewRequest, settings: Options, config: ChatConfig, li
         result = "error: invalid subagent tool batch."
         let outputs: Vec<str> = []
         let batch = instructions(stream.answer, inspect, shell, settings.writable.view_linear(), outputs.view_linear(),
-                                 false, false, .Open, false, outputs.view_linear(), false) ?? break
+                                 false, false, .Open, false, outputs.view_linear(), false, []) ?? break
         calls += batch.len()
         if calls > 128 { result = "error: subagent tool call limit reached."; break }
         let row = assistant_row(stream.answer, batch.view_linear())
@@ -145,7 +148,7 @@ priv fn crew_run(request: CrewRequest, settings: Options, config: ChatConfig, li
         for i in 0..batch.len() {
             if live && Activity.pending() { break }
             let c = batch[i]
-            let issue = if !crew_tool_allowed(c.name, inspect, shell) || c.check.output != "" {
+            let issue = if !role_permits(request.profile, c.name) || !crew_tool_allowed(c.name, inspect, shell) || c.check.output != "" {
                 "error: this tool or output is not permitted for the current role."
             } else { c.error.clone() }
             let sequence = calls - batch.len() + i + 1

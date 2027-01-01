@@ -2,6 +2,7 @@
 // This state belongs to one task. Never reconstruct permissions from history,
 // a tool name, a slash command in model output or a previous operator answer.
 priv struct TaskReview {
+    roles: Vec<CrewProfile> = []
     image: str = ""
     // Borrowed only by the lead for a single, operator-initiated task.
     goal_vm: u64 = 0
@@ -37,7 +38,7 @@ priv fn intent_blocked(mut review: TaskReview, batch: [ProjectCall]) -> bool {
     for call in batch {
         if call.error != "" { continue }
         // A delegated writer has the same review barrier as a direct edit.
-        let action = if call.name == "subagent" && !crew_read_only(call.crew.agent) { "agent" } else { call.name.clone() }
+        let action = if call.name == "subagent" && !crew_inspector(call.crew) { "agent" } else { call.name.clone() }
         let permit = spec_step(mut review.spec, .Permit, action, false)
         if permit == .BeginIntent || permit == .Pending { return true }
     }

@@ -149,6 +149,9 @@ priv fn access_roots_safe(project: ProjectRoot, path: str, known: [str]) -> bool
     if std.sys.Env.var("ZARYA_INSTALL") is .Some(install) {
         if !access_roots_avoid(path, install) { return false }
     }
+    if std.sys.Env.var("ZARYA_AGENTS") is .Some(roles) {
+        if !access_roots_avoid(path, roles) { return false }
+    }
     if std.sys.Env.var("ZARYA_LUA") is .Some(lua) {
         if lua == "" || lua.starts_with(";") || lua.ends_with(";") || lua.contains(";;") { return false }
         for folder in std.text.split(lua, ";") {

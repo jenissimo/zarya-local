@@ -301,7 +301,28 @@ The bundled prompts ask the lead model to call `subagent` with an agent name and
 
 Only the lead can delegate. It must send a single call with a nonblank task of at most 16 KiB. A role cannot delegate, ask for permissions, fetch URLs, run background jobs or read the parent's conversation. The checker and judge receive a bounded selection of the original user requests and changed paths. The judge currently uses the requests fallback. Delegation is unavailable during draft or Intent review, private chats and one-shot CLI runs. In the default workflow a request for a writer starts Intent review before the writer runs. Use `/build` to request the direct workflow.
 
-A task may contain `{previous}` to insert the last successful report in this running conversation, including changes observed by the host. A new or resumed conversation starts without that handoff. A saved session contains the outer tool call and its result. It omits the inner conversation. Recorded file paths are context for later checks and grant no access. Mid-task updates go to the lead after the active worker returns its report or stops. Addressing a worker directly and user-defined role files are still unsupported. The separate `--workers` command below uses isolated copies and a collection step.
+A task may contain `{previous}` to insert the last successful report in this running conversation, including changes observed by the host. A new or resumed conversation starts without that handoff. A saved session contains the outer tool call and its result. It omits the inner conversation. Recorded file paths are context for later checks and grant no access. Mid-task updates go to the lead after the active worker returns its report or stops. Directly addressing a worker is still unsupported. The separate `--workers` command below uses isolated copies and a collection step.
+
+### User roles
+
+With the built-in project tools, place trusted Markdown roles in `%ZARYA_HOME%\agents` (normally `%USERPROFILE%\.zarya\agents`). Set `ZARYA_AGENTS` to select one other absolute local directory outside the project. The interactive client snapshots the files at the start of each task. It ignores project-local agents folders. Private chat, one-shot commands and custom Lua tool profiles do not load these roles.
+
+For example, save this as `auditor.md`.
+
+~~~markdown
+---
+name: auditor
+description: Check the assumptions behind a change
+tools: read, grep
+gets: requests
+---
+
+Look for cases the tests miss. Cite the paths and report what you could verify.
+~~~
+
+Start names with a lowercase ASCII letter and use up to 64 lowercase letters, digits, underscores or hyphens. The name must match the filename stem. Built-in names are reserved. The single-line description is shown to the lead. Only the selected role gets the body. Files are limited to 32 roles, 128 KiB each and 512 KiB combined.
+
+Use a comma-separated subset of `read`, `ls`, `find`, `grep`, `edit`, `write` and `bash`. Omitting the tools field requests the worker's permissions, including writes when allowed. The parent scope and review rules always apply. The optional gets field accepts `requests` for a bounded set of user requests and changed filenames or `goal` for the current goal case with the requests fallback. Only the built-in judge can accept a goal. Omit gets for a standalone assignment.
 
 The document viewer is read-only. Closing it cannot approve a spec. Automatic viewing starts enabled. After a successful interactive task it can open Markdown files written with the write tool, or offer a choice if there are several. An edit alone does not trigger the viewer. A non-Markdown write or edit, a spec draft and cancellation suppress the automatic view.
 

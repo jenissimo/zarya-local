@@ -6,7 +6,7 @@ priv const CREW_OUTPUT_LIMIT: u64 = 1024 * 1024
 priv const CREW_ENTRIES: u64 = 4096
 priv const CREW_ROOM: u64 = 45000
 
-priv struct CrewRequest { agent: str = "", task: str = "" }
+priv struct CrewRequest { agent: str = "", task: str = "", profile: CrewProfile = CrewProfile {} }
 priv struct CrewMemory {
     previous: str = ""
     previous_set: bool = false
@@ -29,10 +29,23 @@ priv fn crew_known(agent: str) -> bool {
 priv fn crew_read_only(agent: str) -> bool { agent != "checker" && agent != "worker" }
 
 priv fn crew_args(root: std.json.DocNode, mut req: CrewRequest) -> str {
+    crew_args_with(root, mut req, [])
+}
+
+priv fn crew_args_with(root: std.json.DocNode, mut req: CrewRequest, profiles: [CrewProfile]) -> str {
     if !replay_keys(root, ["agent", "task"]) || root.len() != 2 { return "Expected exactly agent and task." }
     let agent = (root.get("agent") ?? return "Missing agent.").as_str() ?? return "Agent must be a string."
     let task = (root.get("task") ?? return "Missing task.").as_str() ?? return "Task must be a string."
-    if !crew_known(agent) { return "Unknown agent." }
+    req.profile = CrewProfile {}
+    if !crew_known(agent) {
+        for p in profiles {
+            if p.name == agent {
+                req.profile = CrewProfile { name: p.name.clone(), body: p.body.clone(), tools: p.tools.clone(), gets: p.gets.clone() }
+                break
+            }
+        }
+        if req.profile.name == "" { return "Unknown agent." }
+    }
     if task.len() == 0 || task.len() > CREW_INPUT_LIMIT || task.contains("\x00") || blank(task) {
         return "Task must be nonblank and at most 16384 bytes, without NUL."
     }
@@ -147,16 +160,17 @@ priv fn crew_expand(task: str, previous: str, previous_set: bool) -> Option<str>
 }
 
 priv fn crew_task(request: CrewRequest, memory: CrewMemory) -> Option<str> {
-    if !crew_known(request.agent) || crew_role(request.agent) is .None || memory.overflow ||
+    if (request.profile.name == "" && (!crew_known(request.agent) || crew_role(request.agent) is .None)) || memory.overflow ||
        request.task.len() == 0 || request.task.len() > CREW_INPUT_LIMIT ||
        request.task.contains("\x00") || blank(request.task) || memory.previous.contains("\x00") ||
        memory.previous.len() > CREW_MEMORY_LIMIT || memory.bytes > CREW_MEMORY_LIMIT - memory.previous.len() { return .None }
     let focus = crew_expand(request.task, memory.previous, memory.previous_set) ?? return .None
-    if request.agent != "checker" && request.agent != "judge" { return .Some(move focus) }
+    let asks = request.agent == "checker" || request.profile.gets == "requests"
+    if !asks && request.agent != "judge" && request.profile.gets != "goal" { return .Some(move focus) }
     let out = std.bytes.Bytes.new()
     // A judge outside /goal receives the legacy requests fallback.
     if !crew_requests(mut out, memory, focus) { return .None }
-    if request.agent == "checker" && !crew_add(mut out, "\n\nCheck the finished work: try to break it, repair what breaks, and report.") { return .None }
+    if asks && !crew_add(mut out, "\n\nCheck the finished work: try to break it, repair what breaks, and report.") { return .None }
     .Some(out.into_str() ?? return .None)
 }
 

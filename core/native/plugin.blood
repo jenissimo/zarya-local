@@ -153,5 +153,5 @@ priv fn plugin_operation(name: str, args: str, settings: Options, mode: SpecMode
     json.push_str(args)
     inner.calls.push(SseCall { id: "operation", name: operation, args: json })
     let empty: Vec<str> = []
-    instructions(inner, settings.read_only, false, settings.writable.view_linear(), empty.view_linear(), false, false, mode, false, settings.allowed.view_linear(), settings.protect)
+    instructions(inner, settings.read_only, false, settings.writable.view_linear(), empty.view_linear(), false, false, mode, false, settings.allowed.view_linear(), settings.protect, [])
 }

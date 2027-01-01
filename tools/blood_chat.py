@@ -77,6 +77,12 @@ def agent_constants(read_only, sandbox=False, outputs=False, network=False, *, c
     if label == 'AGENT':
         question = json.dumps(schema['ask_user'], ensure_ascii=False, separators=(',', ':'))
         result += f'priv const INTERVIEW_TOOL: str = {literal(question)}\n'
+    if label == 'SANDBOX':
+        result += 'priv fn role_wire(name: str) -> Option<str> {\n'
+        for name in groups['CREW_']:
+            one = json.dumps(schema[name], ensure_ascii=False, separators=(',', ':'))
+            result += f'    if name == "{name}" {{ return .Some({literal(one)}) }}\n'
+        result += '    .None\n}\n'
     for mode, names in groups.items():
         wire = json.dumps([schema[name] for name in names], ensure_ascii=False, separators=(',', ':'))
         result += f'priv const {mode}{label}_SCHEMA: str = {literal(wire)}\n'
@@ -128,6 +134,16 @@ def stage_crew(stage):
             required=['agent', 'task'], additionalProperties=False)))
     encoded = json.dumps(tool, ensure_ascii=False, separators=(',', ':'))
     lines.append(f'priv const CREW_TOOL: str = {literal(encoded)}')
+    # Keep text and enum values separate from the JSON framing. A role
+    # description can contain quotes or the names of other schema fields.
+    desc = tool['function']['description']
+    pre, rest = encoded.split(json.dumps(desc, ensure_ascii=False), 1)
+    names = json.dumps(roles, separators=(',', ':'))
+    mid, tail = rest.split(names, 1)
+    custom = desc.replace('Only worker and checker can edit when the parent may edit.',
+                          'Each custom role inherits at most the allowed parent tools.')
+    for key, value in [('START', pre), ('ABOUT', custom), ('NAMES', mid + names[:-1]), ('END', ']' + tail)]:
+        lines.append(f'priv const ROLE_{key}: str = {literal(value)}')
     (stage / 'crew_roles.blood').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 

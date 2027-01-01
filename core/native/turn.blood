@@ -18,7 +18,7 @@ priv struct ProjectCall {
     error: str
 }
 
-priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str], outputs: [str], ask_output: bool, network: bool, mode: SpecMode, delegate: bool, allowed: [str], protect: bool) -> Option<Vec<ProjectCall>> needs { SseHost, ProjectFs } {
+priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str], outputs: [str], ask_output: bool, network: bool, mode: SpecMode, delegate: bool, allowed: [str], protect: bool, profiles: [CrewProfile]) -> Option<Vec<ProjectCall>> needs { SseHost, ProjectFs } {
     let batch: Vec<ProjectCall> = []
     let doc = std.json.Doc.new()
     for i in 0..a.calls.len() {
@@ -41,7 +41,7 @@ priv fn instructions(a: Answer, read_only: bool, sandbox: bool, writable: [str],
             else if name == "subagent" {
                 if !delegate { "error: subagents are unavailable in this context." }
                 else {
-                    let why = crew_args(doc.root(), mut crew)
+                    let why = crew_args_with(doc.root(), mut crew, profiles)
                     if why == "" { "" } else { "error: $why" }
                 }
             }
@@ -211,7 +211,7 @@ priv fn project_schema(settings: Options, review: TaskReview) -> str {
     if !can_delegate(settings, review) { return base }
     let tools = base[..base.len() - 1].clone()
     tools.push(",")
-    tools.push(CREW_TOOL)
+    tools.push(role_lead_tool(review.roles.view_linear()))
     tools.push("]")
     tools
 }
@@ -577,7 +577,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
         } else {
             instructions(stream.answer, settings.read_only, settings.sandbox, settings.writable.view_linear(),
                          settings.outputs.view_linear(), settings.ask_output, settings.network, review.spec.mode, can_delegate(settings, review),
-                         settings.allowed.view_linear(), settings.protect)
+                         settings.allowed.view_linear(), settings.protect, review.roles.view_linear())
                 ?? return "Invalid tool call batch."
         }
         if state.advice.enabled {
@@ -695,7 +695,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                     if note != "" { result.push("\n"); result.push(note) }
                 } else if !judging {
                     let writer = c.name == "write" || c.name == "edit" ||
-                        (c.name == "subagent" && !crew_read_only(c.crew.agent)) ||
+                        (c.name == "subagent" && !crew_inspector(c.crew)) ||
                         (c.name == "fetch" && c.fetch.path != "")
                     let action = if writer { "mutation" } else { c.name.clone() }
                     let bad = if status.bad { "bad" } else { "" }
@@ -759,7 +759,7 @@ test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs
             args.push_str("{\"path\":\"я\"}")
             a.calls.push(SseCall { id: "\"x", name, args })
             let writable: Vec<str> = []
-            let .Some(batch) = instructions(a, true, false, writable, writable, false, false, .Open, false, writable, false) else { assert false; return }
+            let .Some(batch) = instructions(a, true, false, writable, writable, false, false, .Open, false, writable, false, []) else { assert false; return }
             assert batch[0].valid
             let row = assistant_row(a, batch.view_linear())
             let doc = std.json.Doc.new()

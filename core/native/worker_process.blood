@@ -33,7 +33,8 @@ priv fn worker_binary(project: ProjectRoot, mut pins: Vec<u64>) -> Option<str>
 priv fn worker_filter(mut entries: Vec<std.sys.EnvEntryBytes>) {
     entries.retain(|entry| {
         let key = entry.key.view_of()
-        !std.bytes.eq_ignore_ascii_case(key, 0, key.len, "ZARYA_LUA")
+        !std.bytes.eq_ignore_ascii_case(key, 0, key.len, "ZARYA_LUA") &&
+        !std.bytes.eq_ignore_ascii_case(key, 0, key.len, "ZARYA_AGENTS")
     })
 }
 
@@ -180,6 +181,7 @@ test "worker environment drops every case variant of the Lua profile" {
         win_var("ZARYA_LUA", "first"),
         win_var("zarya_lua", "second"),
         win_var("ZaRyA_LuA", "third"),
+        win_var("zarya_AGENTS", "roles"),
         win_var("ZARYA_LUAX", "keep"),
         win_var("KEEP", "ok"),
     ]

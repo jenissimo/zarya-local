@@ -628,6 +628,9 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         review.plugin = plugin_start() ?? return fail_chat(PLUGIN_LOAD_ERROR)
         let handle = review.plugin.handle
         defer plugin_close(handle)
+        if handle == 0 {
+            review.roles = role_profiles() ?? return fail_chat("Cannot load user roles. Check the agents folder and ZARYA_AGENTS.")
+        }
         if handle != 0 {
             review.plugin.guide = guide.clone()
             history[0] = chat_row("system", plugin_system(review, settings))

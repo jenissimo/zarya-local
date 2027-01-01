@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Only an explicitly selected external Lua profile. Never search the project,
-// execute anything here, or expose paths to the model.
+// Explicit external Lua profiles and checked directory reads shared with
+// user roles. Never search the project or expose paths to the model.
 priv const PLUGIN_FILES: u64 = 32
 priv const PLUGIN_FILE_BYTES: u64 = 128 * 1024
 priv const PLUGIN_TOTAL_BYTES: u64 = 512 * 1024
@@ -25,7 +25,11 @@ priv fn plugin_overlaps(a: str, b: str) -> Option<bool> needs { ProjectFs } {
 priv fn plugin_safe_dir(project: ProjectRoot, path: str) -> bool needs { ProjectFs } {
     if !psec_path(path, false) || !project_local(path) { return false }
     if (plugin_overlaps(project.path, path) ?? return false) { return false }
-    for value in project.closed.view_linear() {
+    profile_outside(path, project.closed.view_linear())
+}
+
+priv fn profile_outside(path: str, closed: [Vec<u16>]) -> bool needs { ProjectFs } {
+    for value in closed {
         if value.len() == 0 || value[value.len() - 1] != 0 { return false }
         let secret = std.sys.utf16_slice_to_utf8(value.view_linear()[..value.len() - 1]) ?? return false
         if (plugin_overlaps(secret, path) ?? return false) { return false }
@@ -51,7 +55,7 @@ priv fn plugin_pin(path: str, mut handles: Vec<u64>) -> bool needs { ProjectFs }
 
 // FILE_ID_BOTH_DIR_INFO: variable-size name at 104, 64-bit file ID at 96.
 // Validate the complete batch before considering any filenames.
-priv fn plugin_batch(data: [u8], mut names: Vec<PluginName>, mut seen: u64) -> bool {
+priv fn plugin_batch(data: [u8], suffix: str, mut names: Vec<PluginName>, mut seen: u64) -> bool {
     let at = 0u64
     loop {
         if at + 104 > data.len { return false }
@@ -64,7 +68,7 @@ priv fn plugin_batch(data: [u8], mut names: Vec<PluginName>, mut seen: u64) -> b
         let units: Vec<u16> = []
         for i in 0..len / 2 { units.push(std.bytes.load_u16_le(data, at + 104 + i * 2)) }
         let name = std.sys.utf16_slice_to_utf8(units) ?? return false
-        if std.text.ascii_lower_str(name).ends_with(".lua") {
+        if std.text.ascii_lower_str(name).ends_with(suffix) {
             if !project_name(name) || !entry_rule(name, .Valid) || !project_attrs(attr, false) { return false }
             if names.len() >= PLUGIN_FILES { return false }
             let id = std.bytes.load_u64_le(data, at + 96)
@@ -75,6 +79,23 @@ priv fn plugin_batch(data: [u8], mut names: Vec<PluginName>, mut seen: u64) -> b
         if next % 8 != 0 || next < 104 + len || at + next >= data.len { return false }
         at += next
     }
+}
+
+priv fn profile_names(dir: u64, suffix: str, mut seen: u64) -> Option<Vec<PluginName>> needs { ProjectFs } {
+    let names: Vec<PluginName> = []
+    let buf = std.bytes.Bytes.new()
+    buf.resize(65536, 0)
+    loop {
+        // FileIdBothDirectoryInfo, file IDs allow rejecting replacement
+        // after enumeration even when the replacement is an ordinary file.
+        if ProjectFs.list(dir, 10, mut buf.slice_mut(0, 65536), 65536) == 0 {
+            if ProjectFs.error() != 18 { return .None }
+            break
+        }
+        if !plugin_batch(buf.view_of(), suffix, mut names, mut seen) { return .None }
+    }
+    names.sort_by(|a: PluginName, b: PluginName| -> std.Ordering { std.bytes.cmp(a.name, b.name) })
+    .Some(move names)
 }
 
 priv fn plugin_read(path: str, expected: u64, created: u64, mut total: u64) -> Option<str> needs { ProjectFs } {
@@ -115,19 +136,7 @@ priv fn plugin_sources(raw: str) -> Option<Vec<str>> needs { ProjectFs, std.sys.
         while path.len() > 3 && path.ends_with("\\") { path = path[..path.len() - 1].clone() }
         if !plugin_safe_dir(project, path) || !plugin_pin(path, mut handles) { return .None }
         let dir = handles[handles.len() - 1]
-        let names: Vec<PluginName> = []
-        let buf = std.bytes.Bytes.new()
-        buf.resize(65536, 0)
-        loop {
-            // FileIdBothDirectoryInfo, file IDs allow rejecting replacement
-            // after enumeration even when the replacement is an ordinary file.
-            if ProjectFs.list(dir, 10, mut buf.slice_mut(0, 65536), 65536) == 0 {
-                if ProjectFs.error() != 18 { return .None }
-                break
-            }
-            if !plugin_batch(buf.view_of(), mut names, mut seen) { return .None }
-        }
-        names.sort_by(|a: PluginName, b: PluginName| -> std.Ordering { std.bytes.cmp(a.name, b.name) })
+        let names = profile_names(dir, ".lua", mut seen) ?? return .None
         for item in names.view_linear() {
             if result.len() >= PLUGIN_FILES { return .None }
             let full = secret_join(path, item.name)
@@ -142,9 +151,9 @@ priv fn plugin_sources(raw: str) -> Option<Vec<str>> needs { ProjectFs, std.sys.
 test "plugin directory records reject malformed length before decoding" {
     let names: Vec<PluginName> = []
     let seen = 0u64
-    assert !plugin_batch("short", mut names, mut seen)
+    assert !plugin_batch("short", ".lua", mut names, mut seen)
     let zeros: [u8; 104] = [0; 104]
-    assert !plugin_batch(zeros, mut names, mut seen)
+    assert !plugin_batch(zeros, ".lua", mut names, mut seen)
     assert names.len() == 0
 }
 
@@ -161,7 +170,7 @@ test "plugin directory records retain the enumerated file identity" {
     data[112] = 'a'
     let names: Vec<PluginName> = []
     let seen = 0u64
-    assert plugin_batch(data, mut names, mut seen)
+    assert plugin_batch(data, ".lua", mut names, mut seen)
     assert seen == 1 && names.len() == 1 && names[0].name == "a.lua"
     assert names[0].id == 7 && names[0].created == 5
 }

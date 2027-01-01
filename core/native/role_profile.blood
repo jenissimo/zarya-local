@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+// One immutable snapshot per operator task. A model supplies a name and a
+// task, never the profile body, permission list or history selector.
+priv struct CrewProfile {
+    name: str = ""
+    body: str = ""
+    about: str = ""
+    gets: str = ""
+    tools: str = ""
+}
+
+priv fn role_parse(record: str) -> Option<CrewProfile> {
+    let cut = record.find("\n") ?? return .None
+    let stem = record[..cut].clone()
+    if cut == 0 || cut > 64 || crew_known(stem) { return .None }
+    for i in 0..cut {
+        let c = stem.byte(i)
+        if (c < 'a' || c > 'z') && (i == 0 || ((c < '0' || c > '9') && c != '-' && c != '_')) { return .None }
+    }
+    let text = record[cut + 1..].clone().replace("\r\n", "\n")
+    if !text.starts_with("---\n") || text.contains("\x00") { return .None }
+    let tail = text[4..].clone()
+    let end = tail.find("\n---\n") ?? return .None
+    if end > 4096 { return .None }
+    let r = CrewProfile { body: dialog_trim(tail[end + 5..].clone()) }
+    if r.body == "" { return .None }
+    for line in std.text.split(tail[..end].clone(), "\n") {
+        if blank(line) { continue }
+        let colon = line.find(":") ?? return .None
+        let key = dialog_trim(line[..colon].clone())
+        let value = dialog_trim(line[colon + 1..].clone())
+        if value == "" { return .None }
+        if key == "name" && r.name == "" && value == stem { r.name = value.clone() }
+        else if key == "description" && r.about == "" && value.len() <= 1024 { r.about = value.clone() }
+        else if key == "gets" && r.gets == "" && (value == "requests" || value == "goal") { r.gets = value.clone() }
+        else if key == "tools" && r.tools == "" {
+            r.tools = ","
+            for member in std.text.split(value, ",") {
+                let tool = dialog_trim(member)
+                if role_wire(tool) is .None || r.tools.contains(",$tool,") { return .None }
+                r.tools.push(tool)
+                r.tools.push(",")
+            }
+            if r.tools == "," { return .None }
+        } else { return .None }
+    }
+    if r.name == "" || r.about == "" { return .None }
+    .Some(move r)
+}
+
+priv fn role_profiles() -> Option<Vec<CrewProfile>> needs { ProjectFs, std.sys.Env } {
+    let root = project_root() ?? return .None
+    let records = role_files(root) ?? return .None
+    let roles: Vec<CrewProfile> = []
+    for record in records {
+        let profile = role_parse(record) ?? return .None
+        for prior in roles.view_linear() { if prior.name == profile.name { return .None } }
+        roles.push(move profile)
+    }
+    .Some(move roles)
+}
+
+priv fn role_lead_tool(profiles: [CrewProfile]) -> str {
+    if profiles.len == 0 { return CREW_TOOL }
+    let about = ROLE_ABOUT.clone()
+    for p in profiles {
+        about.push("\n")
+        about.push(p.name)
+        about.push(": ")
+        about.push(p.about)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(ROLE_START)
+    std.json.push_str_bytes(mut out, about)
+    out.push_str(ROLE_NAMES)
+    for p in profiles {
+        out.push_byte(',')
+        std.json.push_str_bytes(mut out, p.name)
+    }
+    out.push_str(ROLE_END)
+    out.into_str() ?? CREW_TOOL
+}
+
+priv fn role_permits(profile: CrewProfile, name: str) -> bool {
+    profile.tools == "" || profile.tools.contains(",$name,")
+}
+
+priv fn crew_inspector(req: CrewRequest) -> bool {
+    if req.profile.name == "" { return crew_read_only(req.agent) }
+    !role_permits(req.profile, "edit") && !role_permits(req.profile, "write") && !role_permits(req.profile, "bash")
+}
+
+priv fn role_schema(profile: CrewProfile, inspect: bool, shell: bool) -> str {
+    if profile.tools == "" {
+        return if inspect { INSPECT_SCHEMA } else if shell { CREW_SANDBOX_SCHEMA } else { AGENT_SCHEMA }
+    }
+    let out = "[".clone()
+    for name in ["read", "ls", "find", "grep", "edit", "write", "bash"] {
+        if !role_permits(profile, name) || !crew_tool_allowed(name, inspect, shell) { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(role_wire(name) ?? return "[]")
+    }
+    out.push("]")
+    out
+}
+
+test "custom crew policy rejects ambiguous grants and protected role names" {
+    let sample = "audit\n---\nname: audit\ndescription: Check files\ntools: read, grep\n---\nInspect"
+    let .Some(r) = role_parse(sample) else { assert false; return }
+    assert role_permits(r, "read") && !role_permits(r, "write")
+    assert role_parse(sample.replace("audit", "judge")) is .None
+    for bad in ["read, read", "write,fetch", "subagent", "ask_user", "job", "bad", "read\ntools: write"] {
+        assert role_parse(sample.replace("read, grep", bad)) is .None
+    }
+}
