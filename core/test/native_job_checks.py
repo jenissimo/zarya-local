@@ -131,10 +131,12 @@ class JobChecks(unittest.TestCase):
     def test_positive_output_then_stop_never_certifies(self):
         self.script("echo '2 tests passed'\n/usr/bin/sleep 20\n")
         results, records = self.execute([("bash", {"command": "bash tests.sh", "timeout": 15}),
+                                         ("job", {"action": "wait", "id": 1, "seconds": 2}),
                                          ("job", {"action": "stop", "id": 1})])
         self.assertEqual(results[0]["running"], 1)
-        self.assertIn("2 tests passed", results[0]["text"])
-        self.assertIn("stop", results[1]["text"].lower())
+        self.assertEqual(results[1]["running"], 1)
+        self.assertIn("2 tests passed", results[0]["text"] + results[1]["text"])
+        self.assertIn("stop", results[2]["text"].lower())
         after, final = self.assert_one_after(records)
         self.assertIs(after["ok"], False)
         self.assertNotEqual(after["status"], "checked")
