@@ -28,6 +28,7 @@ priv struct PosixVersion {
 priv struct PosixUndo {
     path: str = ""
     fd: i32 = -1
+    token: str = ""
     before: str = ""
     after: str = ""
     attempts: u64 = 0
@@ -109,8 +110,9 @@ priv fn posix_replace(project: ProjectRoot, change: FileChange, batch: u64,
     if error != "" { return error }
     if fresh == old.bytes { return "error: replacement would not change the file" }
     let backup: [u8; 128] = [0; 128]
+    let version: [u8; 48] = [0; 48]
     let code = ProjectFs.swap_file(project.fd, path, path.len(), old.fd, old.bytes, old.bytes.len(),
-                                   fresh, fresh.len(), mut backup, 128)
+                                   fresh, fresh.len(), mut backup, 128, mut version, 48)
     if code == -1 { return "error: file changed or could not be replaced. Read it again and check permissions." }
     defer { if code >= 0 && undo.fd != code { let _ = ProjectFs.release(code) } }
     uncertain = true
@@ -131,6 +133,7 @@ priv fn posix_replace(project: ProjectRoot, change: FileChange, batch: u64,
     uncertain = false
     if undo.attempts == 1 && old.bytes.len() <= TOOL_BYTES && fresh.len() <= TOOL_BYTES {
         undo.fd = code
+        undo.token = std.enc.hex_str_in(version, .Lower)
         undo.path = path.clone()
         undo.before = old.bytes.clone()
         undo.after = fresh.clone()
@@ -149,8 +152,9 @@ priv fn posix_undo_apply(project: ProjectRoot, settings: Options, mut undo: Posi
     let expected = if redo { undo.before.clone() } else { undo.after.clone() }
     let target = if redo { undo.after.clone() } else { undo.before.clone() }
     let backup: [u8; 128] = [0; 128]
+    let version: [u8; 48] = [0; 48]
     let code = ProjectFs.swap_file(project.fd, undo.path, undo.path.len(), fd, expected, expected.len(),
-                                   target, target.len(), mut backup, 128)
+                                   target, target.len(), mut backup, 128, mut version, 48)
     if code == -1 { return "File changed or could not be replaced. No undo or redo was confirmed." }
     defer { if code >= 0 && undo.fd != code { let _ = ProjectFs.release(code) } }
     // Any uncertain exchange invalidates the in-memory proof. Never retry it.
@@ -170,6 +174,7 @@ priv fn posix_undo_apply(project: ProjectRoot, settings: Options, mut undo: Posi
     if code < 0 { return "Replacement unconfirmed. Inspect both files before continuing." }
     let _ = ProjectFs.release(undo.fd)
     undo.fd = code
+    undo.token = std.enc.hex_str_in(version, .Lower)
     undo.undone = !redo
     undo.ready = true
     if redo { "Redo completed." } else { "Undo completed." }

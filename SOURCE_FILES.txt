@@ -422,6 +422,7 @@ core/test/posix_sandbox_vm.c
 core/test/posix_sessions.py
 core/test/posix_spec.py
 core/test/posix_supervise.c
+core/test/posix_undo_store.c
 core/test/private_switch.py
 core/test/process_meter.py
 core/test/profile_validation.py

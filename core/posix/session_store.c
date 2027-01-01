@@ -314,3 +314,73 @@ rollback:
     }
     return -1;
 }
+
+
+// Project-scoped recovery state is separate from conversation transcripts.
+// The caller owns both descriptors until it has finished using the slot.
+#define UNDO_LIMIT (20u * 1024u * 1024u)
+#define UNDO_FILE "recovery.slot"
+
+int32_t zarya_undo_open(int32_t root, int32_t *directory, uint8_t *cwd, uint64_t cap) {
+    if (!directory) return -1;
+    *directory=-1;
+    int dir=zarya_session_dir(root,1,cwd,cap);
+    if (dir<0) return -1;
+    int created=0;
+    int fd=openat(dir,UNDO_FILE,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
+    if (fd>=0) created=1;
+    else if (errno==EEXIST) fd=openat(dir,UNDO_FILE,O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if (fd<0) { close(dir); return -1; }
+    struct stat st;
+    if (flock(fd,LOCK_EX|LOCK_NB) || !dir_identity(dir) || !same_file(dir,fd,UNDO_FILE,&st) ||
+        (uint64_t)st.st_size>UNDO_LIMIT || (created && (fsync(fd) || fsync(dir))) ||
+        !same_file(dir,fd,UNDO_FILE,&st) || !dir_identity(dir)) {
+        close(fd); close(dir); return -1;
+    }
+    *directory=dir;
+    return fd;
+}
+
+int64_t zarya_undo_read(int32_t dir, int32_t fd, uint8_t *out, uint64_t cap) {
+    struct stat first,last;
+    if ((!out && cap) || cap>UNDO_LIMIT || flock(fd,LOCK_EX|LOCK_NB) || !dir_identity(dir) ||
+        !same_file(dir,fd,UNDO_FILE,&first) || (uint64_t)first.st_size>UNDO_LIMIT) return -1;
+    uint64_t size=(uint64_t)first.st_size;
+    if (!cap) return (int64_t)size;
+    if (size>cap) return -1;
+    uint64_t at=0;
+    while (at<size) {
+        ssize_t n=pread(fd,out+at,(size_t)(size-at),(off_t)at);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) return -1;
+        at+=(uint64_t)n;
+    }
+    if (!same_file(dir,fd,UNDO_FILE,&last) || !dir_identity(dir) || !same_inode(&first,&last) ||
+        first.st_size!=last.st_size) return -1;
+#ifdef __APPLE__
+    if (first.st_mtimespec.tv_sec!=last.st_mtimespec.tv_sec || first.st_mtimespec.tv_nsec!=last.st_mtimespec.tv_nsec ||
+        first.st_ctimespec.tv_sec!=last.st_ctimespec.tv_sec || first.st_ctimespec.tv_nsec!=last.st_ctimespec.tv_nsec) return -1;
+#else
+    if (first.st_mtim.tv_sec!=last.st_mtim.tv_sec || first.st_mtim.tv_nsec!=last.st_mtim.tv_nsec ||
+        first.st_ctim.tv_sec!=last.st_ctim.tv_sec || first.st_ctim.tv_nsec!=last.st_ctim.tv_nsec) return -1;
+#endif
+    return (int64_t)size;
+}
+
+int32_t zarya_undo_write(int32_t dir, int32_t fd, const uint8_t *data, uint64_t len) {
+    struct stat st;
+    if ((!data && len) || len>UNDO_LIMIT || flock(fd,LOCK_EX|LOCK_NB) || !dir_identity(dir) ||
+        !same_file(dir,fd,UNDO_FILE,&st) || (uint64_t)st.st_size>UNDO_LIMIT) return -1;
+    // The old completed state must be durably invalidated before any bytes of
+    // a replacement record are written. Never restore it after an error.
+    if (ftruncate(fd,0) || fsync(fd) || !same_file(dir,fd,UNDO_FILE,&st) || st.st_size!=0 || !dir_identity(dir)) return -1;
+    uint64_t at=0;
+    while (at<len) {
+        ssize_t n=pwrite(fd,data+at,(size_t)(len-at),(off_t)at);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) return -1;
+        at+=(uint64_t)n;
+    }
+    if (fsync(fd) || !same_file(dir,fd,UNDO_FILE,&st) || (uint64_t)st.st_size!=len || !dir_identity(dir)) return -1;
+    return 0;
+}

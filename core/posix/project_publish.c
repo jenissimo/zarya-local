@@ -336,12 +336,26 @@ static int replace_exchange(int parent, const char *leaf, int dir, const char *s
 #endif
 }
 
+static void undo_version_bytes(const struct stat *s, uint8_t *out) {
+#ifdef __APPLE__
+    uint64_t words[6]={(uint64_t)s->st_dev,(uint64_t)s->st_ino,
+        (uint64_t)s->st_ctimespec.tv_sec,(uint64_t)s->st_ctimespec.tv_nsec,
+        (uint64_t)s->st_mode,(uint64_t)s->st_size};
+#else
+    uint64_t words[6]={(uint64_t)s->st_dev,(uint64_t)s->st_ino,
+        (uint64_t)s->st_ctim.tv_sec,(uint64_t)s->st_ctim.tv_nsec,
+        (uint64_t)s->st_mode,(uint64_t)s->st_size};
+#endif
+    for (size_t i=0;i<6;i++)
+        for (size_t j=0;j<8;j++) out[i*8+j]=(uint8_t)(words[i]>>(8*j));
+}
+
 // -1: no swap; 0: swapped and checked; 2: swapped but conflicted or not
 // durable. On both 0 and 2 backup contains the retained sibling basename.
 // Do not discard it automatically: another editor may still hold its inode.
 static int32_t replace_version_internal(int32_t root, const uint8_t *path, uint64_t path_len,
     int32_t held, const uint8_t *expected, uint64_t expected_len,
-    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity, int *published) {
+    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity, int *published, uint8_t *version) {
     if (held<0 || (!expected && expected_len) || (!data && data_len) ||
         expected_len>Z_PUBLISH_LIMIT || data_len>Z_PUBLISH_LIMIT || !backup || capacity<45) return -1;
     backup[0]=0;
@@ -380,7 +394,8 @@ static int32_t replace_version_internal(int32_t root, const uint8_t *path, uint6
     if (!replace_dir_ok(parent,dir) || !replace_gitignore(dir,0) || !publish_same_entry(dir,stage,held) ||
         !publish_same_entry(parent,leaf,temp) || !walk_ok(&w) || !policy_fd(&p,parent) ||
         !replace_matches(held,expected,(size_t)expected_len,&now) || !replace_post_same(&old,&now) ||
-        !replace_matches(temp,data,(size_t)data_len,NULL)) goto done;
+        !replace_matches(temp,data,(size_t)data_len,&fresh)) goto done;
+    if (version) undo_version_bytes(&fresh,version);
     result=0;
 done:
     // Never unlink by a checked pathname: a concurrent same-UID process can
@@ -398,16 +413,17 @@ done:
 int32_t zarya_replace_version_named(int32_t root, const uint8_t *path, uint64_t path_len,
     int32_t held, const uint8_t *expected, uint64_t expected_len,
     const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity) {
-    return replace_version_internal(root,path,path_len,held,expected,expected_len,data,data_len,backup,capacity,NULL);
+    return replace_version_internal(root,path,path_len,held,expected,expected_len,data,data_len,backup,capacity,NULL,NULL);
 }
 
 // Return the verified destination descriptor, -1 for no exchange, or -2
 // for an exchange whose result was not verified and made durable.
 int32_t zarya_replace_version_held(int32_t root, const uint8_t *path, uint64_t path_len,
     int32_t held, const uint8_t *expected, uint64_t expected_len,
-    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity) {
+    const uint8_t *data, uint64_t data_len, uint8_t *backup, uint64_t capacity, uint8_t *version, uint64_t version_cap) {
+    if (!version || version_cap!=48) return -1;
     int published=-1;
-    int result=replace_version_internal(root,path,path_len,held,expected,expected_len,data,data_len,backup,capacity,&published);
+    int result=replace_version_internal(root,path,path_len,held,expected,expected_len,data,data_len,backup,capacity,&published,version);
     return result==0 ? published : result==-1 ? -1 : -2;
 }
 
@@ -416,6 +432,21 @@ int32_t zarya_replace_version_held(int32_t root, const uint8_t *path, uint64_t p
 int32_t zarya_same_version(int32_t a, int32_t b) {
     struct stat x,y;
     return a>=0 && b>=0 && !fstat(a,&x) && !fstat(b,&y) && same_id(&x,&y);
+}
+
+// A restart token supplements, but does not replace, the live descriptor
+// and pathname/content checks. Encode explicitly so the format is portable
+// across endianness and independent of struct stat padding.
+int32_t zarya_undo_version(int32_t fd, uint8_t *out, uint64_t cap) {
+    struct stat a,b;
+    if (fd<0 || !out || cap!=48 || fstat(fd,&a) || !S_ISREG(a.st_mode) ||
+        a.st_nlink!=1 || a.st_uid!=geteuid() || !(a.st_mode & S_IWUSR) ||
+        (a.st_mode & (S_ISUID|S_ISGID|S_ISVTX)) || a.st_size<0 ||
+        (uint64_t)a.st_size>Z_PUBLISH_LIMIT || !replace_attrs_clear(fd) ||
+        fstat(fd,&b) || !unchanged(&a,&b) || a.st_uid!=b.st_uid || a.st_gid!=b.st_gid ||
+        !replace_attrs_clear(fd)) return 0;
+    undo_version_bytes(&b,out);
+    return 1;
 }
 
 int32_t zarya_replace_version(int32_t root, const uint8_t *path, uint64_t path_len,

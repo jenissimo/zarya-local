@@ -36,6 +36,7 @@ class PosixReplace(unittest.TestCase):
     def setUp(self):
         fixture.PosixProject.setUp(self)
         self.env.pop("ZARYA_NO_SESSION", None)
+        self.home.chmod(0o700)
         self.path = self.work / self.doc
 
     def run_calls(self, replies, *flags):
@@ -46,6 +47,94 @@ class PosixReplace(unittest.TestCase):
         self.assertTrue(folder.is_dir())
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         return [p.read_bytes() for p in folder.iterdir() if p.name != ".gitignore"]
+
+    def protected_command(self, verb, marker, confirm=False):
+        master, slave = os.openpty()
+        try:
+            with subprocess.Popen([str(self.exe), "--allow-edit", self.doc, "--protect", "--interactive"],
+                                  cwd=self.work, env=dict(self.env, TERM="xterm-256color"),
+                                  stdin=slave, stdout=slave, stderr=slave) as proc:
+                output = bytearray()
+                def wait_for(expected):
+                    deadline = time.monotonic() + 10
+                    while expected not in output:
+                        left = deadline - time.monotonic()
+                        self.assertGreater(left, 0, bytes(output[-1000:]))
+                        self.assertTrue(select.select([master], [], [], left)[0], bytes(output[-1000:]))
+                        data = os.read(master, 65536)
+                        self.assertTrue(data, bytes(output[-1000:]))
+                        output.extend(data)
+                    del output[:output.index(expected) + len(expected)]
+
+                try:
+                    wait_for(b"ZARYA")
+                    os.write(master, verb + b"\n")
+                    if confirm:
+                        wait_for(b"Type yes to confirm:")
+                        os.write(master, b"yes\n")
+                    wait_for(marker)
+                    os.write(master, b"/exit\n")
+                    self.assertEqual(proc.wait(timeout=5), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_protected_undo_and_redo_survive_restart(self):
+        original = self.path.read_bytes()
+        replies = [call("r", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": "replacement"}), wire.answer(FINAL)]
+        code, out, err, _ = self.run_calls(replies, "--protect")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+        self.protected_command(b"/undo", b"Undo completed.", confirm=True)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.protected_command(b"/redo", b"Redo completed.", confirm=True)
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+        renamed = self.work / "identical.txt"
+        renamed.write_bytes(b"replacement")
+        os.replace(renamed, self.path)
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.")
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+
+    def test_protected_recovery_rejects_torn_record(self):
+        replies = [call("r", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": "replacement"}), wire.answer(FINAL)]
+        code, out, err, _ = self.run_calls(replies, "--protect")
+        self.assertEqual(code, 0, (out, err))
+        slots = list((self.home / "sessions").glob("*/recovery.slot"))
+        self.assertEqual(len(slots), 1)
+        with slots[0].open("r+b") as file:
+            file.truncate(slots[0].stat().st_size - 1)
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.")
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+
+    def test_new_protected_task_clears_previous_recovery(self):
+        replies = [call("r", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": "replacement"}), wire.answer(FINAL)]
+        code, out, err, _ = self.run_calls(replies, "--protect")
+        self.assertEqual(code, 0, (out, err))
+        code, out, err, _ = self.run_calls([wire.answer("Second task")], "--protect")
+        self.assertEqual(code, 0, (out, err))
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.")
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+
+    def test_same_inode_rewritten_between_publication_and_answer_stays_unavailable(self):
+        def rewrite():
+            self.assertEqual(self.path.read_bytes(), b"replacement")
+            self.path.write_bytes(b"intervening write")
+            self.path.write_bytes(b"replacement")
+            return wire.http(wire.answer(FINAL))
+
+        replies = [call("r", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": "replacement"}), rewrite]
+        code, out, err, _ = self.run_calls(replies, "--protect")
+        self.assertNotEqual(code, 0, (out, err))
+        self.assertIn("Cannot save private recovery state.", err)
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.")
+        self.assertEqual(self.path.read_bytes(), b"replacement")
 
     def test_spec_replacement_requires_a_complete_read_and_preserves_the_original(self):
         self.path = self.work / "SPEC.md"
@@ -179,7 +268,7 @@ class PosixReplace(unittest.TestCase):
         substitute.write_bytes(b"replacement")
         os.replace(substitute, self.path)
         os.write(master, b"yes\n")
-        wait_for(b"File changed or could not be replaced.")
+        wait_for(b"File changed or is unavailable.")
         self.assertEqual(self.path.read_bytes(), b"replacement")
         # Retrying cannot bless the substituted inode, even with equal bytes.
         os.write(master, b"/undo\n")

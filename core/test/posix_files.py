@@ -45,6 +45,13 @@ class PosixFiles(unittest.TestCase):
     def tearDownClass(cls):
         cls.build.cleanup()
 
+    def test_locked_recovery_slot(self):
+        source = Path(__file__).with_name("posix_undo_store.c")
+        exe = Path(self.build.name) / "undo-store"
+        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra",
+                        str(source), "-o", str(exe)], check=True, timeout=30)
+        subprocess.run([exe], check=True, timeout=15)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="zarya-posix-files-")
         self.addCleanup(self.temp.cleanup)

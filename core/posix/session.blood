@@ -8,6 +8,104 @@ priv extern service PosixStore {
     fn read(dir: i32, fd: i32, @ptr name: [u8], len: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_session_read"
     fn append(dir: i32, fd: i32, @ptr name: [u8], len: u64, offset: u64,
               @ptr data: [u8], count: u64) -> i32 = "zarya_session_append"
+    fn undo_open(root: i32, mut dir: i32, @ptr mut cwd: [u8], cap: u64) -> i32 = "zarya_undo_open"
+    fn undo_read(dir: i32, fd: i32, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_undo_read"
+    fn undo_write(dir: i32, fd: i32, @ptr data: [u8], len: u64) -> i32 = "zarya_undo_write"
+}
+
+priv const UNDO_RECORD_BYTES: u64 = 768 * 1024
+priv struct PosixUndoSlot { dir: i32 = -1, fd: i32 = -1, cwd: str = "" }
+
+priv fn posix_undo_slot(project: ProjectRoot, enabled: bool) -> Option<PosixUndoSlot> needs { PosixStore, ProjectFs } {
+    if !enabled { return .Some(PosixUndoSlot {}) }
+    let cwd: [u8; 4096] = [0; 4096]
+    let dir = -1i32
+    let fd = PosixStore.undo_open(project.fd, mut dir, mut cwd, 4096)
+    if fd < 0 { return .None }
+    let end = std.bytes.find_byte(cwd, 0, cwd.len, 0)
+    let path = std.bytes.to_str(cwd[..end]) ?? ""
+    if end == cwd.len || path == "" {
+        let _ = ProjectFs.release(fd)
+        let _ = ProjectFs.release(dir)
+        return .None
+    }
+    .Some(PosixUndoSlot { dir, fd, cwd: path })
+}
+
+priv fn posix_undo_close(slot: PosixUndoSlot) needs { ProjectFs } {
+    if slot.fd >= 0 { let _ = ProjectFs.release(slot.fd) }
+    if slot.dir >= 0 { let _ = ProjectFs.release(slot.dir) }
+}
+
+priv fn posix_undo_invalidate(slot: PosixUndoSlot) -> bool needs { PosixStore } {
+    slot.fd < 0 || PosixStore.undo_write(slot.dir, slot.fd, "", 0) == 0
+}
+
+priv fn posix_undo_forget(project: ProjectRoot, enabled: bool) -> bool needs { PosixStore, ProjectFs } {
+    let slot = posix_undo_slot(project, enabled) ?? return false
+    defer posix_undo_close(slot)
+    posix_undo_invalidate(slot)
+}
+
+priv fn posix_undo_token(fd: i32) -> Option<str> needs { ProjectFs } {
+    let version: [u8; 48] = [0; 48]
+    if ProjectFs.undo_version(fd, mut version, 48) != 1 { return .None }
+    .Some(std.enc.hex_str_in(version, .Lower))
+}
+
+priv fn posix_undo_save(slot: PosixUndoSlot, undo: PosixUndo) -> bool needs { PosixStore, ProjectFs } {
+    if slot.fd < 0 || !undo.ready { return true }
+    if posix_undo_token(undo.fd) != .Some(undo.token.clone()) { return false }
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte('[')
+    std.json.push_str_bytes(mut payload, slot.cwd)
+    payload.push_byte(',')
+    std.json.push_str_bytes(mut payload, undo.path)
+    payload.push_byte(',')
+    std.json.push_str_bytes(mut payload, undo.before)
+    payload.push_byte(',')
+    std.json.push_str_bytes(mut payload, undo.after)
+    payload.push_byte(',')
+    std.json.push_str_bytes(mut payload, undo.token)
+    payload.push_byte(',')
+    payload.push_str(if undo.undone { "1]" } else { "0]" })
+    let record = std.bytes.Bytes.new()
+    record.push_bytes(std.crypto.sha256(payload.view_of()))
+    record.push_bytes(payload.view_of())
+    record.len() <= UNDO_RECORD_BYTES && PosixStore.undo_write(slot.dir, slot.fd, record.view_of(), record.len()) == 0
+}
+
+priv fn posix_undo_restore(slot: PosixUndoSlot, project: ProjectRoot, editable: [str]) -> Option<PosixUndo>
+    needs { PosixStore, ProjectFs, SseHost }
+{
+    let empty: [u8; 0] = []
+    let size = PosixStore.undo_read(slot.dir, slot.fd, mut empty, 0)
+    if size <= 32 || size > UNDO_RECORD_BYTES.to_i64() { return .None }
+    let total = size.to_u64()
+    let bytes = Vec.filled<u8>(total, 0)
+    if PosixStore.undo_read(slot.dir, slot.fd, mut bytes.slice_mut(0, total), total) != size { return .None }
+    let raw = bytes.view_linear()
+    if !std.bytes.eq(raw[..32], std.crypto.sha256(raw[32..])) { return .None }
+    let doc = std.json.Doc.new()
+    if decode(mut doc, raw[32..], detached_sink()) != .Ok { return .None }
+    let root = doc.root()
+    if !root.is_array() || root.len() != 6 { return .None }
+    let home = (root.at(0) ?? return .None).as_str() ?? return .None
+    let path = (root.at(1) ?? return .None).as_str() ?? return .None
+    let before = (root.at(2) ?? return .None).as_str() ?? return .None
+    let after = (root.at(3) ?? return .None).as_str() ?? return .None
+    let token = (root.at(4) ?? return .None).as_str() ?? return .None
+    let mode = (root.at(5) ?? return .None).as_u64() ?? return .None
+    if home != slot.cwd || !posix_editable(editable, path) || before.len() > TOOL_BYTES ||
+       after.len() > TOOL_BYTES || token.len() != 96 || mode > 1 { return .None }
+    let expected = if mode == 1 { before.clone() } else { after.clone() }
+    let fd = ProjectFs.hold(project.fd, path, path.len(), expected, expected.len())
+    if fd < 0 { return .None }
+    if posix_undo_token(fd) != .Some(token.clone()) {
+        let _ = ProjectFs.release(fd)
+        return .None
+    }
+    .Some(PosixUndo { path, fd, token, before, after, attempts: 1, ready: true, undone: mode == 1 })
 }
 
 // Candidates are untrusted until the entire journal has passed the same

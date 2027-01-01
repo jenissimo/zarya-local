@@ -7,12 +7,13 @@ Package {
     ffi: Ffi {
         symbols: [
             "@indirect", "zpl_open", "zpl_step", "zpl_close", "zarya_profiles", "zarya_root", "zarya_inspect", "zarya_release", "zarya_publish_new",
-            "zarya_hold_version", "zarya_replace_version_held", "zarya_same_version", "zarya_recovery_compare",
+            "zarya_hold_version", "zarya_replace_version_held", "zarya_same_version", "zarya_undo_version", "zarya_recovery_compare",
             "zarya_filter_run", "zarya_build_run",
             "zarya_interrupt_begin", "zarya_interrupt_poll", "zarya_interrupt_end",
             "zarya_progress_width", "zarya_review_flush", "zarya_editor_read", "zarya_editor_private",
             "zarya_reader_open", "zarya_reader_close", "zarya_reader_size", "zarya_reader_key",
             "zarya_session_dir", "zarya_session_list", "zarya_session_open", "zarya_session_read", "zarya_session_append",
+            "zarya_undo_open", "zarya_undo_read", "zarya_undo_write",
             "luaL_newstate", "luaL_openlibs", "lua_close", "luaL_loadbufferx",
             "lua_pushlstring", "lua_pushnumber", "lua_pcall", "lua_tolstring",
             "lua_tonumber", "lua_type", "memcpy"

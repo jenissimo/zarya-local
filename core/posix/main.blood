@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [-p TEXT [--json] | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. --trust-project includes root AGENTS.md or CLAUDE.md as trusted instructions. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
+priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ... [--protect]) [-p TEXT [--json] | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. --trust-project includes root AGENTS.md or CLAUDE.md as trusted instructions. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. With --allow-edit, --protect saves one confirmed replacement for undo and redo across restarts. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
 
 priv struct ProjectCall {
     id: str
@@ -101,7 +101,8 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
     let head = Head { events: settings.flags.events }
     let vm = review.profile.handle
     let undo_eligible = vm == 0 && !settings.sandbox &&
-                        (review.spec.mode == .Auto || review.spec.mode == .Direct)
+                        (review.spec.mode == .Auto || review.spec.mode == .Direct ||
+                         (settings.task is .Some(_) && review.spec.mode == .Open))
     let revisions = 0u64
     let assigned = if vm != 0 { review.profile.schema.clone() } else { posix_schema(settings) }
     let start = memory.history.len()
@@ -203,12 +204,12 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             if !posix_log_commit(mut file, memory, start) {
                 return project_end(mut head, "Cannot save the completed turn. Check the session before continuing.")
             }
+            if undo_eligible && undo.attempts == 1 && undo.path != "" { undo.ready = true }
             if head.events {
                 if !event_line(mut head, .Answer, fields, reply, stream.answer.finish, "") { return 1 }
                 return project_end(mut head, "")
             }
             if !say(reply, false) { return 1 }
-            if undo_eligible && undo.attempts == 1 && undo.path != "" { undo.ready = true }
             return 0
         }
         count += stream.answer.calls.len()
@@ -348,7 +349,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
 {
     let can_grant_files = !settings.read_only && (settings.writable.len() + settings.editable.len() != 0)
     if std.sys.Env.var("ZARYA_LUA") is .Some(_) &&
-       (settings.flags.pick || settings.record_as != "" || settings.sandbox || settings.filters.len() != 0) {
+       (settings.flags.pick || settings.record_as != "" || settings.sandbox || settings.protect || settings.filters.len() != 0) {
         return fail_chat("ZARYA_LUA needs a project without journals, filters or builds.")
     }
     let schema = posix_schema(settings)
@@ -412,8 +413,14 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
         if blank(task) { return fail_chat(POSIX_HELP) }
         if handle != 0 && plugin_step(handle, "task", "", task, 1) != .Some("") { return fail_chat(PROFILE_ERROR) }
         let direct = TaskReview { profile }
-        let unused = PosixUndo {}
-        return inspect_turn(settings, config, project, mut memory, chat_row("user", task), mut file, settings.language, mut reader, mut direct, mut unused)
+        let undo = PosixUndo {}
+        defer posix_reset_undo(mut undo)
+        let slot = posix_undo_slot(project, settings.protect) ?? return fail_chat("Cannot lock private recovery state.")
+        defer posix_undo_close(slot)
+        if !posix_undo_invalidate(slot) { return fail_chat("Cannot invalidate previous recovery state.") }
+        let result = inspect_turn(settings, config, project, mut memory, chat_row("user", task), mut file, settings.language, mut reader, mut direct, mut undo)
+        if result == 0 && !posix_undo_save(slot, undo) { return fail_chat("Cannot save private recovery state.") }
+        return result
     }
     let enter_private = false
     let undo = PosixUndo {}
@@ -478,6 +485,14 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                     if !say("Undo and redo require a foreground terminal.", true) { return 1 }
                     continue
                 }
+                let slot = posix_undo_slot(project, settings.protect) ?? return fail_chat("Cannot lock private recovery state.")
+                defer posix_undo_close(slot)
+                if slot.fd >= 0 {
+                    posix_reset_undo(mut undo)
+                    if posix_undo_restore(slot, project, settings.editable.view_linear()) is .Some(saved) {
+                        undo = move saved
+                    }
+                }
                 if !undo.ready || undo.undone != redo || !posix_editable(settings.editable.view_linear(), undo.path) {
                     if !say("Undo or redo is unavailable for this task.", true) { return 1 }
                     continue
@@ -492,7 +507,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                     continue
                 }
                 defer { let _ = ProjectFs.release(fd) }
-                if ProjectFs.same_version(fd, undo.fd) != 1 {
+                if ProjectFs.same_version(fd, undo.fd) != 1 || posix_undo_token(fd) != .Some(undo.token.clone()) {
                     if !say("File changed or is unavailable. No undo or redo was performed.", true) { return 1 }
                     continue
                 }
@@ -504,12 +519,18 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                     if !say("Cancelled.", true) { return 1 }
                     continue
                 }
+                if posix_undo_token(fd) != .Some(undo.token.clone()) {
+                    if !say("File changed or is unavailable. No undo or redo was performed.", true) { return 1 }
+                    continue
+                }
+                if !posix_undo_invalidate(slot) { return fail_chat("Cannot invalidate previous recovery state.") }
                 let affected = false
                 let message = posix_undo_apply(project, settings, mut undo, redo, fd, mut affected)
                 if affected {
                     posix_log_close(mut file)
                     memory = chat_memory(config.system)
                 }
+                if affected && !posix_undo_save(slot, undo) { return fail_chat("Cannot save private recovery state.") }
                 if !say(message, true) { return 1 }
                 continue
             }
@@ -534,6 +555,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 let message = posix_access(mut settings, trimmed[7..].clone(), can_grant_files, mut changed)
                 if changed {
                     posix_reset_undo(mut undo)
+                    if !posix_undo_forget(project, settings.protect) { return fail_chat("Cannot clear private recovery state.") }
                     // Do not carry a stale assignment, schema or earlier tool
                     // calls into a conversation after rights have changed.
                     schema = posix_schema(settings)
@@ -564,6 +586,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
             }
             if cmd == "/new" || cmd == "/clear" {
                 posix_reset_undo(mut undo)
+                if !posix_undo_forget(project, settings.protect) { return fail_chat("Cannot clear private recovery state.") }
                 posix_log_close(mut file)
                 memory = chat_memory(config.system)
                 if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
@@ -615,6 +638,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
             }
             if cmd == "/private" || cmd == "/incognito" {
                 posix_reset_undo(mut undo)
+                if !posix_undo_forget(project, settings.protect) { return fail_chat("Cannot clear private recovery state.") }
                 // A single buffered reader spans both modes. Never hand the
                 // private chat project memory, tool results or a project prompt.
                 let chat = chat_config(PROMPT_SOURCE, settings.model, config.effort, 98304)
@@ -675,8 +699,12 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
             continue
         }
         posix_reset_undo(mut undo)
+        let slot = posix_undo_slot(project, settings.protect) ?? return fail_chat("Cannot lock private recovery state.")
+        defer posix_undo_close(slot)
+        if !posix_undo_invalidate(slot) { return fail_chat("Cannot invalidate previous recovery state.") }
         let result = inspect_turn(settings, config, project, mut memory, user, mut file, controls.language, mut reader, mut review, mut undo)
         if result != 0 || review.leave { return result }
+        if !posix_undo_save(slot, undo) { return fail_chat("Cannot save private recovery state.") }
         enter_private = review.private_chat
     }
 }
@@ -704,7 +732,7 @@ pub fn main() -> u8 {
                 if settings.read_only || settings.flags.events { return fail_chat(POSIX_HELP) }
                 return private_session(settings)
             }
-            if settings.protect || settings.allowed.len() != 0 ||
+            if (settings.protect && (settings.editable.len() == 0 || settings.read_only || settings.sandbox)) || settings.allowed.len() != 0 ||
                (!settings.read_only && !settings.sandbox && settings.writable.len() == 0 && settings.editable.len() == 0) { return fail_chat(POSIX_HELP) }
             provide { ProjectFs, PosixStore, PluginApi } {
                 let project = project_root() ?? return fail_chat("Cannot open this project.")
