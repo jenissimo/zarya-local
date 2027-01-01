@@ -91,13 +91,24 @@ class Trial(unittest.TestCase):
                 return Mock(returncode=0, stdout=b'\n'.join(json.dumps(e).encode() for e in self.events))
             with patch.object(trial, 'profile', return_value=profile) as select, \
                  patch.object(trial.subprocess, 'run', side_effect=child):
-                self.assertTrue(trial.run(prefix, True, 'xhigh', 10)['passed'])
+                self.assertTrue(trial.run(prefix, True, 'xhigh', 10, reference=True)['passed'])
                 self.assertFalse(select.call_args.kwargs['native'])
+            (prefix/'zarya-posix').touch()
             (prefix/'native-blood.txt').write_bytes(b'bad')
             with patch.object(trial, 'profile') as select:
                 with self.assertRaisesRegex(ValueError, 'marker'):
                     trial.run(prefix, True, 'xhigh', 10)
                 select.assert_not_called()
+
+    def test_missing_blood_does_not_run_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            (prefix / trial.PROGRAM).write_bytes(b'fixture')
+            with patch.object(trial, 'profile') as profile, patch.object(trial.subprocess, 'run') as child:
+                with self.assertRaisesRegex(ValueError, 'Blood|installation'):
+                    trial.run(prefix, True, 'xhigh', 10)
+                profile.assert_not_called()
+                child.assert_not_called()
 
     def test_only_saved_loopback(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(trial.start,'discover') as discover:

@@ -117,6 +117,10 @@ priv fn job_collect(bus: std.sync.Mutex<JobQueue>, mut book: JobBook, mut state:
         let lease = book.leases.swap_remove(index) catch { std.NotFound {} => return false }
         let JobLease { id, wall, command, output, risk, trial, before, overlap } = move lease
         sandbox_close(move wall)
+        // Unconfirmed jobs retain their input pins until their PSEC wall has
+        // closed. Confirmed jobs have already released them in the pump.
+        project_release(slot.pins)
+        slot.pins.clear()
         let report = slot.report
         if report.stop == .Unconfirmed { state.advice.enabled = false; return false }
         let fields = Fields { bad: true }

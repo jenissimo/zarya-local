@@ -258,7 +258,8 @@ class Profiles(unittest.TestCase):
                 (kw['cwd']/'totals.json').write_text(json.dumps(l.trial.EXPECTED), encoding='utf8')
                 return Mock(returncode=0, stdout=b'\n'.join(json.dumps(e).encode() for e in events))
             server = {'port':18095, 'model':'model', 'context':8192}
-            with patch.object(l.trial, 'profile', return_value=server), \
+            with patch.object(l.trial.start, 'client_path', return_value=prefix/l.trial.PROGRAM), \
+                 patch.object(l.trial, 'profile', return_value=server), \
                  patch.object(l.subprocess, 'run', side_effect=run):
                 result = l.trial.run(prefix, True, 'xhigh', 20)
             self.assertTrue(result['passed'])

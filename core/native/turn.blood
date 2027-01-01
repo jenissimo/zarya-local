@@ -192,6 +192,9 @@ priv fn project_task(settings: Options, config: ChatConfig, task: str, mut histo
     }
     last_job = book.count
     job_release(move book)
+    // A failed collection can leave other finished jobs in the queue.
+    // Their walls have now closed, so the remaining pins can be released.
+    for slot in queue.slots { project_release(slot.pins) }
     if profile != 0 && !review.plugin.failed {
         let phase = if error != "" { "error" } else if review.cancelled { "cancelled" } else { "done" }
         if plugin_step(profile, "settled", "", phase, 1) != .Some("") && error == "" { error = PLUGIN_RUN_ERROR }

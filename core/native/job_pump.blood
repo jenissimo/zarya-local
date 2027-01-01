@@ -41,6 +41,17 @@ priv fn pump_done(queue: JobQueue, unfinished: bool) -> bool {
     queue.closing && !unfinished && !queue.retire_active
 }
 
+// An unconfirmed process tree may still use paths granted by its wall.
+// The collector owns these pins until it closes the corresponding wall.
+priv fn pump_hold_pins(stop: ChildStop) -> bool { stop == .Unconfirmed }
+
+test "unconfirmed jobs retain pins for wall close" {
+    assert pump_hold_pins(.Unconfirmed)
+    for stop in [ChildStop.None, .Timeout, .Flood, .Descendants, .Cancelled, .Console] {
+        assert !pump_hold_pins(stop)
+    }
+}
+
 test "quiet jobs respect the next deadline and exiting children stay responsive" {
     assert pump_delay(32, 2000000000, false) == 32
     assert pump_delay(32, 5200000, false) == 5
@@ -65,9 +76,11 @@ priv fn pump_step(mut queue: JobQueue) -> u32
         if child_life_poll(mut slot.life, mut slot.report) && child_life_reap(mut slot.life, mut slot.report) {
             slot.report.error = slot.life.result
             child_trim(mut slot.report)
-            if slot.report.stop == .Unconfirmed { queue.failed = true }
-            project_release(slot.pins)
-            slot.pins.clear()
+            if pump_hold_pins(slot.report.stop) { queue.failed = true }
+            else {
+                project_release(slot.pins)
+                slot.pins.clear()
+            }
         } else {
             unfinished = true
             if slot.life.received != before { quiet = false; delay = 0 }

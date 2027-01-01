@@ -70,7 +70,7 @@ Setup uses Blood on Windows x64, Linux x64 and Apple Silicon. On POSIX supply
 
 def client_env(port, context):
     # Do not inherit an unrelated endpoint, model, Lua path or saved engine.
-    allow = {"ZARYA_BASH", "ZARYA_LANG", "ZARYA_HOME", "ZARYA_PROTECT",
+    allow = {"ZARYA_BASH", "ZARYA_LANG", "ZARYA_HOME", "ZARYA_PROTECT", "ZARYA_NO_SESSION",
              "ZARYA_REQUIRE_SANDBOX", "ZARYA_STREAM_TIMEOUT"}
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith("ZARYA_") or k.upper() in allow}
     env.update(ZARYA_URL=f"http://127.0.0.1:{port}/v1", ZARYA_MODEL=MODEL, ZARYA_CONTEXT=str(context))
@@ -133,7 +133,7 @@ def run_client(session, prefix, args, port=0, *, cwd=None, bash=None, preview=Fa
             # The native client itself enters the TUI only for a real console.
             value = os.environ.get("ZARYA_TUI", "1")
             env["ZARYA_TUI"] = value if value in ("0", "1") else "1"
-        if preview or "--chat" in args:
+        if "--chat" in args or (preview and "--read-only" in args):
             env.pop("ZARYA_PROTECT",None)
         if bash is not None:
             env["ZARYA_BASH"]=str(bash)

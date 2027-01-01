@@ -61,7 +61,7 @@ class Unified(unittest.TestCase):
              patch.object(z, "select", return_value=profile), patch.object(z.cli, "config"), \
              patch.object(z.metal, "open_apple"), patch.object(z, "Session", return_value=SimpleNamespace(plan=profile)), \
              patch.object(z, "Server") as server, patch.object(z.subprocess, "Popen") as popen, \
-             patch.dict(os.environ, {"ZARYA_PROTECT":"1"}), contextlib.redirect_stdout(io.StringIO()):
+             patch.dict(os.environ, {"ZARYA_PROTECT":"1", "ZARYA_NO_SESSION":"1"}), contextlib.redirect_stdout(io.StringIO()):
             server.return_value.__enter__.return_value.server_port = 31415
             popen.return_value.poll.return_value = popen.return_value.returncode = 0
             for flags in ([], ["--chat"], ["--read-only", "-p", "--preview"]):
@@ -70,7 +70,21 @@ class Unified(unittest.TestCase):
                 self.assertEqual(popen.call_args.args[0], [str(exe), *(flags or ["--read-only"])])
                 env = popen.call_args.kwargs["env"]
                 self.assertNotIn("ZARYA_PROTECT", env)
+                self.assertEqual(env.get("ZARYA_NO_SESSION"), "1")
                 self.assertEqual(env["ZARYA_URL"], "http://127.0.0.1:31415/v1")
+
+            # POSIX is the default release client too. Do not silently drop
+            # an operator's recovery setting for an assigned writable task,
+            # or for an incompatible sandbox invocation that must fail closed.
+            for flags in (["--allow-edit", "note.txt", "-p", "Edit"],
+                          ["--allow-write", "new.txt", "-p", "Create"],
+                          ["--allow-edit", "note.txt", "--save-session", "test", "-p", "Edit"],
+                          ["--sandbox", "-p", "Build"]):
+                with self.subTest(flags=flags), patch.object(z, "windows_native", return_value=False):
+                    self.assertEqual(z.main(["run", "--prefix", str(base), "--", *flags]), 0)
+                    self.assertEqual(popen.call_args.args[0], [str(exe), *flags])
+                    self.assertEqual(popen.call_args.kwargs["env"].get("ZARYA_PROTECT"), "1")
+                    self.assertEqual(popen.call_args.kwargs["env"].get("ZARYA_NO_SESSION"), "1")
 
     @unittest.skipUnless(os.name == "posix", "POSIX foreground process group")
     def test_preview_ctrl_c_leaves_engine_running_and_restores_handler(self):

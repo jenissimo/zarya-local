@@ -153,9 +153,9 @@ def summarize(raw, code, elapsed, correct, native=False):
                 first_delta_s=round(first,3) if duration(first) else None, decode_tps=rate)
 
 
-def run(prefix, live, effort, seconds):
+def run(prefix, live, effort, seconds, *, reference=False):
     prefix = prefix.resolve()
-    program = start.client_path(prefix)
+    program = start.client_path(prefix, reference=reference)
     posix = program.name == 'zarya-posix'
     if program.is_symlink() or not program.is_file():
         raise ValueError('Missing installation')
