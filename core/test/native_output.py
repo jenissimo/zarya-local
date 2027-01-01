@@ -276,6 +276,19 @@ class Output(unittest.TestCase):
         self.reject("--sandbox", *grants("out"))
         self.assertFalse(self.out.exists())
 
+    def test_secret_below_absent_output_through_profile_junction(self):
+        import _winapi
+        alias = self.home / "project-alias"
+        _winapi.CreateJunction(str(self.work), str(alias))
+        self.env["AWS_SHARED_CREDENTIALS_FILE"] = str(alias / "out" / "config" / "secret")
+        self.reject("--sandbox", *grants("out"))
+        self.assertFalse(self.out.exists())
+        # A sibling reached through the same junction must not deny all output.
+        self.env["AWS_SHARED_CREDENTIALS_FILE"] = str(alias / "other" / "config" / "secret")
+        checked, = self.exchange(shell("printf checked"))
+        self.ok(checked)
+        self.assertFalse(self.out.exists())
+
     def test_new_conversation_cannot_adopt_previous_nonempty_output(self):
         commands = ["printf one > out/data", "printf two >> out/data", "printf bad >> out/data"]
         for i, command in enumerate(commands):
