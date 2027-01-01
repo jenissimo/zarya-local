@@ -161,6 +161,10 @@ Only these five events are supported. The profile lifetime is one project task. 
 
 ## Managed QEngine on Windows
 
+For a side-by-side trial, run the new executable by full path from a separate project and set `ZARYA_HOME` to a fresh directory outside that project in the trial shell. Keep the installed release name in `ZARYA_RELEASE`. Close the trial shell to discard its environment changes. The model installation and server state are still shared. A private request can replace an idle public server.
+
+Use an ordinary project task or `--read-only` to test `/resume`. A restricted `--allow-write` task has no resumable session. With `--protect` its recovery records still exist separately. Run `--check-engine` from the intended project directory to check for an unsafe overlap, inaccessible folders or a missing or disallowed file before loading weights.
+
 Use a separate, operator-controlled installation and a project outside it. The embedded [server profile](../lua/servers.lua) names the venv, engine, model files, vector and sampling settings. No script or release is discovered from the project directory. A source checkout alone does not install the runtime.
 
 ~~~powershell

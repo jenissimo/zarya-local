@@ -7,6 +7,8 @@ priv const ENGINE_PAUSED: str = "Loading QEngine is paused by the installation's
 priv const ENGINE_FAILED: str = "QEngine did not start. Check the managed installation."
 priv const ENGINE_TERMINAL: str = "Cannot restore or use the console while loading QEngine."
 priv const ENGINE_CANCELLED: str = "QEngine loading cancelled."
+priv const ENGINE_PROJECT: str = "Cannot verify the current project directory. Check local folder access."
+priv const ENGINE_OVERLAP: str = "Choose a project folder separate from the QEngine installation."
 
 priv struct ModelLink {
     address: str
@@ -182,9 +184,10 @@ priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop
         link.limit = std.num.min(link.limit, info.room)
         return ""
     }
-    let cwd = scope_path(".") ?? return ENGINE_CONFIG_ERROR
-    if scope_intersects(profile.root, cwd) || !store_folder(profile.root, false, mut link.pins)
-        || !store_folder(state, true, mut link.pins) { return ENGINE_CONFIG_ERROR }
+    let cwd = scope_path(".") ?? return ENGINE_PROJECT
+    if scope_intersects(profile.root, cwd) { return ENGINE_OVERLAP }
+    if !store_folder(profile.root, false, mut link.pins) { return "Cannot verify the installation folder. Check ZARYA_INSTALL and folder access." }
+    if !store_folder(state, true, mut link.pins) { return "Cannot access the managed QEngine state directory." }
     link.pid_file = profile.pid_file.clone()
     link.address = profile.address.clone()
     link.defaults = profile.defaults.clone()
@@ -229,7 +232,8 @@ priv fn engine_use(mut link: ModelLink, profile: EngineProfile, owner: u32, stop
         if !publish_absent(pause) { return ENGINE_PAUSED }
         let files: Vec<u64> = []
         defer project_release(files)
-        if !engine_files(profile, mut files) { return ENGINE_CONFIG_ERROR }
+        let missing = engine_files(profile, mut files)
+        if missing != "" { return missing }
         if status == .Online && !engine_check(profile, info, true) { return ENGINE_UNKNOWN }
         if !engine_loading_tick(mut loading, false, ui) { return ENGINE_TERMINAL }
         if !engine_start(profile, owner, mut link.child) { return ENGINE_FAILED }
@@ -333,8 +337,10 @@ priv fn check_engine() -> u8 needs { ProjectFs, ProjectWrite, std.sys.Env, ChatL
     let profile = engine_profile("muse-sm86", "xhigh") ?? return fail_chat(ENGINE_CONFIG_ERROR)
     let pins: Vec<u64> = []
     defer project_release(pins)
-    let cwd = scope_path(".") ?? return fail_chat(ENGINE_CONFIG_ERROR)
-    if scope_intersects(profile.root, cwd) || !engine_files(profile, mut pins) { return fail_chat(ENGINE_CONFIG_ERROR) }
+    let cwd = scope_path(".") ?? return fail_chat(ENGINE_PROJECT)
+    if scope_intersects(profile.root, cwd) { return fail_chat(ENGINE_OVERLAP) }
+    let missing = engine_files(profile, mut pins)
+    if missing != "" { return fail_chat(missing) }
     if !say("Managed QEngine profile and required file paths verified. Model not loaded.", false) { return 1 }
     0
 }

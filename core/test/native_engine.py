@@ -181,7 +181,7 @@ class Managed(unittest.TestCase):
     def gone(self, info):
         wait_for(lambda: not running(info["pid"]) and not running(info["launcher_pid"]))
 
-    def client(self, *args, stdin="", code=0, **env):
+    def client(self, *args, stdin="", code=0, diagnostic=None, **env):
         with subprocess.Popen([self.exe, *args], cwd=self.work, env=self.env | env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
             try:
@@ -192,6 +192,9 @@ class Managed(unittest.TestCase):
         self.assertEqual(p.returncode, code, (args, out, err, self.starts()))
         if code:
             self.assertTrue(err.strip())
+            if diagnostic:
+                self.assertIn(diagnostic, err)
+                self.assertNotIn(str(self.install).encode(), err)
         elif "-p" in args:
             self.assertEqual(out.strip(), b"fixture-answer", err)
         return p.pid
@@ -367,10 +370,12 @@ class Managed(unittest.TestCase):
 
     def test_paused_or_invalid_install_does_not_launch(self):
         self.client("--check-engine")
+        self.client("--check-engine", code=1, ZARYA_INSTALL=str(self.work),
+                    diagnostic=b"separate from the QEngine installation")
         self.assertFalse(self.pid.parent.exists())
         alias = self.root / "linked-script.py"
         os.link(self.engine / "tools/zarya_glimmer.py", alias)
-        self.client("--check-engine", code=1)
+        self.client("--check-engine", code=1, diagnostic=b"Cannot verify QEngine file zarya_glimmer.py")
         alias.unlink()
         self.pause.touch()
         self.client("-p", "paused", code=1)
@@ -381,8 +386,8 @@ class Managed(unittest.TestCase):
         self.client("-m", "unknown", "-p", "invalid", code=1)
         self.client("--effort", "unknown", "-p", "invalid", code=1)
         (self.engine / "build/qglimmer.dll").unlink()
-        self.client("--check-engine", code=1)
-        self.client("-p", "incomplete", code=1)
+        for args in (("--check-engine",), ("-p", "incomplete")):
+            self.client(*args, code=1, diagnostic=b"Cannot open required QEngine file qglimmer.dll")
         self.assertEqual(self.starts(), [])
 
     def test_explicit_endpoint_does_not_manage_a_server(self):
