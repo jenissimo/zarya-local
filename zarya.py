@@ -150,6 +150,8 @@ def prepare_selected(args, profile):
 
 def run(a, args):
     # Resolve the selected installation before downloads or model loading.
+    if not a.preview:
+        require_client_sources()
     client_executable(a.prefix, preview=a.preview)
     if a.preview and not args:
         args = ["--read-only"]
@@ -168,6 +170,13 @@ def run(a, args):
 
 def windows_native():
     return sys.platform == "win32" and platform.machine().lower() in ("amd64", "x86_64")
+
+
+def require_client_sources():
+    if not windows_native() and not (ROOT / "core/Cargo.toml").is_file():
+        raise ValueError("This Blood export has no reference client. On Linux x64 or Apple Silicon "
+                         "use python3 zarya.py setup --preview --help, then pass --preview --prefix DIR "
+                         "to doctor, demo, check or run.")
 
 
 def native_build(action, options):
@@ -225,6 +234,8 @@ def main(argv):
         return native_check.main(action, options)
     if action in ("setup", "build") and windows_native():
         return native_build(action, options)
+    if action in ("setup", "check", "demo", "doctor", "build"):
+        require_client_sources()
     if action=="setup" and "--download" in options:
         # Keep a single profile selection for provisioning and interactive use.
         parsed=cli.parser().parse_args(["prepare",*options])

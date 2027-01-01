@@ -67,7 +67,23 @@ class Unified(unittest.TestCase):
                 self.assertNotIn("ZARYA_PROTECT", env)
                 self.assertEqual(env["ZARYA_URL"], "http://127.0.0.1:31415/v1")
 
+    def test_blood_export_never_invokes_missing_posix_reference_build(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(z, "ROOT", Path(tmp)), \
+             patch.object(z, "windows_native", return_value=False), \
+             patch.object(z.subprocess, "call") as build, patch.object(z, "select") as choose:
+            for command in ("setup", "setup --download", "build", "check", "demo", "doctor", "run --download"):
+                with self.subTest(command=command), self.assertRaisesRegex(ValueError, "--preview"):
+                    z.main(command.split())
+            build.assert_not_called()
+            choose.assert_not_called()
+
     def test_one_command_setup(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(z, "ROOT", Path(tmp)):
+            (z.ROOT / "core").mkdir()
+            (z.ROOT / "core/Cargo.toml").touch()
+            self.check_reference_setup()
+
+    def check_reference_setup(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(z, "windows_native", return_value=False), patch.object(z, "select") as choose, \
              patch.object(z.subprocess, "call", return_value=0) as build, \
              patch.object(z.cli, "run", return_value=0) as prepare:

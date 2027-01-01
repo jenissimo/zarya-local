@@ -4,6 +4,8 @@
 
 ## Проверка из чистого клона
 
+В экспорте `tools/check_sources.py --export-blood` исходников Rust нет. На Linux x64 и Apple Silicon используйте [инструкцию Blood](../core/posix/README.md) и `python3 zarya.py setup --preview --help`. После установки проверьте клиент через `python3 zarya.py check --preview --prefix DIR --offline`. Обычная сборка через Cargo на этих системах доступна только в полном клоне.
+
 Для Windows x64 подготовьте [Blood, LuaJIT и инструменты сборки](WINDOWS.md#developer-build). Для других платформ нужны Rust 1.88+, Cargo, Bash и системный компилятор. Понадобятся Python 3.11+ и Git.
 
 ~~~sh
