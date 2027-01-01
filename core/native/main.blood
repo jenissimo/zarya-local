@@ -66,12 +66,13 @@ pub fn main() -> u8 {
                     let fields = Fields { bad: true }
                     let stop = false
                     let probe = Trial {}
+                    let preview = CheckPreview {}
                     let empty = OutputSpace {}
                     let cancelled = false
                     let bus = std.sync.Mutex.new(JobQueue {})
                     let book = job_book()
                     let error = provide { QuietActivity } {
-                        run_check(ShellCheck {}, true, mut fields, mut stop, mut probe, mut empty, false, mut cancelled, bus, mut book, .Ordinary, TuiScreen {})
+                        run_check(ShellCheck {}, true, mut fields, mut stop, mut probe, mut empty, false, mut cancelled, bus, mut book, .Ordinary, TuiScreen {}, mut preview)
                     }
                     let _ = std.sync.Mutex.into_inner(move bus)
                     if settings.protect && settings.task is .Some(_) && !fields.bad && !stop {

@@ -14,7 +14,7 @@ priv fn check_drive(mut rules: SandboxRules, path: str) {
 // validation would add a second lookup and a window for replacement.
 priv struct CheckFolder { relative: str, absolute: str, handle: u64 }
 
-priv fn check_sources(project: ProjectRoot, output: str, mut rules: SandboxRules, mut pins: Vec<u64>) -> bool needs { ProjectFs } {
+priv fn check_sources(project: ProjectRoot, output: str, limit: u64, mut rules: SandboxRules, mut pins: Vec<u64>) -> bool needs { ProjectFs } {
     if !project_location(project.path) { return false }
     let size = 0u64
     let root = project_open(project.path, project.closed.view_linear(), true, mut size) ?? return false
@@ -33,7 +33,7 @@ priv fn check_sources(project: ProjectRoot, output: str, mut rules: SandboxRules
         n += 1
         let entries = found ?? return false
         count += entries.len()
-        if count > TOOL_ENTRIES || children.len() != entries.len() { return false }
+        if count > limit || children.len() != entries.len() { return false }
         while !children.is_empty() {
             let i = children.len() - 1
             let entry = entries[i]
@@ -99,10 +99,77 @@ priv const CHECK_CLOSED: str = "error: PSEC command unavailable. Check the Windo
 // the command line. Clear the transport variable before the first user line.
 priv const CHECK_RUNNER: str = "builtin printf '\\0' && builtin eval -- \"unset ZARYA_COMMAND; $$ZARYA_COMMAND\""
 
+priv fn check_rules(project: ProjectRoot, git: Program, exe: str, system: str, output: str, limit: u64,
+                    mut rules: SandboxRules, mut pins: Vec<u64>) -> bool needs { ProjectFs } {
+    check_drive(mut rules, system)
+    check_drive(mut rules, git.root)
+    check_drive(mut rules, project.path)
+    check_drive(mut rules, exe)
+    rules.read.push(system.clone())
+    for part in ["bin", "usr", "etc", "mingw64"] {
+        rules.read.push(secret_join(git.root, part))
+    }
+    if !under_scope(exe, git.root) && !under_scope(exe, system) {
+        // A PATH match can grant this executable, never the entire folder.
+        rules.read.push(exe.clone())
+    }
+    check_sources(project, output, limit, mut rules, mut pins)
+}
+
+// Speculation walks the tree twice. Keep that cost off large projects.
+priv const PREVIEW_ENTRIES: u64 = 64
+
+// A fresh environment for one read-only check. No process or output
+// acquisition is allowed until the journal has authorized the command.
+priv struct CheckPreview {
+    pins: Vec<u64> = []
+    policy: std.bytes.Bytes = std.bytes.Bytes.new()
+    wall: WinSandbox = WinSandbox {}
+}
+
+priv fn discard_preview(mut preview: CheckPreview) needs { ProjectFs, Psec } {
+    psec_release(mut preview.wall)
+    let pins = std.mem.replace(mut preview.pins, [])
+    project_release(pins)
+    preview.policy = std.bytes.Bytes.new()
+}
+
+priv fn check_preview(check: ShellCheck, mut preview: CheckPreview) -> bool
+    needs { ProjectFs, ProgramFs, std.sys.Env }
+{
+    let project = project_root() ?? return false
+    let git = resolve_bash(project) ?? return false
+    preview.pins = std.mem.replace(mut git.handles, [])
+    let exe = git.path.clone()
+    if check.words.len() != 0 {
+        let program = resolve_program(project, check.words[0]) ?? return false
+        for h in program.handles { preview.pins.push(h) }
+        exe = program.path.clone()
+    }
+    let system = program_system() ?? return false
+    if !check_install(project, git.root) || !check_install(project, system) { return false }
+    let rules = SandboxRules {}
+    if !check_rules(project, git, exe, system, "", PREVIEW_ENTRIES, mut rules, mut preview.pins) { return false }
+    preview.policy = sandbox_policy(rules) ?? return false
+    true
+}
+
+priv fn check_open(rules: SandboxRules, mut preview: CheckPreview) -> Option<Sandbox> needs { Psec } {
+    if preview.wall.handle == 0 { return sandbox_open(rules) }
+    // The normal post-checkpoint walk pins all sources a second time.
+    // Never give the child a grant from a previous view of the project.
+    let policy = sandbox_policy(rules) ?? return .None
+    if !std.bytes.eq(policy.view_of(), preview.policy.view_of()) {
+        psec_release(mut preview.wall)
+        return sandbox_open(rules)
+    }
+    .Some(Sandbox { raw: std.mem.replace(mut preview.wall, WinSandbox {}) })
+}
+
 priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], command: str,
                     timeout: u64, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial,
                     output: str, mut space: OutputSpace, interactive: bool, mut cancelled: bool,
-                    bus: std.sync.Mutex<JobQueue>, mut book: JobBook, risk: RiskClass, mut pins: Vec<u64>, ui: TuiScreen)
+                    bus: std.sync.Mutex<JobQueue>, mut book: JobBook, risk: RiskClass, mut pins: Vec<u64>, ui: TuiScreen, mut preview: CheckPreview)
     -> str needs { ProjectFs, ProjectWrite, ProgramFs, Psec, std.sys.Clock, std.sys.Env, std.Unsafe, ChildPipe, WinJobs, WinLaunch, LogText, ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
     let system = program_system() ?? return CHECK_CLOSED
@@ -116,26 +183,18 @@ priv fn run_checked(project: ProjectRoot, git: Program, exe: str, args: [str], c
         vars.push(("ZARYA_COMMAND", command.clone()))
     }
     let rules = SandboxRules {}
-    check_drive(mut rules, system)
-    check_drive(mut rules, git.root)
-    check_drive(mut rules, project.path)
-    check_drive(mut rules, exe)
-    rules.read.push(system.clone())
-    for part in ["bin", "usr", "etc", "mingw64"] {
-        rules.read.push(secret_join(git.root, part))
+    if !check_rules(project, git, exe, system, output, TOOL_ENTRIES, mut rules, mut pins) {
+        return "error: PSEC cannot establish a bounded project file list."
     }
-    if !under_scope(exe, git.root) && !under_scope(exe, system) {
-        // A PATH match can grant this executable, never the entire folder.
-        rules.read.push(exe.clone())
-    }
-    if !check_sources(project, output, mut rules, mut pins) { return "error: PSEC cannot establish a bounded project file list." }
     if output != "" {
         if probe { return CHECK_CLOSED }
         let full = output_acquire(project, output, mut space) ?? return OUTPUT_DENIED
         rules.write.push(move full)
     }
     pump_retire_wait(bus)
-    let sandbox = sandbox_open(rules) ?? return "error: PSEC policy unavailable."
+    let sandbox = check_open(rules, mut preview) ?? return "error: PSEC policy unavailable."
+    // The normal pins now cover the full policy through launch and job handoff.
+    discard_preview(mut preview)
     let transfer = if probe { JobTransfer {} } else { JobTransfer { quiet: book.quiet, patience: book.patience } }
     if !probe { book.count += 1 }
     let id = book.count
@@ -189,7 +248,7 @@ priv fn check_attempts(exe: str, args: [str], cwd: str, vars: [(str, str)], wall
 }
 
 priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: bool, mut trial: Trial, mut space: OutputSpace,
-                   interactive: bool, mut cancelled: bool, bus: std.sync.Mutex<JobQueue>, mut book: JobBook, risk: RiskClass, ui: TuiScreen)
+                   interactive: bool, mut cancelled: bool, bus: std.sync.Mutex<JobQueue>, mut book: JobBook, risk: RiskClass, ui: TuiScreen, mut preview: CheckPreview)
     -> str needs { ProjectWrite, std.sys.Env, std.sys.Clock, std.Unsafe, ProjectFs, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, ReaderOS, ApprovalOS, std.sys.Stdio, Activity }
 {
     if (std.sys.Env.var("ZARYA_WALL") ?? "") == "0" { return "error: PSEC disabled by ZARYA_WALL." }
@@ -206,9 +265,9 @@ priv fn run_check(check: ShellCheck, probe: bool, mut fields: Fields, mut stop: 
     if !probe && check.words.len() > 0 {
         let program = resolve_program(project, check.words[0]) ?? return "error: executable not available from a trusted path. Use a regular executable in a host PATH folder outside the project. Links and aliases may be blocked."
         for h in program.handles { pins.push(h) }
-        return run_checked(project, git, program.path, check.words.view_linear()[1..], "", check.timeout, false, mut fields, mut stop, mut trial, check.output, mut space, interactive, mut cancelled, bus, mut book, risk, mut pins, ui)
+        return run_checked(project, git, program.path, check.words.view_linear()[1..], "", check.timeout, false, mut fields, mut stop, mut trial, check.output, mut space, interactive, mut cancelled, bus, mut book, risk, mut pins, ui, mut preview)
     }
     let command = if probe { CHECK_PROBE } else { CHECK_RUNNER }
     let args: Vec<str> = ["--noprofile", "--norc", "-c", command]
-    run_checked(project, git, git.path, args, check.command, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop, mut trial, check.output, mut space, interactive, mut cancelled, bus, mut book, risk, mut pins, ui)
+    run_checked(project, git, git.path, args, check.command, if probe { 5000u64 } else { check.timeout }, probe, mut fields, mut stop, mut trial, check.output, mut space, interactive, mut cancelled, bus, mut book, risk, mut pins, ui, mut preview)
 }

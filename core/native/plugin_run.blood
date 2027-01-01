@@ -10,7 +10,7 @@ priv fn plugin_action(tool: ProjectCall, settings: Options, link: ModelLink, res
                       bus: std.sync.Mutex<JobQueue>, mut book: JobBook, mut memory: CrewMemory,
                       mut status: Fields, mut stop: bool, mut cancelled: bool, mut result: str) -> str
     needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, PeerCheck, EngineOS, Activity }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, PeerCheck, EngineOS, Activity, std.tasks.Tasks }
 {
     if review.plugin.failed { return PLUGIN_RUN_ERROR }
     let vm = review.plugin.handle

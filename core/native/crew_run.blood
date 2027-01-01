@@ -54,7 +54,7 @@ priv fn crew_run(request: CrewRequest, settings: Options, config: ChatConfig, li
                  bus: std.sync.Mutex<JobQueue>, mut book: JobBook, mut memory: CrewMemory,
                  mut status: Fields, mut stop: bool, mut cancelled: bool, mut result: str) -> str
     needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, PeerCheck, EngineOS, Activity }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, PeerCheck, EngineOS, Activity, std.tasks.Tasks }
 {
     result = "error: cannot prepare this role within the request and history limits."
     // The lead cannot soften an operator's goal or seed this judge with a

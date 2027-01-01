@@ -290,6 +290,27 @@ priv fn dialog_room(settings: Options, history: [str], question: str, review: Ta
     bytes + extra + review.image.len() + 4096 <= CHAT_BODY_LIMIT
 }
 
+// Only the immutable policy crosses into the worker. No command runs
+// until the foreground checkpoint and authorization have both succeeded.
+// The pump occupies a separate worker, so use the serial path at width <= 2.
+priv fn check_checkpoint(mut state: Recovery, risk: RiskClass, mut preview: CheckPreview) -> Option<Refusal>
+    needs { ProjectFs, ProjectWrite, ChildPipe, std.sys.Clock, std.sys.Env, SseHost, JournalClock, Psec, std.tasks.Tasks }
+{
+    let policy = std.mem.replace(mut preview.policy, std.bytes.Bytes.new())
+    let (decision, wall) = scope(max_concurrency = 2) {
+        let worker = fork {
+            let raw = WinSandbox {}
+            let _ = psec_attach(mut raw, policy.view_of())
+            move raw
+        }
+        let saved = recovery_begin(mut state, "bash", risk, false, "")
+        (saved, std.tasks.Task.join_ok(move worker))
+    }
+    preview.wall = move wall
+    preview.policy = move policy
+    decision
+}
+
 // Shared execution path for the lead and the one active role. A role cannot
 // enter the delegation branch, ask for grants, or hand a command to a job.
 priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: ModelLink, result_index: u64,
@@ -299,9 +320,11 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
                        bus: std.sync.Mutex<JobQueue>, mut book: JobBook, mut memory: CrewMemory,
                        mut status: Fields, mut stop: bool, mut cancelled: bool, mut result: str) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, PeerCheck, EngineOS, Activity }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, PeerCheck, EngineOS, Activity, std.tasks.Tasks }
 {
     let tracked = settings.protect && issue == "" && (c.name == "edit" || c.name == "write" || c.name == "bash" || (c.name == "fetch" && c.fetch.path != ""))
+    let preview = CheckPreview {}
+    defer discard_preview(mut preview)
     let proof = PublishProof { enabled: tracked && c.name != "bash" }
     let accepted = true
     let risk = RiskClass.Ordinary
@@ -312,7 +335,18 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
             if c.check.output != "" { trial.direct = false }
         }
         risk = recovery_risk(c)
-        let refusal = recovery_begin(mut state, c.name, risk, overlap, c.change.path) ?? return "Cannot save the recovery point. Tool not run."
+        let parallel = c.name == "bash" && settings.sandbox && !settings.read_only && !overlap &&
+            c.check.output == "" && !state.incident && risk != .Destructive && risk != .External &&
+            state.last.entries <= PREVIEW_ENTRIES && std.tasks.Tasks.width() > 2 &&
+            (std.sys.Env.var("ZARYA_WALL") ?? "") != "0"
+        let decision = if parallel && check_preview(c.check, mut preview) {
+            pump_retire_wait(bus)
+            check_checkpoint(mut state, risk, mut preview)
+        } else {
+            discard_preview(mut preview)
+            recovery_begin(mut state, c.name, risk, overlap, c.change.path)
+        }
+        let refusal = decision ?? return "Cannot save the recovery point. Tool not run."
         accepted = refusal == .Allow
         if accepted && overlap {
             for j in 0..book.leases.len_linear() { book.leases[j].overlap = true }
@@ -338,7 +372,8 @@ priv fn project_action(c: ProjectCall, issue: str, settings: Options, link: Mode
             }
             let quiet = book.quiet
             if child { book.quiet = 0 }
-            let checked = run_check(c.check, false, mut status, mut stop, mut trial, mut space, live, mut cancelled, bus, mut book, risk, ui)
+            let checked = run_check(c.check, false, mut status, mut stop, mut trial, mut space, live, mut cancelled, bus, mut book, risk, ui, mut preview)
+            discard_preview(mut preview)
             book.quiet = quiet
             checked
         }
@@ -386,7 +421,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
                      mut review: TaskReview, mut reader: std.io.StdinLineReader, mut ui: TuiScreen,
                      bus: std.sync.Mutex<JobQueue>, mut book: JobBook) -> str
     needs { ChatLua, PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
-            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity }
+            std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ApprovalOS, ReaderOS, ModelAccess, PeerCheck, EngineOS, Activity, std.tasks.Tasks }
 {
     let image_index = history.len() - 1
     let image_wire = if review.image == "" { "" } else { image_user_row(task, review.image) }

@@ -115,6 +115,44 @@ class Safety(unittest.TestCase):
         self.assertEqual(self.doc.read_bytes(), self.original)
 
     @unittest.skipUnless(os.environ.get("ZARYA_BASH"), "set ZARYA_BASH for the PSEC command test")
+    def test_failed_before_checkpoint_stops_read_only_command(self):
+        self.env.update(ZARYA_BASH=os.environ["ZARYA_BASH"], LOCALAPPDATA=os.environ["LOCALAPPDATA"])
+        (self.work / "settings-42.txt").unlink()
+        before = agent.files(self.work)
+
+        def damage_after_start():
+            self.usage.write_bytes(b"[0,0]")
+            return wire.http(agent.call("blocked", "bash", {"command": "printf 'blocked-%s' 9876"}))
+
+        self.responses.append(damage_after_start)
+        out, err = self.run_client("--sandbox", "--protect", "--json", code=1)
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.responses)
+        self.assertIn("recovery point", out + err)
+        self.assertNotIn("blocked-9876", out + err)
+        self.assertFalse(any(json.loads(line)["type"] == "result" for line in out.splitlines()))
+        self.audit("session")
+        self.assertEqual(agent.files(self.work), before)
+
+    @unittest.skipUnless(os.environ.get("ZARYA_BASH"), "set ZARYA_BASH for the PSEC command test")
+    def test_protected_command_after_project_grows(self):
+        self.env.update(ZARYA_BASH=os.environ["ZARYA_BASH"], LOCALAPPDATA=os.environ["LOCALAPPDATA"])
+        (self.work / "settings-42.txt").unlink()
+
+        def grow_after_start():
+            for index in range(70):
+                (self.work / f"input-{index}.txt").write_bytes(b"present")
+            return wire.http(agent.call("read", "bash", {"command": "cat input-69.txt"}))
+
+        self.responses.extend([grow_after_start, wire.http(wire.answer(agent.FINAL))])
+        out, _ = self.run_client("--sandbox", "--protect", "--json")
+        self.assertFalse(self.responses)
+        rows = [json.loads(line) for line in out.splitlines()]
+        result, = [row for row in rows if row["type"] == "result"]
+        self.assertIs(result["bad"], False, result)
+        self.assertEqual(result["text"], "present")
+
+    @unittest.skipUnless(os.environ.get("ZARYA_BASH"), "set ZARYA_BASH for the PSEC command test")
     def test_sandbox_exit_zero_alone_does_not_verify_the_project(self):
         # The PSEC temporary profile uses the OS-managed LOCALAPPDATA for MSYS.
         self.env.update(ZARYA_BASH=os.environ["ZARYA_BASH"], LOCALAPPDATA=os.environ["LOCALAPPDATA"])
