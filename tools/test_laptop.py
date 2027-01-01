@@ -58,7 +58,7 @@ class Profiles(unittest.TestCase):
     def test_plan_only(self):
         args=argparse.Namespace(action='plan',cache=Path('.'),no_draft=False,context=None,server=None)
         with patch('builtins.print'),patch.object(l.hardware,'detect',return_value=mac()),\
-             patch.object(l.hardware,'format_report'),patch.object(l.project,'setup') as setup,\
+             patch.object(l.hardware,'format_report'),patch.object(l.posix_setup,'install') as setup,\
              patch.object(l.llama_runtime,'ensure') as install:
             self.assertEqual(l.execute(args),0)
             setup.assert_not_called()
@@ -76,7 +76,7 @@ class Profiles(unittest.TestCase):
                 dest.mkdir()
                 (dest/'zarya.exe').write_bytes(b'fixture')
                 (dest/'native-blood.txt').write_bytes(l.native_setup.MARKER)
-            with patch.object(l.project, 'setup') as cargo, \
+            with patch.object(l.posix_setup, 'install') as posix, \
                  patch.object(l.native_setup, 'build_client', side_effect=build) as native, \
                  patch.object(l.native_setup, 'smoke') as smoke:
                 l.prepare_client(args, prefix, windows())
@@ -86,13 +86,13 @@ class Profiles(unittest.TestCase):
                 l.prepare_client(args, prefix, windows())
                 self.assertEqual(native.call_count, 1)
                 self.assertEqual(smoke.call_count, 2)
-                cargo.assert_not_called()
+                posix.assert_not_called()
 
     def test_windows_rejects_invalid_client_before_runtime(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = Path(tmp)
             args = argparse.Namespace(target=None, download=False, compiler=None, luajit_source=None)
-            with patch.object(l.project, 'setup') as cargo, \
+            with patch.object(l.posix_setup, 'install') as posix, \
                  patch.object(l.native_setup, 'build_client') as build, \
                  patch.object(l.native_setup, 'smoke') as smoke:
                 with self.assertRaises(ValueError):
@@ -107,7 +107,7 @@ class Profiles(unittest.TestCase):
                     l.prepare_client(args, prefix, windows())
                 smoke.assert_not_called()
                 build.assert_not_called()
-                cargo.assert_not_called()
+                posix.assert_not_called()
 
     def test_windows_failing_smoke_does_not_install_launcher(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,18 +120,41 @@ class Profiles(unittest.TestCase):
                     l.prepare_client(args, prefix, windows())
             self.assertFalse((prefix/'start.py').exists())
 
-    def test_non_windows_preserves_original_setup(self):
-        args = argparse.Namespace(target=Path('target'), download=True)
-        prefix = Path('client')
-        with patch.object(l.project, 'setup') as legacy, \
-             patch.object(l.native_setup, 'build_client') as native:
-            l.prepare_client(args, prefix, mac())
-        native.assert_not_called()
-        setup, = legacy.call_args.args
-        self.assertEqual(setup.prefix, prefix)
-        self.assertEqual(setup.target, args.target)
-        self.assertFalse(setup.offline)
-        self.assertFalse(setup.download_models)
+    def test_mac_installs_and_reuses_checked_posix_client(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)/'client'
+            args = argparse.Namespace(objects=Path('objects'), luajit_source=Path('lua.crate'))
+            def install(root, path, **kwargs):
+                self.assertEqual(root, l.ROOT)
+                self.assertEqual(kwargs, dict(objects=args.objects, compiler=None, clang=None,
+                                              luajit_source=args.luajit_source))
+                path.mkdir()
+                (path/'zarya-posix').touch()
+            exe = prefix/'zarya-posix'
+            with patch.object(l.posix_setup, 'install', side_effect=install) as build, \
+                 patch.object(l.posix_setup, 'preview_executable', return_value=exe) as check, \
+                 patch.object(l.posix_setup, 'smoke') as smoke, \
+                 patch.object(l.native_setup, 'build_client') as native:
+                l.prepare_client(args, prefix, mac())
+                self.assertEqual((prefix/'start.py').read_bytes(), (l.ROOT/'tools/start.py').read_bytes())
+                l.prepare_client(args, prefix, mac())
+                build.assert_called_once()
+                check.assert_called_once_with(prefix)
+                smoke.assert_called_once_with(exe)
+                native.assert_not_called()
+                (prefix/'start.py').write_bytes(b'foreign')
+                with self.assertRaisesRegex(ValueError, 'differs'):
+                    l.prepare_client(args, prefix, mac())
+                smoke.assert_called_once()
+
+    def test_mac_existing_prefix_fails_before_launcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            with patch.object(l.posix_setup, 'preview_executable', return_value=prefix/'zarya-posix'), \
+                 patch.object(l.posix_setup, 'smoke', side_effect=ValueError('bad client')):
+                with self.assertRaisesRegex(ValueError, 'bad client'):
+                    l.prepare_client(argparse.Namespace(), prefix, mac())
+            self.assertFalse((prefix/'start.py').exists())
 
     def test_windows_prepare_uses_native_client_and_preserves_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -148,12 +171,12 @@ class Profiles(unittest.TestCase):
                 context=None, server=server, seconds=240, prefix=prefix, out=None,
                 port=18095, target=None, download=False, compiler=None, luajit_source=None)
             with patch('builtins.print'), patch.object(l.hardware, 'detect', return_value=windows()), \
-                 patch.object(l.hardware, 'format_report'), patch.object(l.project, 'setup') as cargo, \
+                 patch.object(l.hardware, 'format_report'), patch.object(l.posix_setup, 'install') as posix, \
                  patch.object(l.native_setup, 'smoke') as smoke, \
                  patch.object(l, 'check_device') as device, \
                  patch.object(l.model_cache, '_ensure_files') as weights:
                 self.assertEqual(l.execute(args), 0)
-                cargo.assert_not_called()
+                posix.assert_not_called()
                 smoke.assert_called_once_with(prefix)
                 device.assert_called_once()
                 self.assertFalse(weights.call_args.kwargs['download'])
@@ -192,6 +215,28 @@ class Profiles(unittest.TestCase):
         events[3]['args']['path'] = '../totals.json'
         self.assertFalse(l.trial.summarize(raw(), 0, 1.0, True, native=True)['passed'])
         self.assertFalse(l.trial.summarize(raw()+b'\n{', 0, 1.0, True, native=True)['passed'])
+
+    def test_posix_launcher_and_trial_prefer_blood_over_leftover_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            exe = prefix/'zarya-posix'
+            exe.touch()
+            (prefix/'zarya').touch()
+            server = {'port':18095, 'model':'model', 'context':8192}
+            l.start.save(prefix, server)
+            with patch.object(l.start.os, 'name', 'posix'), patch.object(l.start, 'BASE', prefix), \
+                 patch.object(l.start, 'discover', return_value=server), \
+                 patch.object(l.subprocess, 'call', return_value=0) as run:
+                self.assertEqual(l.start.launch(), 0)
+                self.assertEqual(run.call_args.args[0][0], exe)
+            with patch.object(l.start, 'client_path', return_value=exe), \
+                 patch.object(l.trial, 'profile', return_value=server), \
+                 patch.object(l.subprocess, 'run', return_value=Mock(stdout=b'', returncode=1)) as run:
+                self.assertFalse(l.trial.run(prefix, True, 'xhigh', 20)['passed'])
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[:3], [exe, '--allow-write', 'totals.json'])
+                self.assertNotIn('--protect', cmd)
+                self.assertIn('ZARYA_LUA', run.call_args.kwargs['env'])
 
     def test_native_trial_uses_restricted_project_without_lua_or_shell(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -18,7 +18,7 @@ import hardware
 import llama_runtime
 import model_cache
 import native_setup
-import project
+import posix_setup
 import start
 import trial
 
@@ -68,7 +68,7 @@ def select(report, no_draft=False, context=None):
         if report['arch']!='arm64':
             raise ValueError('Use native arm64 Python and Rust on Apple Silicon. Check for Rosetta.')
         return Recipe('metal',context or 4096,False)
-    raise ValueError('No supported laptop profile. Connect a trusted server with tools/project.py setup --connect PORT.')
+    raise ValueError('No supported laptop profile. Use the unified launcher with a supported profile.')
 
 
 def check_memory(recipe, report):
@@ -215,30 +215,38 @@ def readings(recipe):
 
 
 def prepare_client(args, prefix, machine):
-    """Use the standalone client on Windows; leave legacy setup elsewhere."""
-    if (machine['os'], machine['arch']) != ('Windows', 'x86_64'):
-        project.setup(argparse.Namespace(prefix=prefix,target=args.target,offline=not args.download,
-                                        download_models=False,cache=None,connect=None,model=None,context=None))
-        return
-
+    """Check the native client and launcher before provisioning a model."""
+    apple = (machine['os'], machine['arch']) == ('Darwin', 'arm64')
+    if not apple and (machine['os'], machine['arch']) != ('Windows', 'x86_64'):
+        raise ValueError('Unsupported laptop client architecture.')
     launcher = prefix / 'start.py'
-    source = ROOT / 'tools/start.py'
-    expected = source.read_bytes()
-    if prefix.exists() or prefix.is_symlink():
-        if (not prefix.is_dir() or prefix.is_symlink() or
-                (prefix / 'zarya.exe').is_symlink() or not (prefix / 'zarya.exe').is_file() or
-                (prefix / 'native-blood.txt').is_symlink() or not (prefix / 'native-blood.txt').is_file() or
-                (prefix / 'native-blood.txt').read_bytes() != native_setup.MARKER):
+    expected = (ROOT / 'tools/start.py').read_bytes()
+    existing = prefix.exists() or prefix.is_symlink()
+    if existing:
+        if not prefix.is_dir() or prefix.is_symlink():
             raise ValueError('Choose a new prefix or an existing standalone Blood client.')
         if launcher.is_symlink() or (launcher.exists() and
                 (not launcher.is_file() or launcher.read_bytes() != expected)):
             raise ValueError('The existing start.py differs. Choose a new prefix.')
+    lua = getattr(args, 'luajit_source', None) or Path(os.environ.get(
+        'ZARYA_LUAJIT_SOURCE', str(ROOT / 'out/luajit-src.crate')))
+    if apple:
+        if existing:
+            posix_setup.smoke(posix_setup.preview_executable(prefix))
+        else:
+            posix_setup.install(ROOT, prefix, objects=getattr(args, 'objects', None),
+                                compiler=getattr(args, 'compiler', None), clang=getattr(args, 'clang', None),
+                                luajit_source=lua)
+    elif existing:
+        if ((prefix / 'zarya.exe').is_symlink() or not (prefix / 'zarya.exe').is_file() or
+                (prefix / 'native-blood.txt').is_symlink() or not (prefix / 'native-blood.txt').is_file() or
+                (prefix / 'native-blood.txt').read_bytes() != native_setup.MARKER):
+            raise ValueError('Choose a new prefix or an existing standalone Blood client.')
     else:
-        lua = getattr(args, 'luajit_source', None) or Path(os.environ.get(
-            'ZARYA_LUAJIT_SOURCE', str(ROOT / 'out/luajit-src.crate')))
         native_setup.build_client(ROOT, getattr(args, 'compiler', None), lua, prefix)
     # Validate the binary before creating a launcher or touching its profile.
-    native_setup.smoke(prefix)
+    if not apple:
+        native_setup.smoke(prefix)
     if not launcher.exists():
         with launcher.open('xb') as dest:
             dest.write(expected)
@@ -256,6 +264,8 @@ def execute(args):
         raise ValueError('Use a time limit of 1 to 3600 s.')
     if cache.resolve().is_relative_to(ROOT) or model_cache._status(cache) and not cache.is_dir():
         raise ValueError('Use an external cache directory.')
+    if args.prefix.is_symlink():
+        raise ValueError('Choose a standalone installation directory, not a symlink.')
     prefix=args.prefix.resolve()
     if args.out and (args.action!='test' or args.out.exists() or args.out.is_symlink() or not args.out.parent.is_dir()):
         raise ValueError('Choose a new --out JSON path for test in an existing folder.')
@@ -280,7 +290,8 @@ def execute(args):
         start.save(prefix,profile)
         if args.action=='serve':
             print('Server ready. From the project folder use',sys.executable,
-                  '"'+str(prefix/'start.py')+'" --protect -p "Task"',flush=True)
+                  '"'+str(prefix/'start.py')+'"', '--read-only' if recipe.backend=='metal' else '--protect',
+                  '-p "Task"',flush=True)
             print('Press Ctrl+C in this terminal to unload the model.',flush=True)
             return proc.wait()
         result=trial.run(prefix,True,'xhigh',args.seconds)
@@ -301,14 +312,15 @@ def execute(args):
 def main():
     p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     p.add_argument('action',choices=('plan','prepare','test','serve'),default='plan',nargs='?')
-    p.add_argument('--download',action='store_true',help='Allow runtime and model downloads (and Cargo dependencies on non-Windows)')
+    p.add_argument('--download',action='store_true',help='Allow runtime and model downloads')
     p.add_argument('--cache',type=Path,default=CACHE)
     p.add_argument('--server',type=Path,help='Use a trusted local llama-server binary instead of the pinned build')
     p.add_argument('--port',type=int,default=18095)
     p.add_argument('--prefix',type=Path,default=ROOT/'out/zarya')
-    p.add_argument('--target',type=Path,help='Cargo target directory on non-Windows')
-    p.add_argument('--compiler',type=Path,help='Windows Blood compiler (or ZARYA_BLOOD_COMPILER)')
-    p.add_argument('--luajit-source',type=Path,help='Pinned LuaJIT source archive for Windows')
+    p.add_argument('--objects',type=Path,help='Trusted Blood project objects for Apple Silicon')
+    p.add_argument('--clang',type=Path,help='Clang for local Apple Silicon Blood compilation')
+    p.add_argument('--compiler',type=Path,help='Blood compiler (pair with --clang on macOS)')
+    p.add_argument('--luajit-source',type=Path,help='Pinned LuaJIT source archive')
     p.add_argument('--seconds',type=int,default=240)
     p.add_argument('--context',type=int,choices=(4096,8192,16384))
     p.add_argument('--no-draft',action='store_true',help='Run CUDA without the optional L3 assistant')

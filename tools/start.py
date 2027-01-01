@@ -69,6 +69,16 @@ def save(prefix, profile):
         f.write("\n")
 
 
+def client_path(prefix):
+    if os.name == "nt":
+        return prefix / "zarya.exe"
+    exe = prefix / "zarya-posix"
+    legacy = prefix / "zarya"
+    if not exe.exists() and not exe.is_symlink() and legacy.is_file():
+        return legacy
+    return exe
+
+
 def launch():
     if any(arg in ("-m","--model") for arg in sys.argv[1:]):
         raise ValueError("This launcher uses the configured ID. Run zarya directly for another model")
@@ -88,7 +98,9 @@ def launch():
     if not marker.is_symlink() and marker.is_file() and marker.read_bytes() == b"zarya-blood-v1\n":
         value = os.environ.get("ZARYA_TUI", "1")
         env["ZARYA_TUI"] = value if value in ("0", "1") else "1"
-    exe = BASE / ("zarya.exe" if os.name == "nt" else "zarya")
+    exe = client_path(BASE)
+    if exe.is_symlink():
+        raise ValueError("Refusing a linked client")
     return subprocess.call([exe, *sys.argv[1:]], env=env)
 
 

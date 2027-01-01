@@ -1,7 +1,7 @@
 """Check a small temporary project with the installed client.
 
 Use --self-test for scripted responses or --live for the saved local server.
-The native client may write only totals.json. The legacy client uses fixed-path
+Windows Blood may write only totals.json. POSIX Blood and legacy clients use fixed-path
 Lua tools. Neither mode offers a shell or runs model-generated code.
 """
 import argparse
@@ -155,12 +155,13 @@ def summarize(raw, code, elapsed, correct, native=False):
 
 def run(prefix, live, effort, seconds):
     prefix = prefix.resolve()
-    program = prefix/PROGRAM
-    if not program.is_file():
+    program = start.client_path(prefix)
+    posix = program.name == 'zarya-posix'
+    if program.is_symlink() or not program.is_file():
         raise ValueError('Missing installation')
     marker = prefix/'native-blood.txt'
     native = marker.exists() or marker.is_symlink()
-    if native and (marker.is_symlink() or not marker.is_file() or marker.read_bytes() != native_setup.MARKER):
+    if native and (posix or marker.is_symlink() or not marker.is_file() or marker.read_bytes() != native_setup.MARKER):
         raise ValueError('Invalid native client marker')
     with ExitStack() as cleanup:
         server = profile(prefix, live, native=native, cleanup=cleanup)
@@ -173,7 +174,9 @@ def run(prefix, live, effort, seconds):
             env.update(ZARYA_HOME=str(home), ZARYA_CONTEXT=str(server['context']),
                        ZARYA_URL=f"http://127.0.0.1:{server['port']}/v1", ZARYA_MODEL=server['model'],
                        TEMP=tmp, TMP=tmp, TMPDIR=tmp)
-            args = [program, '--protect']
+            args = [program, '--allow-write', 'totals.json'] if posix else [program, '--protect']
+            if posix:
+                env.update(HOME=str(home), USERPROFILE=str(home))
             if native:
                 env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home))
                 args.extend(['--allow-write', 'totals.json'])
