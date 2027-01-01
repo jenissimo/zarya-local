@@ -92,7 +92,7 @@ test "POSIX create assignments preserve only exact ordinary paths" {
 }
 
 test "POSIX create parsing rejects duplicate, extra, NUL and unassigned fields" {
-    provide { std.Unsafe } { provide { SseHost } {
+    provide { std.Unsafe } { provide { DetachedSse } {
         let paths: Vec<str> = ["src/новый.txt"]
         let doc = std.json.Doc.new()
         assert decode(mut doc, "{\"path\":\"./src/новый.txt\",\"content\":\"кот\",\"preserve\":\"leave other files\"}", detached_sink()) == .Ok

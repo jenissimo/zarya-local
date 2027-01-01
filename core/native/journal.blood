@@ -244,7 +244,7 @@ test "journal addresses and stamps have the portable point format" {
 
 test "usage must be a pair of bounded unsigned integers" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             assert journal_usage("[536870912,4096]") is .Some(_)
             for invalid in ["[-1,0]", "[]", "[1,2,3]", "[0,4097]", "[536870913,1]", "null", "[1,\"1\"]"] {
                 assert journal_usage(invalid) is .None

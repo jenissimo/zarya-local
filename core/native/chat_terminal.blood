@@ -40,6 +40,7 @@ priv struct ChatTerminal {
     // Only the timed poller interprets split VT sequences. Ordinary input is
     // replayed in order when an Esc prefix is not a recognised key.
     poll_escape: bool = false
+    quick_keys: bool = false
     poll_since: u64 = 0
     poll_seq: Vec<ChatKey> = []
     poll_queue: Vec<ChatKey> = []
@@ -315,6 +316,10 @@ priv fn chat_poll_feed(mut term: ChatTerminal, key: ChatKey, now: u64) -> Option
         return .None
     }
     if term.poll_seq.len() == 0 && key.key != '[' {
+        if term.quick_keys && key.key >= '1' && key.key <= '3' && !key.ctrl && !key.shift {
+            term.poll_escape = false
+            return .Some(ChatKey { key: key.key, alt: true })
+        }
         term.poll_queue.push(key)
         return .Some(chat_poll_release(mut term))
     }

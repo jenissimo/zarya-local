@@ -241,6 +241,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     let enter_private = false
     let past = ChatPast {}
     let keyboard = !ui.plain && watch_console()
+    let quick_enabled = true
+    let offer = false
+    let quick_available = keyboard && ui.enabled && settings.address != "" &&
+        std.sys.Env.var("ZARYA_URL") is .Some(_) && !blank(std.sys.Env.var("ZARYA_QUICK") ?? "")
     let radio = keyboard && ui_vm_invoke(extensions, "terminal", "open", "") == .Some("ok")
     let automatic_documents = true
     let goal = GoalState {}
@@ -277,12 +281,13 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             // same time. Review prompts still flush queued answers themselves.
             reader = chat_reader()
             provide { ProjectActivity(extensions, motion, inbox, remember), ProjectImagePaste } {
-                chat_prompt_edit(past, theme, mut ui, mut image, settings.language) catch { ChatInputError { .. } => return fail_chat("Cannot edit the terminal input.") }
+                project_prompt(offer, active, history.view_linear(), past, theme, mut ui, mut image, settings.language) catch { ChatInputError { .. } => return fail_chat("Cannot edit the terminal input.") }
             }
         } else {
             read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
         }
         enter_private = false
+        offer = false
         let question = line ?? return 0
         if blank(question) { continue }
         let input = dialog_trim(question)
@@ -291,6 +296,18 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         let from_reader = false
         let cmd = if input.starts_with("/") { std.text.ascii_lower_str(input) } else { "" }
         if cmd == "/exit" || cmd == "/quit" { return 0 }
+        if cmd == "/next" {
+            quick_enabled = !quick_enabled
+            let note = if !quick_enabled {
+                if settings.language == .Russian { "Подсказки выключены" } else { "Suggestions are off" }
+            } else if !quick_available {
+                if settings.language == .Russian { "Для подсказок нужны полноэкранный терминал, ZARYA_URL и ZARYA_QUICK." }
+                else { "Suggestions require a full-screen terminal, ZARYA_URL and ZARYA_QUICK." }
+            } else if settings.language == .Russian { "Подсказки включены · Alt+1..3 отправляет выбранную строку" }
+            else { "Suggestions are on · Alt+1..3 sends a suggestion" }
+            if !tui_message(mut ui, .Note, note) { return 1 }
+            continue
+        }
         let features = ChatControlFeatures { read_only: settings.read_only, sessions: settings.save,
             network: settings.network, terminal: keyboard, full_screen: ui.enabled, thoughts: ui.enabled }
         if chat_controls_dispatch(input, mut controls, efforts, features) is .Some(control) {
@@ -300,6 +317,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 continue
             }
             if control.kind == .Help {
+                if quick_available {
+                    control.message.push(if controls.language == .Russian { "/next          включить или выключить подсказки · Alt+1..3\n" }
+                        else { "/next          toggle next steps · Alt+1..3 sends one\n" })
+                }
                 if keyboard { control.message.push("/image FILE     attach a project image, Alt+V pastes images or project files, /image off clears images\n") }
                 control.message.push("/model [NAME|off]  select the managed model or free the GPU\n")
                 control.message.push("/goal [TEXT|off]  show, start with an independent judge, or clear a goal\n")
@@ -806,5 +827,8 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         // A cancelled cold start did not yet journal the aborted IDs of
         // a resumed session. Carry those IDs to the first actual request.
         if review.started { pending.clear(); refresh = false }
+        offer = quick_available && quick_enabled && review.started && !review.cancelled &&
+            !enter_private && !drafting(review) && ui.unsent.chars.len() == 0 && image == "" &&
+            ui.history.blocks.len() > 0 && ui.history.blocks[ui.history.blocks.len() - 1].kind == .Answer
     }
 }

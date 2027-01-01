@@ -806,7 +806,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
 
 test "assistant messages preserve UTF-8, escaped content, reasoning and call IDs" {
     provide { std.Unsafe } {
-        provide { SseHost, ProjectFs } {
+        provide { DetachedSse, ProjectFs } {
             let a = new_answer()
             a.text.push_str("test\"")
             a.think.push_str("x\n")

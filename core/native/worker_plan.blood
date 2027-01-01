@@ -76,7 +76,7 @@ priv fn worker_plan(node: std.json.DocNode) -> Option<WorkerPlan> needs { Projec
 
 test "worker plans validate fields, bounds and assignments" {
     provide { std.Unsafe } {
-        provide { ProjectFs, SseHost } {
+        provide { ProjectFs, DetachedSse } {
             let doc = std.json.Doc.new()
             assert decode(mut doc, "{\"tasks\":[{\"task\":\"one\",\"files\":[\"src/a\",\"shared\"],\"write\":[\"./src/a\"]},{\"task\":\"two\",\"files\":[\"src/b\",\"shared\"],\"write\":[\"src/b\"]}],\"parallel\":2}", detached_sink()) == .Ok
             let .Some(plan) = worker_plan(doc.root()) else { assert false; return }

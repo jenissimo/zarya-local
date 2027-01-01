@@ -374,7 +374,7 @@ priv fn diff_history_select(dir: str) -> Option<UndoHistoryScan> needs { Project
 }
 
 test "legacy and incomplete audit cannot nominate an undo task" {
-    provide { std.Unsafe } { provide { SseHost } {
+    provide { std.Unsafe } { provide { DetachedSse } {
         assert undo_history_scan("") is .None
         assert undo_history_scan("{\"event\":\"session\",\"psec\":false,\"private\":false,\"scope\":\"project\",\"host_ack\":false,\"judge_requested\":false}\n") is .None
         assert undo_history_scan("{\"event\":\"final\"}") is .None
@@ -382,7 +382,7 @@ test "legacy and incomplete audit cannot nominate an undo task" {
 }
 
 test "task audit records bind IDs, coverage and outcome" {
-    provide { std.Unsafe } { provide { SseHost } {
+    provide { std.Unsafe } { provide { DetachedSse } {
         let task = std.text.repeat("a", 32)
         let initial = "00000000000000000000000000000001-"; initial.push(std.text.repeat("b", 64))
         let final_id = "00000000000000000000000000000002-"; final_id.push(std.text.repeat("c", 64))

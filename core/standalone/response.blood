@@ -1,4 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+// Native parsing uses local buffers. Fail closed on any attempt to invoke
+// a foreign callback instead of declaring arbitrary host pointers shareable.
+priv layer DetachedSse: SseHost {
+    fn line(f: u64, context: u64, refresh: bool, mut out: [u8]) -> i64 { -1 }
+    fn send(f: u64, context: u64, packet: SsePacket, a: [u8], b: [u8], c: [u8]) -> SseStatus { .Broken }
+}
 // Decode as the socket delivers bytes. No second copy of the entire wire
 // response. The caller publishes a reply only after HTTP and SSE both finish.
 priv const CHAT_EVENT_LIMIT: u64 = 256 * 1024
@@ -140,7 +146,7 @@ priv fn chat_response(payload: [u8], thoughts: u64) -> Option<str> needs { SseHo
 
 test "sparse tool progress keeps the right draft class for each index" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let s = chat_stream(0)
             s.allow_tools = true
             s.pulse.active = true
@@ -169,7 +175,7 @@ test "sparse tool progress keeps the right draft class for each index" {
 
 test "private client commits only complete text without a call or a draft" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let start = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret\",\"content\":\"Привет\"}}]}\r\n"
             let stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n"
             let done = "data: [DONE]\r\n"

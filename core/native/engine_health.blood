@@ -96,7 +96,7 @@ priv fn engine_probe(address: str, mut info: EngineHealth, mut loading: WatchSta
 
 test "managed health distinguishes public, private, busy and untrusted responses" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let valid = r#"{"zarya_backend":"qengine","model":"muse-sm86","vector":"muse-project","status":"ok","loaded":true,"launcher_pid":12,"pid":23,"private_owner":null,"active":0,"max_context":8192}"#
             let .Some(public) = parse_health(valid) else { assert false; return }
             assert public.ready && !public.active && public.owner == 0 && public.room == 8192

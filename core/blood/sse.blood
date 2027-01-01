@@ -17,9 +17,25 @@ pub struct SsePacket {
     pub has_cached: bool = false
 }
 
-priv extern service SseHost {
+// Only the C entry point can invoke a caller-supplied callback. Native
+// requests are detached, including those running on a worker thread.
+priv extern service SseCallback {
     @indirect fn line(f: u64, context: u64, refresh: bool, mut out: [u8]) -> i64
     @indirect fn send(f: u64, context: u64, packet: SsePacket, a: [u8], b: [u8], c: [u8]) -> SseStatus
+}
+
+priv service SseHost {
+    fn line(f: u64, context: u64, refresh: bool, mut out: [u8]) -> i64
+    fn send(f: u64, context: u64, packet: SsePacket, a: [u8], b: [u8], c: [u8]) -> SseStatus
+}
+
+priv layer CallbackSse: SseHost needs { SseCallback } {
+    fn line(f: u64, context: u64, refresh: bool, mut out: [u8]) -> i64 {
+        SseCallback.line(f, context, refresh, mut out)
+    }
+    fn send(f: u64, context: u64, packet: SsePacket, a: [u8], b: [u8], c: [u8]) -> SseStatus {
+        SseCallback.send(f, context, packet, a, b, c)
+    }
 }
 
 // One synchronous call owns all the data accumulated during a request. The
@@ -435,7 +451,7 @@ pub fn sse(
 ) -> SseStatus {
     let a = new_answer()
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { SseCallback, CallbackSse } {
             let t = Transport { context, line: std.ffi.CFn.raw(line), send: std.ffi.CFn.raw(send) }
             let status = receive(mut a, t, budget)
             if status != .Interrupted && !publish(a, t) { return .Interrupted }

@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+// One mailbox per prompt. Only the foreground editor reads keys. The
+// scoped worker borrows a prepared request and never acquires the terminal.
+priv struct QuickWire {
+    done: bool = false
+    reply: str = ""
+}
+
+priv fn quick_poll(bus: std.sync.Mutex<QuickWire>) -> Option<str> {
+    let reply: Option<str> = bus.with { mut slot =>
+        if slot.done { .Some(std.mem.replace(mut slot.reply, "")) } else { .None }
+    }
+    reply
+}
+
+priv fn quick_pending(bus: std.sync.Mutex<QuickWire>) -> bool {
+    bus.with { mut slot => !slot.done }
+}
+
+priv fn quick_cancel(bus: std.sync.Mutex<QuickWire>) {
+    bus.with { mut slot =>
+        slot.done = true
+        slot.reply = ""
+    }
+}
+
+priv fn quick_publish(bus: std.sync.Mutex<QuickWire>, reply: str) {
+    bus.with { mut slot =>
+        if !slot.done {
+            slot.reply = reply.clone()
+            slot.done = true
+        }
+    }
+}
+
+priv layer QuickMonitor(bus: std.sync.Mutex<QuickWire>): ChatMonitor, PeerCheck {
+    fn accepted(server: u32, client: u32, pid: u32) -> bool { false }
+    fn tick(mut state: WatchState, mut pulse: Pulse, now: u64, think: [u8], text: [u8]) -> bool {
+        quick_pending(bus)
+    }
+}
+
+priv fn quick_target(raw: str, model: str) -> Option<ChatEndpoint> {
+    if dialog_trim(model) == "" { return .None }
+    chat_endpoint(std.text.strip_prefix(raw, "http://") ?? raw.clone())
+}
+
+priv fn quick_body(history: [str], ask: str, model: str, effort: str) -> std.bytes.Bytes {
+    request_json(history, RequestOptions {
+        model: model.clone(), most: 200, effort: effort.clone(), question: .Some(ask.clone()),
+    })
+}
+
+priv fn quick_request(bus: std.sync.Mutex<QuickWire>, endpoint: ChatEndpoint, body: [u8]) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost }
+{
+    if !quick_pending(bus) { return .None }
+    let stream = chat_stream(0)
+    let document = ChatDocument {}
+    let state = WatchState {}
+    // Active pulse makes chat_transfer poll the monitor during silent reads.
+    let now = std.sys.Clock.now()
+    stream.pulse = Pulse { active: true, started: now, changed: now }
+    let received = provide { QuickMonitor(bus) } {
+        chat_transfer(endpoint, body, 5_000_000_000, mut stream, mut document, mut state)
+    }
+    if !received { return .None }
+    chat_reply(mut stream)
+}
+
+priv fn quick_start(bus: std.sync.Mutex<QuickWire>, endpoint: ChatEndpoint, body: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SseHost }
+{
+    let reply = quick_request(bus, endpoint, body) ?? ""
+    quick_publish(bus, reply)
+}
+
+test "quick suggestions require a separate model and explicit loopback URL" {
+    assert quick_target("", "quick") is .None
+    assert quick_target("http://localhost:8080", "  ") is .None
+    assert quick_target("http://example.org:8080", "quick") is .None
+    let endpoint = quick_target("http://127.0.0.1:8080/v1", "quick") ?? return assert false
+    assert endpoint.route == "v1/chat/completions"
+}
+
+test "quick suggestions append one provisional question without tools" {
+    let rows: Vec<str> = [chat_row("system", "guide"), chat_row("assistant", "done")]
+    let body = quick_body(rows.view_linear(), "continue?", "quick", "low")
+    let json = body.into_str() ?? return assert false
+    assert json.contains("\"model\":\"quick\"")
+    assert json.contains("\"max_tokens\":200")
+    assert json.contains("continue?")
+    assert !json.contains("\"tools\"")
+    assert rows.len() == 2
+}
+
+test "quick polling delivers a reply once and distinguishes failure from waiting" {
+    let bus = std.sync.Mutex.new(QuickWire {})
+    assert quick_poll(bus) is .None
+    quick_publish(bus, "next")
+    assert quick_poll(bus) == .Some("next")
+    assert quick_poll(bus) == .Some("")
+    let _ = std.sync.Mutex.into_inner(move bus)
+    let failed = std.sync.Mutex.new(QuickWire {})
+    quick_publish(failed, "")
+    assert quick_poll(failed) == .Some("")
+    let _ = std.sync.Mutex.into_inner(move failed)
+}
+
+test "quick cancellation wins before and after worker publication" {
+    let bus = std.sync.Mutex.new(QuickWire {})
+    assert quick_poll(bus) is .None
+    quick_cancel(bus)
+    quick_publish(bus, "late")
+    assert quick_poll(bus) == .Some("")
+    let _ = std.sync.Mutex.into_inner(move bus)
+    let ready = std.sync.Mutex.new(QuickWire {})
+    quick_publish(ready, "queued")
+    quick_cancel(ready)
+    assert quick_poll(ready) == .Some("")
+    let _ = std.sync.Mutex.into_inner(move ready)
+}

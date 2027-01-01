@@ -224,7 +224,7 @@ test "Both journal writers share the point schema and damaged records fail close
     let hash = journal_hash("[{},{},[]]")
     let .Some(valid) = journal_point(tree, "initial", hash, 1234567, 99, 1) else { assert false; return }
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let .Some(point) = parse_point(valid.id, valid.raw) else { assert false; return }
             assert point.id == valid.id && point.tree == hash && point.skipped.len() == 2
             let row = point_row(point) ?? ""

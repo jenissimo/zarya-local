@@ -108,7 +108,7 @@ test "build input paths and bwrap spelling are bounded" {
 }
 
 test "build requests reject extra fields and noninteger timeouts" {
-    provide { SseHost } {
+    provide { DetachedSse } {
         let d = std.json.Doc.new()
         assert decode(mut d, r#"{"command":"echo hi","timeout":5}"#, detached_sink()) == .Ok
         let .Some(valid) = posix_build_args(d.root()) else { assert false; return }

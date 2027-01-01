@@ -247,7 +247,7 @@ priv fn compact_command(settings: Options, config: ChatConfig, mut history: Vec<
 
 test "compact cut preserves a complete call group and rejects unfinished calls" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let rows: Vec<str> = [chat_row("system", "system"), chat_row("user", "earlier"),
                 "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}",
                 result_row("c", "error: cannot read"), chat_row("user", "latest")]
@@ -264,7 +264,7 @@ test "compact cut preserves a complete call group and rejects unfinished calls" 
 
 test "compact fold replay preserves the suffix and original tool records" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let rows: Vec<str> = [chat_row("system", "system"), chat_row("user", "original"),
                 "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}",
                 result_row("c", "error: denied"), chat_row("user", "new question"), chat_row("assistant", "new answer")]
@@ -287,7 +287,7 @@ test "compact fold replay preserves the suffix and original tool records" {
 
 test "compact shortens safe long reads and keeps errors and call identities" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let body = "BEGIN "; for _ in 0..10000 { body.push("z") }; body.push(" END")
             let call = "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"r\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"source.txt\\\"}\"}}]}"
             let rows: Vec<str> = [chat_row("system", "s"), chat_row("user", "original"), call,
@@ -306,7 +306,7 @@ test "compact shortens safe long reads and keeps errors and call identities" {
 
 test "repeated compact embeds prior data without escalating escapes" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let rows: Vec<str> = [chat_row("system", "s"), chat_row("user", "quoted \"request\"")]
             let log = compact_history(rows) ?? { assert false; return }
             let previous = compact_text(log, 1, "first") ?? { assert false; return }

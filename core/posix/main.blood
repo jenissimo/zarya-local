@@ -305,7 +305,7 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
 pub fn main() -> u8 {
     provide { std.Unsafe } {
         provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live,
-                  std.sys.Clock.Live, ChatLua, SseHost, ExternalAccess } {
+                  std.sys.Clock.Live, ChatLua, DetachedSse, ExternalAccess } {
             let settings = options("zarya-posix", POSIX_HELP, false) catch { Exit { code } => return code }
             if settings.address == "" || settings.flags.events || settings.flags.trust_project ||
                settings.flags.last || (settings.flags.pick && (!settings.read_only || settings.resume == "")) { return fail_chat(POSIX_HELP) }

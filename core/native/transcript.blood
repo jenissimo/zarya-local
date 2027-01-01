@@ -121,7 +121,7 @@ test "session replay reports cumulative fold work for later appends" {
     let visible: Vec<TuiVisible> = []
     let work = 0u64
     provide { std.Unsafe } {
-        provide { SseHost, ProjectFs } {
+        provide { DetachedSse, ProjectFs } {
             let crew = CrewMemory {}
             assert replay_session_view_work(data, "D:\\Work", mut history, mut pending, false, mut visible, mut work, mut crew)
         }
@@ -144,7 +144,7 @@ test "Rust folds and thinning keep exact messages, genuine user questions and pe
     let history: Vec<str> = []
     let pending: Vec<str> = []
     provide { std.Unsafe } {
-        provide { SseHost, ProjectFs } {
+        provide { DetachedSse, ProjectFs } {
             assert replay_session(log, "d:\\work", mut history, mut pending)
         }
     }
@@ -164,7 +164,7 @@ test "Replay rejects malformed rows, wrong folders and broken call boundaries at
     let history: Vec<str> = []
     let pending: Vec<str> = []
     provide { std.Unsafe } {
-        provide { SseHost, ProjectFs } {
+        provide { DetachedSse, ProjectFs } {
             assert !replay_session("$header$user", "D:\\Other", mut history, mut pending)
             for bad in ["", header.clone(), user.clone(), "$header$user$answer",
                         "$header$user$ask$user", "$header$user$ask$answer$answer",
@@ -202,7 +202,7 @@ test "Explicit stay indices refer to the live history and unfinished calls retai
     let history: Vec<str> = []
     let pending: Vec<str> = []
     provide { std.Unsafe } {
-        provide { SseHost, ProjectFs } {
+        provide { DetachedSse, ProjectFs } {
             assert replay_session("$header$user$discard$keep$thin$ask", "D:\\Work", mut history, mut pending)
         }
     }
@@ -217,7 +217,7 @@ test "Replayed attachments are inline only" {
     let history: Vec<str> = []
     let pending: Vec<str> = []
     provide { std.Unsafe } {
-        provide { SseHost, ProjectFs } {
+        provide { DetachedSse, ProjectFs } {
             for other in ["https://example.org/img", "file:///private", "data:image/png;base64,X==="] {
                 assert !replay_session(log.replace(image, other), "D:\\Work", mut history, mut pending)
             }
@@ -239,7 +239,7 @@ test "UI replay trusts asked and retains only the public tool label from a batch
     let aborted: Vec<str> = []
     let visible: Vec<TuiVisible> = []
     provide { std.Unsafe } {
-        provide { SseHost, ProjectFs } {
+        provide { DetachedSse, ProjectFs } {
             assert replay_session_ui(data, "D:\\Work", mut past, mut aborted, mut visible)
         }
     }

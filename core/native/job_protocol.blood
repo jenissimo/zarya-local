@@ -45,7 +45,7 @@ priv fn job_args(args: std.json.DocNode, mut request: JobRequest) -> str {
 
 test "job parses defaults explicit ids seconds and bounded Rust waits" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let doc = std.json.Doc.new()
             let result = JobRequest {}
             assert decode(mut doc, "{\"action\":\"wait\"}", detached_sink()) == .Ok
@@ -62,7 +62,7 @@ test "job parses defaults explicit ids seconds and bounded Rust waits" {
 
 test "job rejects explicit zero ids malformed fields and partial changes" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let doc = std.json.Doc.new()
             for bad in ["{}", "{\"action\":\"run\"}", "{\"action\":null}",
                         "{\"action\":\"stop\",\"id\":0}", "{\"action\":\"wait\",\"id\":-1}",

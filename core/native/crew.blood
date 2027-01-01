@@ -176,7 +176,7 @@ priv fn crew_task(request: CrewRequest, memory: CrewMemory) -> Option<str> {
 
 test "crew arguments reject malformed objects and unknown roles" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let good = std.json.Doc.new()
             assert decode(mut good, "{\"agent\":\"worker\",\"task\":\"hello\"}", detached_sink()) == .Ok
             let req = CrewRequest {}

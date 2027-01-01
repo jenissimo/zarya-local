@@ -176,6 +176,10 @@ core/native/private_live.blood
 core/native/program.blood
 core/native/publication.blood
 core/native/publish.blood
+core/native/quick_host.lua
+core/native/quick_lua.blood
+core/native/quick_prompt.blood
+core/native/quick_wire.blood
 core/native/reader_cli.blood
 core/native/reader_terminal.blood
 core/native/reader_view.blood
@@ -425,6 +429,7 @@ core/test/native_preview.py
 core/test/native_private_live.py
 core/test/native_publication.py
 core/test/native_publish_race.py
+core/test/native_quick.py
 core/test/native_radio.py
 core/test/native_reader.py
 core/test/native_reader_jump.py

@@ -276,7 +276,7 @@ test "session list orders descending modification times and names" {
 
 test "session preview handles fragmented UTF-8 and rejects wrong or ambiguous folders" {
     provide { std.Unsafe } {
-        provide { ProjectFs, SseHost } {
+        provide { ProjectFs, DetachedSse } {
             let project = "D:\\Я"
             let data: [u8] = "{\"folder\":\"d:\\\\я\"}\r\n{\"asked\":\"первый\",\"m\":{\"role\":\"user\"}}\nnot json\n"
             let prefix = SessionPrefix {}

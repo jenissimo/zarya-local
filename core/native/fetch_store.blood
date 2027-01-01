@@ -246,7 +246,7 @@ priv fn fetch_manage(mut grants: FetchGrants, arg: str) -> str
 
 test "network store accepts Rust schema and rejects malformed grants" {
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let doc = std.json.Doc.new()
             assert decode(mut doc, r#"{"project":"C:\\work","https_get":["b.invalid","a.invalid","b.invalid"]}"#, detached_sink()) == .Ok
             let .Some(names) = fetch_store_decode(doc.root(), "C:\\work") else { assert false; return }

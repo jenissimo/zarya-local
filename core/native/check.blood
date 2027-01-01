@@ -95,7 +95,7 @@ priv fn check_text(report: ChildReport, command: str, mut fields: Fields) -> str
 test "commands accept one exact invocation and a finite timeout" {
     let doc = std.json.Doc.new()
     provide { std.Unsafe } {
-        provide { SseHost } {
+        provide { DetachedSse } {
             let call = ShellCheck {}
             assert decode(mut doc, "{\"timeout\":0.75,\"argv\":[\"x\",\"\",\"a b\"]}", detached_sink()) == .Ok
             assert check_args(doc.root(), mut call) == ""

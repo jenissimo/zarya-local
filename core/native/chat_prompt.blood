@@ -68,7 +68,7 @@ priv fn chat_action(input: ChatKey) -> Option<EditorInput> {
 }
 
 priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeColors, mut ui: TuiScreen, mut images: str, language: UiLanguage) -> Option<str>
-    needs { ImagePaste, ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, Activity } fails { ChatInputError }
+    needs { QuickPrompt, ImagePaste, ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, Activity } fails { ChatInputError }
 {
     let draft = std.mem.replace(mut ui.unsent, ChatDraft {})
     draft.place = past.entries.len()
@@ -80,6 +80,9 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
     ui.reaction = 0
     let open = scenes && Activity.scene("state")
     let resumed: Option<ChatKey> = .None
+    let pending = QuickPrompt.enabled() && !open
+    let choices: Vec<str> = []
+    if open { QuickPrompt.cancel() }
     loop {
         if open {
             let surface = SceneSurface {}
@@ -99,7 +102,9 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
             if ui.crt && tui_fit(mut ui) {
                 ui.header = Activity.tube(ui.history.width, ui.history.height + 3, ui.colors.back) ?? std.bytes.Bytes.new()
             }
-            if !tui_paint(mut ui) { fail ChatInputError {} }
+            if choices.len() == 0 {
+                if !tui_paint(mut ui) { fail ChatInputError {} }
+            } else if !quick_paint(mut ui, choices.view_linear()) { fail ChatInputError {} }
             dirty = false
         }
         if term.next >= term.last_text && term.remaining == 0 {
@@ -117,11 +122,39 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
             let first = key
             resumed = .None
             first
-        } else if scenes {
-            let next = chat_terminal_poll(mut term, 0x7fffffff) ?? fail ChatInputError {}
+        } else if scenes || pending || choices.len() != 0 {
+            term.quick_keys = choices.len() != 0
+            let next = chat_terminal_poll(mut term, if pending { 40u32 } else { 0x7fffffffu32 }) ?? fail ChatInputError {}
+            // A silent server must not cause idle editor redraws.
+            while pending && next is .Timeout {
+                let .Some(lines) = QuickPrompt.poll() else {
+                    next = chat_terminal_poll(mut term, 40) ?? fail ChatInputError {}
+                    continue
+                }
+                pending = false
+                choices = quick_visible(lines.view_linear(), ui)
+                dirty = choices.len() != 0
+            }
             let .Key(key) = next else { continue }
             key
         } else { chat_terminal_key(mut term) ?? fail ChatInputError {} }
+        if pending || choices.len() != 0 {
+            QuickPrompt.cancel()
+            pending = false
+            term.quick_keys = false
+            if choices.len() != 0 {
+                dirty = true
+                if event.alt && !event.ctrl && !event.shift && event.key >= '1' && event.key <= '3' {
+                    let index = event.key.to_u64() - 49
+                    if index < choices.len() {
+                        if !chat_terminal_submit(mut term) { fail ChatInputError {} }
+                        return .Some(choices[index].clone())
+                    }
+                }
+                choices.clear()
+                if event.key == CHAT_MOUSE { continue }
+            }
+        }
         if event.key == CHAT_F7 || event.key == CHAT_F8 {
             open = scenes && Activity.scene(if event.key == CHAT_F7 { "matrix" } else { "open" })
             continue
@@ -213,11 +246,11 @@ priv fn chat_prompt(past: ChatPast, theme: ThemeState, mut ui: TuiScreen) -> Opt
     needs { ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env, Activity } fails { ChatInputError }
 {
     let images = ""
-    provide { NoImagePaste } { chat_prompt_edit(past, theme, mut ui, mut images, .English)? }
+    provide { NoImagePaste, NoQuick } { chat_prompt_edit(past, theme, mut ui, mut images, .English)? }
 }
 
 priv fn chat_prompt_edit(past: ChatPast, theme: ThemeState, mut ui: TuiScreen, mut images: str, language: UiLanguage) -> Option<str>
-    needs { ImagePaste, ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env, Activity } fails { ChatInputError }
+    needs { QuickPrompt, ImagePaste, ClipboardOS, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe, WinJobs, std.sys.Clock, std.sys.Env, Activity } fails { ChatInputError }
 {
     let palette = theme_current(theme) ?? fail ChatInputError {}
     let old = ui.colors

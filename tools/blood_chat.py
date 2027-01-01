@@ -260,7 +260,11 @@ def stage_plugins(stage):
     if goal.count(marker) != 1:
         raise ValueError('Missing or ambiguous embedded goal module')
     goal = goal.replace(marker, (CORE / 'lua/goal.lua').read_text(encoding='utf-8'))
+    quick_host = (native / 'quick_host.lua').read_text(encoding='utf-8')
+    quick_next = (CORE / 'lua/next.lua').read_text(encoding='utf-8')
     (stage / 'plugin_source.blood').write_text(
+        f'priv const QUICK_HOST: str = {literal(quick_host)}\n'
+        f'priv const QUICK_NEXT: str = {literal(quick_next)}\n'
         f'priv const PLUGIN_ADAPTER: str = {literal(dispatcher)}\n'
         f'priv const GOAL_ADAPTER: str = {literal(goal)}\n', encoding='utf-8')
 
