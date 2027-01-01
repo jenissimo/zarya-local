@@ -166,7 +166,7 @@ priv fn run_project(mut settings: Options, config: ChatConfig) -> u8
     needs { PluginApi, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, SseHost, ProjectFs, ProjectWrite,
             std.Unsafe, ProgramFs, Psec, LocalMode, ChildPipe, WinJobs, WinLaunch, LogText, JournalClock, ChatLua, UiLua, ApprovalOS, ReaderOS, ClipboardOS, ModelAccess, PeerCheck, EngineOS, std.tasks.Tasks }
 {
-    if settings.task is .None && std.sys.Env.var("ZARYA_LANG") is .None { settings.language = ui_language(interface_saved(false)) ?? .English }
+    if settings.task is .None && std.sys.Env.var("ZARYA_LANG") is .None { settings.language = ui_language(interface_saved(.Language)) ?? .English }
     let ui = TuiScreen { enabled: settings.task is .None && tui_requested() }
     language_screen(mut ui, settings, std.sys.Env.var("ZARYA_MOTION") != .Some("0"))
     let inbox = std.sync.Mutex.new(SteerInput {})
@@ -235,7 +235,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     let healthy = ui_event(mut extensions, "new", "")
     let override_theme = std.sys.Env.var("ZARYA_THEME")
     let remember_theme = settings.save && override_theme is .None && !ui.plain && watch_console()
-    let saved_theme = if remember_theme { interface_saved(true) } else { "" }
+    let saved_theme = if remember_theme { interface_saved(.Theme) } else { "" }
     let theme = theme_initial(false, override_theme, saved_theme)
     if !ui.enabled && (!dialog_banner(settings, theme) || !dialog_preview(history.view_linear())) { return 1 }
     let enter_private = false
@@ -246,13 +246,28 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     let goal = GoalState {}
     let image = ""
     let refresh = false
-    let motion = std.sys.Env.var("ZARYA_MOTION") != .Some("0")
+    let remember = keyboard && settings.save
+    let allowed_motion = std.sys.Env.var("ZARYA_MOTION") != .Some("0")
+    let preference = if remember { interface_saved(.Motion) } else { "" }
+    let motion = allowed_motion && preference != "calm"
+    language_screen(mut ui, settings, motion)
+    if keyboard && settings.language == .Russian { let _ = ui_vm_invoke(extensions, "fx", "language", "ru") }
+    if remember && healthy {
+        let last = interface_saved(.Scene)
+        let intro = interface_saved(.Effect)
+        if last != "" || intro != "" {
+            let restored = ui_vm_invoke(extensions, "fx", "restore", "$last $intro") == .Some("ok")
+            if restored && motion && intro != "" && history.len() <= 1 {
+                let _ = ui_vm_invoke(extensions, "fx", "startup", intro)
+            }
+        }
+    }
     loop {
         let line: Option<str> = if enter_private { .Some("/private") } else if keyboard {
             // Console events and buffered UTF-8 lines never own stdin at the
             // same time. Review prompts still flush queued answers themselves.
             reader = chat_reader()
-            provide { ProjectActivity(extensions, motion, inbox), ProjectImagePaste } {
+            provide { ProjectActivity(extensions, motion, inbox, remember), ProjectImagePaste } {
                 chat_prompt_edit(past, theme, mut ui, mut image, settings.language) catch { ChatInputError { .. } => return fail_chat("Cannot edit the terminal input.") }
             }
         } else {
@@ -287,6 +302,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 if keyboard { control.message.push("During a task, type an update and press Enter. Up recalls it. Enter again interrupts generation.\n") }
                 control.message.push("/plan  /spec-review  /skill:fix-bug  /skill:review-code  use a template\n")
                 control.message.push("/check  /implement  /implement-and-review  /scout-and-plan  delegate by role\n")
+                if keyboard { control.message.push("/fx            intro gallery, /fx calm or /fx full\n") }
                 if keyboard && motion { control.message.push("/matrix        F7 digital rain\n/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n") }
                 if healthy {
                     let extra = ui_vm_invoke(extensions, "commands", "", "") ?? ""
@@ -297,9 +313,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !chat_control_interactive(control, mut controls, efforts, keyboard, theme, mut reader, mut ui) { return 1 }
             if controls.picked_language {
                 settings.language = controls.language
+                let _ = ui_vm_invoke(extensions, "fx", "language", if settings.language == .Russian { "ru" } else { "en" })
                 language_screen(mut ui, settings, motion)
                 if !ui.enabled && !dialog_banner(settings, theme) { return 1 }
-                if settings.save && !interface_save(false, if settings.language == .Russian { "ru" } else { "en" }) &&
+                if settings.save && !interface_save(.Language, if settings.language == .Russian { "ru" } else { "en" }) &&
                    !tui_message(mut ui, .Fail, ui_word(controls.language, "Could not save the interface language. It applies only to this session.")) { return 1 }
             }
             active.effort = controls.effort.clone()
@@ -313,7 +330,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         }
         if task_command(input, "/compact") {
             let result = if history.len() <= 1 { CompactResult.Nothing } else {
-                provide { ProjectActivity(extensions, motion, inbox) } {
+                provide { ProjectActivity(extensions, motion, inbox, remember) } {
                     activity_mark(.Fold)
                     let outcome = compact_command(settings, active, mut history, mut log, pending.view_linear(),
                                                   dialog_trim(input[8..].clone()), ui)
@@ -363,11 +380,29 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if !tui_message(mut ui, .Note, if message == "error" { "Use /radio list or /radio status." } else { message }) { return 1 }
             continue
         }
+        if task_command(input, "/fx") {
+            let name = dialog_trim(cmd[3..].clone())
+            let message = if !keyboard { "Effects require an interactive terminal." }
+                else if !allowed_motion { "Scenes disabled by ZARYA_MOTION=0." }
+                else if name == "full" || name == "calm" || name == "off" {
+                    motion = name == "full"
+                    language_screen(mut ui, settings, motion)
+                    let mode = if motion { "full" } else { "calm" }
+                    if remember && !interface_save(.Motion, mode) { "Effects: $mode (session only, could not save preference)" }
+                    else { "Effects: $mode" }
+                } else if !motion { "Scenes disabled by /fx calm." }
+                else if name != "" && !interface_valid(.Effect, name) { "Unknown effect. Use /fx to browse." }
+                else if healthy && ui_vm_invoke(extensions, "fx", "open", name) == .Some("open") { continue }
+                else { "Effects unavailable." }
+            if !tui_message(mut ui, .Note, message) { return 1 }
+            continue
+        }
         if task_command(input, "/orbit") || task_command(input, "/matrix") {
             let stage = if task_command(input, "/orbit") { "orbit" } else { "matrix" }
             let message = if cmd != "/$stage" { "Use /$stage without arguments." }
                 else if !keyboard { "Scenes require an interactive terminal." }
-                else if !motion { "Scenes disabled by ZARYA_MOTION=0." }
+                else if !allowed_motion { "Scenes disabled by ZARYA_MOTION=0." }
+                else if !motion { "Scenes disabled by /fx calm." }
                 else if healthy && ui_vm_invoke(extensions, "scene", stage, "") == .Some("open") { continue }
                 else { "Scenes unavailable." }
             if !tui_message(mut ui, .Note, message) { return 1 }
@@ -402,7 +437,8 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
             if keyboard {
                 theme.accepted = false
                 if !tui_theme(mut ui, mut theme, dialog_trim(input[6..].clone())) { return 1 }
-                if remember_theme && theme.accepted && !interface_save(true, theme_current_name(theme)) &&
+                if !motion { ui.animate = false }
+                if remember_theme && theme.accepted && !interface_save(.Theme, theme_current_name(theme)) &&
                    !tui_message(mut ui, .Fail, ui_word(settings.language, "Could not save the theme. It applies only to this session.")) { return 1 }
             } else if !say("Themes require an interactive terminal.", true) { return 1 }
             continue
@@ -671,10 +707,11 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         }
         healthy = healthy && ui_event(mut extensions, "task", "")
         inbox.with { mut slot => slot = SteerInput { enabled: keyboard } }
-        let status = provide { ProjectActivity(extensions, motion, inbox) } {
+        let status = provide { ProjectActivity(extensions, motion, inbox, remember) } {
             project_task(settings, active, question, mut history, mut log, mut pins, pending.view_linear(), mut space, mut network, mut last_job,
                          mut review, mut reader, mut ui)
         }
+        if remember && !scene_save(extensions) && !tui_message(mut ui, .Fail, "Could not save the visual preference.") { return 1 }
         let leftover = inbox.with { mut slot => std.mem.replace(mut slot, SteerInput {}) }
         if status != 0 && !review.cancelled && !review.private_chat && steer_visible(leftover) {
             if !tui_close(mut ui) || !steer_recover(leftover) { return 1 }

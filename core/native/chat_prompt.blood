@@ -76,6 +76,7 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
     let dirty = ui.enabled
     let scenes = Activity.scenes()
     let open = scenes && Activity.scene("state")
+    let resumed: Option<ChatKey> = .None
     loop {
         if open {
             let surface = SceneSurface {}
@@ -84,6 +85,10 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
             open = false
             if !scene_leave(mut surface, ui, false) || !chat_terminal_width(mut term) { fail ChatInputError {} }
             let resume = outcome ?? fail ChatInputError {}
+            resumed = surface.resume_key
+            if !Activity.save_scene() && !tui_message(mut ui, .Fail, "Could not save the visual preference.") {
+                fail ChatInputError {}
+            }
             if !resume { return .None }
             dirty = ui.enabled
         }
@@ -96,7 +101,11 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
                 else { chat_prompt_row(draft.chars.view_linear(), chat_editor_position(draft), term.width, style) }
             if !reader_write(row) { fail ChatInputError {} }
         }
-        let event = if scenes {
+        let event = if resumed is .Some(key) {
+            let first = key
+            resumed = .None
+            first
+        } else if scenes {
             let next = chat_terminal_poll(mut term, 0x7fffffff) ?? fail ChatInputError {}
             let .Key(key) = next else { continue }
             key

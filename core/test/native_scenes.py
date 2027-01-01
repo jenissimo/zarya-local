@@ -207,6 +207,26 @@ class Scenes(unittest.TestCase):
         self.assertTrue(any("The user chose: green" in text for text in tool_results), tool_results)
         self.finish(app)
 
+    def test_calm_keeps_live_token_rate_and_stop_control(self):
+        pending = self.stream()
+        app = self.start()
+        app.key("/fx calm\r")
+        self.expect(app, "Effects: calm")
+        app.key("Measure quiet progress\r")
+        self.opened(pending)
+        pending.send(wire.event({"reasoning_content": "hidden", "zarya_tokens": 7}))
+        self.expect(app, "Thinking")
+        threading.Event().wait(0.4)
+        pending.send(wire.event({"reasoning_content": "more", "zarya_tokens": 37}))
+        self.expect(app, "tok/s")
+        app.key(F7)
+        self.assertFalse(app.until("READING THE CONTEXT", 0.3), app.screen())
+        self.expect(app, "Esc stop")
+        app.key(ESC)
+        self.expect(app, "Generation cancelled")
+        pending.finish()
+        self.finish(app)
+
     def test_motion_disabled_refuses_scene_and_preserves_draft(self):
         self.env["ZARYA_MOTION"] = "0"
         plan = self.stream()

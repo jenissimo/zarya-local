@@ -200,9 +200,16 @@ def ui_adapter():
     host = (CORE / 'native/scene_host.lua').read_text(encoding='utf-8')
     radio = (ROOT / 'plugins/radio/vibe.lua').read_text(encoding='utf-8')
     files = {'core': CORE / 'src/core.lua'}
-    for key in ('look', 'scenes', 'orbit', 'scene_city', 'scene_road', 'scene_nature', 'shows'):
+    for key in ('look', 'scenes', 'orbit', 'scene_city', 'scene_road', 'scene_nature', 'effects', 'shows'):
         files[key] = CORE / 'lua' / (key + '.lua')
     sources = ',\n'.join(f'{key} = {lua_source(path)}' for key, path in files.items())
+    # Only embed translated labels actually used by these built-in modules.
+    words = json.loads((CORE / 'lang/ru.json').read_text(encoding='utf-8'))
+    labels = set(re.findall(r'"([^"\\\n]+)"', sources))
+    def literal(value):
+        return json.dumps(value, ensure_ascii=False)
+    translations = ',\n'.join(f'[{literal(k)}]={literal(words[k])}' for k in sorted(labels & words.keys()))
+    sources += ',\nru = {' + translations + '}'
     # Only the built-in preloader is needed for LuaJIT FFI. A project's
     # ffi.lua or DLL must never be searched, even with a custom LUA_PATH.
     return ("package.path, package.cpath = '', ''\n"

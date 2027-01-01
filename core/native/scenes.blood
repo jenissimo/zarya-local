@@ -2,6 +2,7 @@
 // One transient overlay on an existing terminal owner. Only a line terminal
 // needs a new alternate screen. The full-screen editor already has one.
 priv struct SceneSurface {
+    resume_key: Option<ChatKey> = .None
     shown: bool = false
     widths: Vec<u8> = []
     cols: u64 = 0
@@ -56,12 +57,24 @@ priv fn scene_leave(mut surface: SceneSurface, ui: TuiScreen, live: bool) -> boo
     true
 }
 
+priv fn scene_save(host: UiVm) -> bool
+    needs { ChatLua, UiLua, ProjectFs, ProjectWrite, std.sys.Env, ChildPipe, std.sys.Clock }
+{
+    let ok = true
+    for key in [InterfaceKey.Scene, InterfaceKey.Effect] {
+        let (_, name) = interface_names(key)
+        let value = ui_vm_invoke(host, "fx", "take", name) ?? return false
+        if value != "none" && !interface_save(key, value) { ok = false }
+    }
+    ok
+}
+
 priv fn scene_key(key: ChatKey) -> str {
     match key.key {
         CHAT_F7 | CHAT_F8 => "close", 27 => "esc", 13 => "enter", 32 => "space",
         9 => if key.shift { "backtab" } else { "tab" },
         READER_LEFT => "left", READER_RIGHT => "right", READER_HOME => "home",
-        READER_UP => "up", READER_DOWN => "down", _ => "other",
+        READER_UP => "up", READER_DOWN => "down", 'R' | 'r' | 0x41a | 0x43a => "random", _ => "other",
     }
 }
 
@@ -76,6 +89,11 @@ priv fn scene_idle(mut term: ChatTerminal, ui: TuiScreen, mut surface: SceneSurf
         let .Key(key) = event else { continue }
         if key.key == 3 { return .Some(false) }
         if key.key == READER_RESIZE { continue }
+        // The animated intro is transparent to the first typed key.
+        if Activity.scene("intro") {
+            if key.key != 27 { surface.resume_key = .Some(key) }
+            return .Some(true)
+        }
         if !Activity.scene(scene_key(key)) { return .Some(true) }
     }
 }

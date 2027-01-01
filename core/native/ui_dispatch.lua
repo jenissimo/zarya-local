@@ -149,8 +149,22 @@ local function dispatch(action, name, data)
     end
     return result
   end
-  if action == "scene" or action == "frame" then
+  if action == "scene" or action == "frame" or action == "fx" then
+    if action == "fx" and name == "language" then
+      if data ~= "ru" and data ~= "en" then return "error" end
+      app.language = data
+      if not scenes then return "ok" end
+    end
+    if action == "fx" and name == "restore" then
+      if scenes then return "error" end
+      local scene, effect = data:match("^([a-z]*) ([a-z]*)$")
+      if not scene then return "error" end
+      app.last_scene = scene ~= "" and scene or nil
+      app.effect = effect ~= "" and effect or nil
+      return "ok"
+    end
     if not scenes then
+      if action == "fx" and name == "take" then return "none" end
       if action == "frame" then return "error" end
       if name == "state" or name == "close" then return "closed" end
       if type(scene_factory) ~= "function" then return "error" end

@@ -59,6 +59,7 @@ priv service Activity {
     fn pending() -> bool
     fn urgent() -> bool
     fn scenes() -> bool
+    fn save_scene() -> bool
     fn metric(kind: str, value: u64) -> bool
     fn scene(key: str) -> bool
     fn frame(width: u64, height: u64, now: u64) -> Option<std.bytes.Bytes>
@@ -71,6 +72,7 @@ priv layer QuietActivity: Activity {
     fn pending() -> bool { false }
     fn urgent() -> bool { false }
     fn scenes() -> bool { false }
+    fn save_scene() -> bool { true }
     fn metric(kind: str, value: u64) -> bool { false }
     fn scene(key: str) -> bool { false }
     fn frame(width: u64, height: u64, now: u64) -> Option<std.bytes.Bytes> { .None }
@@ -78,7 +80,8 @@ priv layer QuietActivity: Activity {
     fn result(bad: bool, ms: u64) -> bool { true }
 }
 
-priv layer ProjectActivity(host: UiVm, motion: bool, inbox: std.sync.Mutex<SteerInput>): Activity needs { ChatLua, UiLua } {
+priv layer ProjectActivity(host: UiVm, motion: bool, inbox: std.sync.Mutex<SteerInput>, remember: bool): Activity
+    needs { ChatLua, UiLua, ProjectFs, ProjectWrite, std.sys.Env, ChildPipe, std.sys.Clock } {
     fn exchange(mut editor: SteerInput) {
         editor = inbox.with { mut slot =>
             std.mem.replace(mut slot, std.mem.replace(mut editor, SteerInput {}))
@@ -87,6 +90,7 @@ priv layer ProjectActivity(host: UiVm, motion: bool, inbox: std.sync.Mutex<Steer
     fn pending() -> bool { inbox.with { mut slot => slot.waiting.len() != 0 } }
     fn urgent() -> bool { inbox.with { mut slot => slot.hurry } }
     fn scenes() -> bool { motion }
+    fn save_scene() -> bool { !remember || scene_save(host) }
     fn metric(kind: str, value: u64) -> bool {
         if kind != "call" && kind != "reply" && kind != "rate" { return false }
         ui_vm_invoke(host, "event", kind, "$value") == .Some("ok")

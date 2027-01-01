@@ -112,6 +112,25 @@ test "built-in scenes accept binary frames only while open and reset with the pr
     }
 }
 
+test "all named intros animate, resize and stop without changing the gallery on startup" {
+    provide { ChatLua, UiLua } {
+        let .Some(ui) = ui_vm_open(UI_DISPATCH, UI_RHYTHM) else { assert false; return }
+        defer ui_vm_close(move ui)
+        let now = 0u64
+        for effect in ["decrypt", "matrix", "beams", "vhstape", "synthgrid", "burn", "laseretch",
+                       "blackhole", "unstable", "slice", "spotlights", "pour", "random"] {
+            assert interface_valid(.Effect, effect)
+            assert ui_vm_invoke(ui, "fx", "startup", effect) == .Some("open")
+            assert ui_vm_frame(ui, 96, 32, now) is .Some(_)
+            assert ui_vm_frame(ui, 96, 32, now + 650) is .Some(_)
+            assert ui_vm_frame(ui, 65, 19, now + 920) is .Some(_)
+            assert ui_vm_frame(ui, 65, 19, now + 20000) is .None
+            assert ui_vm_invoke(ui, "fx", "take", "effect") == .Some("none")
+            now += 21000
+        }
+    }
+}
+
 test "persistent dispatcher keeps state and accepts empty arguments" {
     provide { ChatLua, UiLua } {
         let adapter = r#"

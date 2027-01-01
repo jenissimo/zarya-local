@@ -3,7 +3,7 @@
 local ffi = require('ffi')
 local function source(path) local f = assert(io.open(path, 'rb')); local s = f:read('*a'); f:close(); return s end
 local src = { core = source('core/src/core.lua') }
-for _, n in ipairs { 'look', 'scenes', 'orbit', 'scene_city', 'scene_road', 'scene_nature', 'shows' } do src[n] = source('core/lua/' .. n .. '.lua') end
+for _, n in ipairs { 'look', 'scenes', 'orbit', 'scene_city', 'scene_road', 'scene_nature', 'effects', 'shows' } do src[n] = source('core/lua/' .. n .. '.lua') end
 local events = {}
 local z = { app = { active=false, phase='wait', now=0 }, share={} }
 function z.on(n, f) events[n] = events[n] or {}; table.insert(events[n], f) end

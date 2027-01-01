@@ -253,6 +253,8 @@ The session picker, workflow choices, interview questions and proposal reviews t
 
 An interactive project with local history reads `interface.theme` from the user store. If absent, it imports the previous client's `theme` from `settings.json`. Enter in the picker or a valid `/theme NAME` saves only the canonical palette name to `interface.theme`. Esc cancels the preview. A malformed preference is never overwritten. When `ZARYA_THEME` is set, or history is disabled, theme changes last only for that process. Private chat starts with polar and keeps its own palette in memory.
 
+The project terminal remembers the last F8 scene, chosen intro and motion mode in `interface.scene`, `interface.effect` and `interface.fx`. It can read the corresponding `last_scene`, `effect` and `fx` preferences from the previous client's settings. Only known built-ins are accepted. Intros play on fresh interactive starts after a selection. Resuming a saved conversation skips the intro. With `--no-session` these choices stay in memory.
+
 When you select a different theme, a color wave crosses the chat over 520 ms. The first input ends the effect and goes to the editor. Set ZARYA_MOTION=0 to switch instantly.
 
 Completed answers with Markdown headings, code, lists, links or tables can use the document reader's formatting and the active theme. If the bounded parser cannot format a message, the screen shows plain text instead. Selection copies visible text. The session journal keeps the original Markdown. Reflow and theme changes do not contact the model.
@@ -293,6 +295,8 @@ Input recall keeps up to 64 ordinary project questions and 128 KiB in memory. Lo
 | `/resume NAME` | Continue a named session. A rejected selection preserves the current conversation. |
 | `/new` or `/clear` | Start fresh. Previously saved conversations stay on disk. |
 | `/theme` or `/theme NAME` | Preview colors with the arrow keys, press Enter to select or Esc to cancel. A name applies directly. |
+| `/fx` or `/fx NAME` | Browse the 12 animated logos with arrows or Tab. Enter selects the intro, R chooses a random one on each start, Esc cancels. A name such as `/fx synthgrid` plays and selects it directly. Typing during the intro goes to the editor. |
+| `/fx calm` or `/fx full` | Disable or restore scenes, animated logos, palette transitions and the motion meter. Live status, token rate and cancellation remain available. `ZARYA_MOTION=0` overrides the command. |
 | `/reader FILE` | Read a local document without sending it to the model. |
 | `/gloss [PATH]` | Read a project file, open a folder's README or index, or pick from up to nine recent Markdown documents. Use c to annotate the current block or w for the whole document. On exit with q, choose 1 to send feedback or 0 to discard it. Sending comments does not approve a specification. |
 | `/gloss auto` | Toggle automatic document viewing for this project window. |

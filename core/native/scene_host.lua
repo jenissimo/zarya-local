@@ -4,30 +4,39 @@
 local zarya, sources = ...
 local ffi = require('ffi')
 local core, opened, menu, previous_ms, matrix, loading_since
+local prefs = {effect=zarya.app.effect, last_scene=zarya.app.last_scene}
+local changes, fx = {}, nil
 local keys = { tab = true, backtab = true, enter = true, space = true, esc = true,
   left = true, right = true, up = true, down = true, home = true }
 
 local function build()
   if type(sources) ~= 'table' then return false end
-  for _, name in ipairs { 'core', 'scenes', 'orbit', 'scene_city', 'scene_road', 'scene_nature', 'look', 'shows' } do
+  local modules = { 'look', 'scenes', 'scene_city', 'scene_road', 'scene_nature', 'orbit', 'effects', 'shows' }
+  if type(sources.core) ~= 'string' or #sources.core == 0 or #sources.core > 1048576 then return false end
+  for _, name in ipairs(modules) do
     if type(sources[name]) ~= 'string' or #sources[name] == 0 or #sources[name] > 1048576 then return false end
   end
   local chunk = loadstring(sources.core, '=builtin-core')
   if not chunk then return false end
   local engine = chunk()
   if type(engine) ~= 'table' then return false end
-  local settings = {}
+  local settings = {effect=prefs.effect, last_scene=prefs.last_scene}
   engine.setting = function(name, value)
     if value ~= nil then settings[name] = value end
+    if value ~= nil and (name == 'last_scene' or name == 'effect') then
+      prefs[name], changes[name] = value, value
+    end
     return settings[name]
   end
   engine.tr = function(text, ...)
+    if zarya.app.language == 'ru' and sources.ru then text = sources.ru[text] or text end
     local args, i = {...}, 0
     return (text:gsub('{}', function() i = i + 1; return tostring(args[i] or '') end))
   end
   local app = engine.app
   app.private, app.chat, app.attended = false, false, false
   app.folder, app.system, app.fx = '', 'windows', 'full'
+  app.version = ''
   app.model, app.effort, app.phase = 'LOCAL', '', 'wait'
   app.now, app.elapsed, app.written, app.turn, app.context, app.limit = 0, 0, 0, 1, 0, 1
   app.__rhythm = zarya.share.rhythm
@@ -37,11 +46,12 @@ local function build()
     bridge = bridge .. '\nzarya.on("orbit_radio", zarya.app.__meter)'
   end
   if engine.load('00-bridge', bridge, 0, '') then return false end
-  for i, name in ipairs { 'look', 'scenes', 'scene_city', 'scene_road', 'scene_nature', 'orbit', 'shows' } do
+  for i, name in ipairs(modules) do
     if engine.load(('builtin-%02d-%s'):format(i, name), sources[name], 0, '') then return false end
   end
   app.__rhythm, app.__meter = nil, nil
   core, opened, menu, matrix = engine, false, false, false
+  loading_since, fx = nil, nil
   return true
 end
 
@@ -82,20 +92,55 @@ zarya.on('new', function() build() end)
 
 local function dispatch(action, name, data)
   if type(action) ~= 'string' or type(name) ~= 'string' or type(data) ~= 'string' then return 'error' end
+  if action == 'fx' then
+    if name == 'take' and (data == 'effect' or data == 'last_scene') then
+      local value = changes[data]
+      changes[data] = nil
+      return value or 'none'
+    end
+    if opened then return 'error' end
+    if name == 'language' then return build() and 'ok' or 'error' end
+    if name ~= 'open' and name ~= 'startup' then return 'error' end
+    if data ~= '' and (not data:match('^[a-z]+$') or data == 'calm' or data == 'full' or data == 'off') then return 'error' end
+    local ok, message = core.run('fx', data)
+    if not ok or message then return 'error' end
+    if name == 'startup' then changes.effect = nil end
+    fx = data == '' and 'gallery' or 'intro'
+    opened, menu, matrix, loading_since = true, false, false, nil
+    return 'open'
+  end
   if action == 'scene' then
     if data ~= '' then return 'error' end
     if name == 'state' then return opened and 'open' or 'closed' end
+    if name == 'intro' then return opened and fx == 'intro' and 'open' or 'closed' end
     if name == 'reset' then return build() and 'closed' or 'error' end
     if name == 'close' then core.dismiss(); opened, menu = false, false; return 'closed' end
     if name == 'open' or name == 'orbit' or name == 'matrix' or name == 'matrix_load' then
       if opened then core.dismiss() end
+      fx = nil
       matrix = name == 'matrix' or name == 'matrix_load'
       loading_since = name == 'matrix_load' and true or nil
       if name == 'open' then core.emit('open_scenes') else core.run(matrix and 'matrix' or 'orbit', '') end
       opened, menu = true, false
       return 'open'
     end
-    if name == 'other' and not matrix then return opened and 'open' or 'closed' end
+    if opened and fx then
+      if fx == 'gallery' then
+        if name == 'backtab' then name = 'left' end
+        if name == 'left' or name == 'right' or name == 'up' or name == 'down' or name == 'tab' then
+          core.key(name)
+          return 'open'
+        end
+        if name == 'enter' then core.key('enter')
+        elseif name == 'random' then core.key('char', 'r') end
+        core.said()
+      end
+      core.dismiss()
+      opened, fx = false, nil
+      return 'closed'
+    end
+    if (name == 'other' or name == 'random') and not matrix then return opened and 'open' or 'closed' end
+    if name == 'random' then name = 'other' end
     if not keys[name] and name ~= 'other' then return 'error' end
     if not opened then return 'closed' end
     if matrix then core.dismiss(); opened = false; return 'closed' end

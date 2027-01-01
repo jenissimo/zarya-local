@@ -128,12 +128,20 @@ priv fn store_read(path: str, limit: u64, mut data: std.bytes.Bytes) -> StoreSta
 }
 
 priv fn store_publish(path: str, data: [u8], replace: bool) -> bool needs { ProjectFs, ProjectWrite } {
+    store_publish_checked(path, data, replace, "")
+}
+
+priv fn store_publish_checked(path: str, data: [u8], replace: bool, previous: [u8]) -> bool needs { ProjectFs, ProjectWrite } {
     if data.len > 0xffffffff { return false }
     let clean = path.replace("/", "\\")
     let dest = store_name(clean) ?? return false
     let at = clean.rfind("\\") ?? return false
-    if replace && !clean.ends_with("\\usage.json") && !clean.ends_with("\\interface.lang") &&
-       !clean.ends_with("\\interface.theme") { return false }
+    if replace && !clean.ends_with("\\usage.json") {
+        if previous.len == 0 || previous.len > 64 { return false }
+        if !clean.ends_with("\\interface.lang") && !clean.ends_with("\\interface.theme") &&
+           !clean.ends_with("\\interface.fx") && !clean.ends_with("\\interface.effect") &&
+           !clean.ends_with("\\interface.scene") { return false }
+    }
     let random = Vec.filled<u8>(16, 0)
     if ProjectWrite.random(0, mut random.slice_mut(0, 16), 16, 2) != 0 { return false }
     let nonce = std.text.to_hex(random)
@@ -151,10 +159,13 @@ priv fn store_publish(path: str, data: [u8], replace: bool) -> bool needs { Proj
         if h == 0 || h == std.u64.MAX { return false }
         defer { let _ = ProjectFs.close(h) }
         if store_metadata(h, dest, false) is .None { return false }
+        // Recheck the validated setting under the handle that excludes writers.
+        if previous.len != 0 && !publish_matches(h, previous) { return false }
         let old = publish_id(h) ?? return false
         let backup = store_name(secret_join(clean[..at].clone(), ".tmp-old-$nonce")) ?? return false
         installed = publish_install(dest, stage, backup, old, fresh, data)
     } else {
+        if previous.len != 0 { return false }
         let verified = publish_verified(stage, fresh, data) ?? return false
         defer { let _ = ProjectFs.close(verified) }
         installed = ProjectWrite.rename(stage, dest, 8) != 0
