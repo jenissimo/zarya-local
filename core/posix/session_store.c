@@ -322,15 +322,19 @@ rollback:
 #define UNDO_LIMIT (20u * 1024u * 1024u)
 #define UNDO_FILE "recovery.slot"
 
-int32_t zarya_undo_open(int32_t root, int32_t *directory, uint8_t *cwd, uint64_t cap) {
+static int32_t undo_slot(int32_t root, int32_t *directory, uint8_t *cwd, uint64_t cap, int create) {
     if (!directory) return -1;
     *directory=-1;
-    int dir=zarya_session_dir(root,1,cwd,cap);
+    int dir=zarya_session_dir(root,create,cwd,cap);
     if (dir<0) return -1;
-    int created=0;
-    int fd=openat(dir,UNDO_FILE,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
-    if (fd>=0) created=1;
-    else if (errno==EEXIST) fd=openat(dir,UNDO_FILE,O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    int created=0, fd;
+    if (create) {
+        fd=openat(dir,UNDO_FILE,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
+        if (fd>=0) created=1;
+        else if (errno==EEXIST) fd=openat(dir,UNDO_FILE,O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    } else {
+        fd=openat(dir,UNDO_FILE,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    }
     if (fd<0) { close(dir); return -1; }
     struct stat st;
     if (flock(fd,LOCK_EX|LOCK_NB) || !dir_identity(dir) || !same_file(dir,fd,UNDO_FILE,&st) ||
@@ -340,6 +344,14 @@ int32_t zarya_undo_open(int32_t root, int32_t *directory, uint8_t *cwd, uint64_t
     }
     *directory=dir;
     return fd;
+}
+
+int32_t zarya_undo_open(int32_t root, int32_t *directory, uint8_t *cwd, uint64_t cap) {
+    return undo_slot(root,directory,cwd,cap,1);
+}
+
+int32_t zarya_undo_peek(int32_t root, int32_t *directory, uint8_t *cwd, uint64_t cap) {
+    return undo_slot(root,directory,cwd,cap,0);
 }
 
 int64_t zarya_undo_read(int32_t dir, int32_t fd, uint8_t *out, uint64_t cap) {

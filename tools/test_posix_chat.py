@@ -109,7 +109,7 @@ class ObjectValidation(unittest.TestCase):
         private.mkdir()
         posix_chat.blood_chat.stage_sources(project, None, inspect=True)
         posix_chat.blood_chat.stage_sources(private, None)
-        for name in ('changes.blood', 'edit.blood', 'reader_cli.blood', 'reader_view.blood', 'reader_layout.blood', 'reader_tty.blood'):
+        for name in ('changes.blood', 'edit.blood', 'diff_text.blood', 'reader_cli.blood', 'reader_view.blood', 'reader_layout.blood', 'reader_tty.blood'):
             self.assertTrue((project / name).is_file(), name)
             self.assertFalse((private / name).exists(), name)
         info = (project / 'info.blood').read_text(encoding='utf-8')

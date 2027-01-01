@@ -484,6 +484,11 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
         } else if trimmed.starts_with("/") {
             let cmd = std.text.ascii_lower_str(trimmed)
             if cmd == "/exit" || cmd == "/quit" { return 0 }
+            if task_command(trimmed, "/diff") {
+                let arg = dialog_trim(trimmed[5..].clone())
+                if !say(posix_diff(project, settings, undo, arg), true) { return 1 }
+                continue
+            }
             if task_command(trimmed, "/undo") || task_command(trimmed, "/redo") {
                 let redo = cmd == "/redo"
                 if cmd != "/undo" && cmd != "/redo" {
@@ -662,6 +667,8 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 continue
             }
             if cmd == "/help" {
+                if !say(if controls.language == .Russian { "/diff [--task] [ПУТЬ]   сравнить исходник с файлом или результатом задачи" }
+                        else { "/diff [--task] [PATH]   compare the original with the current file or saved result" }, true) { return 1 }
                 if !say("/undo   /redo   review the latest single replacement", true) { return 1 }
                 if !say("/recovery PATH BACKUP-NAME   compare an explicit saved copy", true) { return 1 }
                 if !say(if controls.language == .Russian { "/stats   размер истории" } else { "/stats   history size" }, true) { return 1 }

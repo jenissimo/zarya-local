@@ -31,6 +31,8 @@ int main(void) {
     assert(root>=0);
     uint8_t cwd[SESSION_PATH];
     int32_t dir=-1;
+    assert(zarya_undo_peek(root,&dir,cwd,sizeof cwd)==-1 && dir==-1);
+    assert(zarya_session_dir(root,0,cwd,sizeof cwd)==-2);
     int fd=zarya_undo_open(root,&dir,cwd,sizeof cwd);
     assert(fd>=0 && dir>=0 && !strcmp((const char *)cwd,project));
     assert(zarya_undo_read(dir,fd,NULL,0)==0);
@@ -47,6 +49,7 @@ int main(void) {
     assert(!zarya_undo_write(dir,fd,record,sizeof record));
     int32_t locked_dir=-1;
     assert(zarya_undo_open(root,&locked_dir,cwd,sizeof cwd)==-1 && locked_dir==-1);
+    assert(zarya_undo_peek(root,&locked_dir,cwd,sizeof cwd)==-1 && locked_dir==-1);
     assert(!zarya_undo_write(dir,fd,NULL,0));
     assert(zarya_undo_read(dir,fd,NULL,0)==0);
     assert(!zarya_undo_write(dir,fd,record,sizeof record));
@@ -55,15 +58,21 @@ int main(void) {
     assert(fd>=0 && locked_dir>=0);
     assert(zarya_undo_read(locked_dir,fd,out,sizeof out)==sizeof record && !memcmp(out,record,sizeof out));
     assert(!close(fd) && !close(locked_dir));
+    fd=zarya_undo_peek(root,&locked_dir,cwd,sizeof cwd);
+    assert(fd>=0 && locked_dir>=0 && (fcntl(fd,F_GETFL)&O_ACCMODE)==O_RDONLY);
+    assert(zarya_undo_read(locked_dir,fd,out,sizeof out)==sizeof record && !memcmp(out,record,sizeof out));
+    assert(!close(fd) && !close(locked_dir));
     // The fixed slot may not be redirected or shared through hard links.
     assert(!unlinkat(dir,UNDO_FILE,0));
     assert(!symlinkat("elsewhere",dir,UNDO_FILE));
     assert(zarya_undo_open(root,&locked_dir,cwd,sizeof cwd)==-1);
+    assert(zarya_undo_peek(root,&locked_dir,cwd,sizeof cwd)==-1);
     assert(!unlinkat(dir,UNDO_FILE,0));
     int other=openat(dir,"other",O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
     assert(other>=0 && !close(other));
     assert(!linkat(dir,"other",dir,UNDO_FILE,0));
     assert(zarya_undo_open(root,&locked_dir,cwd,sizeof cwd)==-1);
+    assert(zarya_undo_peek(root,&locked_dir,cwd,sizeof cwd)==-1);
     assert(!unlinkat(dir,UNDO_FILE,0) && !unlinkat(dir,"other",0));
     char store[SESSION_PATH], sessions[512];
     assert(descriptor_path(dir,store));

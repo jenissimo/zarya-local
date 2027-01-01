@@ -103,6 +103,7 @@ core/native/crew.blood
 core/native/crew_run.blood
 core/native/diagnostics.blood
 core/native/dialog.blood
+core/native/diff_text.blood
 core/native/draft.blood
 core/native/draft_file.blood
 core/native/draft_review.blood

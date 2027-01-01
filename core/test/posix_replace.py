@@ -82,6 +82,89 @@ class PosixReplace(unittest.TestCase):
             os.close(master)
             os.close(slave)
 
+    def test_diff_compares_saved_and_live_bytes_without_changing_recovery(self):
+        self.path.write_text("common\nbefore\nlast\n", encoding="utf8")
+        replies = [call("r", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": "common\nafter\nlast\n"}),
+                   wire.answer(FINAL)]
+        code, out, err, _ = self.run_calls(replies, "--protect")
+        self.assertEqual(code, 0, (out, err))
+        slot, = (self.home / "sessions").glob("*/recovery.slot")
+        original = slot.read_bytes(), slot.stat().st_mtime_ns
+        flags = ["--allow-edit", self.doc, "--protect", "--interactive"]
+        self.path.write_bytes(b"common\nlater\x1b]0;unsafe\x07\nlast\n")
+        code, out, err, req = self.execute(flags, [], f"/diff ./{self.doc}\n/diff --task\n/exit\n")
+        self.assertEqual((code, out, req), (0, "", []), err)
+        self.assertEqual(err.count("@@ -2,1 +2,1 @@"), 2, err)
+        self.assertIn("-before\n+later\\u001b]0;unsafe\\u0007", err)
+        self.assertIn("-before\n+after", err)
+        self.assertNotIn("\x1b]", err)
+        self.assertNotIn("common", err)
+        self.assertEqual(original, (slot.read_bytes(), slot.stat().st_mtime_ns))
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.")
+        self.assertEqual(self.path.read_bytes(), b"common\nlater\x1b]0;unsafe\x07\nlast\n")
+        for args, command in [(flags, "/diff --task missing.txt"), (flags, "/diff ../other"),
+                              (["--allow-edit", "other.txt", "--protect", "--interactive"], "/diff --task")]:
+            code, out, err, req = self.execute(args, [], command + "\n/exit\n")
+            self.assertEqual((code, out, req), (0, "", []), err)
+            self.assertNotIn("-before", err)
+            self.assertNotIn("+after", err)
+        self.assertEqual(original, (slot.read_bytes(), slot.stat().st_mtime_ns))
+
+    def test_saved_diff_obeys_current_credential_exclusions(self):
+        self.path.write_bytes(b"prior-data")
+        replies = [call("r", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": "saved-data"}), wire.answer(FINAL)]
+        code, out, err, _ = self.run_calls(replies, "--protect")
+        self.assertEqual(code, 0, (out, err))
+        self.env["NETRC"] = str(self.path)
+        flags = ["--allow-edit", self.doc, "--protect", "--interactive"]
+        code, out, err, req = self.execute(flags, [], "/diff --task\n/diff\n/exit\n")
+        self.assertEqual((code, out, req), (0, "", []), err)
+        self.assertEqual(err.count("Cannot safely read"), 2, err)
+        self.assertNotIn("prior-data", err)
+        self.assertNotIn("saved-data", err)
+
+    def test_diff_rejects_redirected_live_file_and_omits_binary_data(self):
+        replies = [call("r", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": "new text"}), wire.answer(FINAL)]
+        code, out, err, _ = self.run_calls(replies, "--protect")
+        self.assertEqual(code, 0, (out, err))
+        flags = ["--allow-edit", self.doc, "--protect", "--interactive"]
+        self.path.write_bytes(b"\x00BINARY-HIDDEN")
+        code, out, err, req = self.execute(flags, [], "/diff\n/exit\n")
+        self.assertEqual((code, out, req), (0, "", []), err)
+        self.assertIn("Binary", err)
+        self.assertNotIn("BINARY-HIDDEN", err)
+        self.path.unlink()
+        target = self.work.parent / "outside-diff"
+        target.write_bytes(b"EXTERNAL-HIDDEN")
+        self.path.symlink_to(target)
+        code, out, err, req = self.execute(flags, [], "/diff\n/diff --task\n/exit\n")
+        self.assertEqual((code, out, req), (0, "", []), err)
+        self.assertEqual(err.count("Cannot safely read"), 2, err)
+        self.assertNotIn("EXTERNAL-HIDDEN", err)
+
+    def test_diff_without_a_record_does_not_create_state(self):
+        code, out, err, req = self.execute(["--allow-edit", self.doc, "--protect", "--interactive"],
+                                           [], "/diff\n/diff --task\n/exit\n")
+        self.assertEqual((code, out, req), (0, "", []), err)
+        self.assertIn("missing, busy or inaccessible", err)
+        self.assertFalse((self.home / "sessions").exists())
+
+    def test_diff_in_memory_does_not_add_a_model_turn(self):
+        replies = [call("r", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": "in-memory edit\n"}),
+                   wire.answer(FINAL), wire.answer("follow-up")]
+        code, out, err, req = self.execute(["--allow-edit", self.doc, "--interactive"], replies,
+                                           "/build change\n/diff\n/build follow-up\n/exit\n")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(req), 4)
+        self.assertIn("+in-memory edit", err)
+        self.assertNotIn("/diff", str(req[-1]["messages"]))
+        self.assertNotIn("original to current file", str(req[-1]))
+        self.assertFalse((self.home / "sessions").exists())
+
     def test_protected_undo_and_redo_survive_restart(self):
         original = self.path.read_bytes()
         replies = [call("r", "read", {"path": self.doc}),
@@ -91,6 +174,8 @@ class PosixReplace(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b"replacement")
         self.protected_command(b"/undo", b"Undo completed.", confirm=True)
         self.assertEqual(self.path.read_bytes(), original)
+        self.protected_command(b"/diff", b"No visible changes.")
+        self.protected_command(b"/diff --task", b"+replacement")
         self.protected_command(b"/redo", b"Redo completed.", confirm=True)
         self.assertEqual(self.path.read_bytes(), b"replacement")
         renamed = self.work / "identical.txt"
@@ -108,6 +193,7 @@ class PosixReplace(unittest.TestCase):
         self.assertEqual(len(slots), 1)
         with slots[0].open("r+b") as file:
             file.truncate(slots[0].stat().st_size - 1)
+        self.protected_command(b"/diff --task", b"No saved single replacement")
         self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.")
         self.assertEqual(self.path.read_bytes(), b"replacement")
 

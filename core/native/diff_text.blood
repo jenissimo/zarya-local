@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// Bounded, terminal-safe changes shared by both project clients.
+priv const CHAT_DIFF_LIMIT: u64 = 50 * 1024
+priv const CHAT_DIFF_TEXT: u64 = 256 * 1024
+priv const CHAT_DIFF_LINES: u64 = 2000
+priv const CHAT_DIFF_ROWS: u64 = 400
+
+priv fn chat_diff_safe(text: str) -> str {
+    let safe = console_line(text)
+    if safe.len() == 0 { return "" }
+    std.bytes.to_str(safe.view_of()[..safe.len() - 1]) ?? ""
+}
+
+priv fn chat_diff_line(mut out: std.bytes.Bytes, text: str) -> bool {
+    let safe = chat_diff_safe(text)
+    if out.len() + safe.len() + 1 > CHAT_DIFF_LIMIT - 64 { return false }
+    out.push_str(safe)
+    out.push_byte('\n')
+    true
+}
+
+// One bounded hunk: common prefix and suffix are omitted. It is deliberately
+// not Git's minimal patch; the header and every printed line remain honest.
+priv fn chat_diff_text(mut out: std.bytes.Bytes, before: [u8], after: [u8]) -> bool {
+    if before.len > CHAT_DIFF_TEXT || after.len > CHAT_DIFF_TEXT ||
+       std.bytes.find_byte(before, 0, before.len, 0) != before.len ||
+       std.bytes.find_byte(after, 0, after.len, 0) != after.len {
+        return chat_diff_line(mut out, "[Binary or large file; content not shown.]")
+    }
+    let old_text = std.bytes.to_str(before) ?? return chat_diff_line(mut out, "[Binary or non-UTF-8 file; content not shown.]")
+    let new_text = std.bytes.to_str(after) ?? return chat_diff_line(mut out, "[Binary or non-UTF-8 file; content not shown.]")
+    let old: Vec<str> = []
+    let new: Vec<str> = []
+    for line in std.text.split(old_text, "\n") {
+        if old.len() >= CHAT_DIFF_LINES { return chat_diff_line(mut out, "[Too many lines; content not shown.]") }
+        old.push(line.clone())
+    }
+    for line in std.text.split(new_text, "\n") {
+        if new.len() >= CHAT_DIFF_LINES { return chat_diff_line(mut out, "[Too many lines; content not shown.]") }
+        new.push(line.clone())
+    }
+    let first = 0u64
+    while first < old.len() && first < new.len() && old[first] == new[first] { first += 1 }
+    let end_old = old.len()
+    let end_new = new.len()
+    while end_old > first && end_new > first && old[end_old - 1] == new[end_new - 1] {
+        end_old -= 1
+        end_new -= 1
+    }
+    if first == end_old && first == end_new { return true }
+    let removed = end_old - first
+    let added = end_new - first
+    let a = if removed == 0 { first } else { first + 1 }
+    let b = if added == 0 { first } else { first + 1 }
+    if !chat_diff_line(mut out, "@@ -$a,$removed +$b,$added @@") { return false }
+    let count = 0u64
+    for i in first..end_old {
+        let line = old[i]
+        if count >= CHAT_DIFF_ROWS || !chat_diff_line(mut out, "-$line") { return false }
+        count += 1
+    }
+    for i in first..end_new {
+        let line = new[i]
+        if count >= CHAT_DIFF_ROWS || !chat_diff_line(mut out, "+$line") { return false }
+        count += 1
+    }
+    true
+}
+
+test "diff hunk reports actual changed lines and escapes terminal controls" {
+    let out = std.bytes.Bytes.new()
+    assert chat_diff_text(mut out, "same\nold\nlast", "same\nnew\x1b[2J\nlast")
+    let text = out.into_str() ?? ""
+    assert text.contains("-old") && text.contains("+new") && !text.contains("\x1b")
+}
+
+test "diff refuses binary data without echoing it" {
+    let out = std.bytes.Bytes.new()
+    assert chat_diff_text(mut out, "a\x00secret", "b")
+    let text = out.into_str() ?? ""
+    assert text.contains("Binary") && !text.contains("secret")
+}

@@ -14,6 +14,57 @@ priv fn posix_recovery_report(project: ProjectRoot, arg: str) -> str needs { Pro
                  else { "The current file and selected copy had different contents during inspection." }
     "$status The copy's origin and whether a replacement completed cannot be verified. No files were changed."
 }
+// Only show the replacement covered by the active grant. Saved bytes
+// remain useful even when the current file has changed or was undone.
+priv fn posix_diff(project: ProjectRoot, settings: Options, undo: PosixUndo, arg: str) -> str
+    needs { ProjectFs, PosixStore, SseHost }
+{
+    let task = task_command(arg, "--task")
+    let raw = if task { dialog_trim(arg[6..].clone()) } else { arg.clone() }
+    let name = if raw == "" { "" } else { posix_create_name(raw) ?? return "Invalid project-relative diff path." }
+    let missing = "No saved single replacement for this file and grant."
+    if settings.protect {
+        let slot = posix_open_record(project, false) ?? return "Saved replacement missing, busy or inaccessible."
+        defer posix_undo_close(slot)
+        let saved = posix_saved_record(slot, settings.editable.view_linear()) ?? return missing
+        if name != "" && saved.path != name { return missing }
+        return posix_diff_render(project, saved, task)
+    }
+    if !undo.ready || !posix_editable(settings.editable.view_linear(), undo.path) ||
+       (name != "" && undo.path != name) { return missing }
+    posix_diff_render(project, undo, task)
+}
+
+priv fn posix_diff_render(project: ProjectRoot, saved: PosixUndo, task: bool) -> str needs { ProjectFs } {
+    let path = saved.path
+    let out = std.bytes.Bytes.new()
+    let title = if task { "Latest single replacement (original to saved result)." }
+                else { "Latest single replacement (original to current file, including later edits)." }
+    if !chat_diff_line(mut out, title) || !chat_diff_line(mut out, path) { return "Cannot format comparison." }
+    let complete = true
+    if task {
+        // Reapply today's credential exclusions and no-follow checks before
+        // displaying historical data. Mode 0 with zero capacity returns 0
+        // for an empty readable file and -2 for a nonempty readable file.
+        let empty: [u8; 0] = []
+        let status = ProjectFs.inspect(project.fd, 0, path, path.len(), mut empty, 0)
+        if status != 0 && status != -2 { return "Cannot safely read the current file." }
+        complete = chat_diff_text(mut out, saved.before, saved.after)
+    } else {
+        let current = project_posix_bytes(project, 0, path, CHAT_DIFF_TEXT) catch {
+            ProjectLimit {} => return "Current file exceeds the comparison limit."
+        }
+        let data = current ?? return "Cannot safely read the current file."
+        if std.bytes.eq(data.view_of(), saved.before) {
+            let _ = chat_diff_line(mut out, "No visible changes.")
+        } else {
+            complete = chat_diff_text(mut out, saved.before, data.view_of())
+        }
+    }
+    if !complete { out.push_str("[Comparison truncated.]") }
+    out.into_str() ?? "Cannot format comparison."
+}
+
 // One task owns each held descriptor. Full reads are bounded by TOOL_BYTES,
 // and a task issues at most 128 calls. Transcripts never grant write access.
 priv struct PosixVersion {

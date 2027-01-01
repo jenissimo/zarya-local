@@ -12,6 +12,7 @@ priv extern service PosixStore {
     fn reader_save(root: i32, @ptr expected: [u8], expected_len: u64,
                    @ptr data: [u8], len: u64) -> i32 = "zarya_reader_store_save"
     fn undo_open(root: i32, mut dir: i32, @ptr mut cwd: [u8], cap: u64) -> i32 = "zarya_undo_open"
+    fn undo_peek(root: i32, mut dir: i32, @ptr mut cwd: [u8], cap: u64) -> i32 = "zarya_undo_peek"
     fn undo_read(dir: i32, fd: i32, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_undo_read"
     fn undo_write(dir: i32, fd: i32, @ptr data: [u8], len: u64) -> i32 = "zarya_undo_write"
 }
@@ -35,9 +36,14 @@ priv struct PosixUndoSlot { dir: i32 = -1, fd: i32 = -1, cwd: str = "" }
 
 priv fn posix_undo_slot(project: ProjectRoot, enabled: bool) -> Option<PosixUndoSlot> needs { PosixStore, ProjectFs } {
     if !enabled { return .Some(PosixUndoSlot {}) }
+    posix_open_record(project, true)
+}
+
+priv fn posix_open_record(project: ProjectRoot, create: bool) -> Option<PosixUndoSlot> needs { PosixStore, ProjectFs } {
     let cwd: [u8; 4096] = [0; 4096]
     let dir = -1i32
-    let fd = PosixStore.undo_open(project.fd, mut dir, mut cwd, 4096)
+    let fd = if create { PosixStore.undo_open(project.fd, mut dir, mut cwd, 4096) }
+             else { PosixStore.undo_peek(project.fd, mut dir, mut cwd, 4096) }
     if fd < 0 { return .None }
     let end = std.bytes.find_byte(cwd, 0, cwd.len, 0)
     let path = std.bytes.to_str(cwd[..end]) ?? ""
@@ -92,7 +98,9 @@ priv fn posix_undo_save(slot: PosixUndoSlot, undo: PosixUndo) -> bool needs { Po
     record.len() <= UNDO_RECORD_BYTES && PosixStore.undo_write(slot.dir, slot.fd, record.view_of(), record.len()) == 0
 }
 
-priv fn posix_undo_restore(slot: PosixUndoSlot, project: ProjectRoot, editable: [str]) -> Option<PosixUndo>
+// Reading historical bytes grants no right to apply them. Only restore
+// can bind the record to a live descriptor and set ready.
+priv fn posix_saved_record(slot: PosixUndoSlot, editable: [str]) -> Option<PosixUndo>
     needs { PosixStore, ProjectFs, SseHost }
 {
     let empty: [u8; 0] = []
@@ -115,14 +123,23 @@ priv fn posix_undo_restore(slot: PosixUndoSlot, project: ProjectRoot, editable: 
     let mode = (root.at(5) ?? return .None).as_u64() ?? return .None
     if home != slot.cwd || !posix_editable(editable, path) || before.len() > TOOL_BYTES ||
        after.len() > TOOL_BYTES || token.len() != 96 || mode > 1 { return .None }
-    let expected = if mode == 1 { before.clone() } else { after.clone() }
-    let fd = ProjectFs.hold(project.fd, path, path.len(), expected, expected.len())
+    .Some(PosixUndo { path, token, before, after, attempts: 1, undone: mode == 1 })
+}
+
+priv fn posix_undo_restore(slot: PosixUndoSlot, project: ProjectRoot, editable: [str]) -> Option<PosixUndo>
+    needs { PosixStore, ProjectFs, SseHost }
+{
+    let saved = posix_saved_record(slot, editable) ?? return .None
+    let expected = if saved.undone { saved.before.clone() } else { saved.after.clone() }
+    let fd = ProjectFs.hold(project.fd, saved.path, saved.path.len(), expected, expected.len())
     if fd < 0 { return .None }
-    if posix_undo_token(fd) != .Some(token.clone()) {
+    if posix_undo_token(fd) != .Some(saved.token.clone()) {
         let _ = ProjectFs.release(fd)
         return .None
     }
-    .Some(PosixUndo { path, fd, token, before, after, attempts: 1, ready: true, undone: mode == 1 })
+    saved.fd = fd
+    saved.ready = true
+    .Some(move saved)
 }
 
 // Candidates are untrusted until the entire journal has passed the same

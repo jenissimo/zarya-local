@@ -346,7 +346,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
         if guide.count(marker) != 1 or 'priv fn guide_append(' not in guide:
             raise ValueError('Unexpected trusted guide framing')
         (stage / 'guide_text.blood').write_text(guide.split(marker, 1)[0], encoding='utf-8')
-        for name in 'plugin events message replay_rows path_parts inspect grep glob ignore_rules context_fold changes reader_cli reader_view intent_rules draft_review interview index_lower'.split():
+        for name in 'plugin events message replay_rows path_parts inspect grep glob ignore_rules context_fold changes diff_text reader_cli reader_view intent_rules draft_review interview index_lower'.split():
             shutil.copy2(CORE / 'native' / (name + '.blood'), stage)
         # Thread the editor only through the known prompt call chain. Fail
         # staging if a signature changes instead of silently missing a caller.
