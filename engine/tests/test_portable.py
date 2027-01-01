@@ -239,17 +239,118 @@ class WeightTests(unittest.TestCase):
         self.net.return_value = server
         return models.acquire(self.cache, self.spec, download=True, report=lambda _: None)
 
+    def sidecar(self, suffix):
+        return self.cache / f".{self.spec.filename}.{self.spec.sha256}.{suffix}"
+
+    def non_lock_files(self):
+        return [path for path in self.cache.iterdir() if path != self.sidecar("lock")]
+
     def test_missing_offline(self):
         with self.assertRaisesRegex(ValueError, "Missing"):
             models.acquire(self.cache, self.spec)
         self.net.assert_not_called()
         self.assertFalse(self.cache.exists())
 
+    def test_rejects_non_finite_download_rate(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "rate limit"):
+                models.acquire(self.cache, self.spec, download=True, rate_limit=value)
+        self.net.assert_not_called()
+
+    def test_limit_counts_only_new_bytes_after_resume(self):
+        output = BytesIO(b"012")
+        output.seek(3)
+        with patch.object(models.time, "monotonic", side_effect=[0.0, 0.125]), \
+                patch.object(models.time, "sleep") as sleep:
+            models._receive(Reply(b"34567"), output, 5, rate_limit=8)
+        sleep.assert_called_once_with(0.5)
+        self.assertEqual(output.getvalue(), b"01234567")
+
     def test_hugging_face_range(self):
         path = self.acquire(Reply(b"012"), Reply(b"34567", status=206,
                            **{"Content-Range": "bytes 3-7/8"}))
         self.assertEqual(path.read_bytes(), b"01234567")
         self.assertEqual(self.net.return_value.request.call_args.kwargs["headers"]["Range"], "bytes=3-")
+
+    def test_interrupted_process_keeps_and_resumes_deterministic_partial(self):
+        server = Mock()
+        server.getresponse.side_effect = [Reply(b"012"), OSError("lost"),
+                                          *[Reply(status=503) for _ in range(3)]]
+        self.net.side_effect = None
+        self.net.return_value = server
+        with patch.object(models.time, "sleep"), self.assertRaisesRegex(OSError, "503"):
+            models.acquire(self.cache, self.spec, download=True, report=lambda _: None)
+        part = self.sidecar("part")
+        self.assertEqual(part.read_bytes(), b"012")
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(part.stat().st_mode) & 0o077, 0)
+
+        path = self.acquire(Reply(b"34567", status=206, **{"Content-Range": "bytes 3-7/8"}))
+        self.assertEqual(path.read_bytes(), b"01234567")
+        self.assertFalse(part.exists())
+        self.assertEqual(self.net.return_value.request.call_args.kwargs["headers"]["Range"], "bytes=3-")
+
+    def test_keyboard_interrupt_keeps_partial(self):
+        class Interrupted(Reply):
+            def __init__(self):
+                super().__init__()
+                self.first = True
+
+            def read(self, size=-1):
+                if self.first:
+                    self.first = False
+                    return b"012"
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.acquire(Interrupted())
+        self.assertEqual(self.sidecar("part").read_bytes(), b"012")
+
+    def test_complete_partial_publishes_without_network(self):
+        self.cache.mkdir()
+        self.sidecar("part").write_bytes(b"01234567")
+        self.sidecar("part").chmod(0o600)
+        path = models.acquire(self.cache, self.spec, download=True, report=lambda _: None)
+        self.assertEqual(path.read_bytes(), b"01234567")
+        self.assertFalse(self.sidecar("part").exists())
+        self.net.assert_not_called()
+
+    def test_protocol_failure_discards_partial(self):
+        self.cache.mkdir()
+        self.sidecar("part").write_bytes(b"012")
+        self.sidecar("part").chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "range"):
+            self.acquire(Reply(b"34567", status=206, **{"Content-Range": "bytes 2-6/8"}))
+        self.assertFalse(self.sidecar("part").exists())
+
+    def test_refuses_symlink_or_hardlinked_partial(self):
+        self.cache.mkdir()
+        outside = self.cache.parent / "outside"
+        outside.write_bytes(b"012")
+        for kind in ("symlink", "hardlink"):
+            with self.subTest(kind=kind):
+                part = self.sidecar("part")
+                if kind == "symlink":
+                    try:
+                        part.symlink_to(outside)
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) == 1314:
+                            continue  # Windows user lacks symlink creation privilege.
+                        raise
+                else:
+                    os.link(outside, part)
+                with self.assertRaisesRegex(ValueError, "link"):
+                    models.acquire(self.cache, self.spec, download=True, report=lambda _: None)
+                self.assertEqual(outside.read_bytes(), b"012")
+                part.unlink()
+        self.net.assert_not_called()
+
+    def test_parallel_writer_is_rejected(self):
+        self.cache.mkdir()
+        with models._exclusive_lock(self.sidecar("lock")):
+            with self.assertRaisesRegex(FileExistsError, "active"):
+                models.acquire(self.cache, self.spec, download=True, report=lambda _: None)
+        self.net.assert_not_called()
 
     def test_tampered(self):
         for responses in (
@@ -259,7 +360,7 @@ class WeightTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 self.acquire(*responses)
-            self.assertEqual(list(self.cache.iterdir()), [])
+            self.assertEqual(self.non_lock_files(), [])
 
     def test_no_overwrite(self):
         self.cache.mkdir()

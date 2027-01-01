@@ -121,6 +121,11 @@ def setup(args):
         print('Loopback model', profile['model'], 'context',profile['context'])
         print('From your project run python', '"'+(prefix/'start.py').as_posix()+'"',
               '--protect -p "Your task"')
+    elif sys.platform == 'darwin':
+        import shlex
+        print('Client ready. For the local Apple Silicon engine, check the profile from the repository root.')
+        print(shlex.join([sys.executable, 'zarya.py', 'app', '--check', '--prefix', str(prefix)]))
+        print('See docs/UNIFIED.md for the CPU and experimental Metal profiles.')
     elif not (prefix/start.NAME).exists():
         print('Client ready. For a running local server repeat setup with --connect PORT.')
 

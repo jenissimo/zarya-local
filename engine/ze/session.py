@@ -72,38 +72,60 @@ class Session:
     def __init__(self, backend, plan, *, reuse=True):
         self.backend, self.plan, self.reuse = backend, plan, reuse
         self.native = plan.backend=="native"
-        self.fmt = Glimmer(backend.cfg.model) if self.native else None
+        # Direct backends yield token IDs into the same in-process Glimmer
+        # protocol.  CUDA constructs its formatter from the Meta directory;
+        # Apple uses the tokenizer of the selected GGUF or TCQ model.
+        self.token_backend = self.native or bool(getattr(backend,"token_backend",False))
+        self.fmt = (Glimmer(backend.cfg.model) if self.native else
+                    backend.formatter if self.token_backend else None)
         self.prefix = Prefix()
         self.stats = []
-        self.identity = backend.fingerprint if self.native else (plan.backend,plan.target,plan.draft)
+        self.identity = (backend.fingerprint if self.token_backend else
+                         (plan.backend,plan.target,plan.draft))
 
     def reset(self):
         self.prefix = Prefix()
         self.backend.reset()
 
     def describe(self):
-        return dict(status="ok", model=MODEL, backend=self.plan.backend, target=self.plan.target,
+        info = dict(status="ok", model=MODEL, backend=self.plan.backend, target=self.plan.target,
                     drafter=self.plan.draft, max_context=self.plan.context, reuse=self.reuse,
-                    capabilities=dict(images=bool(self.native and self.backend.cfg.vision),
-                                      steering=bool(self.native and self.backend.cfg.vector),
+                    capabilities=dict(images=bool(self.token_backend and
+                                                   getattr(self.backend.cfg,"vision",False)),
+                                      steering=bool(self.token_backend and
+                                                     getattr(self.backend.cfg,"vector",False)),
                                       dflash2=bool(self.plan.draft), tools=True, video=False),
                     fallback=list(self.plan.reasons), requests=len(self.stats))
+        if self.plan.backend == "hybrid":
+            info.update(self.plan.layer_placement())
+        if self.plan.backend == "tcq":
+            cached = getattr(self.backend, "cached_layers", 0)
+            info.update(self.plan.layer_placement(cached))
+            info.update(cached_layers=cached, draft_block=self.backend.cfg.draft_block)
+            if self.plan.tcq_mapped:
+                info["tcq_warm_embeddings"] = self.plan.tcq_warm_embeddings
+        return info
 
     def run(self, body, *, progress=False):
         started = time.perf_counter()
         data = normalize(body)
-        native, engine = self.native, self.backend
+        direct, engine = self.token_backend, self.backend
         enabled = data.pop("cache_prompt",True) and self.reuse
         user = data.pop("user","")
         scale = data.pop("steering_scale",0.)
-        images = extract(data["messages"], native and engine.cfg.vision)
+        images = extract(data["messages"], direct and getattr(engine.cfg,"vision",False))
         scope = (self.identity, getattr(engine,"fingerprint",None), user, scale, tuple(pic.key for pic in images))
         spec = schemas(data.get("tools"))
-        if native:
+        if direct:
             engine.steer(scale)
             ids = self.fmt.encode(data)
-            if images:
+            if images and self.native:
                 ids = expand(engine,self.fmt.tok,ids,images)
+            elif images:
+                from . import apple_vision
+                budget = data.get("max_completion_tokens", data.get("max_tokens", 256))
+                ids, images = apple_vision.expand(self.fmt.tok, ids, images, self.plan.context, budget)
+                scope = (*scope, images.key)
         else:
             if scale:
                 raise ValueError("Steering is unavailable on the portable profile")
@@ -118,7 +140,7 @@ class Session:
         limit = data["max_tokens"] = min(limit, self.plan.context-n)
         allow_cache = enabled and self.prefix.scope == scope
         match = self.prefix.begin(scope, ids, enabled, engine.reset)
-        if native:
+        if direct:
             reply = []
             stream = engine.generate(ids,limit,temp=data["temperature"],top_p=data["top_p"],
                      top_k=data["top_k"],min_p=data["min_p"],seed=data["seed"],
@@ -203,7 +225,7 @@ class Session:
                      draft_n=info["drafted"], draft_n_accepted=info["accepted"]))
 
     def complete(self, body):
-        if not self.native:
+        if not self.token_backend:
             events=list(self.run(dict(body,stream=False)))
             return events[0]
         msg, finish = {"role":"assistant","content":""}, None
