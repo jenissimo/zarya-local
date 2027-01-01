@@ -38,7 +38,7 @@ jobs:
         run: |
           python3 -B tools/check_sources.py --index --export-blood out/blood
           cd out/blood
-          python3 -B zarya.py setup --offline --compiler "$RUNNER_TEMP/blood/bin/blood" \
+          python3 -B zarya.py setup --offline --compiler "$RUNNER_TEMP/blood/blood" \
             --clang "$(command -v clang)" --luajit-source "$RUNNER_TEMP/luajit-src.crate"
           mv out/zarya 'out/moved client'
           python3 -B zarya.py check --offline --full --prefix 'out/moved client'
