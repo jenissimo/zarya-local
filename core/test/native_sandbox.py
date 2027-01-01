@@ -205,6 +205,22 @@ printf '%s' "don't expand \$HOME or \"quotes\""
         self.assertIn("nested-input", row["text"])
         self.assertIn("isolated", row["text"])
 
+    def test_grants_follow_directory_handles_across_enumeration_batches(self):
+        # More than 64 KiB of FILE_FULL_DIR_INFO. Interleave excluded files
+        # with folders so losing the name/handle pairing breaks traversal.
+        for index in range(320):
+            leaf = f"{index:03d}-" + "x" * 74
+            if index in (0, 159, 319):
+                folder = self.work / leaf
+                folder.mkdir()
+                (folder / "data").write_text(f"input-{index}", encoding="utf8")
+            else:
+                (self.work / (leaf + ".dll")).write_text(agent.SECRET, encoding="utf8")
+        files = [f"{i:03d}-" + "x" * 74 + "/data" for i in (0, 159, 319)]
+        row, = self.commands({"command": "cat " + " ".join(files)})
+        self.assertFalse(row["bad"], row)
+        self.assertIn("input-0input-159input-319", row["text"])
+
     def test_command_scratch_is_disposable_between_calls(self):
         first, second = self.commands(
             {"command": "printf scratch >/tmp/check-local && cat /tmp/check-local"},

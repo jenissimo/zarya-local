@@ -10,35 +10,51 @@ priv fn check_drive(mut rules: SandboxRules, path: str) {
     rules.list.push(drive)
 }
 
+// Queue only directories already held in pins. Reopening by name after
+// validation would add a second lookup and a window for replacement.
+priv struct CheckFolder { relative: str, handle: u64 }
+
 priv fn check_sources(project: ProjectRoot, output: str, mut rules: SandboxRules, mut pins: Vec<u64>) -> bool needs { ProjectFs } {
+    if !project_location(project.path) { return false }
     let size = 0u64
-    pins.push(project_open(project.path, project.closed.view_linear(), true, mut size) ?? return false)
-    let folders: Vec<str> = ["."]
+    let root = project_open(project.path, project.closed.view_linear(), true, mut size) ?? return false
+    pins.push(root)
+    let folders: Vec<CheckFolder> = [CheckFolder { relative: ".", handle: root }]
     let n = 0u64
     let count = 0u64
     while n < folders.len() {
-        let path = folders[n].clone()
+        let path = folders[n].relative.clone()
+        // Leaf components already passed project_name during enumeration.
+        if path.len() > 32767 { return false }
+        let absolute = if path == "." { project.path.clone() } else { secret_join(project.path, path.replace("/", "\\")) }
+        let view = ProjectView { path: absolute }
+        let children: Vec<u64> = []
+        defer project_release(children)
+        let found = project_enumerate(project, mut view, folders[n].handle, true, mut children) catch { ProjectLimit {} => return false }
         n += 1
-        let found = project_list(project, path) catch { ProjectLimit {} => return false }
         let entries = found ?? return false
-        for entry in entries {
-            count += 1
-            if count > TOOL_ENTRIES { return false }
+        count += entries.len()
+        if count > TOOL_ENTRIES || children.len() != entries.len() { return false }
+        while !children.is_empty() {
+            let i = children.len() - 1
+            let entry = entries[i]
+            let handle = children.try_remove(i) ?? return false
             if entry.ends_with("/") {
                 let leaf = entry[..entry.len() - 1].clone()
-                if entry_rule(leaf, .SkipDir) || same_name(leaf, "target") { continue }
                 let folder = tool_join(path, leaf)
-                if folder == output { continue }
-                let full = secret_join(project.path, folder.replace("/", "\\"))
-                pins.push(project_open(full, project.closed.view_linear(), true, mut size) ?? return false)
-                folders.push(folder)
+                if entry_rule(leaf, .SkipDir) || same_name(leaf, "target") || folder == output {
+                    let _ = ProjectFs.close(handle)
+                    continue
+                }
+                folders.push(CheckFolder { relative: folder, handle })
             } else {
-                if entry_rule(entry, .SkipFile) { continue }
-                let relative = tool_join(path, entry).replace("/", "\\")
-                let full = secret_join(project.path, relative)
-                pins.push(project_open(full, project.closed.view_linear(), false, mut size) ?? return false)
-                rules.read.push(full)
+                if entry_rule(entry, .SkipFile) {
+                    let _ = ProjectFs.close(handle)
+                    continue
+                }
+                rules.read.push(secret_join(view.path, entry))
             }
+            pins.push(handle)
         }
     }
     true

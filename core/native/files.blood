@@ -120,7 +120,8 @@ priv fn project_contents(h: u64, size: u64, limit: u64) -> Option<std.bytes.Byte
 
 // FILE_FULL_DIR_INFO records are aligned to 8 bytes. Names start at byte
 // 68, have an explicit byte count and carry no trailing NUL.
-priv fn project_batch(data: [u8], project: ProjectRoot, mut view: ProjectView, mut names: Vec<str>) -> bool
+priv fn project_batch(data: [u8], project: ProjectRoot, mut view: ProjectView, mut names: Vec<str>,
+                      retain: bool, mut children: Vec<u64>) -> bool
     needs { ProjectFs } fails { ProjectLimit }
 {
     let at = 0u64
@@ -141,7 +142,7 @@ priv fn project_batch(data: [u8], project: ProjectRoot, mut view: ProjectView, m
                 let full = secret_join(view.path, leaf)
                 let size = 0u64
                 if project_open(full, project.closed.view_linear(), folder, mut size) is .Some(child) {
-                    let _ = ProjectFs.close(child)
+                    if retain { children.push(child) } else { let _ = ProjectFs.close(child) }
                     if names.len() >= PROJECT_NAMES { fail ProjectLimit {} }
                     if folder { leaf.push("/") }
                     names.push(leaf)
@@ -160,6 +161,17 @@ priv fn project_list(project: ProjectRoot, path: str) -> Option<Vec<str>> needs 
     defer project_release(view.handles)
     if !project_enter(project, mut view, parts, true) { return .None }
     let h = view.handles[view.handles.len() - 1]
+    let unused: Vec<u64> = []
+    let names = project_enumerate(project, mut view, h, false, mut unused)? ?? return .None
+    names.sort()
+    .Some(move names)
+}
+
+// In retained mode the caller owns every opened child, including on failure.
+// Preserve enumeration order so handles and names stay paired across batches.
+priv fn project_enumerate(project: ProjectRoot, mut view: ProjectView, h: u64, retain: bool, mut children: Vec<u64>)
+    -> Option<Vec<str>> needs { ProjectFs } fails { ProjectLimit }
+{
     let names: Vec<str> = []
     let buffer = std.bytes.Bytes.new()
     buffer.resize(65536, 0)
@@ -168,10 +180,9 @@ priv fn project_list(project: ProjectRoot, path: str) -> Option<Vec<str>> needs 
             if ProjectFs.error() != 18 { return .None }
             break
         }
-        if !project_batch(buffer.view_of(), project, mut view, mut names)? { return .None }
+        if !project_batch(buffer.view_of(), project, mut view, mut names, retain, mut children)? { return .None }
     }
-    names.sort()
-    .Some(names)
+    .Some(move names)
 }
 
 test "Project handles reject reparse points, devices and hidden entries" {
