@@ -71,6 +71,8 @@ class MappedTests(unittest.TestCase):
         self.selected = SimpleNamespace(required_free_mib=8777, tcq_mapped=True, tcq_mapped_layers=1)
 
     def prepare(self):
+        if not hasattr(os, "O_NOFOLLOW"):
+            self.skipTest("Projection pack opening requires POSIX no-follow support")
         mapped.prepare(self.tmp, self.verified, self.guard, [].append)
 
     def load(self):

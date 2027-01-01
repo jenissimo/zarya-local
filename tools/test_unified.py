@@ -232,18 +232,22 @@ class Unified(unittest.TestCase):
             prepare.assert_not_called()
 
     def test_selected_profile_is_reused_for_preparation(self):
-        profile = Mock(backend="cuda")
-        profile.json.return_value = {"backend": "cuda"}
-        args = SimpleNamespace(download=True)
-        cfg = object()
-        with patch.object(z.cli, "config", return_value=cfg) as config, \
-             patch.object(z.portable, "prepare") as prepare, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(z.prepare_selected(args, profile), 0)
-        config.assert_called_once_with(args, profile)
-        prepare.assert_called_once_with(cfg, download=True)
+        for backend, module in (("cuda", z.portable), ("tcq", z.metal)):
+            with self.subTest(backend=backend):
+                profile = Mock(backend=backend)
+                profile.json.return_value = {"backend": backend}
+                args = SimpleNamespace(download=True)
+                cfg = object()
+                with patch.object(z.cli, "config", return_value=cfg) as config, \
+                     patch.object(module, "prepare") as prepare, contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(z.prepare_selected(args, profile), 0)
+                config.assert_called_once_with(args, profile)
+                prepare.assert_called_once_with(cfg, download=True)
+
     def test_mac_first_run_checks_empty_cache_without_downloading(self):
         mac=z.plan.Device("Apple",16384,9000,unified=True)
         with tempfile.TemporaryDirectory() as tmp, patch.object(z.sys,"platform","darwin"), \
+                patch("posix_setup.preview_executable", side_effect=ValueError) as installed, \
                 patch.object(z.plan,"detect",return_value=mac), patch.object(z.metal,"open_apple") as load, \
                 patch.object(z.metal,"prepare") as prepare, patch.object(z,"run_client") as client, \
                 patch.object(metadata,"version",side_effect=metadata.PackageNotFoundError), \
@@ -255,6 +259,7 @@ class Unified(unittest.TestCase):
                 self.assertIn(item,report)
             self.assertEqual(shlex.split(report.splitlines()[-1])[-2:],["--cache",str(cache)])
             self.assertFalse(cache.exists())
+            installed.assert_called_once_with(Path(tmp))
             prepare.assert_not_called()
             load.assert_not_called()
             client.assert_not_called()
