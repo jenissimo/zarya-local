@@ -2,7 +2,7 @@
 // Operator configuration is outside the project. Never rewrite a legacy
 // settings object or read it when opening an isolated private session.
 @derive(Copy, Eq)
-priv enum InterfaceKey { Language, Theme, Motion, Effect, Scene }
+priv enum InterfaceKey { Language, Theme, Motion, Effect, Scene, Text }
 
 priv fn interface_names(key: InterfaceKey) -> (str, str) {
     match key {
@@ -11,6 +11,7 @@ priv fn interface_names(key: InterfaceKey) -> (str, str) {
         .Motion => ("interface.fx", "fx"),
         .Effect => ("interface.effect", "effect"),
         .Scene => ("interface.scene", "last_scene"),
+        .Text => ("interface.text", "fx_text"),
     }
 }
 
@@ -26,6 +27,9 @@ priv fn interface_valid(key: InterfaceKey, value: str) -> bool {
             || value == "blackhole" || value == "unstable" || value == "slice" || value == "spotlights" || value == "pour",
         .Scene => value == "orbit" || value == "highway" || value == "train" || value == "city"
             || value == "abyss" || value == "demo" || value == "camp" || value == "auto",
+        .Text => value == "random" || value == "ember" || value == "laser" || value == "decrypt"
+            || value == "rain" || value == "beams" || value == "wave" || value == "tape"
+            || value == "smoke" || value == "repair" || value == "slide" || value == "fade" || value == "plain",
     }
 }
 

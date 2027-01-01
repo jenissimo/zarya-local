@@ -255,8 +255,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
     if remember && healthy {
         let last = interface_saved(.Scene)
         let intro = interface_saved(.Effect)
-        if last != "" || intro != "" {
+        let letters = interface_saved(.Text)
+        if last != "" || intro != "" || letters != "" {
             let restored = ui_vm_invoke(extensions, "fx", "restore", "$last $intro") == .Some("ok")
+            if restored && letters != "" { let _ = ui_vm_invoke(extensions, "fx", "restore_text", letters) }
             if restored && motion && intro != "" && history.len() <= 1 {
                 let _ = ui_vm_invoke(extensions, "fx", "startup", intro)
             }
@@ -302,7 +304,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 if keyboard { control.message.push("During a task, type an update and press Enter. Up recalls it. Enter again interrupts generation.\n") }
                 control.message.push("/plan  /spec-review  /skill:fix-bug  /skill:review-code  use a template\n")
                 control.message.push("/check  /implement  /implement-and-review  /scout-and-plan  delegate by role\n")
-                if keyboard { control.message.push("/fx            intro gallery, /fx calm or /fx full\n") }
+                if keyboard { control.message.push("/fx            intro gallery, /fx text for letters, /fx calm or /fx full\n") }
                 if keyboard && motion { control.message.push("/matrix        F7 digital rain\n/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n") }
                 if healthy {
                     let extra = ui_vm_invoke(extensions, "commands", "", "") ?? ""
@@ -391,6 +393,17 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                     if remember && !interface_save(.Motion, mode) { "Effects: $mode (session only, could not save preference)" }
                     else { "Effects: $mode" }
                 } else if !motion { "Scenes disabled by /fx calm." }
+                else if name == "text" || name.starts_with("text ") {
+                    let style = dialog_trim(name[4..].clone())
+                    if style != "" && !interface_valid(.Text, style) { "Unknown style. Use /fx text to browse." }
+                    else {
+                        let feedback = ui_vm_invoke(extensions, "fx", "text", style) ?? "error"
+                        if feedback == "open" { continue }
+                        if feedback == "error" { "Text effects unavailable." }
+                        else if remember && !scene_save(extensions) { "Could not save the visual preference." }
+                        else { feedback }
+                    }
+                }
                 else if name != "" && !interface_valid(.Effect, name) { "Unknown effect. Use /fx to browse." }
                 else if healthy && ui_vm_invoke(extensions, "fx", "open", name) == .Some("open") { continue }
                 else { "Effects unavailable." }
@@ -733,6 +746,8 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         }
         healthy = healthy && ui_settled(mut extensions, review)
         enter_private = review.private_chat
+        ui.arrive = ui.enabled && motion && !review.cancelled && !enter_private &&
+            ui_vm_invoke(extensions, "scene", "animated", "") == .Some("open")
         if keyboard && automatic_documents && !review.cancelled && !enter_private &&
            !drafting(review) && gloss_ready(review.documents) {
             if !review_input_ready(mut reader) || !tui_close(mut ui) { return 1 }

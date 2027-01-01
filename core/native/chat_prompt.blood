@@ -202,6 +202,13 @@ priv fn chat_prompt_edit(past: ChatPast, theme: ThemeState, mut ui: TuiScreen, m
     if !tui_open(mut ui) { fail ChatInputError {} }
     let term = ChatTerminal { mouse: ui.enabled }
     if !chat_terminal_open(mut term) { fail ChatInputError {} }
+    if ui.arrive {
+        ui.arrive = false
+        if ui.enabled && Activity.scenes() && !tui_arrival(mut term, ui) {
+            let _ = chat_terminal_close(mut term)
+            fail ChatInputError {}
+        }
+    }
     if ui.enabled && ui.animate {
         ui.animate = false
         if !ui.tiny && std.sys.Env.var("ZARYA_MOTION") != .Some("0") &&

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only column tokens and colors cross the Lua boundary. The original text
+// stays in the target grid, including both halves of every wide glyph.
+priv fn tui_arrival_token(ch: u32, x: u32, widths: [u8]) -> u32 {
+    if ch == 0 || tui_frame_width(ch, widths) != 1 { return 0 }
+    if ch == 32 { return 32 }
+    if (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+       (ch >= 0x410 && ch <= 0x44f) || ch == 0x401 || ch == 0x451 { return 256 + x }
+    0x1800 + x
+}
+
+priv fn tui_arrival_mask(cells: [TerminalCell], width: u64, widths: [u8]) -> std.bytes.Bytes {
+    let mask = std.bytes.Bytes.with_capacity(cells.len * 12)
+    for i in 0..cells.len {
+        let cell = cells[i]
+        let token = tui_arrival_token(cell.ch, (i % width).to_u32(), widths)
+        for word in [token, cell.fg, cell.bg] {
+            for j in 0..4 { mask.push_byte((word >> (8 * j).to_u32()).to_u8()) }
+        }
+    }
+    move mask
+}
+
+priv fn tui_arrival_frame(target: [TerminalCell], mut grid: [TerminalCell], width: u64,
+                          widths: [u8], data: [u8]) -> bool {
+    if width == 0 || width > 256 || target.len == 0 || target.len > width * 100 ||
+       target.len % width != 0 || grid.len != target.len || data.len != target.len * 16 ||
+       widths.len != TUI_WIDTH_TABLE_BYTES { return false }
+    for i in 0..target.len {
+        let at = i * 16
+        let fg = scene_u32(data, at + 4)
+        let bg = scene_u32(data, at + 8)
+        if !scene_color(fg) || !scene_color(bg) { return false }
+        let cell = target[i]
+        if cell.ch == 0 || tui_frame_width(cell.ch, widths) != 1 { continue }
+        let raw = scene_u32(data, at)
+        let ch = 32u32
+        if (raw >= 256 && raw < 512) || (raw >= 0x1800 && raw < 0x1900) {
+            // Resolve only a matching token from the same row.
+            let x = raw & 255u32
+            if x.to_u64() >= width { return false }
+            let source = target[i - (i % width) + x.to_u64()].ch
+            if tui_arrival_token(source, x, widths) != raw { return false }
+            ch = source
+        } else if raw != 0 {
+            ch = tui_frame_scalar(raw)
+            if (ch >= 0x2066 && ch <= 0x206f) || tui_frame_width(ch, widths) != 1 { ch = 63 }
+        }
+        grid[i] = TerminalCell { ch, fg, bg, attr: cell.attr }
+    }
+    true
+}
+
+// The editor repaints the unmodified history on return. Preserve the first
+// input event and its repeat count for that editor, including on resize.
+priv fn tui_arrival(mut term: ChatTerminal, ui: TuiScreen) -> bool
+    needs { WinJobs, ReaderOS, ApprovalOS, std.sys.Clock, std.sys.Stdio, Activity }
+{
+    if !ui.active || ui.tiny || ui.selection.active || ui.unsent.chars.len() != 0 ||
+       term.remaining != 0 || term.next < term.count || term.high != 0 || term.poll_escape ||
+       term.poll_queue.len() != 0 || term.poll_seq.len() != 0 { return true }
+    let width = ui.history.width
+    let height = ui.history.height
+    let n = ui.history.blocks.len()
+    if width == 0 || width > 256 || n == 0 || ui.history.top != tui_history_bottom(ui.history) ||
+       ui.history.blocks[n - 1].kind != .Answer { return true }
+    let visible = std.num.min(height, ui.history.rows)
+    let rows = std.num.min(100u64, std.num.min(visible, ui.history.blocks[n - 1].ends.len()))
+    if rows == 0 { return true }
+    let widths = ui.widths.view_linear()
+    let status = if ui.status == "" { ui.hint.clone() } else { ui.status.clone() }
+    let target = tui_grid(ui.history, widths, ui.colors, ui.title, status) ?? return true
+    let end = (visible + 1) * width
+    let first = end - rows * width
+    let cells = target.view_linear()[first..end]
+    let mask = tui_arrival_mask(cells, width, widths)
+    let blank: Vec<u32> = []
+    let prompt = chat_prompt_row(blank.view_linear(), 0, term.width, ui.colors)
+    let start = std.sys.Clock.now()
+    let due = 0u64
+    loop {
+        let elapsed = std.sys.Clock.now().saturating_sub(start) / 1000000
+        if elapsed >= 1500 { return true }
+        let delay = due.saturating_sub(elapsed)
+        let wait = WinJobs.wait(term.input, delay.to_u32())
+        if wait != 258 {
+            if wait != 0 || !chat_terminal_fill(mut term) { return false }
+            if chat_terminal_buffered(mut term) is .Some(key) {
+                term.repeated = key
+                term.remaining += 1
+                return true
+            }
+            if term.high != 0 { return true }
+            continue
+        }
+        let now = std.sys.Clock.now().saturating_sub(start) / 1000000
+        if now >= 1500 { return true }
+        let data = Activity.arrival(width, rows, now, mask.view_of()) ?? return true
+        let grid = target.clone()
+        if !tui_arrival_frame(cells, mut grid.slice_mut(first, end), width, widths, data.view_of()) { return true }
+        let frame = tui_encode(grid.view_linear(), width, widths) ?? return true
+        if !tui_write_frame(frame, height) || !reader_write(prompt) { return false }
+        due = std.num.min(1500u64, now + 33)
+    }
+}
+
+test "arrival mask exposes only character classes and row-local columns" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    let cells: Vec<TerminalCell> = []
+    for ch in [65u32, 0x451u32, 57u32, 33u32, 32u32, 0x42fu32] {
+        cells.push(TerminalCell { ch, fg: 0x123456, bg: 0xff000000, attr: 7 })
+    }
+    let mask = tui_arrival_mask(cells.view_linear(), 3, widths)
+    let tokens: [u32; 6] = [256, 257, 258, 0x1800, 32, 258]
+    for i in 0..6 {
+        assert scene_u32(mask.view_of(), i * 12) == tokens[i]
+        assert scene_u32(mask.view_of(), i * 12 + 4) == 0x123456
+        assert scene_u32(mask.view_of(), i * 12 + 8) == 0xff000000
+    }
+}
+
+test "arrival preserves wide cells and attributes and filters generated glyphs" {
+    let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+    widths[0x732b / 4] = 0x95
+    let target: Vec<TerminalCell> = []
+    for ch in [0x732bu32, 0u32, 65u32, 66u32, 67u32, 68u32] {
+        target.push(TerminalCell { ch, fg: 1, bg: 2, attr: 4 })
+    }
+    let mask = tui_arrival_mask(target.view_linear(), 3, widths)
+    assert scene_u32(mask.view_of(), 0) == 0 && scene_u32(mask.view_of(), 12) == 0
+    let data = std.bytes.Bytes.new()
+    for ch in [33u32, 33u32, 27u32, 258u32, 0x732bu32, 42u32] {
+        scene_test_cell(mut data, ch, 3, 4, 0xffffffff)
+    }
+    let grid = target.clone()
+    assert tui_arrival_frame(target.view_linear(), mut grid.slice_mut(0, 6), 3, widths, data.view_of())
+    assert grid[0] == target[0] && grid[1] == target[1]
+    assert grid[2].ch == 63 && grid[3].ch == 68 && grid[4].ch == 63 && grid[5].ch == 42
+    assert grid[3].attr == 4 && grid[3].fg == 3 && grid[3].bg == 4 && target[3].ch == 66
+    assert !tui_arrival_frame(target.view_linear(), mut grid.slice_mut(0, 6), 3, widths, data.view_of()[..95])
+    let bad = std.bytes.Bytes.new()
+    scene_test_cell(mut bad, 65, 0x1000000, 0, 0)
+    assert !tui_arrival_frame(target.view_linear()[2..3], mut grid.slice_mut(2, 3), 1, widths, bad.view_of())
+}

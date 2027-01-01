@@ -67,16 +67,29 @@ priv fn ui_vm_frame(ui: UiVm, width: u64, height: u64, ms: u64) -> Option<std.by
     needs { ChatLua, UiLua }
 {
     if width == 0 || width > 256 || height == 0 || height > 200 { return .None }
+    ui_vm_cells(ui, "frame", "", "$width $height $ms", width * height * 16)
+}
+
+priv fn ui_vm_arrival(ui: UiVm, width: u64, height: u64, elapsed: u64, mask: [u8]) -> Option<std.bytes.Bytes>
+    needs { ChatLua, UiLua }
+{
+    if width == 0 || width > 256 || height == 0 || height > 100 || elapsed > 1500 ||
+       mask.len != width * height * 12 { return .None }
+    ui_vm_cells(ui, "arrival", "$width $height $elapsed", mask, width * height * 16)
+}
+
+priv fn ui_vm_cells(ui: UiVm, action: str, name: str, data: [u8], count: u64) -> Option<std.bytes.Bytes>
+    needs { ChatLua, UiLua }
+{
     let vm = ui.vm
     defer UiLua.top(vm, 1)
     UiLua.duplicate(vm, 1)
-    ChatLua.push(vm, "frame")
-    ChatLua.push(vm, "")
-    ChatLua.push(vm, "$width $height $ms")
+    ChatLua.push(vm, action)
+    ChatLua.push(vm, name)
+    ChatLua.push(vm, data)
     if ChatLua.invoke(vm, 3, 1, 0) != 0 || ChatLua.kind(vm, 2) != 4 { return .None }
     let size = std.ffi.CSize.from_u64(0)
     let ptr = ChatLua.read_string(vm, 2, mut size) ?? return .None
-    let count = width * height * 16
     if size.to_u64() != count { return .None }
     let bytes = std.bytes.Bytes.zeroed(count)
     let dst = bytes.slice_mut(0, count)
@@ -128,6 +141,31 @@ test "all named intros animate, resize and stop without changing the gallery on 
             assert ui_vm_invoke(ui, "fx", "take", "effect") == .Some("none")
             now += 21000
         }
+    }
+}
+
+test "letter effects consume only valid column masks and expire" {
+    provide { ChatLua, UiLua } {
+        let .Some(ui) = ui_vm_open(UI_DISPATCH, UI_RHYTHM) else { assert false; return }
+        defer ui_vm_close(move ui)
+        let widths = Vec.filled<u8>(TUI_WIDTH_TABLE_BYTES, 0x55u8)
+        let cells = Vec.filled<TerminalCell>(96, TerminalCell { ch: 65, fg: 0xd0d0d0, bg: 0x151515, attr: 0 })
+        cells[95].ch = 32
+        let mask = tui_arrival_mask(cells.view_linear(), 32, widths)
+        for style in ["ember", "laser", "decrypt", "rain", "beams", "wave", "tape", "smoke",
+                      "repair", "slide", "fade", "random"] {
+            assert interface_valid(.Text, style)
+            assert ui_vm_invoke(ui, "fx", "text", style) is .Some(_)
+            assert ui_vm_invoke(ui, "fx", "take", "fx_text") == .Some(style.clone())
+            let .Some(data) = ui_vm_arrival(ui, 32, 3, 42, mask.view_of()) else { assert false; return }
+            let grid = cells.clone()
+            assert tui_arrival_frame(cells.view_linear(), mut grid.slice_mut(0, 96), 32, widths.view_linear(), data.view_of())
+            assert ui_vm_arrival(ui, 32, 3, 1500, mask.view_of()) is .None
+        }
+        assert ui_vm_arrival(ui, 1, 1, 0, mask.view_of()[..11]) is .None
+        assert ui_vm_arrival(ui, 1, 1, 0, "invalid-mask") is .None
+        assert ui_vm_invoke(ui, "fx", "text", "plain") is .Some(_)
+        assert ui_vm_arrival(ui, 32, 3, 42, mask.view_of()) is .None
     }
 }
 

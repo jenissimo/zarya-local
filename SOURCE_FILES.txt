@@ -205,6 +205,7 @@ core/native/tools.blood
 core/native/tools.json
 core/native/transcript.blood
 core/native/tui.blood
+core/native/tui_arrival.blood
 core/native/tui_cascade.blood
 core/native/tui_clipboard.blood
 core/native/tui_frame.blood
@@ -366,6 +367,7 @@ core/test/native_access_parity.py
 core/test/native_agent.py
 core/test/native_append.py
 core/test/native_approval.py
+core/test/native_arrival.py
 core/test/native_blocks.py
 core/test/native_blocks_oracle.json
 core/test/native_build.py

@@ -11,7 +11,7 @@ local keys = { tab = true, backtab = true, enter = true, space = true, esc = tru
 
 local function build()
   if type(sources) ~= 'table' then return false end
-  local modules = { 'look', 'scenes', 'scene_city', 'scene_road', 'scene_nature', 'orbit', 'effects', 'shows' }
+  local modules = { 'look', 'scenes', 'scene_city', 'scene_road', 'scene_nature', 'orbit', 'effects', 'motion', 'shows' }
   if type(sources.core) ~= 'string' or #sources.core == 0 or #sources.core > 1048576 then return false end
   for _, name in ipairs(modules) do
     if type(sources[name]) ~= 'string' or #sources[name] == 0 or #sources[name] > 1048576 then return false end
@@ -20,10 +20,10 @@ local function build()
   if not chunk then return false end
   local engine = chunk()
   if type(engine) ~= 'table' then return false end
-  local settings = {effect=prefs.effect, last_scene=prefs.last_scene}
+  local settings = {effect=prefs.effect, last_scene=prefs.last_scene, fx_text=prefs.fx_text}
   engine.setting = function(name, value)
     if value ~= nil then settings[name] = value end
-    if value ~= nil and (name == 'last_scene' or name == 'effect') then
+    if value ~= nil and (name == 'last_scene' or name == 'effect' or name == 'fx_text') then
       prefs[name], changes[name] = value, value
     end
     return settings[name]
@@ -90,16 +90,64 @@ end)
 zarya.on('settled', function() sync(zarya.app.now or 0); core.emit('settled') end)
 zarya.on('new', function() build() end)
 
+-- A letter is a column reference, never a character from the conversation.
+-- Copy the bounded mask before interpreting it as aligned native integers.
+local function arrival(name, data)
+  local w, h, age = name:match('^(%d+) (%d+) (%d+)$')
+  w, h, age = tonumber(w), tonumber(h), tonumber(age)
+  if not w or w < 1 or w > 256 or h < 1 or h > 100 or age > 1500 or
+     #data ~= 12*w*h or opened or not prefs.fx_text or prefs.fx_text == 'plain' then return 'error' end
+  local input = ffi.new('uint32_t[?]', w*h*3)
+  ffi.copy(input, data, #data)
+  local cells = ffi.new('zarya_cell[?]', w*h)
+  local fresh = ffi.new('zarya_letter[?]', w*h)
+  local n = 0
+  for i = 0, w*h-1 do
+    local code = input[i*3]
+    if code ~= 0 and code ~= 32 then
+      if code ~= 256+i%w and code ~= 0x1800+i%w then return 'error' end
+      fresh[n].at, fresh[n].n, fresh[n].age = i, n, age
+      n = n+1
+    end
+    cells[i].ch, cells[i].fg, cells[i].bg = code, input[i*3+1], input[i*3+2]
+  end
+  if n == 0 then return 'error' end
+  local now, mode, phase = core.app.now, core.app.fx, core.app.phase
+  core.app.now, core.app.fx, core.app.phase, core.app.flow = age, 'full', 'done', nil
+  local last = fresh[n-1].at
+  if last%w+1 < w then core.pen_x, core.pen_y = last%w+1, math.floor(last/w) end
+  core.fresh, core.letters = n, fresh
+  core.draw('chat', cells, w, 0, 0, w, h, 0, h)
+  core.app.now, core.app.fx, core.app.phase = now, mode, phase
+  core.pen_x, core.pen_y = nil, nil
+  core.fresh, core.letters = 0, nil
+  if not core.app.flow or age >= core.app.flow then return 'error' end
+  return ffi.string(cells, w*h*16)
+end
+
 local function dispatch(action, name, data)
   if type(action) ~= 'string' or type(name) ~= 'string' or type(data) ~= 'string' then return 'error' end
+  if action == 'arrival' then return arrival(name, data) end
   if action == 'fx' then
-    if name == 'take' and (data == 'effect' or data == 'last_scene') then
+    if name == 'take' and (data == 'effect' or data == 'last_scene' or data == 'fx_text') then
       local value = changes[data]
       changes[data] = nil
       return value or 'none'
     end
     if opened then return 'error' end
     if name == 'language' then return build() and 'ok' or 'error' end
+    if name == 'text' or name == 'restore_text' then
+      if data ~= '' and not data:match('^[a-z]+$') then return 'error' end
+      local ok, message = core.run('fx', 'text '..data)
+      if not ok then return 'error' end
+      if data ~= '' then
+        if prefs.fx_text ~= data then return 'error' end
+        if name == 'restore_text' then changes.fx_text = nil end
+        return message or 'ok'
+      end
+      fx, opened, menu, matrix, loading_since = 'gallery', true, false, false, nil
+      return 'open'
+    end
     if name ~= 'open' and name ~= 'startup' then return 'error' end
     if data ~= '' and (not data:match('^[a-z]+$') or data == 'calm' or data == 'full' or data == 'off') then return 'error' end
     local ok, message = core.run('fx', data)
@@ -112,6 +160,7 @@ local function dispatch(action, name, data)
   if action == 'scene' then
     if data ~= '' then return 'error' end
     if name == 'state' then return opened and 'open' or 'closed' end
+    if name == 'animated' then return prefs.fx_text and prefs.fx_text ~= 'plain' and 'open' or 'closed' end
     if name == 'intro' then return opened and fx == 'intro' and 'open' or 'closed' end
     if name == 'reset' then return build() and 'closed' or 'error' end
     if name == 'close' then core.dismiss(); opened, menu = false, false; return 'closed' end

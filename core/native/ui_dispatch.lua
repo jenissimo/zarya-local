@@ -136,6 +136,11 @@ local tool_names = { ["0"]="tool", ["1"]="bash", ["2"]="job", ["3"]="edit", ["4"
 
 local function dispatch(action, name, data)
   if type(action) ~= "string" or type(name) ~= "string" or type(data) ~= "string" then return "error" end
+  -- A separate binary protocol carries only masked cell positions and RGB.
+  if action == "arrival" then
+    if not scenes or #name > 32 or #data > 256*100*12 then return "error" end
+    return scenes(action, name, data)
+  end
   -- Host input is a tiny fixed protocol, never model or user-provided text.
   if #action > 16 or #name > 32 or #data > 40 then return "error" end
   if action == "terminal" and name == "open" and data == "" then
@@ -164,6 +169,7 @@ local function dispatch(action, name, data)
       return "ok"
     end
     if not scenes then
+      if action == "scene" and name == "animated" then return "closed" end
       if action == "fx" and name == "take" then return "none" end
       if action == "frame" then return "error" end
       if name == "state" or name == "close" then return "closed" end

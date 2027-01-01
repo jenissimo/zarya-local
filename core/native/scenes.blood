@@ -61,7 +61,7 @@ priv fn scene_save(host: UiVm) -> bool
     needs { ChatLua, UiLua, ProjectFs, ProjectWrite, std.sys.Env, ChildPipe, std.sys.Clock }
 {
     let ok = true
-    for key in [InterfaceKey.Scene, InterfaceKey.Effect] {
+    for key in [InterfaceKey.Scene, InterfaceKey.Effect, InterfaceKey.Text] {
         let (_, name) = interface_names(key)
         let value = ui_vm_invoke(host, "fx", "take", name) ?? return false
         if value != "none" && !interface_save(key, value) { ok = false }

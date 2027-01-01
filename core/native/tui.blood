@@ -18,6 +18,7 @@ priv struct TuiScreen {
     colors: ThemeColors = theme_base()
     tiny: bool = false
     animate: bool = false
+    arrive: bool = false
     selection: TuiSelection = TuiSelection {}
 }
 
@@ -126,6 +127,7 @@ priv fn tui_reset(mut ui: TuiScreen) {
     ui.unsent = ChatDraft {}
     let _ = tui_selection_clear(mut ui.selection)
     ui.animate = false
+    ui.arrive = false
     ui.history = TuiHistory { width: ui.history.width, height: ui.history.height }
     ui.status = ""
 }
