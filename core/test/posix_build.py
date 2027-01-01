@@ -147,6 +147,12 @@ class PosixBuild(unittest.TestCase):
             self.assertNotEqual(code, 0)
             self.assertEqual(bodies, [])
 
+    def test_relocated_cargo_profile_overlapping_toolchain_refused_before_model(self):
+        self.env["CARGO_HOME"] = "/usr/bin"
+        code, out, err, bodies = self.execute(self.sandbox())
+        self.assertNotEqual(code, 0)
+        self.assertEqual(bodies, [])
+
     def test_missing_or_invalid_group_refuses_build_before_model(self):
         for group in ("", str(self.work), "/sys/fs/cgroup/../tmp", "/sys/fs/cgroup/absent-zarya-fixture"):
             with self.subTest(group=group):

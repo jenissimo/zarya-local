@@ -105,7 +105,9 @@ static int utf8(const unsigned char *s, size_t n) {
     }
     return 1;
 }
-#define Z_SECRETS_MAX 32u
+// Nine overrides, two Cargo files and four macOS paths for each of
+// two homes. Keep both the configured and canonical spelling of each.
+#define Z_SECRETS_MAX (2u * (9u + 2u + 4u * 2u))
 struct policy { char root[Z_PATH_MAX+1], secret[Z_SECRETS_MAX][Z_PATH_MAX+1]; size_t n; };
 
 static unsigned char fold_ascii(unsigned char c) { return c >= 'A' && c <= 'Z' ? (unsigned char)(c+32) : c; }
@@ -179,6 +181,29 @@ static int fd_path(int fd, char *path) {
 #endif
     return clean_absolute(path) && !stat(path,&observed) && same_id(&current,&observed);
 }
+// Match the Windows policy for a relocated Cargo profile. Resolve each
+// credential separately because a leaf may link outside the directory.
+static int cargo_secrets(char paths[2][Z_PATH_MAX+1]) {
+    const char *home=getenv("CARGO_HOME");
+    if (!home || !*home) return 1;
+    size_t len=strlen(home);
+    while (len>1 && home[len-1]=='/') len--;
+    if (len>Z_PATH_MAX) return 0;
+    memcpy(paths[0],home,len);
+    paths[0][len]=0;
+    if (!clean_absolute(paths[0])) return 0;
+    struct stat st;
+    // Protect the directory until it exists. Re-evaluate on every access.
+    if (stat(paths[0],&st)) return errno==ENOENT;
+    if (!S_ISDIR(st.st_mode)) return 0;
+    const char *suffix[]={"/credentials","/credentials.toml"};
+    for (size_t i=0; i<2; i++) {
+        if (len+strlen(suffix[i])>Z_PATH_MAX) return 0;
+        memcpy(paths[i],home,len);
+        strcpy(paths[i]+len,suffix[i]);
+    }
+    return 1;
+}
 static int policy_root(int fd, struct policy *p) {
     p->n=0;
     struct stat current;
@@ -191,11 +216,13 @@ static int policy_root(int fd, struct policy *p) {
     if (home && *home) {
         if (!clean_absolute(home) || !realpath(home,env_home) || within(env_home,p->root)) return 0;
     }
+    char cargo[2][Z_PATH_MAX+1]={{0}};
+    if (!cargo_secrets(cargo) || !add_secret(p,cargo[0]) || !add_secret(p,cargo[1])) return 0;
     const char *vars[]={"XDG_CONFIG_HOME","GH_CONFIG_DIR","GOOGLE_APPLICATION_CREDENTIALS",
         "AWS_SHARED_CREDENTIALS_FILE","CLOUDSDK_CONFIG","DOCKER_CONFIG","NETRC","NPM_CONFIG_USERCONFIG","ZARYA_HOME"};
     for (size_t i=0; i<sizeof vars/sizeof vars[0]; i++) if (!add_secret(p,getenv(vars[i]))) return 0;
 #ifdef __APPLE__
-    const char *mac[]={"/Library/Keychains","/Library/Application Support"};
+    const char *mac[]={"/Library/Keychains","/Library/Application Support","/Library/Accounts","/Library/Safari"};
     const char *homes[]={home_real,env_home};
     for (size_t h=0; h<sizeof homes/sizeof homes[0]; h++) {
         if (!homes[h][0] || (h==1 && !strcmp(homes[0],homes[1]))) continue;
@@ -387,7 +414,9 @@ int zarya_build_mounts_ok(int project, const char *const roots[], size_t nroots)
     }
     char scratch[16384]; struct passwd rec,*pw=NULL;
     if (getpwuid_r(getuid(),&rec,scratch,sizeof scratch,&pw) || !pw || !pw->pw_dir) goto done;
-    const char *paths[]={project_path,pw->pw_dir,getenv("HOME"),getenv("XDG_CONFIG_HOME"),
+    char cargo[2][Z_PATH_MAX+1]={{0}};
+    if (!cargo_secrets(cargo)) goto done;
+    const char *paths[]={project_path,pw->pw_dir,cargo[0],cargo[1],getenv("HOME"),getenv("XDG_CONFIG_HOME"),
         getenv("GH_CONFIG_DIR"),getenv("GOOGLE_APPLICATION_CREDENTIALS"),getenv("AWS_SHARED_CREDENTIALS_FILE"),
         getenv("CLOUDSDK_CONFIG"),getenv("DOCKER_CONFIG"),getenv("NETRC"),getenv("NPM_CONFIG_USERCONFIG"),getenv("ZARYA_HOME")};
     for (size_t i=0; i<sizeof paths/sizeof paths[0]; i++) {

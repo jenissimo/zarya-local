@@ -66,7 +66,7 @@ class PosixFiles(unittest.TestCase):
         self.outside = base / "outside"
         self.project.mkdir()
         self.outside.mkdir()
-        saved = {key: os.environ.get(key) for key in ("HOME", *SECRET_VARS)}
+        saved = {key: os.environ.get(key) for key in ("HOME", "CARGO_HOME", *SECRET_VARS)}
         def restore_environment():
             for key, value in saved.items():
                 if value is None:
@@ -74,7 +74,7 @@ class PosixFiles(unittest.TestCase):
                 else:
                     os.environ[key] = value
         self.addCleanup(restore_environment)
-        for key in SECRET_VARS:
+        for key in ("CARGO_HOME", *SECRET_VARS):
             os.environ.pop(key, None)
         os.environ["HOME"] = str(self.outside)
         self.previous = os.getcwd()
@@ -205,6 +205,54 @@ class PosixFiles(unittest.TestCase):
                 self.assertNotIn(os.fsencode(value.name) + (b"/" if value.is_dir() else b"") + b"\0", listing)
                 self.assertIn(b"visible\0", listing)
                 os.environ.pop(key)
+
+    def test_relocated_cargo_credentials_and_resolved_targets(self):
+        cargo = self.project / "tools"
+        os.environ["CARGO_HOME"] = str(cargo) + "/"
+        (self.project / "visible").write_bytes(b"ok")
+        self.assertEqual(self.inspect(0, "visible"), (2, b"ok"))
+        cargo.mkdir()
+        (cargo / "config.toml").write_bytes(b"ok")
+        for name in ("credentials", "credentials.toml"):
+            (cargo / name).write_bytes(b"PRIVATE")
+            self.assertEqual(self.inspect(0, "tools/" + name)[0], -1)
+        self.assertEqual(self.inspect(1, "tools")[1], b"config.toml\0")
+        (cargo / "credentials").unlink()
+        (self.project / "alternate").write_bytes(b"PRIVATE")
+        (cargo / "credentials").symlink_to(self.project / "alternate")
+        self.assertEqual(self.inspect(0, "alternate")[0], -1)
+        self.assertEqual(self.inspect(0, "tools/config.toml"), (2, b"ok"))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux build mounts")
+    def test_relocated_cargo_credentials_excluded_from_build_mounts(self):
+        check = self.lib.zarya_build_mounts_ok
+        check.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.c_size_t]
+        check.restype = ctypes.c_int
+        tools = self.project.parent / "toolchain"
+        tools.mkdir()
+        roots = (ctypes.c_char_p * 1)(os.fsencode(tools))
+        self.assertEqual(check(self.root, roots, 1), 1)
+        os.environ["CARGO_HOME"] = str(tools)
+        self.assertEqual(check(self.root, roots, 1), 0)
+        os.environ["CARGO_HOME"] = str(self.outside)
+        self.assertEqual(check(self.root, roots, 1), 1)
+        (tools / "alternate").write_bytes(b"PRIVATE")
+        (self.outside / "credentials.toml").symlink_to(tools / "alternate")
+        self.assertEqual(check(self.root, roots, 1), 0)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS profile directories")
+    def test_macos_profile_directories(self):
+        library = self.outside / "Library"
+        library.mkdir()
+        for name in ("Accounts", "Safari", "Keychains", "Application Support"):
+            target = self.project / name
+            target.mkdir()
+            (target / "entry").write_bytes(b"PRIVATE")
+            (library / name).symlink_to(target, target_is_directory=True)
+            self.assertEqual(self.inspect(0, name + "/entry")[0], -1)
+            self.assertNotIn(os.fsencode(name) + b"/\0", self.inspect(1, ".")[1])
+        (self.project / "visible").write_bytes(b"ok")
+        self.assertEqual(self.inspect(0, "visible"), (2, b"ok"))
 
     def test_configured_case_alias_and_ambiguous_missing_parent_fail_closed(self):
         (self.project / "CredentialFile").write_bytes(b"SECRET")

@@ -440,6 +440,23 @@ class PosixProject(unittest.TestCase):
         self.assertNotIn("ignored-upper.TXT", found + grep)
         self.assertNotIn("IGNORE-UPPER-781D", grep)
 
+    def test_relocated_cargo_credentials_are_not_read_or_searched(self):
+        cargo = self.work / "tools"
+        cargo.mkdir()
+        self.env["CARGO_HOME"] = str(cargo)
+        (cargo / "config.toml").write_text("needle public config", encoding="utf-8")
+        for name in ("credentials", "credentials.toml"):
+            (cargo / name).write_text("needle " + SECRET, encoding="utf-8")
+            self.assert_denied(self.call("credential", "read", {"path": "tools/" + name}))
+        replies = [self.call("find", "find", {"pattern": "*.toml"}),
+                   self.call("grep", "grep", {"pattern": "needle", "literal": True}), wire.answer(FINAL)]
+        code, out, err, req = self.run_task(replies)
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(req), 3)
+        for result in (results(req[1])["find"], results(req[2])["grep"]):
+            self.assertIn("config.toml", result)
+            self.assertNotIn("credentials", result)
+
     def test_relocated_google_credentials_are_not_read_or_searched(self):
         path = self.work / "cloud-config.txt"
         path.write_text("needle " + SECRET + "\n", encoding="utf-8")

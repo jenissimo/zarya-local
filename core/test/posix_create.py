@@ -163,7 +163,9 @@ class PosixCreate(unittest.TestCase):
     def test_secret_symlink_and_traversal_never_write(self):
         # Invalid grants may be rejected during startup or on batch validation;
         # neither case may execute a write or alter the surrounding fixtures.
-        for name in (".env", "escape-link.txt", "../outside.txt", "папка/../bad.txt"):
+        self.env["CARGO_HOME"] = str(self.work / "папка")
+        for name in (".env", "escape-link.txt", "../outside.txt", "папка/../bad.txt",
+                     "папка/credentials", "папка/credentials.toml"):
             with self.subTest(path=name):
                 before = self.snapshot()
                 call = agent.call("deny", "write", {"path": name, "content": "bad"})
