@@ -94,7 +94,8 @@ priv fn posix_spec_decision(mut review: TaskReview, text: str, mut reader: std.i
             posix_create(project, PosixCreate { path: "SPEC.md", content: text.clone() }, mut uncertain)
         } else {
             let change = FileChange { path: "SPEC.md", content: text.clone(), write: true }
-            posix_replace(project, change, proof_end, mut held, mut uncertain)
+            let unused = PosixUndo {}
+            posix_replace(project, change, proof_end, mut held, mut uncertain, mut unused)
         }
         if uncertain || result.starts_with("error:") {
             let _ = say(result, true)

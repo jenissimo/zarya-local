@@ -23,6 +23,17 @@ priv struct PosixVersion {
     proof: u64
 }
 
+// Volatile, bounded proof for one confirmed replacement in the latest task.
+// This is not a recovery journal and is never reconstructed from backups.
+priv struct PosixUndo {
+    path: str = ""
+    before: str = ""
+    after: str = ""
+    attempts: u64 = 0
+    ready: bool = false
+    undone: bool = false
+}
+
 priv fn posix_editable(paths: [str], name: str) -> bool {
     for raw in paths {
         if posix_create_name(raw) is .Some(path) && path == name { return true }
@@ -79,7 +90,7 @@ priv fn posix_observe(project: ProjectRoot, input: ToolInput, eligible: [str],
 // No backup paths or prior contents are added to the model response. On a
 // post-swap failure only the operator can inspect and resolve the two files.
 priv fn posix_replace(project: ProjectRoot, change: FileChange, batch: u64,
-                      mut held: Vec<PosixVersion>, mut uncertain: bool) -> str
+                      mut held: Vec<PosixVersion>, mut uncertain: bool, mut undo: PosixUndo) -> str
     needs { ProjectFs, std.sys.Stdio }
 {
     let path = change.path
@@ -111,5 +122,47 @@ priv fn posix_replace(project: ProjectRoot, change: FileChange, batch: u64,
     }
     if code != 0 { return "File replacement unconfirmed. Inspect both files before continuing." }
     uncertain = false
+    if undo.attempts == 1 && old.bytes.len() <= TOOL_BYTES && fresh.len() <= TOOL_BYTES {
+        undo.path = path.clone()
+        undo.before = old.bytes.clone()
+        undo.after = fresh.clone()
+    }
     "Successfully changed $path. Read the resulting file to verify it."
+}
+
+// Caller has obtained a fresh, explicit foreground approval. Hold and swap
+// repeat all path, identity and byte checks at the publication boundary.
+priv fn posix_undo_apply(project: ProjectRoot, settings: Options, mut undo: PosixUndo, redo: bool, mut affected: bool) -> str
+    needs { ProjectFs, std.sys.Stdio }
+{
+    if !undo.ready || undo.undone != redo || !posix_editable(settings.editable.view_linear(), undo.path) {
+        return "Undo or redo is unavailable for this task."
+    }
+    let expected = if redo { undo.before.clone() } else { undo.after.clone() }
+    let target = if redo { undo.after.clone() } else { undo.before.clone() }
+    let fd = ProjectFs.hold(project.fd, undo.path, undo.path.len(), expected, expected.len())
+    if fd < 0 { return "File changed or is unavailable. No undo or redo was performed." }
+    defer { let _ = ProjectFs.release(fd) }
+    let backup: [u8; 128] = [0; 128]
+    let code = ProjectFs.swap_file(project.fd, undo.path, undo.path.len(), fd, expected, expected.len(),
+                                   target, target.len(), mut backup, 128)
+    if code == -1 { return "File changed or could not be replaced. No undo or redo was confirmed." }
+    // Any uncertain exchange invalidates the in-memory proof. Never retry it.
+    affected = true
+    undo.ready = false
+    let end = std.bytes.find_byte(backup, 0, 128, 0)
+    let name = std.bytes.to_str(backup[..end]) ?? ""
+    if end != 43 || !name.starts_with(".zarya-") || !name.ends_with(".tmp") {
+        return "Replacement unconfirmed. Inspect the file and its .zarya-recovery directory."
+    }
+    let at = 0u64
+    for i in 0..undo.path.len() { if undo.path.byte(i) == '/' { at = i + 1 } }
+    let parent = undo.path[..at].clone()
+    if !say("Recovery copy in $parent.zarya-recovery/$name", true) {
+        return "Cannot display the recovery path. Inspect the file and its recovery directory."
+    }
+    if code != 0 { return "Replacement unconfirmed. Inspect both files before continuing." }
+    undo.undone = !redo
+    undo.ready = true
+    if redo { "Redo completed." } else { "Undo completed." }
 }

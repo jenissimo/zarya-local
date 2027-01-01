@@ -79,7 +79,8 @@ priv fn profile_run(vm: u64, name: str, settings: Options, project: ProjectRoot,
             posix_create(project, file, mut uncertain)
         } else if c.change is .Some(edit) {
             attempted = true
-            posix_replace(project, edit, batch_start, mut held, mut uncertain)
+            let unused = PosixUndo {}
+            posix_replace(project, edit, batch_start, mut held, mut uncertain, mut unused)
         } else if op == "read" && settings.editable.len() != 0 {
             posix_observe(project, c.input, settings.editable.view_linear(), proof, mut held, mut ok) catch {
                 ProjectLimit {} => "error: project file exceeds the inspection limit"

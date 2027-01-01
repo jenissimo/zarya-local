@@ -5,7 +5,10 @@
 """
 import os
 from pathlib import Path
+import select
+import subprocess
 import sys
+import time
 import unittest
 
 import blood_chat as wire
@@ -128,6 +131,116 @@ class PosixReplace(unittest.TestCase):
         self.assertIn("origin", out + err)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(backup.read_bytes(), original)
+
+    def test_foreground_undo_redo_checks_confirmation_and_current_bytes(self):
+        original = self.path.read_bytes()
+        self.responses.extend(wire.http(x) for x in [call("r", "read", {"path": self.doc}),
+            call("w", "write", {"path": self.doc, "content": "replacement"}), wire.answer(FINAL)])
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        env = dict(self.env, TERM="xterm-256color")
+        proc = subprocess.Popen([str(self.exe), "--allow-edit", self.doc, "--interactive"], cwd=self.work,
+                                env=env, stdin=slave, stdout=slave, stderr=slave)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        output = b""
+        def wait_for(token):
+            nonlocal output
+            end = time.monotonic() + 15
+            while token not in output:
+                remaining = end - time.monotonic()
+                self.assertGreater(remaining, 0, output[-1000:])
+                self.assertTrue(select.select([master], [], [], remaining)[0], output[-1000:])
+                output += os.read(master, 65536)
+            output = output.split(token, 1)[1]
+        os.write(master, b"/build replace\n")
+        wait_for(FINAL.encode())
+        # A confirmation queued with the command is discarded, not accepted.
+        os.write(master, b"/undo\nyes\n")
+        wait_for(b"Type yes to confirm:")
+        os.write(master, b"no\n")
+        wait_for(b"Cancelled.")
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+        os.write(master, b"/undo\n")
+        wait_for(b"Type yes to confirm:")
+        os.write(master, b"yes\n")
+        wait_for(b"Undo completed.")
+        self.assertEqual(self.path.read_bytes(), original)
+        os.write(master, b"/redo\n")
+        wait_for(b"Type yes to confirm:")
+        os.write(master, b"yes\n")
+        wait_for(b"Redo completed.")
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+        self.path.write_bytes(b"external change")
+        os.write(master, b"/undo\n")
+        wait_for(b"Type yes to confirm:")
+        os.write(master, b"yes\n")
+        wait_for(b"File changed or is unavailable.")
+        self.assertEqual(self.path.read_bytes(), b"external change")
+        self.responses.extend(wire.http(x) for x in [call("r2", "read", {"path": self.doc}),
+            call("w2", "write", {"path": self.doc, "content": "first"}),
+            call("r3", "read", {"path": self.doc}),
+            call("w3", "write", {"path": self.doc, "content": "second"}), wire.answer("MULTI-DONE")])
+        os.write(master, b"/build two changes\n")
+        wait_for(b"MULTI-DONE")
+        self.assertEqual(self.path.read_bytes(), b"second")
+        os.write(master, b"/undo\n")
+        wait_for(b"Undo or redo is unavailable for this task.")
+        self.assertEqual(self.path.read_bytes(), b"second")
+        self.responses.extend(wire.http(x) for x in [call("r4", "read", {"path": self.doc}),
+            call("w4", "write", {"path": self.doc, "content": "third"}), wire.answer("SINGLE-DONE")])
+        os.write(master, b"/build one change\n")
+        wait_for(b"SINGLE-DONE")
+        os.write(master, b"/access -1\n")
+        wait_for(b"File access changed.")
+        os.write(master, b"/undo\n")
+        wait_for(b"Undo or redo is unavailable for this task.")
+        self.assertEqual(self.path.read_bytes(), b"third")
+        os.write(master, b"/exit\n")
+        self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_undo_refuses_redirected_confirmation(self):
+        replies = [call("r", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": "replacement"}), wire.answer(FINAL)]
+        code, out, err, _ = self.execute(["--allow-edit", self.doc, "--interactive"], replies,
+                                         "/build change\n/undo\n/exit\n")
+        self.assertEqual(code, 0, (out, err))
+        self.assertIn("require a foreground terminal", out + err)
+        self.assertEqual(self.path.read_bytes(), b"replacement")
+
+    def test_refused_undo_preserves_project_conversation(self):
+        self.responses.extend(wire.http(x) for x in [call("r", "read", {"path": self.doc}),
+            call("w", "write", {"path": self.doc, "content": "replacement"}),
+            wire.answer(FINAL), wire.answer("NEXT-DONE")])
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        proc = subprocess.Popen([str(self.exe), "--allow-edit", self.doc, "--interactive"], cwd=self.work,
+                                env=dict(self.env, TERM="xterm-256color"), stdin=slave, stdout=slave, stderr=slave)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        output = b""
+        def wait_for(token):
+            nonlocal output
+            end = time.monotonic() + 15
+            while token not in output:
+                left = end - time.monotonic()
+                self.assertGreater(left, 0, output[-1000:])
+                self.assertTrue(select.select([master], [], [], left)[0], output[-1000:])
+                output += os.read(master, 65536)
+            output = output.split(token, 1)[1]
+        os.write(master, b"/build change\n")
+        wait_for(FINAL.encode())
+        self.path.write_bytes(b"changed externally")
+        os.write(master, b"/undo\n")
+        wait_for(b"Type yes to confirm:")
+        os.write(master, b"yes\n")
+        wait_for(b"File changed or is unavailable.")
+        os.write(master, b"next\n")
+        wait_for(b"NEXT-DONE")
+        self.assertIn(FINAL, str(self.requests[-1][2]["messages"]))
+        self.assertEqual(self.path.read_bytes(), b"changed externally")
+        os.write(master, b"/exit\n")
+        self.assertEqual(proc.wait(timeout=5), 0)
 
     def test_missing_or_partial_read_denies_replacement_and_edit(self):
         for reading in (None, {"path": self.doc, "limit": 1}, {"path": self.doc, "offset": 2}):

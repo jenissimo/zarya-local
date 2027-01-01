@@ -180,6 +180,8 @@ The previous file stays under `.zarya-recovery/` beside the target. The client p
 
 In an interactive project session, `/recovery PATH BACKUP-NAME` compares the current file with one explicitly named `.zarya-…tmp` copy in its sibling recovery directory. It reports whether their contents matched during inspection; it does not show either file to the model or modify them. The copy name does not prove which file or task produced it, or that a swap completed. Copies can change after inspection, so review them before any manual action.
 
+For the latest completed ordinary task, `/undo` can reverse exactly one confirmed replacement when the task attempted no other writes. `/redo` reapplies it. Both require a foreground terminal and an explicit `yes`, retain another recovery copy, and recheck the current file and replacement permission immediately before the exchange. A changed file or uncertain exchange stops the operation. This limited proof is held only in memory, is discarded on a new task or changed access, and is unavailable for Lua profiles, sandbox builds and reviewed SPEC or intent tasks. It does not survive restart or provide task-wide recovery.
+
 The exchange is atomic for a pair of names. The surrounding checks cannot prevent another process from modifying or moving files at the same time. If a post-exchange check fails, the original may be in the recovery directory and the destination may already have changed. The client stops without automatically retrying the write.
 
 ## Saving project conversations
