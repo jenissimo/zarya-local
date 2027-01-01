@@ -43,7 +43,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding-top:12px;font-si
 </style>
 <main>
 <header><div class="logo"><svg viewBox="0 0 26 26" aria-hidden="true"><path d="M11 0h4v5l5-3 3 3-3 5h6v5h-6l3 5-3 3-5-3v6h-4v-6l-5 3-3-3 3-5H0v-5h6L3 5l3-3 5 3z" fill="currentColor"/><path fill="#ffe3aa" d="M9 9h8v8H9z"/></svg>ЗАРЯ <span class="eyebrow">/ профилирование</span></div>
-<div class="keys"><span class="a">Rust · исходный</span><span class="b">Blood + Rust · новый</span></div></header>
+<div class="keys"><span class="a">Rust · исходный</span><span class="b">Blood · новый</span></div></header>
 <h1>Одна задача, два клиента</h1>
 <p class="dim">100 000 событий JSONL. Посчитать ошибки по четырём сервисам, сохранить результат и прочитать его обратно. Входной файл должен остаться неизменным.</p>
 <nav id="modes" aria-label="Условия измерения"></nav>
@@ -57,7 +57,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding-top:12px;font-si
 <div class="spark"><svg id="plot" viewBox="0 0 930 235" role="img" aria-label="Память во время выполнения задачи"></svg></div></div>
 <details><summary>Длительность отдельных вызовов в выбранной паре</summary><div class="scroll"><table id="steps"></table></div></details>
 </section>
-<section><div class="row"><h2>Все измерения</h2><select id="stat" aria-label="Статистика"><option value="median">Медиана</option><option value="mean">Среднее</option><option value="max">Максимум</option><option value="min">Минимум</option></select></div>
+<section><div class="row"><h2>Все измерения</h2><select id="stat" aria-label="Статистика"><option value="median">Медиана</option><option value="p95">95-й перцентиль</option><option value="mean">Среднее</option><option value="max">Максимум</option><option value="min">Минимум</option></select></div>
 <div class="scroll"><table id="matrix"></table></div>
 <p class="dim" id="notes"></p>
 </section>
@@ -80,16 +80,17 @@ function stat(nums,what='median'){
  const s=nums.filter(Number.isFinite).sort((a,b)=>a-b),n=s.length;
  if(!n)return null;
  if(what==='min')return s[0]; if(what==='max')return s[n-1];
+ if(what==='p95')return s[Math.ceil(n*.95)-1];
  if(what==='mean')return s.reduce((a,b)=>a+b,0)/n;
  return (s[Math.floor(n/2)]+s[Math.floor((n-1)/2)])/2;
 }
 function label(h,i){
- const t=h.live?'Glimmer · xhigh':'Сценарий · 7 вызовов';
+ const t=h.live?(h.spec_sha256?'Glimmer · SPEC.md · xhigh':'Glimmer · xhigh'):'Сценарий · 7 вызовов';
  return t+(h.shared_lua?' · общий Lua':'')+(h.counters_only?' без опроса':'')+(h.counters_only===undefined?' · пилот':'');
 }
 let current=0,selected=1,pairs,valid,h;
 const diff=(fn,what='median')=>[0,1].map(c=>stat(valid.map(p=>fn(p[c])),what));
-const heading='<tr><th>Показатель</th><th class="a">Rust</th><th class="b">Blood + Rust</th><th>Изменение</th><th class="scale"></th></tr>';
+const heading='<tr><th>Показатель</th><th class="a">Rust</th><th class="b">Blood</th><th>Изменение</th><th class="scale"></th></tr>';
 function bars(a,b){
  let max=Math.max(a,b,.00001);
  return '<td class="scale">'+[a,b].map((v,i)=>'<div class="mini" style="width:'+Math.min(100,100*v/max)+'%;background:var(--'+(i?'b':'a')+')"></div>').join('')+'</td>';
@@ -97,10 +98,16 @@ function bars(a,b){
 function matrix(){
  let t=heading;
  function group(s){t+='<tr class="group"><th colspan="5">'+s+'</th></tr>'}
- function line(label,fn,n=1){
-  const [a,b]=diff(fn,$('stat').value);
+ function values(label,[a,b],n){
   if(a==null&&b==null)return;
   t+='<tr><td>'+label+'</td><td>'+fmt(a,n)+'</td><td>'+fmt(b,n)+'</td><td>'+delta(a,b)+'</td>'+bars(a,b)+'</tr>';
+ }
+ function line(label,fn,n=1){values(label,diff(fn,$('stat').value),n)}
+ function toolCalls(name,mode){
+  return [0,1].map(client=>stat(valid.flatMap(pair=>{
+   const calls=pair[client].metrics.steps.filter(step=>step.kind===name&&step.ok===true);
+   return (mode==='first'?calls.slice(0,1):calls.slice(1)).map(step=>step.ms);
+  }),$('stat').value));
  }
  group('Время · мс');
  line('От запуска до выхода',r=>r.wall_ms);
@@ -116,6 +123,11 @@ function matrix(){
  const names=new Set(valid.flat(1).flatMap(r=>Object.keys(r.metrics.tools)));
  group('Инструменты · сумма за попытку, мс');
  for(let name of [...names].sort())line(safe(name),r=>r.metrics.tools[name]??0,2);
+ group('Инструменты · отдельные вызовы, мс');
+ for(let name of [...names].sort()){
+  values(safe(name)+' · первый',toolCalls(name,'first'),2);
+  values(safe(name)+' · повторный',toolCalls(name,'repeat'),2);
+ }
  group('Работа агента');
  line('Запросы',r=>r.metrics.model_calls);
  line('Вызовы инструментов',r=>r.metrics.tool_calls);
@@ -158,7 +170,7 @@ function matrix(){
  $('matrix').innerHTML=t;
 }
 function pairTable(){
- let html='<tr><th>Пара</th><th class="a">Rust</th><th class="b">Blood + Rust</th><th>Δ</th><th>Вызовы</th><th>'+(h.live?'Токены':'Совпадение')+'</th><th>Проверка</th></tr>';
+ let html='<tr><th>Пара</th><th class="a">Rust</th><th class="b">Blood</th><th>Δ</th><th>Вызовы</th><th>'+(h.live?'Токены':'Совпадение')+'</th><th>Проверка</th></tr>';
  pairs.forEach((p,i)=>{
   const a=p[0],b=p[1],ok=a.ok&&b.ok;
   const show=r=>fmt(sec(r.wall_ms),3)+' с';
@@ -210,7 +222,7 @@ function display(index){
  const missed=s.rows.filter(r=>r.pair&&(Object.keys(r.profiler.diagnostics).length||r.gpu?.errors.length)).length;
  const pending=[0,1].map(i=>s.rows.filter(r=>r.pair&&r.client===i&&r.metrics.preservation_unverified).length);
  $('notes').textContent=(h.live?'¹ От начала первого запроса до первого фрагмента, включая рассуждение. Уведомления о непроверенной сохранности данных у Rust и Blood — '+pending.join(' и ')+'. ':'')+(missed?'В '+missed+' запусках некоторые счётчики были недоступны. ':'')+'Каждая строка агрегируется независимо. Суммы длительностей могут перекрываться.';
- $('identity').innerHTML=['Rust','Blood + Rust'].map((nm,i)=>'<p>'+nm+' · '+fmt(h.client_bytes[i],0)+' байт<br><code>'+safe(h.sha256[i])+'</code></p>').join('')+'<p>Входной файл<br><code>'+safe(h.input_sha256)+'</code></p><p>Эталон<br><code>'+safe(JSON.stringify(h.counts))+'</code></p>';
+ $('identity').innerHTML=['Rust','Blood'].map((nm,i)=>'<p>'+nm+' · '+fmt(h.client_bytes[i],0)+' байт<br><code>'+safe(h.sha256[i])+'</code></p>').join('')+'<p>Входной файл<br><code>'+safe(h.input_sha256)+'</code></p><p>Эталон<br><code>'+safe(JSON.stringify(h.counts))+'</code></p>';
  matrix();pairTable();detail();
 }
 series.forEach((s,i)=>{const b=document.createElement('button');b.textContent=label(s.header,i);b.onclick=()=>display(i);$('modes').appendChild(b)});
