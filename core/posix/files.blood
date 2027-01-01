@@ -9,6 +9,13 @@ priv shareable extern service ProjectFs {
     fn build_run(fd: i32, @ptr bwrap: [u8], bwrap_len: u64, @ptr cmd: [u8], cmd_len: u64,
                  timeout: u32, @ptr bundle: [u8], size: u64, @ptr mut out: [u8], cap: u64) -> i64 = "zarya_build_run"
     fn publish(fd: i32, @ptr path: [u8], path_len: u64, @ptr data: [u8], size: u64) -> i32 = "zarya_publish_new"
+    fn publish_held(fd: i32, @ptr path: [u8], path_len: u64, @ptr data: [u8], size: u64,
+                    @ptr mut version: [u8], cap: u64) -> i32 = "zarya_publish_held"
+    fn park_created(fd: i32, @ptr path: [u8], path_len: u64, held: i32, @ptr expected: [u8], len: u64,
+                    @ptr token: [u8], token_len: u64, @ptr mut backup: [u8], backup_cap: u64,
+                    @ptr mut version: [u8], version_cap: u64) -> i32 = "zarya_park_created"
+    fn hold_parked(fd: i32, @ptr path: [u8], path_len: u64, @ptr backup: [u8], backup_len: u64,
+                   @ptr expected: [u8], len: u64) -> i32 = "zarya_hold_parked"
     fn hold(fd: i32, @ptr path: [u8], path_len: u64, @ptr expected: [u8], size: u64) -> i32 = "zarya_hold_version"
     fn swap_file(fd: i32, @ptr path: [u8], path_len: u64, held: i32, @ptr expected: [u8], old_size: u64,
                  @ptr data: [u8], size: u64, @ptr mut backup: [u8], room: u64,

@@ -177,7 +177,7 @@ class PosixCreate(unittest.TestCase):
         name = "denied.txt"
         before = self.snapshot()
         modes = [("--read-only", "--allow-write", name), ("--private", "--allow-write", name),
-                 ("--allow-write", name, "--sandbox", "--allow-output", "build"), ("--allow-write", name, "--protect"),
+                 ("--allow-write", name, "--sandbox", "--allow-output", "build"), ("--allow-write", name, "--protect", "--read-only"),
                  ("--allow-write", name, "--allow", "."), ("--allow-write", name, "--trust-project")]
         for flags in modes:
             with self.subTest(flags=flags):

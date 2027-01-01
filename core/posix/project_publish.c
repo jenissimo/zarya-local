@@ -43,12 +43,15 @@ static int publish_data(int fd, const uint8_t *data, size_t len) {
     return !fsync(fd);
 }
 
+static int replace_attrs_clear(int fd);
+static void undo_version_bytes(const struct stat *s, uint8_t *out);
+
 // 0: published and fsynced; 1: name was linked but post-check, cleanup or
 // fsync failed (caller must treat the destination as potentially present);
 // -1: no link reported. No parent directories are created. The caller owns
 // root, obtained from zarya_root, and must also enforce Blood path policy.
-int32_t zarya_publish_new(int32_t root, const uint8_t *path, uint64_t path_len,
-                          const uint8_t *data, uint64_t data_len) {
+static int32_t publish_new_internal(int32_t root, const uint8_t *path, uint64_t path_len,
+                          const uint8_t *data, uint64_t data_len, int *published, uint8_t *version) {
     if (!path || !path_len || path_len>Z_PATH_MAX || data_len>Z_PUBLISH_LIMIT ||
         (!data && data_len)) return -1;
     struct policy policy;
@@ -57,7 +60,7 @@ int32_t zarya_publish_new(int32_t root, const uint8_t *path, uint64_t path_len,
     int base=open_child(root,root,".",1);
     if (base<0) return -1;
     w.fd[w.count++]=base;
-    int result=-1, temp=-1;
+    int result=-1, temp=-1, actual=-1;
     char leaf[256], parent_path[Z_PATH_MAX+1], dest[Z_PATH_MAX+1];
 #ifdef __APPLE__
     char stage[64]="";
@@ -114,13 +117,26 @@ int32_t zarya_publish_new(int32_t root, const uint8_t *path, uint64_t path_len,
     // A descriptor from O_TMPFILE retains its anonymous /proc path after
     // linking. Check the actual published name via a new, no-follow handle.
     if (fsync(parent) || !walk_ok(&w) || !policy_fd(&policy,parent)) goto done;
-    int actual=open_child(root,parent,leaf,0);
+    actual=open_child(root,parent,leaf,0);
     if (actual<0) goto done;
     struct stat staged,installed;
     if (!fstat(temp,&staged) && !fstat(actual,&installed) && same_id(&staged,&installed) &&
         policy_fd(&policy,actual) && publish_check_data(actual,data,(size_t)data_len,1) &&
-        publish_same_entry(parent,leaf,temp) && walk_ok(&w) && policy_fd(&policy,parent)) result=0;
-    if (close(actual)) result=1;
+        publish_same_entry(parent,leaf,temp) && walk_ok(&w) && policy_fd(&policy,parent)) {
+        if (!published) result=0;
+        else {
+            struct stat before,after;
+            if (!fstat(actual,&before) && before.st_uid==geteuid() &&
+                (before.st_mode & 07777)==0600 && replace_attrs_clear(actual) &&
+                publish_check_data(actual,data,(size_t)data_len,1) && !fstat(actual,&after) &&
+                unchanged(&before,&after) && before.st_uid==after.st_uid && before.st_gid==after.st_gid &&
+                replace_attrs_clear(actual) && publish_same_entry(parent,leaf,actual) &&
+                walk_ok(&w) && policy_fd(&policy,parent) && policy_fd(&policy,actual)) {
+                undo_version_bytes(&after,version);
+                result=0;
+            }
+        }
+    }
 done:
 #ifdef __APPLE__
     // Do not deliberately remove a different inode if a staging name changed.
@@ -129,7 +145,23 @@ done:
 #endif
     if (temp>=0 && close(temp) && result==0) result=1;
     close_walk(&w);
+    if (result==0 && published) { *published=actual; actual=-1; }
+    if (actual>=0 && close(actual) && result==0) result=1;
     return result;
+}
+
+int32_t zarya_publish_new(int32_t root, const uint8_t *path, uint64_t path_len,
+                          const uint8_t *data, uint64_t data_len) {
+    return publish_new_internal(root,path,path_len,data,data_len,NULL,NULL);
+}
+
+// Transfer the exact checked destination descriptor only after durable link.
+int32_t zarya_publish_held(int32_t root, const uint8_t *path, uint64_t path_len,
+    const uint8_t *data, uint64_t data_len, uint8_t *version, uint64_t cap) {
+    if (!version || cap!=48) return -1;
+    int fd=-1;
+    int result=publish_new_internal(root,path,path_len,data,data_len,&fd,version);
+    return result==0 ? fd : result==-1 ? -1 : -2;
 }
 
 // An open descriptor pins the inode, not its contents: a different process
@@ -380,6 +412,112 @@ static int undo_version_matches(const struct stat *st, const uint8_t *expected, 
     for (size_t i=0;i<sizeof token;i++)
         if (expected[2*i]!=(uint8_t)hex[token[i]>>4] || expected[2*i+1]!=(uint8_t)hex[token[i]&15]) return 0;
     return 1;
+}
+
+// A parked name is never inferred from a user-controlled path component.
+static int parked_name(const uint8_t *raw, uint64_t len, char out[44]) {
+    if (!raw || len!=43 || memcmp(raw,".zarya-",7) || memcmp(raw+39,".tmp",4)) return 0;
+    for (size_t i=7;i<39;i++)
+        if (!((raw[i]>='0' && raw[i]<='9') || (raw[i]>='a' && raw[i]<='f'))) return 0;
+    memcpy(out,raw,43); out[43]=0;
+    return 1;
+}
+
+// Check the recovery directory path before creating it and the exact
+// prospective parked name before moving anything into it.
+static int park_policy(const struct policy *p, int parent, const char *name) {
+    char base[Z_PATH_MAX+1], path[Z_PATH_MAX+1];
+    if (!fd_path(parent,base)) return 0;
+    int n=snprintf(path,sizeof path,"%s/.zarya-recovery",base);
+    if (n<0 || (size_t)n>=sizeof path || !within(path,p->root) || blocked(p,path)) return 0;
+    if (!name) return 1;
+    size_t used=(size_t)n;
+    n=snprintf(path+used,sizeof path-used,"/%s",name);
+    return n>=0 && (size_t)n<sizeof path-used && !blocked(p,path);
+}
+
+static int missing_entry(int parent, const char *leaf) {
+    struct stat st;
+    return fstatat(parent,leaf,&st,AT_SYMLINK_NOFOLLOW)<0 && errno==ENOENT;
+}
+
+static int park_noreplace(int parent, const char *leaf, int dir, const char *name) {
+#ifdef __APPLE__
+    return renameatx_np(parent,leaf,dir,name,RENAME_EXCL)==0;
+#else
+    return syscall(SYS_renameat2,parent,leaf,dir,name,1u)==0;
+#endif
+}
+
+// Return 0 only after the original was moved and both directories synced.
+// After any post-move failure return -2 and retain the backup for inspection.
+int32_t zarya_park_created(int32_t root, const uint8_t *path, uint64_t path_len,
+    int32_t held, const uint8_t *expected, uint64_t len, const uint8_t *token, uint64_t token_len,
+    uint8_t *backup, uint64_t backup_cap, uint8_t *version, uint64_t version_cap) {
+    if (held<0 || (!expected && len) || len>Z_PUBLISH_LIMIT || !token || token_len!=96 ||
+        !backup || backup_cap<44 || !version || version_cap!=48) return -1;
+    backup[0]=0;
+    struct policy p; struct walk w={0}; char leaf[256], name[44];
+    int dir=-1, result=-1; struct stat original, now;
+    if (!replace_parent(root,path,path_len,&p,&w,leaf)) goto done;
+    int parent=w.fd[w.count-1];
+    if (!policy_fd(&p,held) || !publish_same_entry(parent,leaf,held) ||
+        !replace_matches(held,expected,(size_t)len,&original) || original.st_uid!=geteuid() ||
+        (original.st_mode & 07777)!=0600 || !undo_version_matches(&original,token,(size_t)token_len) ||
+        !replace_writeable(parent,leaf,held)) goto done;
+    if (!park_policy(&p,parent,NULL)) goto done;
+    dir=replace_open_dir(root,parent);
+    if (dir<0 || !policy_fd(&p,dir)) goto done;
+    unsigned char random[16]; static const char hex[]="0123456789abcdef";
+    if (!replace_random(random,sizeof random)) goto done;
+    memcpy(name,".zarya-",7);
+    for (size_t i=0;i<sizeof random;i++) { name[7+2*i]=hex[random[i]>>4]; name[8+2*i]=hex[random[i]&15]; }
+    memcpy(name+39,".tmp",5);
+    if (!park_policy(&p,parent,name) || !replace_dir_ok(parent,dir) || !policy_fd(&p,dir) || !replace_gitignore(dir,0) || !walk_ok(&w) ||
+        !policy_fd(&p,parent) || !publish_same_entry(parent,leaf,held) ||
+        !replace_matches(held,expected,(size_t)len,&now) || !unchanged(&original,&now) ||
+        original.st_uid!=now.st_uid || original.st_gid!=now.st_gid ||
+        !undo_version_matches(&now,token,(size_t)token_len) || !replace_writeable(parent,leaf,held)) goto done;
+    if (!park_noreplace(parent,leaf,dir,name)) goto done;
+    result=-2;
+    memcpy(backup,name,44);
+    if (!replace_dir_ok(parent,dir) || !policy_fd(&p,dir) || !replace_gitignore(dir,0) || !publish_same_entry(dir,name,held) ||
+        !policy_fd(&p,held) || !missing_entry(parent,leaf) || !walk_ok(&w) || !policy_fd(&p,parent) ||
+        !replace_matches(held,expected,(size_t)len,&now) || !replace_post_same(&original,&now) ||
+        fsync(dir) || fsync(parent)) goto done;
+    if (!replace_dir_ok(parent,dir) || !policy_fd(&p,dir) || !replace_gitignore(dir,0) || !publish_same_entry(dir,name,held) ||
+        !policy_fd(&p,held) || !missing_entry(parent,leaf) || !walk_ok(&w) || !policy_fd(&p,parent) ||
+        !replace_matches(held,expected,(size_t)len,&now) || !replace_post_same(&original,&now)) goto done;
+    undo_version_bytes(&now,version);
+    result=0;
+done:
+    if (dir>=0 && close(dir) && result==0) result=-2;
+    close_walk(&w);
+    return result;
+}
+
+int32_t zarya_hold_parked(int32_t root, const uint8_t *path, uint64_t path_len,
+    const uint8_t *backup, uint64_t backup_len, const uint8_t *expected, uint64_t len) {
+    if ((!expected && len) || len>Z_PUBLISH_LIMIT) return -1;
+    char name[44], leaf[256]; struct policy p; struct walk w={0};
+    int dir=-1, fd=-1; struct stat st;
+    if (!parked_name(backup,backup_len,name) || !replace_parent(root,path,path_len,&p,&w,leaf)) goto done;
+    int parent=w.fd[w.count-1];
+    if (!missing_entry(parent,leaf)) goto done;
+    dir=openat(parent,".zarya-recovery",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (dir<0 || !mount_ok(root,dir) || !replace_dir_ok(parent,dir) || !policy_fd(&p,dir) ||
+        !park_policy(&p,parent,name) || !replace_gitignore(dir,0)) goto done;
+    fd=open_child(root,dir,name,0);
+    if (fd<0 || !policy_fd(&p,fd) || !replace_matches(fd,expected,(size_t)len,&st) || st.st_uid!=geteuid() ||
+        (st.st_mode & 07777)!=0600 || !publish_same_entry(dir,name,fd) || !replace_dir_ok(parent,dir) ||
+        !replace_gitignore(dir,0) || !missing_entry(parent,leaf) || !walk_ok(&w) || !policy_fd(&p,parent)) {
+        if (fd>=0) close(fd);
+        fd=-1;
+    }
+done:
+    if (dir>=0 && close(dir) && fd>=0) { close(fd); fd=-1; }
+    close_walk(&w);
+    return fd;
 }
 
 // -1: no swap; 0: swapped and checked; 2: swapped but conflicted or not

@@ -7,6 +7,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "@indirect", "zpl_open", "zpl_step", "zpl_close", "zarya_profiles", "zarya_root", "zarya_inspect", "zarya_release", "zarya_publish_new",
+            "zarya_publish_held", "zarya_park_created", "zarya_hold_parked",
             "zarya_hold_version", "zarya_replace_version_held", "zarya_same_version", "zarya_undo_version", "zarya_undo_parent", "zarya_recovery_compare",
             "zarya_filter_run", "zarya_build_run",
             "zarya_interrupt_begin", "zarya_interrupt_poll", "zarya_interrupt_end",

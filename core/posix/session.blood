@@ -80,7 +80,11 @@ priv fn posix_undo_save(slot: PosixUndoSlot, undo: PosixUndo) -> bool needs { Po
     if slot.fd < 0 || !undo.ready { return true }
     if undo.items.is_empty() || undo.items.len() > POSIX_UNDO_FILES { return false }
     let payload = std.bytes.Bytes.new()
-    payload.push_str("[2,")
+    // Keep v2 for replacement-only groups. A v3 creation carries an
+    // additional backup name (empty until undo), including empty files.
+    let creations = false
+    for item in undo.items { if item.created { creations = true } }
+    payload.push_str(if creations { "[3," } else { "[2," })
     std.json.push_str_bytes(mut payload, slot.cwd)
     payload.push_str(if undo.undone { ",1,[" } else { ",0,[" })
     for i in 0..undo.items.len() {
@@ -95,7 +99,12 @@ priv fn posix_undo_save(slot: PosixUndoSlot, undo: PosixUndo) -> bool needs { Po
         std.json.push_str_bytes(mut payload, item.after)
         payload.push_byte(',')
         std.json.push_str_bytes(mut payload, item.token)
+        if item.created {
+            payload.push_byte(',')
+            std.json.push_str_bytes(mut payload, item.parked)
+        }
         payload.push_byte(']')
+        if payload.len() + 34 > UNDO_RECORD_BYTES { return false }
     }
     payload.push_str("]]")
     let record = std.bytes.Bytes.new()
@@ -104,23 +113,28 @@ priv fn posix_undo_save(slot: PosixUndoSlot, undo: PosixUndo) -> bool needs { Po
     record.len() <= UNDO_RECORD_BYTES && PosixStore.undo_write(slot.dir, slot.fd, record.view_of(), record.len()) == 0
 }
 
-priv fn posix_record_item(row: std.json.DocNode, offset: u64, editable: [str]) -> Option<PosixReplacement> {
+priv fn posix_record_item(row: std.json.DocNode, offset: u64, settings: Options, created: bool, undone: bool) -> Option<PosixReplacement> {
     let path = (row.at(offset) ?? return .None).as_str() ?? return .None
     let before = (row.at(offset + 1) ?? return .None).as_str() ?? return .None
     let after = (row.at(offset + 2) ?? return .None).as_str() ?? return .None
     let token = (row.at(offset + 3) ?? return .None).as_str() ?? return .None
-    if !posix_editable(editable, path) || before.len() > TOOL_BYTES || after.len() > TOOL_BYTES ||
-       before == after || token.len() != 96 { return .None }
+    if token.len() != 96 || !posix_item_granted(settings, path, created) { return .None }
+    let parked = ""
+    if created {
+        if before != "" || after.len() > POSIX_CREATE_ARGS || after.contains("\x00") { return .None }
+        parked = (row.at(4) ?? return .None).as_str() ?? return .None
+        if (undone && !posix_backup_name(parked)) || (!undone && parked != "") { return .None }
+    } else if before.len() > TOOL_BYTES || after.len() > TOOL_BYTES || before == after { return .None }
     for i in 0..token.len() {
         let c = token.byte(i)
         if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return .None }
     }
-    .Some(PosixReplacement { path, before, after, token })
+    .Some(PosixReplacement { path, before, after, token, created, parked })
 }
 
 // Reading historical bytes grants no right to apply them. Only restore
 // can bind the record to a live descriptor and set ready.
-priv fn posix_saved_record(slot: PosixUndoSlot, editable: [str]) -> Option<PosixUndo>
+priv fn posix_saved_record(slot: PosixUndoSlot, settings: Options) -> Option<PosixUndo>
     needs { PosixStore, ProjectFs, SseHost }
 {
     let empty: [u8; 0] = []
@@ -140,10 +154,12 @@ priv fn posix_saved_record(slot: PosixUndoSlot, editable: [str]) -> Option<Posix
         let home = (root.at(0) ?? return .None).as_str() ?? return .None
         let mode = (root.at(5) ?? return .None).as_u64() ?? return .None
         if home != slot.cwd || mode > 1 { return .None }
-        let item = posix_record_item(root, 1, editable) ?? return .None
+        let item = posix_record_item(root, 1, settings, false, mode == 1) ?? return .None
         return .Some(PosixUndo { items: [item], undone: mode == 1 })
     }
-    if root.len() != 4 || (root.at(0) ?? return .None).as_u64() != .Some(2u64) { return .None }
+    if root.len() != 4 { return .None }
+    let schema = (root.at(0) ?? return .None).as_u64() ?? return .None
+    if schema != 2 && schema != 3 { return .None }
     let home = (root.at(1) ?? return .None).as_str() ?? return .None
     let mode = (root.at(2) ?? return .None).as_u64() ?? return .None
     let rows = root.at(3) ?? return .None
@@ -151,18 +167,19 @@ priv fn posix_saved_record(slot: PosixUndoSlot, editable: [str]) -> Option<Posix
     let saved = PosixUndo { undone: mode == 1 }
     let it = rows.elems()
     while it.next(rows) is .Some(row) {
-        if !row.is_array() || row.len() != 4 { return .None }
-        let item = posix_record_item(row, 0, editable) ?? return .None
+        let created = schema == 3 && row.len() == 5
+        if !row.is_array() || (row.len() != 4 && !created) { return .None }
+        let item = posix_record_item(row, 0, settings, created, mode == 1) ?? return .None
         if posix_undo_index(saved, item.path) is .Some(_) { return .None }
         saved.items.push(move item)
     }
     .Some(move saved)
 }
 
-priv fn posix_undo_restore(slot: PosixUndoSlot, project: ProjectRoot, editable: [str]) -> Option<PosixUndo>
+priv fn posix_undo_restore(slot: PosixUndoSlot, project: ProjectRoot, settings: Options) -> Option<PosixUndo>
     needs { PosixStore, ProjectFs, SseHost }
 {
-    let saved = posix_saved_record(slot, editable) ?? return .None
+    let saved = posix_saved_record(slot, settings) ?? return .None
     for i in 0..saved.items.len() {
         let fd = posix_undo_hold(project, saved.items[i], saved.undone)
         if fd < 0 { posix_reset_undo(mut saved); return .None }

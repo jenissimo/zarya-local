@@ -121,11 +121,29 @@ priv fn posix_parse_create(row: std.json.DocNode, paths: [str]) -> Option<PosixC
 // than -1 may mean the new file was installed but durability or verification
 // could not be confirmed; it must never be retried automatically.
 priv fn posix_create(project: ProjectRoot, call: PosixCreate, mut uncertain: bool) -> str needs { ProjectFs } {
+    let unused = PosixUndo {}
+    posix_create_tracked(project, call, mut uncertain, mut unused)
+}
+
+priv fn posix_create_tracked(project: ProjectRoot, call: PosixCreate, mut uncertain: bool, mut undo: PosixUndo) -> str needs { ProjectFs } {
     if uncertain { return "error: a previous file creation is unconfirmed. Stop and inspect the project." }
     let path = posix_create_name(call.path) ?? return "error: invalid create path"
     if call.content.len() > PROJECT_BYTES || call.content.contains("\x00") { return "error: invalid create content" }
-    let code = ProjectFs.publish(project.fd, path, path.len(), call.content, call.content.len())
-    if code == 0 { return "Successfully created $path." }
+    // A later reopen by pathname cannot prove which inode we published.
+    // Profiles and reviewed drafts use the untracked entry point above.
+    let track = undo.attempts == undo.confirmed + 1 && undo.items.len() < POSIX_UNDO_FILES &&
+                posix_undo_index(undo, path) is .None && call.content.len() <= POSIX_CREATE_ARGS
+    let version: [u8; 48] = [0; 48]
+    let code = if track {
+        ProjectFs.publish_held(project.fd, path, path.len(), call.content, call.content.len(), mut version, 48)
+    } else { ProjectFs.publish(project.fd, path, path.len(), call.content, call.content.len()) }
+    if track && code >= 0 {
+        undo.items.push(PosixReplacement { path: path.clone(), fd: code, token: std.enc.hex_str_in(version, .Lower),
+                                          before: "", after: call.content.clone(), created: true })
+        undo.confirmed += 1
+        return "Successfully created $path."
+    }
+    if !track && code == 0 { return "Successfully created $path." }
     if code == -1 { return "error: cannot create file; destination exists or is inaccessible." }
     uncertain = true
     "error: file creation could not be confirmed. Stop and inspect the project."

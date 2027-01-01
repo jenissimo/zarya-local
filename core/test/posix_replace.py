@@ -50,10 +50,11 @@ class PosixReplace(unittest.TestCase):
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         return [p.read_bytes() for p in folder.iterdir() if p.name != ".gitignore"]
 
-    def protected_command(self, verb, marker, confirm=False, paths=None, before_confirm=None, limit=None):
+    def protected_command(self, verb, marker, confirm=False, paths=None, before_confirm=None, limit=None, writes=()):
         master, slave = os.openpty()
         try:
             grants = [part for path in (paths if paths is not None else [self.doc]) for part in ("--allow-edit", path)]
+            grants += [part for path in writes for part in ("--allow-write", path)]
             command = [str(self.exe), *grants, "--protect", "--interactive"]
             if limit is not None:
                 # Limit only this child. Make a staging write fail with EFBIG
@@ -196,6 +197,123 @@ class PosixReplace(unittest.TestCase):
         self.assertEqual(other.read_bytes(), b"second-after\n")
         return second, other
 
+    def make_created_task(self, text="created text\n"):
+        name = "created-undo.txt"
+        calls = [call("create", "write", {"path": name, "content": text}), wire.answer(FINAL)]
+        code, out, err, requests = self.execute(["--allow-write", name, "--protect", "-p", "-"], calls)
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(requests), len(calls))
+        path = self.work / name
+        self.assertEqual(path.read_bytes(), text.encode())
+        slot, = (self.home / "sessions").glob("*/recovery.slot")
+        record = slot.read_bytes()
+        self.assertEqual(record[:32], hashlib.sha256(record[32:]).digest())
+        self.assertEqual(json.loads(record[32:])[0], 3)
+        return name, path
+
+    def parked_creation(self, path, content):
+        folder = path.parent / ".zarya-recovery"
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        candidates = [p for p in folder.iterdir() if p.name != ".gitignore" and p.is_file() and p.read_bytes() == content]
+        self.assertEqual(len(candidates), 1)
+        return candidates[0]
+
+    def test_protected_creation_undo_redo_survives_restart(self):
+        name, path = self.make_created_task()
+        flags = ["--allow-write", name, "--protect", "--interactive"]
+        code, out, err, requests = self.execute(flags, [], "/diff --task\n/exit\n")
+        self.assertEqual((code, out, requests), (0, "", []), err)
+        self.assertIn("created text", err)
+        self.protected_command(b"/undo", b"Undo completed.", True, paths=[], writes=[name])
+        self.assertFalse(path.exists())
+        self.parked_creation(path, b"created text\n")
+        self.protected_command(b"/redo", b"Redo completed.", True, paths=[], writes=[name])
+        self.assertEqual(path.read_bytes(), b"created text\n")
+
+    def test_protected_empty_creation_undo_redo(self):
+        name, path = self.make_created_task("")
+        self.protected_command(b"/diff --task", b"[Empty file]", paths=[], writes=[name])
+        self.protected_command(b"/undo", b"Undo completed.", True, paths=[], writes=[name])
+        self.assertFalse(path.exists())
+        self.parked_creation(path, b"")
+        self.protected_command(b"/redo", b"Redo completed.", True, paths=[], writes=[name])
+        self.assertEqual(path.read_bytes(), b"")
+
+    def test_parked_creation_diff_and_credential_exclusion(self):
+        name, path = self.make_created_task()
+        self.protected_command(b"/undo", b"Undo completed.", True, paths=[], writes=[name])
+        self.protected_command(b"/diff", b"No visible changes.", paths=[], writes=[name])
+        self.protected_command(b"/diff --task", b"+created text", paths=[], writes=[name])
+        parked = self.parked_creation(path, b"created text\n")
+        self.env["NETRC"] = str(parked)
+        flags = ["--allow-write", name, "--protect", "--interactive"]
+        code, out, err, req = self.execute(flags, [], "/diff --task\n/exit\n")
+        self.assertEqual((code, out, req), (0, "", []), err)
+        self.assertIn("Cannot verify the retained creation", err)
+        self.assertNotIn("created text", err)
+        self.protected_command(b"/redo", b"Undo or redo is unavailable", paths=[], writes=[name])
+        self.assertFalse(path.exists())
+
+    def test_protected_mixed_creation_and_replacement(self):
+        name = "mixed-created.txt"
+        path = self.work / name
+        self.path.write_bytes(b"original\n")
+        calls = [call("read", "read", {"path": self.doc}),
+                 call("edit", "write", {"path": self.doc, "content": "edited\n"}),
+                 call("create", "write", {"path": name, "content": "new file\n"}), wire.answer(FINAL)]
+        flags = ["--allow-edit", self.doc, "--allow-write", name, "--protect"]
+        code, out, err, requests = self.execute([*flags, "-p", "-"], calls)
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(len(requests), len(calls))
+        slot, = (self.home / "sessions").glob("*/recovery.slot")
+        self.assertEqual(json.loads(slot.read_bytes()[32:])[0], 3)
+        code, out, err, requests = self.execute([*flags, "--interactive"], [], "/diff --task\n/exit\n")
+        self.assertEqual((code, out, requests), (0, "", []), err)
+        self.assertIn("-original", err)
+        self.assertIn("+edited", err)
+        self.assertIn("new file", err)
+        self.protected_command(b"/undo", b"Undo completed.", True, paths=[self.doc], writes=[name])
+        self.assertEqual(self.path.read_bytes(), b"original\n")
+        self.assertFalse(path.exists())
+        self.parked_creation(path, b"new file\n")
+        self.protected_command(b"/redo", b"Redo completed.", True, paths=[self.doc], writes=[name])
+        self.assertEqual(self.path.read_bytes(), b"edited\n")
+        self.assertEqual(path.read_bytes(), b"new file\n")
+
+    def test_protected_creation_refuses_wrong_grant_and_confirmation_race(self):
+        name, path = self.make_created_task()
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.", paths=[name])
+        self.assertEqual(path.read_bytes(), b"created text\n")
+        def substitute():
+            other = self.work / "other-version.tmp"
+            other.write_bytes(b"created text\n")
+            os.replace(other, path)
+        self.protected_command(b"/undo", b"File changed or is unavailable.", True,
+                               paths=[], writes=[name], before_confirm=substitute)
+        self.assertEqual(path.read_bytes(), b"created text\n")
+
+    def test_protected_creation_refuses_modified_file_before_confirmation(self):
+        name, path = self.make_created_task()
+        path.write_bytes(b"external edit\n")
+        self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.",
+                               paths=[], writes=[name])
+        self.assertEqual(path.read_bytes(), b"external edit\n")
+
+    def test_protected_creation_redo_refuses_late_arrival_and_parked_tampering(self):
+        name, path = self.make_created_task()
+        self.protected_command(b"/undo", b"Undo completed.", True, paths=[], writes=[name])
+        parked = self.parked_creation(path, b"created text\n")
+        self.protected_command(b"/redo", b"File changed or is unavailable.", True, paths=[], writes=[name],
+                               before_confirm=lambda: path.write_bytes(b"external arrival"))
+        self.assertEqual(path.read_bytes(), b"external arrival")
+        self.assertEqual(parked.read_bytes(), b"created text\n")
+        path.unlink()
+        self.protected_command(b"/redo", b"File changed or is unavailable.", True, paths=[], writes=[name],
+                               before_confirm=lambda: parked.write_bytes(b"tampered"))
+        self.assertFalse(path.exists())
+        self.assertEqual(parked.read_bytes(), b"tampered")
+
     def test_protected_multi_file_diff_undo_and_redo_after_restart(self):
         second, other = self.make_two_file_task()
         flags = ["--allow-edit", self.doc, "--allow-edit", second, "--protect", "--interactive"]
@@ -331,7 +449,7 @@ class PosixReplace(unittest.TestCase):
         self.assertEqual(len(slots), 1)
         with slots[0].open("r+b") as file:
             file.truncate(slots[0].stat().st_size - 1)
-        self.protected_command(b"/diff --task", b"No saved replacements")
+        self.protected_command(b"/diff --task", b"No saved file changes")
         self.protected_command(b"/undo", b"Undo or redo is unavailable for this task.")
         self.assertEqual(self.path.read_bytes(), b"replacement")
 

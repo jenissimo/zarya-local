@@ -371,6 +371,76 @@ static void version_tests(int root) {
     }
     assert(!closedir(failed) && leftovers==3);
 }
+
+static void created_tests(int root) {
+    const uint8_t *path=(const uint8_t *)"created";
+    const uint8_t *data=(const uint8_t *)"new";
+    uint8_t version[48], current[48], parked_version[48], backup[128]={0}, token[96];
+    static const char hex[]="0123456789abcdef";
+    assert(zarya_publish_held(root,path,7,data,3,version,47)==-1);
+    assert(zarya_publish_held(root,path,7,data,3,NULL,48)==-1);
+    inject=DATA_SYNC;
+    assert(zarya_publish_held(root,path,7,data,3,version,48)==-1);
+    inject=NONE;
+    assert(access("created",F_OK)<0 && errno==ENOENT);
+    int held=zarya_publish_held(root,path,7,data,3,version,48);
+    assert(held>=0 && zarya_undo_version(held,current,48)==1 && !memcmp(version,current,48));
+    assert(zarya_publish_held(root,path,7,data,3,current,48)==-1);
+    for (size_t i=0;i<48;i++) { token[2*i]=(uint8_t)hex[version[i]>>4]; token[2*i+1]=(uint8_t)hex[version[i]&15]; }
+    assert(zarya_park_created(root,path,7,held,data,3,token,95,backup,sizeof backup,parked_version,48)==-1);
+    assert(zarya_park_created(root,path,7,held,(const uint8_t *)"bad",3,token,96,backup,sizeof backup,parked_version,48)==-1);
+    token[0]=token[0]=='0' ? '1' : '0';
+    assert(zarya_park_created(root,path,7,held,data,3,token,96,backup,sizeof backup,parked_version,48)==-1);
+    token[0]=(uint8_t)hex[version[0]>>4];
+    version_equals("created","new",3,0600);
+    char cwd[Z_PATH_MAX+1], secret[Z_PATH_MAX+1];
+    assert(getcwd(cwd,sizeof cwd));
+    assert(snprintf(secret,sizeof secret,"%s/.zarya-recovery",cwd)>0);
+    assert(!setenv("NETRC",secret,1));
+    assert(zarya_park_created(root,path,7,held,data,3,token,96,backup,sizeof backup,parked_version,48)==-1);
+    assert(!unsetenv("NETRC"));
+    assert(zarya_park_created(root,path,7,held,data,3,token,96,backup,sizeof backup,parked_version,48)==0);
+    assert(strlen((const char *)backup)==43 && access("created",F_OK)<0 && errno==ENOENT);
+    assert(zarya_undo_version(held,current,48)==1 && !memcmp(parked_version,current,48));
+    assert(zarya_hold_parked(root,path,7,backup,42,data,3)==-1);
+    assert(zarya_hold_parked(root,(const uint8_t *)"../created",10,backup,43,data,3)==-1);
+    assert(zarya_hold_parked(root,path,7,backup,43,(const uint8_t *)"bad",3)==-1);
+    assert(snprintf(secret,sizeof secret,"%s/.zarya-recovery/%s",cwd,backup)>0);
+    assert(!setenv("NETRC",secret,1));
+    assert(zarya_hold_parked(root,path,7,backup,43,data,3)==-1);
+    assert(!unsetenv("NETRC"));
+    int parked=zarya_hold_parked(root,path,7,backup,43,data,3);
+    assert(parked>=0 && zarya_same_version(held,parked));
+    int fresh=zarya_publish_held(root,path,7,data,3,current,48);
+    assert(fresh>=0 && !zarya_same_version(parked,fresh));
+    assert(zarya_hold_parked(root,path,7,backup,43,data,3)==-1);
+    assert(!zarya_release(fresh) && !unlink("created"));
+    assert(!zarya_release(parked) && !zarya_release(held));
+    char saved[256];
+    assert(snprintf(saved,sizeof saved,".zarya-recovery/%s",backup)>0 && !unlink(saved));
+
+    // Substituting equal bytes at the public name cannot authorize parking.
+    held=zarya_publish_held(root,path,7,data,3,version,48);
+    assert(held>=0);
+    for (size_t i=0;i<48;i++) { token[2*i]=(uint8_t)hex[version[i]>>4]; token[2*i+1]=(uint8_t)hex[version[i]&15]; }
+    create_version("created-other","new",3,0600);
+    assert(!rename("created-other","created"));
+    assert(zarya_park_created(root,path,7,held,data,3,token,96,backup,sizeof backup,parked_version,48)==-1);
+    version_equals("created","new",3,0600);
+    assert(!zarya_release(held) && !unlink("created"));
+
+    // A post-move flush failure is uncertain and preserves the parked inode.
+    held=zarya_publish_held(root,path,7,data,3,version,48);
+    assert(held>=0);
+    for (size_t i=0;i<48;i++) { token[2*i]=(uint8_t)hex[version[i]>>4]; token[2*i+1]=(uint8_t)hex[version[i]&15]; }
+    inject=DIRECTORY_SYNC;
+    assert(zarya_park_created(root,path,7,held,data,3,token,96,backup,sizeof backup,parked_version,48)==-2);
+    inject=NONE;
+    assert(access("created",F_OK)<0 && errno==ENOENT);
+    assert(snprintf(saved,sizeof saved,".zarya-recovery/%s",backup)>0);
+    version_equals(saved,"new",3,0600);
+    assert(!zarya_release(held) && !unlink(saved));
+}
 #endif
 
 int main(void) {
@@ -431,6 +501,7 @@ int main(void) {
     parallel_create(root);
 #ifdef __linux__
     version_tests(root);
+    created_tests(root);
     assert(!unlink(".zarya-recovery/.gitignore"));
     assert(!rmdir(".zarya-recovery"));
 #endif

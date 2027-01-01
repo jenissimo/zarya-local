@@ -25,19 +25,19 @@ priv fn posix_diff(project: ProjectRoot, settings: Options, undo: PosixUndo, arg
     if settings.protect {
         let slot = posix_open_record(project, false) ?? return "Saved replacement missing, busy or inaccessible."
         defer posix_undo_close(slot)
-        let saved = posix_saved_record(slot, settings.editable.view_linear()) ?? return POSIX_DIFF_MISSING
+        let saved = posix_saved_record(slot, settings) ?? return POSIX_DIFF_MISSING
         return posix_diff_render(project, saved, task, name)
     }
-    if !undo.ready || !posix_undo_granted(undo, settings.editable.view_linear()) { return POSIX_DIFF_MISSING }
+    if !undo.ready || !posix_undo_granted(undo, settings) { return POSIX_DIFF_MISSING }
     posix_diff_render(project, undo, task, name)
 }
 
-priv const POSIX_DIFF_MISSING: str = "No saved replacements for this task and the current grants."
+priv const POSIX_DIFF_MISSING: str = "No saved file changes for this task and the current grants."
 
 priv fn posix_diff_render(project: ProjectRoot, saved: PosixUndo, task: bool, name: str) -> str needs { ProjectFs } {
     let out = std.bytes.Bytes.new()
-    let title = if task { "Latest replacements (original to saved result)." }
-                else { "Latest replacements (original to current file, including later edits)." }
+    let title = if task { "Latest file changes (original to saved result)." }
+                else { "Latest file changes (original to current file, including later edits)." }
     if !chat_diff_line(mut out, title) { return "Cannot format comparison." }
     let found = false
     let complete = true
@@ -45,20 +45,30 @@ priv fn posix_diff_render(project: ProjectRoot, saved: PosixUndo, task: bool, na
         let path = item.path
         if name != "" && name != path { continue }
         found = true
-        if !chat_diff_line(mut out, path) { complete = false; break }
-        if task {
+        if !chat_diff_line(mut out, if item.created { "New file  $path" } else { path.clone() }) { complete = false; break }
+        if item.created && saved.undone {
+            // The public name must still be absent and the parked inode
+            // must match. Do not inspect an unrelated arrival at that path.
+            let fd = posix_undo_hold(project, item, true)
+            if fd < 0 { return "Cannot verify the retained creation or its original path." }
+            let _ = ProjectFs.release(fd)
+            complete = if task { posix_created_diff(mut out, item.after) }
+                       else { chat_diff_line(mut out, "No visible changes.") }
+        } else if task {
             // Reapply credential exclusions and no-follow checks. Mode 0
             // with zero capacity returns 0 or -2 for a readable file.
             let empty: [u8; 0] = []
             let status = ProjectFs.inspect(project.fd, 0, path, path.len(), mut empty, 0)
             if status != 0 && status != -2 { return "Cannot safely read the current file." }
-            complete = chat_diff_text(mut out, item.before, item.after)
+            complete = if item.created { posix_created_diff(mut out, item.after) }
+                       else { chat_diff_text(mut out, item.before, item.after) }
         } else {
             let current = project_posix_bytes(project, 0, path, CHAT_DIFF_TEXT) catch {
                 ProjectLimit {} => return "Current file exceeds the comparison limit."
             }
             let data = current ?? return "Cannot safely read the current file."
-            complete = if std.bytes.eq(data.view_of(), item.before) { chat_diff_line(mut out, "No visible changes.") }
+            complete = if item.created { posix_created_diff(mut out, data.view_of()) }
+                       else if std.bytes.eq(data.view_of(), item.before) { chat_diff_line(mut out, "No visible changes.") }
                        else { chat_diff_text(mut out, item.before, data.view_of()) }
         }
         if !complete { break }
@@ -66,6 +76,26 @@ priv fn posix_diff_render(project: ProjectRoot, saved: PosixUndo, task: bool, na
     if !found { return POSIX_DIFF_MISSING }
     if !complete { out.push_str("[Comparison truncated.]") }
     out.into_str() ?? "Cannot format comparison."
+}
+
+// An absent file has zero lines. In particular an empty creation is a
+// real directory entry even though there is no text hunk to display.
+priv fn posix_created_diff(mut out: std.bytes.Bytes, data: [u8]) -> bool {
+    if data.len == 0 { return chat_diff_line(mut out, "[Empty file]") }
+    if data.len > CHAT_DIFF_TEXT || std.bytes.find_byte(data, 0, data.len, 0) != data.len {
+        return chat_diff_line(mut out, "[Binary or large file; content not shown.]")
+    }
+    let text = std.bytes.to_str(data) ?? return chat_diff_line(mut out, "[Non-UTF-8 file; content not shown.]")
+    let rows = if text.ends_with("\n") { 0u64 } else { 1u64 }
+    for i in 0..data.len { if data[i] == 10 { rows += 1 } }
+    if !chat_diff_line(mut out, "@@ -0,0 +1,$rows @@") { return false }
+    let count = 0u64
+    for line in std.text.split(text, "\n") {
+        if count == rows { break }
+        if count >= CHAT_DIFF_ROWS || !chat_diff_line(mut out, "+$line") { return false }
+        count += 1
+    }
+    true
 }
 
 // One task owns each held descriptor. Full reads are bounded by TOOL_BYTES,
@@ -79,14 +109,16 @@ priv struct PosixVersion {
 
 // One held publication per distinct path. Repeated edits may extend a
 // chain only if the prior publication is still the exact input to the swap.
-// A 128-call task needs at least one read and one replacement per file.
-priv const POSIX_UNDO_FILES: u64 = 64
+// Up to 128 calls. Each replacement requires a separate prior read.
+priv const POSIX_UNDO_FILES: u64 = 128
 priv struct PosixReplacement {
     path: str
     fd: i32 = -1
     token: str
     before: str
     after: str
+    created: bool = false
+    parked: str = ""
 }
 
 priv struct PosixUndo {
@@ -107,9 +139,14 @@ priv fn posix_undo_index(undo: PosixUndo, path: str) -> Option<u64> {
     .None
 }
 
-priv fn posix_undo_granted(undo: PosixUndo, editable: [str]) -> bool {
+priv fn posix_item_granted(settings: Options, path: str, created: bool) -> bool {
+    if created { return posix_editable(settings.writable.view_linear(), path) }
+    posix_editable(settings.editable.view_linear(), path)
+}
+
+priv fn posix_undo_granted(undo: PosixUndo, settings: Options) -> bool {
     if undo.items.is_empty() || undo.items.len() > POSIX_UNDO_FILES { return false }
-    for item in undo.items { if !posix_editable(editable, item.path) { return false } }
+    for item in undo.items { if !posix_item_granted(settings, item.path, item.created) { return false } }
     true
 }
 
@@ -118,7 +155,7 @@ priv fn posix_finish_undo(mut undo: PosixUndo, eligible: bool) needs { ProjectFs
     let i = undo.items.len()
     while i > 0 {
         i -= 1
-        if undo.items[i].before == undo.items[i].after {
+        if !undo.items[i].created && undo.items[i].before == undo.items[i].after {
             if undo.items.try_remove(i) is .Some(net_zero) { let _ = ProjectFs.release(net_zero.fd) }
         }
     }
@@ -244,8 +281,12 @@ priv fn posix_replace(project: ProjectRoot, change: FileChange, batch: u64,
 // Recheck the entire set before any exchange. The descriptor in each
 // item remains open during confirmation and through its own atomic swap.
 priv fn posix_undo_hold(project: ProjectRoot, item: PosixReplacement, redo: bool) -> i32 needs { ProjectFs } {
-    let expected = if redo { item.before.clone() } else { item.after.clone() }
-    let fd = ProjectFs.hold(project.fd, item.path, item.path.len(), expected, expected.len())
+    let fd = if item.created && redo {
+        ProjectFs.hold_parked(project.fd, item.path, item.path.len(), item.parked, item.parked.len(), item.after, item.after.len())
+    } else {
+        let expected = if redo { item.before.clone() } else { item.after.clone() }
+        ProjectFs.hold(project.fd, item.path, item.path.len(), expected, expected.len())
+    }
     if fd < 0 { return -1 }
     if (item.fd >= 0 && ProjectFs.same_version(fd, item.fd) != 1) || posix_undo_token(fd) != .Some(item.token.clone()) {
         let _ = ProjectFs.release(fd)
@@ -267,7 +308,7 @@ priv fn posix_undo_current(project: ProjectRoot, undo: PosixUndo) -> bool needs 
 priv fn posix_undo_apply(project: ProjectRoot, settings: Options, mut undo: PosixUndo, redo: bool, mut affected: bool) -> str
     needs { ProjectFs, std.sys.Stdio }
 {
-    if !undo.ready || undo.undone != redo || !posix_undo_granted(undo, settings.editable.view_linear()) {
+    if !undo.ready || undo.undone != redo || !posix_undo_granted(undo, settings) {
         return "Undo or redo is unavailable for this task."
     }
     undo.ready = false
@@ -286,6 +327,7 @@ priv fn posix_undo_apply(project: ProjectRoot, settings: Options, mut undo: Posi
 priv fn posix_undo_step(project: ProjectRoot, mut undo: PosixReplacement, redo: bool, mut affected: bool) -> str
     needs { ProjectFs, std.sys.Stdio }
 {
+    if undo.created { return posix_creation_step(project, mut undo, redo, mut affected) }
     let fd = undo.fd
     let expected = if redo { undo.before.clone() } else { undo.after.clone() }
     let target = if redo { undo.after.clone() } else { undo.before.clone() }
@@ -313,4 +355,49 @@ priv fn posix_undo_step(project: ProjectRoot, mut undo: PosixReplacement, redo: 
     undo.fd = code
     undo.token = std.enc.hex_str_in(version, .Lower)
     ""
+}
+
+// A successful undo retains the original inode in a private directory.
+// Redo publishes a new file with create-only semantics. Never consume or
+// overwrite a recovery copy, even if the caller no longer needs it.
+priv fn posix_creation_step(project: ProjectRoot, mut item: PosixReplacement, redo: bool, mut affected: bool) -> str
+    needs { ProjectFs, std.sys.Stdio }
+{
+    let path = item.path
+    let version: [u8; 48] = [0; 48]
+    if redo {
+        let parked = posix_undo_hold(project, item, true)
+        if parked < 0 { return "Retained file changed or destination is unavailable." }
+        defer { let _ = ProjectFs.release(parked) }
+        let fd = ProjectFs.publish_held(project.fd, path, path.len(), item.after, item.after.len(), mut version, 48)
+        if fd == -1 { return "Cannot recreate the file. Check whether the name is still free." }
+        affected = true
+        if fd < 0 { return "Creation unconfirmed. Inspect the destination and recovery copy." }
+        let _ = ProjectFs.release(item.fd)
+        item.fd = fd
+        item.parked = ""
+    } else {
+        let backup: [u8; 128] = [0; 128]
+        let status = ProjectFs.park_created(project.fd, path, path.len(), item.fd, item.after, item.after.len(),
+                                            item.token, item.token.len(), mut backup, 128, mut version, 48)
+        if status == -1 { return "Cannot move the file to recovery. Check its version and permissions." }
+        affected = true
+        let end = std.bytes.find_byte(backup, 0, 128, 0)
+        let name = std.bytes.to_str(backup[..end]) ?? ""
+        if !posix_backup_name(name) { return "Move unconfirmed. Inspect the destination and recovery directory." }
+        if !say("Retained $path in its sibling .zarya-recovery/$name", true) { return "Cannot display the recovery path." }
+        if status != 0 { return "Move unconfirmed. Inspect the destination and recovery directory." }
+        item.parked = name
+    }
+    item.token = std.enc.hex_str_in(version, .Lower)
+    ""
+}
+
+priv fn posix_backup_name(name: str) -> bool {
+    if name.len() != 43 || !name.starts_with(".zarya-") || !name.ends_with(".tmp") { return false }
+    for i in 7u64..39u64 {
+        let c = name.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
 }

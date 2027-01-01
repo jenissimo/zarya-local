@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ... [--protect]) [-p TEXT [--json] | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. --trust-project includes root AGENTS.md or CLAUDE.md as trusted instructions. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. With --allow-edit, --protect saves confirmed replacements for undo and redo across restarts. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
+priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | (--allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [--protect]) [-p TEXT [--json] | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. --trust-project includes root AGENTS.md or CLAUDE.md as trusted instructions. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. With file grants, --protect saves confirmed creations and replacements for undo and redo across restarts. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
 
 priv struct ProjectCall {
     id: str
@@ -263,7 +263,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
                 attempted_write = true
                 undo.attempts += 1
                 let uncertain = false
-                let reply = posix_create(project, file, mut uncertain)
+                let reply = posix_create_tracked(project, file, mut uncertain, mut undo)
                 if uncertain { return project_end(mut head, reply) }
                 reply
             } else if c.change is .Some(change) {
@@ -503,11 +503,11 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 defer posix_undo_close(slot)
                 if slot.fd >= 0 {
                     posix_reset_undo(mut undo)
-                    if posix_undo_restore(slot, project, settings.editable.view_linear()) is .Some(saved) {
+                    if posix_undo_restore(slot, project, settings) is .Some(saved) {
                         undo = move saved
                     }
                 }
-                if !undo.ready || undo.undone != redo || !posix_undo_granted(undo, settings.editable.view_linear()) {
+                if !undo.ready || undo.undone != redo || !posix_undo_granted(undo, settings) {
                     if !say("Undo or redo is unavailable for this task.", true) { return 1 }
                     continue
                 }
@@ -519,10 +519,11 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 let count = undo.items.len()
                 for item in undo.items {
                     let path = item.path
-                    if !say("  $path", true) { return 1 }
+                    let action = if item.created { if redo { "create" } else { "move to recovery" } } else { "replace" }
+                    if !say("  $action  $path", true) { return 1 }
                 }
                 if !review_input_ready(mut reader) { return fail_chat("Cannot prepare confirmation.") }
-                if !say("$label replacements in $count file(s)? Type yes to confirm:", true) { return 1 }
+                if !say("$label changes to $count file(s)? Type yes to confirm:", true) { return 1 }
                 let answer = read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
                 if answer != .Some("yes") {
                     if !say("Cancelled.", true) { return 1 }
@@ -664,7 +665,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
             if cmd == "/help" {
                 if !say(if controls.language == .Russian { "/diff [--task] [ПУТЬ]   сравнить исходник с файлом или результатом задачи" }
                         else { "/diff [--task] [PATH]   compare the original with the current file or saved result" }, true) { return 1 }
-                if !say("/undo   /redo   review replacements from the latest task", true) { return 1 }
+                if !say("/undo   /redo   review file changes from the latest task", true) { return 1 }
                 if !say("/recovery PATH BACKUP-NAME   compare an explicit saved copy", true) { return 1 }
                 if !say(if controls.language == .Russian { "/stats   размер истории" } else { "/stats   history size" }, true) { return 1 }
                 if !say("/access   list file rights   /access -N   revoke   /access create|replace PATH   grant", true) { return 1 }
@@ -745,7 +746,7 @@ pub fn main() -> u8 {
                 if settings.read_only || settings.flags.events { return fail_chat(POSIX_HELP) }
                 return private_session(settings)
             }
-            if (settings.protect && (settings.editable.len() == 0 || settings.read_only || settings.sandbox)) || settings.allowed.len() != 0 ||
+            if (settings.protect && (settings.read_only || settings.sandbox)) || settings.allowed.len() != 0 ||
                (!settings.read_only && !settings.sandbox && settings.writable.len() == 0 && settings.editable.len() == 0) { return fail_chat(POSIX_HELP) }
             provide { ProjectFs, PosixStore, PluginApi } {
                 let project = project_root() ?? return fail_chat("Cannot open this project.")
