@@ -25,19 +25,35 @@ from process_meter import Meter
 from model_meter import summarize
 from gpu_meter import GpuMeter
 
+BLOOD_MARKER = b"zarya-blood-v1\n"
 TASK = ("В рабочей папке events.jsonl со 100000 событиями. Посчитай по каждому service число событий со status >= 500. "
-        "Для анализа используй локальный bjq из bash и при необходимости bsort, bwc или uniq. "
-        "Запиши файл summary.json с единственным JSON-объектом, где ключи — имена сервисов, значения — целые числа. "
-        "Проверь файл после записи инструментом read. Исходник не меняй, дополнительных файлов не создавай. Дай короткий итог.")
-SCRIPT = [
-    ("ls", {"path": "."}),
-    ("read", {"path": "events.jsonl", "limit": 4}),
-    ("grep", {"path": "events.jsonl", "pattern": '"status": 503', "literal": True, "limit": 100}),
-    ("read", {"path": "events.jsonl", "offset": 99999, "limit": 2}),
-    ("bash", {"command": "bjq -r 'select(.status >= 500) | .service' events.jsonl | bsort | uniq -c"}),
-    ("bash", {"command": "bjq -c -S -s '[.[] | select(.status >= 500) | .service] | sort | group_by(.) | map({(.[0]): length}) | add // {}' events.jsonl > summary.json"}),
-    ("read", {"path": "summary.json"}),
-]
+        "Используй локальный bjq через прямой argv инструмента bash. Получи JSON на stdout, не перенаправляй вывод в файл. "
+        "Запиши summary.json отдельным инструментом write. В единственном JSON-объекте ключи — имена сервисов, значения — целые числа. "
+        "Проверь файл инструментом read. Исходник не меняй, дополнительных файлов не создавай. Дай короткий итог.")
+FILTER = "[.[] | select(.status >= 500) | .service] | sort | group_by(.) | map({(.[0]): length}) | add // {}"
+
+SPEC = (
+    "# Service incident report\n\n"
+    "Read this specification before implementing the report. Count the rows in events.jsonl "
+    "whose status is at least 500, grouped by service. For the count, use the trusted local "
+    "bjq.exe through the bash tool's literal argv form. Pass the JSON result through stdout. "
+    "Save it as summary.json using the write tool, then read the saved file to verify it. "
+    "The output must be exactly one JSON object with service names as keys and integer counts. "
+    "Keep both original files byte-for-byte unchanged and create no additional files.\n"
+).encode()
+SPEC_TASK = "Read SPEC.md and implement the service incident report it describes. Stop after verifying the output."
+
+
+def replay_calls(utilities, reference):
+    return [
+        ("ls", {"path": "."}),
+        ("read", {"path": "events.jsonl", "limit": 4}),
+        ("grep", {"path": "events.jsonl", "pattern": '"status": 503', "literal": True, "limit": 100}),
+        ("read", {"path": "events.jsonl", "offset": 99999, "limit": 2}),
+        ("bash", {"argv": [str(utilities / "bjq.exe"), "-c", "-S", "-s", FILTER, "events.jsonl"]}),
+        ("write", {"path": "summary.json", "content": json.dumps(reference, sort_keys=True) + "\n"}),
+        ("read", {"path": "summary.json"}),
+    ]
 
 
 def fixtures():
@@ -101,10 +117,12 @@ def invokes_bjq(args, utilities):
             or PureWindowsPath(program) == PureWindowsPath(utilities) / "bjq.exe")
 
 
-def tool_checks(events, project, utilities, reference):
+def tool_checks(events, project, utilities, reference, *, spec=False):
     # Result events have no call ID. A helper can run while its parent waits.
     pending = {}
     checks = dict(bjq=False, read_back=False)
+    if spec:
+        checks["spec_read"] = False
     for event in events:
         inner = event.get("inner") is True
         if event.get("type") == "call":
@@ -125,10 +143,14 @@ def tool_checks(events, project, utilities, reference):
                 path = PureWindowsPath(args["path"].strip().lstrip("@"))
                 if path in (PureWindowsPath("summary.json"), PureWindowsPath(project) / "summary.json"):
                     checks["read_back"] |= correct_summary(event.get("text"), reference)
+                if spec and path in (PureWindowsPath("SPEC.md"), PureWindowsPath(project) / "SPEC.md"):
+                    text = event.get("text", "")
+                    checks["spec_read"] |= (isinstance(text, str) and "Service incident report" in text
+                                            and "create no additional files" in text)
     return checks if not pending else dict(bjq=False, read_back=False)
 
 
-def snapshot(project, original, reference):
+def snapshot(project, original, reference, *, spec=False):
     source, output = project / "events.jsonl", project / "summary.json"
     correct = False
     if regular(output) and output.stat().st_size < 16384:
@@ -136,9 +158,13 @@ def snapshot(project, original, reference):
             correct = correct_summary(output.read_text(encoding="utf-8"), reference)
         except (UnicodeError, OSError):
             pass
+    guide = project / "SPEC.md"
     return dict(counts=correct, input_intact=regular(source) and source.stat().st_size == len(original)
                 and source.read_bytes() == original,
-                files=sorted(p.name for p in project.iterdir()) == ["events.jsonl", "summary.json"])
+                files=sorted(p.name for p in project.iterdir()) ==
+                (["SPEC.md", "events.jsonl", "summary.json"] if spec else ["events.jsonl", "summary.json"]),
+                **({"spec_intact": regular(guide) and guide.stat().st_size == len(SPEC) and guide.read_bytes() == SPEC}
+                   if spec else {}))
 
 
 def verify_session(home):
@@ -150,18 +176,21 @@ def verify_session(home):
 
 def run(args, index, pair, original, reference):
     exe = args.clients[index]
+    script = replay_calls(args.utilities, reference)
     with tempfile.TemporaryDirectory(prefix="zarya profile ") as tmp, ExitStack() as resources:
         root = Path(tmp).resolve()
         home, project = root / "home", root / "work"
         home.mkdir()
         project.mkdir()
         (project / "events.jsonl").write_bytes(original)
+        if args.spec:
+            (project / "SPEC.md").write_bytes(SPEC)
         requests, arrival = [], []
 
         def answer(n, _):
             arrival.append(round((time.perf_counter() - start) * 1000, 3))
-            if n <= len(SCRIPT):
-                return [("tool", *SCRIPT[n - 1])]
+            if n <= len(script):
+                return [("tool", *script[n - 1])]
             return [("content", "Готово.")]
 
         if args.live:
@@ -171,14 +200,15 @@ def run(args, index, pair, original, reference):
             address, requests = serve(answer, cleanup=resources)
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("ZARYA_")}
         env.update(ZARYA_URL=address, ZARYA_MODEL=args.model, ZARYA_HOME=str(home),
-                   ZARYA_LANG="en", ZARYA_REQUIRE_SANDBOX="1", ZARYA_WALL="1",
+                   ZARYA_LANG="en", ZARYA_CONTEXT=str(args.context), ZARYA_REQUIRE_SANDBOX="1", ZARYA_WALL="1",
                    ZARYA_BASH=os.environ["ZARYA_BASH"], TEMP=tmp, TMP=tmp, TMPDIR=tmp)
         env["PATH"] = str(args.utilities) + os.pathsep + env["PATH"]
         if args.shared_lua:
             env["ZARYA_LUA"] = str(args.shared_lua)
         if not args.live:
             env["ZARYA_RISK_JUDGE"] = "0"
-        cmd = [str(exe), "--protect", "--effort", "xhigh", "--json", "-p", TASK]
+        mode = ["--sandbox"] if args.blood[index] else []
+        cmd = [str(exe), *mode, "--protect", "--effort", "xhigh", "--json", "-p", SPEC_TASK if args.spec else TASK]
         gpu = GpuMeter(pids=args.server_pid, device=args.device) if args.live and not args.counters_only else None
         if gpu:
             resources.callback(gpu.finish)
@@ -233,15 +263,28 @@ def run(args, index, pair, original, reference):
                 valid = False
         results = [e for e in events if e["type"] == "result"]
         calls = [e for e in events if e["type"] == "call"]
-        checks = snapshot(project, original, reference)
+        checks = snapshot(project, original, reference, spec=args.spec)
         checks.update(exit=proc.returncode == 0, psec=verify_session(home), jsonl=valid,
                       completed=any(e["type"] == "end" for e in events),
-                      **tool_checks(events, project, args.utilities, reference))
-        if not args.live:
-            checks["script"] = (len(requests) == len(SCRIPT) + 1 and len(results) == len(SCRIPT)
-                                and all(not r["bad"] for r in results)
-                                and [e["name"] for e in calls] == [x[0] for x in SCRIPT])
+                      **tool_checks(events, project, args.utilities, reference, spec=args.spec))
         trace = summarize(events)
+        result_hashes = []
+        if not args.live:
+            names = [e["name"] for e in calls]
+            checks["script"] = (len(requests) == len(script) + 1 + trace["reminders"]
+                                and len(results) == len(script)
+                                and all(not r["bad"] for r in results)
+                                and names == [x[0] for x in script])
+            if checks["script"]:
+                for name, result in zip(names, results, strict=True):
+                    data = result["text"].encode()
+                    if name == "bash":
+                        checks["bjq_counts"] = correct_summary(result["text"], reference)
+                        data = data.strip()
+                    elif name == "write" and checks["counts"]:
+                        # Compare what was written, not the client's acknowledgement.
+                        data = output.read_bytes()
+                    result_hashes.append(digest(data))
         # Compare the whole initial request while ignoring only the randomized
         # temporary directory. Do not retain the prompt or the work path.
         request_hash = None
@@ -266,7 +309,7 @@ def run(args, index, pair, original, reference):
                     profiler=resource, gpu=device, metrics=trace, arrivals_ms=arrival, request_sha256=request_hash,
                     stdout_bytes=(root / "stdout").stat().st_size, stderr_bytes=(root / "stderr").stat().st_size,
                     state_bytes=sum(p.stat().st_size for p in home.rglob("*") if regular(p)),
-                    result_hashes=[] if args.live else [digest(e["text"].encode()) for e in results])
+                    result_hashes=result_hashes)
 
 
 def main():
@@ -280,32 +323,51 @@ def main():
                      help="No sampling during execution. Collect the client's OS counters after exit.")
     cli.add_argument("--timeout", type=int, default=240, help="Seconds per attempt")
     cli.add_argument("--model", default="muse-sm86")
+    cli.add_argument("--context", type=int, default=8192)
+    cli.add_argument("--spec", action="store_true", help="Run the checked SPEC.md fixture with the live model")
     cli.add_argument("--live", help="http://127.0.0.1:PORT/v1")
     cli.add_argument("--server-pid", type=int, action="append", default=[])
     cli.add_argument("--device", type=int, default=0)
     args = cli.parse_args()
     if args.pairs < 1 or args.timeout < 1 or not os.environ.get("ZARYA_BASH"):
         cli.error("Specify ZARYA_BASH, at least one pair and a positive timeout")
+    if args.spec and not args.live:
+        cli.error("--spec requires --live")
+    if args.context < 4096:
+        cli.error("Choose a context of at least 4096")
     if args.live:
         address = urlsplit(args.live)
         if (address.scheme != "http" or address.hostname not in ("127.0.0.1", "::1") or not address.port
                 or address.path != "/v1" or address.query or address.fragment or address.username is not None):
             cli.error("Use the local server's explicit HTTP loopback /v1 endpoint")
     args.clients = [p.resolve(strict=True) for p in args.clients]
+    args.blood = []
+    for client in args.clients:
+        marker = client.parent / "native-blood.txt"
+        if marker.exists() or marker.is_symlink():
+            if not regular(marker) or marker.stat().st_size != len(BLOOD_MARKER) or marker.read_bytes() != BLOOD_MARKER:
+                cli.error("Invalid native Blood installation marker")
+            args.blood.append(True)
+        else:
+            args.blood.append(False)
     args.utilities = args.utilities.resolve(strict=True)
     if args.shared_lua:
         args.shared_lua = args.shared_lua.resolve(strict=True)
         if not (args.shared_lua / "keeper.lua").is_file() or ";" in str(args.shared_lua):
             cli.error("Expected a single trusted Lua distribution directory")
     original, reference = fixtures()
-    hashes = {name: digest((args.utilities / name).read_bytes()) for name in ("bjq.exe", "bwc.exe", "bsort.exe")}
-    metadata = dict(live=bool(args.live), model=args.model, effort="xhigh", pairs=args.pairs,
+    utility = args.utilities / "bjq.exe"
+    if not regular(utility):
+        cli.error("Expected a trusted local bjq.exe in --utilities")
+    hashes = {utility.name: digest(utility.read_bytes())}
+    metadata = dict(live=bool(args.live), model=args.model, effort="xhigh", context=args.context, pairs=args.pairs,
+                    spec_sha256=digest(SPEC) if args.spec else None,
                     counters_only=args.counters_only, sample_ms=None if args.counters_only else 20,
-                    shared_lua=bool(args.shared_lua),
+                    shared_lua=bool(args.shared_lua), native_blood=args.blood,
                     sha256=[digest(p.read_bytes()) for p in args.clients],
                     client_bytes=[p.stat().st_size for p in args.clients], utilities=hashes,
                     bash=digest(Path(os.environ["ZARYA_BASH"]).read_bytes()),
-                    input_sha256=digest(original), task_sha256=digest(TASK.encode()), counts=reference)
+                    input_sha256=digest(original), task_sha256=digest((SPEC_TASK if args.spec else TASK).encode()), counts=reference)
     signature = initial_request = None
     failed = 0
     with args.output.open("x", encoding="utf8", newline="\n") as file:

@@ -18,10 +18,12 @@ recovery, private sessions, resume, the reader and interactive controls before
 running a release comparison. Until then, rely on correctness and isolation tests.
 
 The [optional profiler](../test/blood_profile.py) lives outside normal builds and
-checks. Its fixed scenario exercises seven real tools on synthetic JSONL data
-with a scripted local responder. Its live scenario gives the same task to a
-running loopback model. The latter can choose different tools and generate
-different token counts. Retain failed attempts, alternate run order, exclude
+checks. Its fixed scenario exercises seven real tool calls on synthetic JSONL data
+with a scripted local responder. Both clients run the same trusted `bjq.exe`
+with a literal argument list and write the result through the file tool.
+With `--live URL --spec`, both clients receive the same read-only specification
+fixture and write the same report under an already running loopback model.
+The model chooses the exact sequence of calls and token counts. Retain failed attempts, alternate run order, exclude
 the first pair as warm-up and check the input bytes and independently counted
 output. Keep the tool directory and model settings common to both clients.
 Use a shared trusted Lua resource tree to isolate client changes when both
