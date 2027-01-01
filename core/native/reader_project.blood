@@ -85,6 +85,93 @@ priv fn reader_store_save(project: ProjectRoot, expected: str, data: str) -> boo
     ProjectFs.close(result) != 0
 }
 
+// Rust used absolute paths and byte offsets in rendered blocks. Treat paths
+// only as lookup keys. Keep discussion as inert text and use the source line
+// as a conservative anchor, checked against the quote by reader_local_matches.
+priv fn reader_old_note(row: std.json.DocNode) -> Option<ReaderReviewNote> {
+    let turns = row.get("turns") ?? return .None
+    if !turns.is_array() { return .None }
+    let comment = ""
+    let it = turns.elems()
+    while it.next(turns) is .Some(turn) {
+        let own = (turn.at(0) ?? return .None).as_bool() ?? return .None
+        let text = (turn.at(1) ?? return .None).as_str() ?? return .None
+        if comment != "" { comment.push("\n") }
+        comment.push(if own { "You: " } else { "Assistant: " })
+        comment.push(text)
+        if comment.len() > 4096 { return .None }
+    }
+    let draft = (row.get("draft") ?? return .None).as_str() ?? return .None
+    if draft != "" {
+        if comment != "" { comment.push("\n") }
+        comment.push("Draft: ")
+        comment.push(draft)
+    }
+    if comment == "" { return .None }
+    let whole = (row.get("whole") ?? return .None).as_bool() ?? return .None
+    let line = (row.get("line") ?? return .None).as_u64() ?? return .None
+    let quote = (row.get("quote") ?? return .None).as_str() ?? return .None
+    if whole { return .Some(ReaderReviewNote { whole: true, from: 0, to: 0, quote: "", comment }) }
+    // Rust records an unselected block as a zero-width selection. The
+    // rendered block text is the closest available source anchor.
+    if reader_review_blank(quote) { quote = (row.get("words") ?? return .None).as_str() ?? return .None }
+    let gone = (row.get("gone") ?? return .None).as_bool() ?? return .None
+    if gone || reader_review_blank(quote) {
+        let detached = "Detached quote: $quote\n$comment"
+        return .Some(ReaderReviewNote { whole: true, from: 0, to: 0, quote: "", comment: detached })
+    }
+    if line == 0 { return .None }
+    .Some(ReaderReviewNote { whole: false, from: line, to: line, quote, comment })
+}
+
+priv fn reader_old_shelf(project: ProjectRoot) -> Option<ReaderShelf>
+    needs { ProjectFs, ProjectWrite, std.sys.Env }
+{
+    let pins: Vec<u64> = []
+    defer project_release(pins)
+    let (root, state) = store_roots(mut pins) ?? return .None
+    if root != project.path { return .None }
+    let dir = secret_join(state, "notes")
+    if !store_folder(dir, false, mut pins) { return .None }
+    let label = session_label(root)
+    let raw = std.bytes.Bytes.new()
+    if store_read(secret_join(dir, "$label.json"), READER_STORE_LIMIT, mut raw) != .Present { return .None }
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into_with(raw.view_of(), std.json.ParseOptions { max_depth: 9, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let pages = doc.root()
+    if !pages.is_array() || pages.len() > 64 { return .None }
+    let shelf = ReaderShelf {}
+    let prefix = secret_join(root, "").replace("\\", "/")
+    let it = pages.elems()
+    while it.next(pages) is .Some(page) {
+        let path = (page.get("path") ?? return .None).as_str() ?? return .None
+        let relative = std.text.strip_prefix(path.replace("\\", "/"), prefix) ?? continue
+        let file = std.text.strip_prefix(relative, "./") ?? relative.clone()
+        if file.len() > 4096 || project_parts(file, false) is .None { continue }
+        let line = (page.get("line") ?? return .None).as_u64() ?? return .None
+        if line > 1 { shelf.places.push(ReaderPlace { file: file.clone(), visit: ReaderVisit { line, within: 0, above: 0 } }) }
+        let notes = page.get("notes") ?? return .None
+        if !notes.is_array() { return .None }
+        let rows = notes.elems()
+        while rows.next(notes) is .Some(row) {
+            // Opening the editor without writing can leave an empty record.
+            let turns = row.get("turns") ?? return .None
+            if turns.is_array() && turns.len() == 0 && (row.get("draft") ?? return .None).as_str() == .Some("") { continue }
+            let note = reader_old_note(row) ?? return .None
+            if shelf.local.len() >= 16 { return .None }
+            shelf.local.push(ReaderLocalNote { file: file.clone(), note })
+        }
+    }
+    if shelf.places.is_empty() && shelf.local.is_empty() { return .None }
+    // Enforce all current limits before importing anything. The new store
+    // must still be absent when the user commits this first reader session.
+    let checked = reader_shelf_load(reader_shelf_encode(shelf) ?? return .None) ?? return .None
+    checked.prior = ""
+    .Some(move checked)
+}
+
 priv fn reader_project(file: str) -> str
     needs { ProjectFs, ProjectWrite, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
@@ -100,7 +187,22 @@ priv fn reader_project_checked(file: str, save: bool, mut fatal: bool) -> str
     defer project_release(pins)
     let remember = reader_shelf_enabled(save) && store_folder(project.path, false, mut pins)
     let shelf = if remember { reader_shelf_start(reader_store_load(project)) } else { ReaderShelf {} }
-    if !reader_project_at(project, file, mut fatal, mut shelf) { return READER_ISSUE }
+    let imported = false
+    if shelf.persistent && shelf.prior == "" {
+        if reader_old_shelf(project) is .Some(old) {
+            shelf = move old
+            imported = true
+        }
+    }
+    if project_parts(file, false) is .None { return READER_ISSUE }
+    let path = file.replace("\\", "/")
+    let key = std.text.strip_prefix(path, "./") ?? path.clone()
+    // Preserve exact keys already written by older Blood versions.
+    for place in shelf.places { if place.file == file { key = file.clone() } }
+    for entry in shelf.local { if entry.file == file { key = file.clone() } }
+    if !reader_project_at(project, key, mut fatal, mut shelf) { return READER_ISSUE }
     let data = reader_shelf_changed(shelf) ?? return READER_SAVE_FAILED
+    // Also commit an empty shelf when the last imported note was deleted.
+    if imported && shelf.commit && data == "" { data = reader_shelf_encode(shelf) ?? return READER_SAVE_FAILED }
     if data == "" || reader_store_save(project, shelf.prior, data) { "" } else { READER_SAVE_FAILED }
 }

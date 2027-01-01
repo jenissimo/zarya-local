@@ -6,6 +6,7 @@
 Windows ConPTY is required for the interactive cases. All files and the
 scripted loopback model are isolated by the existing native console fixture.
 """
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -187,6 +188,96 @@ class Markdown(unittest.TestCase):
             self.assertTrue(app.ended(4000), app.screen())
         self.assertEqual(self.requests, [])
         self.assertFalse(self.files())
+
+    def old_reader(self, line, turns, draft=""):
+        from native_tui_restore import session_label
+        note = dict(line=line, words="Unique destination.", quote="Unique destination.",
+                    gone=False, whole=False, turns=turns, draft=draft, state="done",
+                    options=[], read=False, to=19, **{"from": 0})
+        page = dict(path=str(self.doc), line=line, words=note["words"], notes=[note])
+        outside = dict(page, path=str(self.work) + "-other\\" + self.name,
+                       notes=[dict(note, draft="SIBLING")])
+        parent = dict(page, path=str(self.work) + "\\..\\" + self.name,
+                      notes=[dict(note, draft="PARENT")])
+        path = self.home / "notes" / (session_label(self.work.resolve()) + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps([outside, parent, page], ensure_ascii=False), encoding="utf8")
+        return path
+
+    def test_old_reader_import_is_local_and_skips_foreign_paths(self):
+        import console
+        self.doc.write_text("# Start\n\nUnique destination.\n", encoding="utf8")
+        old = self.old_reader(3, [[True, "QUESTION"], [False, "REPLY"]], "UNSENT")
+        pages = json.loads(old.read_bytes())
+        notes = pages[-1]["notes"]
+        block = dict(notes[0], quote="", to=0, turns=[], draft="BLOCK")
+        notes.extend([block, dict(block, draft="")])
+        old.write_text(json.dumps(pages, ensure_ascii=False), encoding="utf8")
+        before = old.read_bytes()
+        with patch.object(console, "EXE", self.exe):
+            self.env["ZARYA_NO_SESSION"] = "1"
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Start")
+            app.key("a")
+            self.expect(app, "No notes for this document")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            self.assertFalse((self.home / "reader-blood").exists())
+            del self.env["ZARYA_NO_SESSION"]
+            app = self.terminal("--reader", ".\\" + self.name)
+            self.expect(app, "› Unique destination.")
+            app.key("a")
+            for word in ("You: QUESTION", "Assistant: REPLY", "Draft: UNSENT"):
+                self.expect(app, word)
+            app.key("\x1b")
+            self.expect(app, "› Unique destination.")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            saved, = (self.home / "reader-blood").glob("*/state.json")
+            records = json.loads(saved.read_bytes())
+            self.assertEqual(len(records[1]), 1)
+            self.assertEqual(records[2], [[self.name, 3, 3, "Unique destination.",
+                                          "You: QUESTION\nAssistant: REPLY\nDraft: UNSENT"],
+                                          [self.name, 3, 3, "Unique destination.", "Draft: BLOCK"]])
+        self.assertEqual(old.read_bytes(), before)
+        self.assertEqual(self.requests, [])
+
+    def test_oversize_old_discussion_is_not_truncated_or_imported(self):
+        import console
+        old = self.old_reader(3, [[True, "QUESTION"], [False, "x" * 4096]])
+        before = old.read_bytes()
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Заголовок обзора")
+            app.key("a")
+            self.expect(app, "No notes for this document")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+        self.assertFalse((self.home / "reader-blood").exists())
+        self.assertEqual(old.read_bytes(), before)
+        self.assertEqual(self.requests, [])
+
+    def test_deleting_last_imported_note_does_not_repeat_import(self):
+        import console
+        old = self.old_reader(1, [], "OLD-DRAFT")
+        before = old.read_bytes()
+        with patch.object(console, "EXE", self.exe):
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "1 local notes")
+            app.key("a")
+            self.expect(app, "OLD-DRAFT")
+            app.key("d")
+            self.expect(app, "Note deleted")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+            app = self.terminal("--reader", self.name)
+            self.expect(app, "Заголовок обзора")
+            app.key("a")
+            self.expect(app, "No notes for this document")
+            app.key("q")
+            self.assertTrue(app.ended(4000), app.screen())
+        self.assertEqual(old.read_bytes(), before)
+        self.assertEqual(self.requests, [])
 
     def test_reader_restores_position_and_note_then_persists_deletion(self):
         import console
