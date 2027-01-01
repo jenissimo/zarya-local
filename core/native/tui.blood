@@ -19,6 +19,7 @@ priv struct TuiScreen {
     tiny: bool = false
     animate: bool = false
     arrive: bool = false
+    reaction: u64 = 0
     crt: bool = false
     header: std.bytes.Bytes = std.bytes.Bytes.new()
     selection: TuiSelection = TuiSelection {}
@@ -130,6 +131,7 @@ priv fn tui_reset(mut ui: TuiScreen) {
     let _ = tui_selection_clear(mut ui.selection)
     ui.animate = false
     ui.arrive = false
+    ui.reaction = 0
     ui.history = TuiHistory { width: ui.history.width, height: ui.history.height }
     ui.status = ""
 }

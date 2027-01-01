@@ -75,6 +75,9 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
     let overflow = false
     let dirty = ui.enabled
     let scenes = Activity.scenes()
+    let juice = scenes && ui.enabled && Activity.scene("juice")
+    let burst = TuiReaction { kind: ui.reaction }
+    ui.reaction = 0
     let open = scenes && Activity.scene("state")
     let resumed: Option<ChatKey> = .None
     loop {
@@ -103,7 +106,13 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
             let row = if overflow { "\r\x1b[2KInput too long. Esc to clear." }
                 else { chat_prompt_row(draft.chars.view_linear(), chat_editor_position(draft), term.width, style) }
             if !reader_write(row) { fail ChatInputError {} }
+            if juice && burst.kind != 0 && resumed is .None && !overflow {
+                let outcome = tui_juice(mut term, ui, burst, row) ?? fail ChatInputError {}
+                if outcome is .Key(key) { resumed = .Some(key) }
+                if !tui_paint(mut ui) || !reader_write(row) { fail ChatInputError {} }
+            }
         }
+        burst = TuiReaction {}
         let event = if resumed is .Some(key) {
             let first = key
             resumed = .None
@@ -129,6 +138,11 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
         if ui.enabled {
             if event.key == CHAT_MOUSE {
                 dirty = tui_mouse(mut ui, event)
+                if juice && dirty && event.flags == 4 {
+                    burst = tui_edge(ui, (event.buttons & 0x80000000) != 0)
+                } else if juice && dirty && event.flags == 0 && event.buttons == 0 && !ui.selection.active {
+                    burst = TuiReaction { kind: 1, x: event.x, y: event.y }
+                }
                 continue
             }
             if ui.selection.active {
@@ -144,6 +158,7 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
             }
             if tui_navigation(event) is .Some(scroll) {
                 tui_history_scroll(mut ui.history, scroll)
+                if juice { burst = tui_edge(ui, event.key == READER_PGDN || event.key == READER_END) }
                 dirty = true
                 continue
             }
@@ -185,7 +200,12 @@ priv fn chat_prompt_loop(mut term: ChatTerminal, past: ChatPast, style: ThemeCol
         }
         let action = chat_action(event) ?? continue
         let room = std.num.max(term.width.saturating_sub(4), 2u64)
+        let before = draft.chars.len()
         if !chat_editor_step(mut draft, past, action, event.key, event.ctrl, event.alt, room) { overflow = true }
+        if juice && before != draft.chars.len() {
+            burst = TuiReaction { kind: if draft.chars.len() > before { 7 } else { 8 },
+                x: chat_editor_position(draft), y: draft.chars.len() }
+        }
     }
 }
 

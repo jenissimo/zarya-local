@@ -23,7 +23,7 @@ priv fn tui_arrival_mask(cells: [TerminalCell], width: u64, widths: [u8]) -> std
 
 priv fn tui_arrival_frame(target: [TerminalCell], mut grid: [TerminalCell], width: u64,
                           widths: [u8], data: [u8]) -> bool {
-    if width == 0 || width > 256 || target.len == 0 || target.len > width * 100 ||
+    if width == 0 || width > 256 || target.len == 0 || target.len > width * 202 ||
        target.len % width != 0 || grid.len != target.len || data.len != target.len * 16 ||
        widths.len != TUI_WIDTH_TABLE_BYTES { return false }
     for i in 0..target.len {

@@ -4,7 +4,8 @@
 local zarya, sources = ...
 local ffi = require('ffi')
 local core, opened, menu, previous_ms, matrix, loading_since
-local prefs = {effect=zarya.app.effect, last_scene=zarya.app.last_scene}
+local prefs = {effect=zarya.app.effect, last_scene=zarya.app.last_scene, fx_juice='off'}
+local juice_loaded, burst
 local changes, fx = {}, nil
 local header_cells
 local keys = { tab = true, backtab = true, enter = true, space = true, esc = true,
@@ -50,11 +51,11 @@ local function build()
   local engine = chunk()
   if type(engine) ~= 'table' then return false end
   local settings = {effect=prefs.effect, last_scene=prefs.last_scene, fx_text=prefs.fx_text}
-  settings.crt = prefs.crt
+  settings.crt, settings.fx_juice = prefs.crt, prefs.fx_juice
   engine.setting = function(name, value)
     if name == 'crt' and value ~= nil then prefs.crt, changes.crt = value, pack_crt(value) end
     if value ~= nil then settings[name] = value end
-    if value ~= nil and (name == 'last_scene' or name == 'effect' or name == 'fx_text') then
+    if value ~= nil and (name == 'last_scene' or name == 'effect' or name == 'fx_text' or name == 'fx_juice') then
       prefs[name], changes[name] = value, value
     end
     return settings[name]
@@ -81,6 +82,8 @@ local function build()
     if engine.load(('builtin-%02d-%s'):format(i, name), sources[name], 0, '') then return false end
   end
   app.__rhythm, app.__meter = nil, nil
+  juice_loaded, burst = prefs.fx_juice ~= 'off', nil
+  if juice_loaded and engine.load('builtin-juice', sources.juice, 0, '') then return false end
   core, opened, menu, matrix = engine, false, false, false
   loading_since, fx = nil, nil
   return true
@@ -156,9 +159,75 @@ local function arrival(name, data)
   return ffi.string(cells, w*h*16)
 end
 
+local function color(n) return n <= 0xffffff or n == 0xff000000 end
+local phases = { [4]='done', [5]='fail', [6]='stop' }
+local function juice(name, data)
+  if opened or prefs.fx_juice == 'off' or #name > 32 then return 'error' end
+  local w,h,ms,kind,x,y = name:match('^(%d+) (%d+) (%d+) (%d) (%d+) (%d+)$')
+  w,h,ms,kind,x,y = tonumber(w),tonumber(h),tonumber(ms),tonumber(kind),tonumber(x),tonumber(y)
+  if not w or w < 8 or w > 256 or h < 6 or h > 202 or ms > 3000 or
+     kind < 1 or kind > 8 or #data ~= (ms == 0 and w*h*12 or 0) then return 'error' end
+  local editing = kind >= 7
+  if editing then
+    if x > w-4 or y > w-4 then return 'error' end
+  elseif x >= w or y >= h then return 'error' end
+
+  -- The native status doubles as the rule above a synthetic one-row field.
+  -- Only the rule's wave is returned. A deletion can launch a dot, no text.
+  local low = editing and h-2 or h-1
+  local rows = low+3
+  local length = kind == 7 and math.max(1,y) or kind == 8 and y or 0
+  if ms == 0 then
+    local input = ffi.new('uint32_t[?]', w*h*3)
+    ffi.copy(input, data, #data)
+    local grid = ffi.new('zarya_cell[?]', w*rows)
+    for i = 0, w*h-1 do
+      local ch,fg,bg = input[i*3],input[i*3+1],input[i*3+2]
+      if ch ~= 0 and ch ~= 32 and ch ~= 256+i%w and ch ~= 0x1800+i%w then return 'error' end
+      if not color(fg) or not color(bg) then return 'error' end
+      grid[i].ch, grid[i].fg, grid[i].bg = ch,fg,bg
+    end
+    for i = w*h, w*rows-1 do grid[i].ch = 32 end
+    burst = {w=w,h=h,kind=kind,x=x,y=y,grid=grid,cells=ffi.new('zarya_cell[?]', w*rows)}
+  elseif not burst or burst.w ~= w or burst.h ~= h or burst.kind ~= kind or
+         burst.x ~= x or burst.y ~= y or ms <= burst.ms then return 'error' end
+  burst.ms = ms
+  local app, cells = core.app, burst.cells
+  local now, mode, phase, elapsed = app.now, app.fx, app.phase, app.elapsed
+  local function draw(length)
+    app.place = {view=low,low=low,field=1,x=x+2,y=low+2,length=length}
+    core.draw('screen', cells, w, 0, 0, w, rows, 0, rows)
+  end
+  ffi.copy(cells, burst.grid, w*rows*16)
+  app.now = ms
+  if ms == 0 then
+    -- Reset any interrupted burst, then establish a clean previous frame.
+    app.fx = 'off'
+    draw(0)
+    app.fx, app.phase = 'full', 'wait'
+    if kind == 8 and x < w-4 then cells[(low+2)*w+2+x].ch = 0x2801 end
+    draw(kind == 7 and length-1 or kind == 8 and length+1 or 0)
+    ffi.copy(cells, burst.grid, w*rows*16)
+    if kind == 1 then core.emit('click', {x=x,y=y})
+    elseif kind == 2 or kind == 3 then core.emit('edge', kind == 2 and 1 or -1) end
+  end
+  app.fx, app.phase, app.elapsed = 'full', phases[kind] or 'wait', zarya.app.elapsed or 0
+  -- Only the first request carries the mask. Stop when the screen hook
+  -- no longer requests animation, without disturbing other overlay timers.
+  local awake, rest = core.awake, core.rest
+  core.awake = 0
+  draw(length)
+  local busy = core.awake > 0
+  core.awake, core.rest = awake, rest
+  app.now, app.fx, app.phase, app.elapsed, app.place = now, mode, phase, elapsed, nil
+  if not busy then burst = nil; return 'idle' end
+  return ffi.string(cells, w*h*16)
+end
+
 local function dispatch(action, name, data)
   if type(action) ~= 'string' or type(name) ~= 'string' or type(data) ~= 'string' then return 'error' end
   if action == 'arrival' then return arrival(name, data) end
+  if action == 'juice' then return juice(name, data) end
   if action == 'crt' then
     if opened or os.getenv('ZARYA_CRT') ~= '1' then return 'error' end
     if name == 'restore' then
@@ -189,13 +258,26 @@ local function dispatch(action, name, data)
     return 'open'
   end
   if action == 'fx' then
-    if name == 'take' and (data == 'effect' or data == 'last_scene' or data == 'fx_text' or data == 'crt') then
+    if name == 'take' and (data == 'effect' or data == 'last_scene' or data == 'fx_text' or data == 'fx_juice' or data == 'crt') then
       local value = changes[data]
       changes[data] = nil
       return value or 'none'
     end
     if opened then return 'error' end
     if name == 'language' then return build() and 'ok' or 'error' end
+    if name == 'juice' or name == 'restore_juice' then
+      if data ~= 'full' and data ~= 'soft' and data ~= 'off' and (data ~= '' or name == 'restore_juice') then return 'error' end
+      if not juice_loaded then
+        if type(sources.juice) ~= 'string' or #sources.juice > 1048576 or
+           core.load('builtin-juice', sources.juice, 0, '') then return 'error' end
+        juice_loaded = true
+      end
+      local ok, message = core.run('fx', 'juice '..data)
+      if not ok or not message or (data ~= '' and prefs.fx_juice ~= data) then return 'error' end
+      if data ~= '' then burst = nil end
+      if name == 'restore_juice' then changes.fx_juice = nil end
+      return message
+    end
     if name == 'text' or name == 'restore_text' then
       if data ~= '' and not data:match('^[a-z]+$') then return 'error' end
       local ok, message = core.run('fx', 'text '..data)
@@ -222,6 +304,7 @@ local function dispatch(action, name, data)
     if data ~= '' then return 'error' end
     if name == 'state' then return opened and 'open' or 'closed' end
     if name == 'animated' then return prefs.fx_text and prefs.fx_text ~= 'plain' and 'open' or 'closed' end
+    if name == 'juice' then return prefs.fx_juice ~= 'off' and 'open' or 'closed' end
     if name == 'intro' then return opened and fx == 'intro' and 'open' or 'closed' end
     if name == 'reset' then return build() and 'closed' or 'error' end
     if name == 'close' then core.dismiss(); opened, menu = false, false; return 'closed' end

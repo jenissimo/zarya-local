@@ -141,7 +141,7 @@ priv fn store_publish_checked(path: str, data: [u8], replace: bool, previous: [u
         if !clean.ends_with("\\interface.lang") && !clean.ends_with("\\interface.theme") &&
            !clean.ends_with("\\interface.fx") && !clean.ends_with("\\interface.effect") &&
            !clean.ends_with("\\interface.scene") && !clean.ends_with("\\interface.text") &&
-           !clean.ends_with("\\interface.crt") { return false }
+           !clean.ends_with("\\interface.crt") && !clean.ends_with("\\interface.juice") { return false }
     }
     let random = Vec.filled<u8>(16, 0)
     if ProjectWrite.random(0, mut random.slice_mut(0, 16), 16, 2) != 0 { return false }

@@ -258,8 +258,10 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         let intro = interface_saved(.Effect)
         let letters = interface_saved(.Text)
         let tube = if ui.crt { interface_saved(.Tube) } else { "" }
-        if last != "" || intro != "" || letters != "" || tube != "" {
+        let juice = interface_saved(.Juice)
+        if last != "" || intro != "" || letters != "" || tube != "" || juice != "" {
             let restored = ui_vm_invoke(extensions, "fx", "restore", "$last $intro") == .Some("ok")
+            if restored && juice != "" { let _ = ui_vm_invoke(extensions, "fx", "restore_juice", juice) }
             if restored && tube != "" { let _ = ui_vm_invoke(extensions, "crt", "restore", tube) }
             if restored && letters != "" { let _ = ui_vm_invoke(extensions, "fx", "restore_text", letters) }
             if restored && motion && intro != "" && history.len() <= 1 {
@@ -308,6 +310,7 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                 control.message.push("/plan  /spec-review  /skill:fix-bug  /skill:review-code  use a template\n")
                 control.message.push("/check  /implement  /implement-and-review  /scout-and-plan  delegate by role\n")
                 if keyboard { control.message.push("/fx            intro gallery, /fx text for letters, /fx calm or /fx full\n") }
+                if keyboard { control.message.push("/fx juice      screen reactions: full, soft or off\n") }
                 if ui.crt { control.message.push("/crt           Windows Terminal picture tube, presets and controls\n") }
                 if keyboard && motion { control.message.push("/matrix        F7 digital rain\n/orbit         F8 scenes, Tab cycle, Enter gallery, Esc back\n") }
                 if healthy {
@@ -413,6 +416,15 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
                     let mode = if motion { "full" } else { "calm" }
                     if remember && !interface_save(.Motion, mode) { "Effects: $mode (session only, could not save preference)" }
                     else { "Effects: $mode" }
+                } else if name == "juice" || name.starts_with("juice ") {
+                    let level = dialog_trim(name[5..].clone())
+                    if level != "" && !interface_valid(.Juice, level) { "Use /fx juice full, soft or off." }
+                    else {
+                        let feedback = ui_vm_invoke(extensions, "fx", "juice", level) ?? "error"
+                        if feedback == "error" { "Screen reactions unavailable." }
+                        else if level != "" && remember && !scene_save(extensions) { "Could not save the visual preference." }
+                        else { feedback }
+                    }
                 } else if !motion { "Scenes disabled by /fx calm." }
                 else if name == "text" || name.starts_with("text ") {
                     let style = dialog_trim(name[4..].clone())
@@ -767,6 +779,13 @@ priv fn project_dialog(mut settings: Options, config: ChatConfig, mut ui: TuiScr
         }
         healthy = healthy && ui_settled(mut extensions, review)
         enter_private = review.private_chat
+        if ui.enabled && motion && !enter_private && review.started {
+            let count = ui.history.blocks.len()
+            ui.reaction = if review.cancelled { 6 }
+                else if count != 0 && ui.history.blocks[count - 1].kind == .Fail { 5 }
+                else if count != 0 && ui.history.blocks[count - 1].kind == .Answer { 4 }
+                else { 0 }
+        }
         ui.arrive = ui.enabled && motion && !review.cancelled && !enter_private &&
             ui_vm_invoke(extensions, "scene", "animated", "") == .Some("open")
         if keyboard && automatic_documents && !review.cancelled && !enter_private &&

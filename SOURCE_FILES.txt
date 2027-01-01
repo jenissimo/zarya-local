@@ -210,6 +210,7 @@ core/native/tui_cascade.blood
 core/native/tui_clipboard.blood
 core/native/tui_frame.blood
 core/native/tui_history.blood
+core/native/tui_juice.blood
 core/native/tui_markdown.blood
 core/native/tui_mouse.blood
 core/native/tui_replay.blood
@@ -406,6 +407,7 @@ core/test/native_job_checks.py
 core/test/native_job_modes.py
 core/test/native_jobs.py
 core/test/native_judge.py
+core/test/native_juice.py
 core/test/native_language.py
 core/test/native_laptop.py
 core/test/native_live.py

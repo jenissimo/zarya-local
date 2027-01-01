@@ -137,8 +137,9 @@ local tool_names = { ["0"]="tool", ["1"]="bash", ["2"]="job", ["3"]="edit", ["4"
 local function dispatch(action, name, data)
   if type(action) ~= "string" or type(name) ~= "string" or type(data) ~= "string" then return "error" end
   -- A separate binary protocol carries only masked cell positions and RGB.
-  if action == "arrival" then
-    if not scenes or #name > 32 or #data > 256*100*12 then return "error" end
+  if action == "arrival" or action == "juice" then
+    local rows = action == "arrival" and 100 or 202
+    if not scenes or #name > 32 or #data > 256*rows*12 then return "error" end
     return scenes(action, name, data)
   end
   -- Host input is a tiny fixed protocol, never model or user-provided text.
@@ -169,7 +170,9 @@ local function dispatch(action, name, data)
       return "ok"
     end
     if not scenes then
-      if action == "scene" and name == "animated" then return "closed" end
+      if action == "scene" and (name == "animated" or name == "juice") then
+        return data == "" and "closed" or "error"
+      end
       if action == "fx" and name == "take" then return "none" end
       if action == "frame" then return "error" end
       if name == "state" or name == "close" then return "closed" end
@@ -250,7 +253,7 @@ end
 -- Even an unexpected extension error must not throw through the host's C ABI.
 return function(action, name, data)
   local ok, value = pcall(dispatch, action, name, data)
-  local cap = action == "frame" and 256 * 200 * 16 or 16384
+  local cap = action == "frame" and 256 * 200 * 16 or action == "juice" and 256 * 202 * 16 or 16384
   if not ok or type(value) ~= "string" or #value == 0 or #value > cap then return "error" end
   return value
 end
