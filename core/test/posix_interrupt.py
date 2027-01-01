@@ -144,6 +144,30 @@ class PosixInterrupt(unittest.TestCase):
         self.assertIn(b"DONE-27", out)
         self.assertFalse((self.home / "sessions").exists())
 
+    def test_compact_does_not_use_unjournalled_cancelled_write_indexes(self):
+        self.env["ZARYA_CONTEXT"] = "8192"
+        self.start("--allow-write", "new.txt", "--save-session", "fixture", "--interactive")
+        self.send("FIRST")
+        self.exchange("FIRST", wire.answer("OLD " + "a" * 7000))
+        self.send("/build " + CANCEL)
+        self.exchange(CANCEL, agent.call("completed-write", "write", {"path": "new.txt", "content": "saved"}))
+        self.exchange(None, after_write=True)
+        # The cancelled turn remains in memory but was not appended. Neither
+        # the first nor a later successful turn may compact against its indexes.
+        self.send("/compact", "NEXT")
+        follow = self.exchange("NEXT", wire.answer("DONE-27"))
+        self.assertIn("completed-write", str(follow["messages"]))
+        self.send("/compact", "/exit")
+        out, err = self.client.communicate(timeout=5)
+        self.assertEqual(self.client.returncode, 0, err)
+        self.assertEqual(err.count(b"Context unchanged"), 2, err)
+        self.assertFalse(select.select([self.server], [], [], 0)[0], "compact sent a request")
+        path, = (self.home / "sessions").glob("*/fixture.jsonl")
+        data = path.read_bytes()
+        self.assertNotIn(CANCEL.encode(), data)
+        self.assertNotIn(b'"fold"', data)
+        self.assertEqual((self.work / "new.txt").read_bytes(), b"saved")
+
     def test_foreground_interrupt_with_unified_launcher(self):
         # A separate session keeps the test runner out of the foreground
         # group. Simulate the terminal delivering Ctrl+C to both processes.

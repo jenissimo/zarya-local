@@ -294,6 +294,10 @@ priv struct PosixLog {
     fd: i32 = -1
     size: u64 = 0
     lines: u64 = 0
+    replay_work: u64 = 0
+    view_rows: u64 = 0
+    // In-memory index of the latest successfully completed real turn.
+    last_turn: u64 = 0
     folder: str = ""
 }
 
@@ -340,6 +344,16 @@ priv fn posix_log_replay(data: [u8], mut file: PosixLog, mut memory: ChatMemory)
             if file.binding.assignment == "" {
                 if row.get("assignment") is .Some(_) { return false }
             } else if (row.get("assignment") ?? return false).as_str() != .Some(file.binding.assignment.clone()) { return false }
+        } else if row.get("fold") is .Some(fold) {
+            // Only completed turns can be folded. The summary remains
+            // untrusted conversation data, and the tail cannot split calls.
+            if !complete || compact_previous(fold.as_str() ?? return false) is .None || !replay_reduce(row, mut log) { return false }
+            bytes = memory.bytes
+            for saved in log.rows {
+                if saved.wire.len() > CHAT_INPUT_LIMIT - bytes { return false }
+                bytes += saved.wire.len()
+            }
+            if bytes + std.num.max(INSPECT_SCHEMA.len(), file.binding.schema_bytes) > CHAT_INPUT_LIMIT { return false }
         } else {
             if !replay_keys(row, ["m", "asked"]) || !replay_message(row, mut log) { return false }
             let msg = row.get("m") ?? return false
@@ -380,6 +394,8 @@ priv fn posix_log_replay(data: [u8], mut file: PosixLog, mut memory: ChatMemory)
     memory.bytes = bytes
     file.lines = lines
     file.size = data.len
+    file.replay_work = log.work
+    file.view_rows = log.rows.len()
     true
 }
 
@@ -463,5 +479,25 @@ priv fn posix_log_commit(mut file: PosixLog, memory: ChatMemory, start: u64) -> 
     }
     file.size += data.len()
     file.lines += added
+    file.view_rows += added
     true
+}
+
+// A fold is appended and synced before the in-memory view changes. A
+// partially written record leaves the old view active and the caller stops.
+priv fn posix_log_fold(mut file: PosixLog, text: str, keep: u64, rows: u64) -> CompactResult needs { PosixStore } {
+    if file.name == "" { return .Applied }
+    if file.fd < 0 { return .Fatal }
+    if file.lines >= POSIX_LOG_LINES || !replay_work_fits(file.replay_work, rows) { return .Refused }
+    let event = std.bytes.Bytes.new()
+    event.push_str("{\"fold\":")
+    std.json.push_str_bytes(mut event, text)
+    event.push_str(",\"keep\":$keep}\n")
+    if event.len() > CHAT_INPUT_LIMIT || event.len() > POSIX_LOG_BYTES - file.size { return .Refused }
+    if PosixStore.append(file.dir, file.fd, file.name, file.name.len(), file.size, event.view_of(), event.len()) != 0 { return .Fatal }
+    file.size += event.len()
+    file.lines += 1
+    file.replay_work += rows
+    file.view_rows = keep + 1
+    .Applied
 }

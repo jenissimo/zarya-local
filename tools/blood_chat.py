@@ -348,6 +348,16 @@ def stage_sources(stage, library, agent=False, inspect=False):
         (stage / 'guide_text.blood').write_text(guide.split(marker, 1)[0], encoding='utf-8')
         for name in 'plugin events message replay_rows path_parts inspect grep glob ignore_rules context_fold changes diff_text reader_cli reader_view intent_rules draft_review interview index_lower'.split():
             shutil.copy2(CORE / 'native' / (name + '.blood'), stage)
+        # POSIX uses the same pure compaction and fold validation as Windows,
+        # while keeping the platform-specific model and journal host separate.
+        for source, marker, target in (
+            ('compact_cmd.blood', 'priv fn compact_command(', 'compact_shared.blood'),
+            ('transcript.blood', '// UI collection is opt-in', 'fold_replay.blood'),
+        ):
+            src = (CORE / 'native' / source).read_text(encoding='utf-8')
+            if src.count(marker) != 1:
+                raise ValueError(f'Unexpected shared compaction boundary: {source}')
+            (stage / target).write_text(src.split(marker, 1)[0], encoding='utf-8')
         # Thread the editor only through the known prompt call chain. Fail
         # staging if a signature changes instead of silently missing a caller.
         editor_calls = {

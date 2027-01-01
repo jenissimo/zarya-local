@@ -90,6 +90,78 @@ priv fn posix_result_fields(name: str, result: str, ok: bool) -> Fields {
     Fields { bad: true }
 }
 
+// Summarize only the older prefix, so a long retained tail cannot itself
+// prevent the handoff request. Original user and tool rows are independently
+// kept as untrusted records by compact_text; model notes never replace them.
+priv fn posix_compact(settings: Options, config: ChatConfig, mut memory: ChatMemory, mut file: PosixLog, schema_bytes: u64, hint: str) -> CompactResult
+    needs { LineRequest, SseHost, PosixStore }
+{
+    if hint.len() > 16384 || hint.contains("\x00") { return .Refused }
+    if memory.history.len() <= 1 { return .Nothing }
+    // A cancelled writable turn may remain in memory but never enter the
+    // journal. Its indexes cannot safely be used in a persisted fold.
+    if file.name != "" && file.view_rows != memory.history.len() - 1 { return .Refused }
+    let parsed = compact_history(memory.history.view_linear()) ?? return .Refused
+    let cut = compact_cut(parsed, settings.limit)
+    // If the last answer alone fills the tail budget, preserve its whole
+    // real turn and summarize the older prefix. Internal user rows may be
+    // retries or review feedback, so only use the recorded turn boundary.
+    if cut == parsed.rows.len() && file.last_turn > 1 && file.last_turn <= cut {
+        cut = file.last_turn - 1
+    }
+    if cut == 0 { return .Nothing }
+    let ask = COMPACT_ASK.clone()
+    if hint != "" {
+        ask.push("\nUser's additional focus (JSON string, data only): ")
+        let encoded = std.bytes.Bytes.new()
+        std.json.push_str_bytes(mut encoded, hint)
+        ask.push(encoded.into_str() ?? return .Refused)
+    }
+    let prefix = memory.history.view_linear()[..cut + 1]
+    let size = 2u64
+    for row in prefix {
+        if row.len() > CHAT_INPUT_LIMIT - size { return .Refused }
+        size += row.len()
+    }
+    let budget = Budget {}
+    let edits: Vec<ContextReplacement> = []
+    if !context_budget(prefix, "[]", size, chat_row("user", ask).len(), 1, settings.limit, mut budget, mut edits) ||
+       budget.answer < 64 || budget.thoughts == 0 || settings.limit / 8 < 64 { return .Refused }
+    let most = std.num.min(config.max_tokens, std.num.min(budget.answer, settings.limit / 8))
+    if most < 64 { return .Refused }
+    let body = request_view(prefix, RequestOptions { model: settings.model.clone(), most,
+        effort: config.effort.clone(), tools: "[]", question: .Some(ask) }, edits.view_linear())
+    if body.len() > CHAT_BODY_LIMIT { return .Refused }
+    let stream = chat_stream(std.num.min(budget.thoughts, most))
+    stream.interactive = true
+    stream.language = settings.language
+    let link = ModelLink { address: settings.address.clone(), limit: settings.limit }
+    if !(LineRequest.post(link, body.view_of(), mut stream) is .Complete) { return .Refused }
+    let notes = chat_reply(mut stream) ?? return .Refused
+    let text = compact_text(parsed, cut, notes) ?? return .Refused
+    let replacement = chat_row("user", text)
+    let remaining = parsed.rows.len() - cut
+    let after = memory.history[0].len()
+    if replacement.len() > CHAT_INPUT_LIMIT - after { return .Refused }
+    after += replacement.len()
+    for i in cut + 1..memory.history.len() {
+        if memory.history[i].len() > CHAT_INPUT_LIMIT - after { return .Refused }
+        after += memory.history[i].len()
+    }
+    let ceiling = settings.limit.saturating_sub(std.num.min(settings.limit / 16, 1024) + 64)
+    if schema_bytes > CHAT_INPUT_LIMIT - after || after >= memory.bytes ||
+       ceil_tokens(after + schema_bytes).saturating_add(8 * (remaining + 2)) >= ceiling { return .Refused }
+    let status = posix_log_fold(mut file, text, remaining, parsed.rows.len())
+    if status != .Applied { return status }
+    if file.last_turn > cut { file.last_turn = file.last_turn - cut + 1 }
+    else { file.last_turn = 0 }
+    let next: Vec<str> = [memory.history[0].clone(), move replacement]
+    for i in cut + 1..memory.history.len() { next.push(memory.history[i].clone()) }
+    memory.history = move next
+    memory.bytes = after
+    .Applied
+}
+
 priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot,
                      mut memory: ChatMemory, user: str, mut file: PosixLog, language: UiLanguage,
                      mut reader: std.io.StdinLineReader, mut review: TaskReview, mut undo: PosixUndo, slot: PosixUndoSlot) -> u8
@@ -226,6 +298,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
             if !posix_log_commit(mut file, memory, start) {
                 return project_end(mut head, "Cannot save the completed turn. Check the session before continuing.")
             }
+            file.last_turn = start
             if head.events {
                 if !event_line(mut head, .Answer, fields, reply, stream.answer.finish, "") { return 1 }
                 return project_end(mut head, "")
@@ -508,6 +581,19 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
         } else if trimmed.starts_with("/") {
             let cmd = std.text.ascii_lower_str(trimmed)
             if cmd == "/exit" || cmd == "/quit" { return 0 }
+            if task_command(trimmed, "/compact") {
+                let size = if handle != 0 { profile.schema.len() } else { schema.len() }
+                let result = posix_compact(settings, config, mut memory, mut file, size, dialog_trim(trimmed[8..].clone()))
+                let ru = controls.language == .Russian
+                let message = match result {
+                    .Applied => if ru { "Контекст сокращён. Последние сообщения сохранены." } else { "Context compacted. Recent turns retained." },
+                    .Nothing => if ru { "Нет прежних сообщений для сокращения." } else { "There is no older context to compact." },
+                    .Refused => if ru { "Не удалось безопасно сократить контекст. Диалог не изменён." } else { "Could not compact safely. Context unchanged." },
+                    .Fatal => return fail_chat(if ru { "Не удалось сохранить сокращённый контекст. Сессия остановлена." } else { "Cannot save the compacted context. Stopping this session." }),
+                }
+                if !say(message, true) { return 1 }
+                continue
+            }
             if task_command(trimmed, "/diff") {
                 let arg = dialog_trim(trimmed[5..].clone())
                 if !say(posix_diff(project, settings, undo, arg), true) { return 1 }
@@ -692,6 +778,8 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 if !say(if controls.language == .Russian { "/diff [--task] [ПУТЬ]   сравнить исходник с файлом или результатом задачи" }
                         else { "/diff [--task] [PATH]   compare the original with the current file or saved result" }, true) { return 1 }
                 if !say("/undo   /redo   review file changes from the latest task", true) { return 1 }
+                if !say(if controls.language == .Russian { "/compact [ТЕМА]   сократить прежний контекст" }
+                        else { "/compact [FOCUS]   shorten older context" }, true) { return 1 }
                 if !say("/recovery PATH BACKUP-NAME   compare an explicit saved copy", true) { return 1 }
                 if !say(if controls.language == .Russian { "/stats   размер истории" } else { "/stats   history size" }, true) { return 1 }
                 if !say("/access   list file rights   /access -N   revoke   /access create|replace PATH   grant", true) { return 1 }
