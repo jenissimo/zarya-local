@@ -1,4 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
+// Operator-only comparison; neither names nor file contents enter the model.
+// A matching backup name is not evidence of its origin or of a completed swap.
+priv fn posix_recovery_report(project: ProjectRoot, arg: str) -> str needs { ProjectFs } {
+    let text = dialog_trim(arg)
+    let split = 0u64
+    for i in 0..text.len() { if text.byte(i) == ' ' { split = i } }
+    if split == 0 || split + 1 >= text.len() { return "Use /recovery PATH BACKUP-NAME." }
+    let path = posix_create_name(text[..split].clone()) ?? return "Invalid project-relative path."
+    let backup = text[split+1..].clone()
+    let result = ProjectFs.recovery_compare(project.fd, path, path.len(), backup, backup.len())
+    if result < 0 { return "Cannot compare these files safely. Check the path, copy and permissions." }
+    let status = if result == 0 { "The current file and selected copy had identical contents during inspection." }
+                 else { "The current file and selected copy had different contents during inspection." }
+    "$status The copy's origin and whether a replacement completed cannot be verified. No files were changed."
+}
 // One task owns each held descriptor. Full reads are bounded by TOOL_BYTES,
 // and a task issues at most 128 calls. Transcripts never grant write access.
 priv struct PosixVersion {

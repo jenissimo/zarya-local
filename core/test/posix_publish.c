@@ -199,6 +199,16 @@ static void version_tests(int root) {
     assert(backup[0] && !strchr((const char *)backup,'/'));
     char saved[256];
     assert(snprintf(saved,sizeof saved,".zarya-recovery/%s",backup)>0);
+    assert(zarya_recovery_compare(root,(const uint8_t *)"version",7,backup,43)==1);
+    assert(zarya_recovery_compare(root,(const uint8_t *)"../version",10,backup,43)==-1);
+    assert(zarya_recovery_compare(root,(const uint8_t *)"version",7,backup,42)==-1);
+    assert(pwrite(editor,"new",3,0)==3);
+    assert(zarya_recovery_compare(root,(const uint8_t *)"version",7,backup,43)==0);
+    assert(!rename(saved,"saved-temporary"));
+    assert(!symlink("../version",saved));
+    assert(zarya_recovery_compare(root,(const uint8_t *)"version",7,backup,43)==-1);
+    assert(!unlink(saved) && !rename("saved-temporary",saved));
+    assert(lseek(editor,0,SEEK_SET)==0);
     assert(write(editor,"late",4)==4 && !close(editor));
     version_equals(saved,"late",4,0600);
     version_equals("version","new",3,0600);

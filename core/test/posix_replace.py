@@ -112,6 +112,23 @@ class PosixReplace(unittest.TestCase):
         self.assertEqual((self.work / name).read_bytes(), b"created")
         self.assertFalse(fixture.results(req[-1])["new"].lower().startswith("error"))
 
+    def test_operator_can_compare_explicit_backup_without_model_or_writes(self):
+        original = self.path.read_bytes()
+        replies = [call("r", "read", {"path": self.doc}),
+                   call("w", "write", {"path": self.doc, "content": "replacement"}), wire.answer(FINAL)]
+        code, out, err, _ = self.run_calls(replies)
+        self.assertEqual(code, 0, (out, err))
+        backup, = [p for p in (self.path.parent / ".zarya-recovery").iterdir() if p.name != ".gitignore"]
+        before = self.snapshot()
+        command = f"/recovery {self.doc} {backup.name}\n/exit\n"
+        code, out, err, requests = self.execute(["--read-only", "--interactive"], [], command)
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(requests, [])
+        self.assertIn("different contents", out + err)
+        self.assertIn("origin", out + err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(backup.read_bytes(), original)
+
     def test_missing_or_partial_read_denies_replacement_and_edit(self):
         for reading in (None, {"path": self.doc, "limit": 1}, {"path": self.doc, "offset": 2}):
             for kind in ("write", "edit"):

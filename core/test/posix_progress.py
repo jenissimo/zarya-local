@@ -39,6 +39,7 @@ class PosixProgress(unittest.TestCase):
         self.addCleanup(os.close, self.master)
         self.addCleanup(os.close, slave)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+        self.original_mode = termios.tcgetattr(slave)
         self.output = b""
         self.client = subprocess.Popen([self.exe, *args], cwd=self.work, env=self.env,
                                        stdin=slave, stdout=slave, stderr=slave)
@@ -82,6 +83,61 @@ class PosixProgress(unittest.TestCase):
         self.read_until(rb"> ")
         os.write(self.master, b"/stats\n")
         self.read_until(rb"History: \d+ messages, \d+ bytes\. This is not a token count\.")
+        os.write(self.master, b"/exit\n")
+        self.assertEqual(self.client.wait(timeout=5), 0)
+
+    def test_editor_navigation_history_and_private_isolation(self):
+        self.terminal("--read-only", "--interactive")
+        self.read_until(rb"> ")
+        # Insert in the middle, then Home/Delete/End and Backspace.
+        os.write(self.master, b"xac\x1b[Db\x1b[H\x1b[3~\x1b[Fz\x7f\n")
+        conn, _ = self.request("abc")
+        with conn:
+            conn.sendall(wire.http(wire.answer("ONE")))
+        self.read_until(rb"ONE")
+        # Up recalls the last project question; Down restores the draft.
+        os.write(self.master, b"draft\x1b[A\x1b[B\n")
+        conn, _ = self.request("draft")
+        with conn:
+            conn.sendall(wire.http(wire.answer("TWO")))
+        self.read_until(rb"TWO")
+        os.write(self.master, b"/private\n\x1b[Asecret\n")
+        conn, body = self.request("secret")
+        self.assertFalse(body.get("tools"))
+        with conn:
+            conn.sendall(wire.http(wire.answer("THREE")))
+        self.read_until(rb"THREE")
+        # Project history remains available and does not contain private input.
+        os.write(self.master, b"/back\n\x1b[A\x1b[A\n")
+        conn, body = self.request("draft")
+        self.assertNotIn("secret", str(body))
+        with conn:
+            conn.sendall(wire.http(wire.answer("FOUR")))
+        self.read_until(rb"FOUR")
+        os.write(self.master, b"/exit\n")
+        self.assertEqual(self.client.wait(timeout=5), 0)
+
+    def test_editor_restores_terminal_after_sigterm(self):
+        self.terminal("--read-only", "--interactive")
+        self.read_until(rb"> ")
+        before = termios.tcgetattr(self.master)
+        self.assertFalse(before[3] & termios.ICANON)
+        os.kill(self.client.pid, signal.SIGTERM)
+        self.assertEqual(self.client.wait(timeout=5), -signal.SIGTERM)
+        after = termios.tcgetattr(self.master)
+        self.assertEqual(after, self.original_mode)
+
+    def test_editor_interrupt_discards_draft_and_queued_input(self):
+        self.terminal("--read-only", "--interactive")
+        self.read_until(rb"> ")
+        os.write(self.master, b"discard\x03/exit\n")
+        self.read_until(rb"\^C")
+        self.assertIsNone(self.client.poll())
+        os.write(self.master, "кот 🐈\n".encode())
+        conn, _ = self.request("кот 🐈")
+        with conn:
+            conn.sendall(wire.http(wire.answer("AFTER-CANCEL")))
+        self.read_until(rb"AFTER-CANCEL")
         os.write(self.master, b"/exit\n")
         self.assertEqual(self.client.wait(timeout=5), 0)
 

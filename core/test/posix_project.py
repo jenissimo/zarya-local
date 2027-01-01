@@ -572,6 +572,50 @@ class PosixProfiles(unittest.TestCase):
         self.assertIn("ok.txt", out + err)
         self.assertNotIn("Create \"new.txt\"", out + err)
 
+    def test_interactive_access_grant_is_explicit_and_resets_context(self):
+        self.install(profiles.profile("save_note", "return zarya.write{path='new.txt',content=a.content}"))
+        replies = [wire.answer("EARLIER"), agent.call("new-write", "save_note", {"content": "new"}),
+                   wire.answer("DONE")]
+        code, out, err, bodies = self.interactive(replies, "before\n/access create new.txt\nafter\n/exit\n",
+                                                  "--allow-write", "old.txt")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual((self.work / "new.txt").read_text(encoding="utf-8"), "new")
+        self.assertNotIn("EARLIER", str(bodies[1]["messages"]))
+
+    def test_interactive_access_rejects_readonly_and_overlapping_grants(self):
+        self.install(profiles.profile("counter", "return 'ok'", args="{}"))
+        code, out, err, bodies = self.interactive([], "/access create new.txt\n/access\n/exit\n", "--read-only")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(bodies, [])
+        self.assertNotIn('Create "new.txt"', out + err)
+        code, out, err, bodies = self.interactive([], "/access replace DIR/file\n/access create dir/file/child\n/access\n/exit\n",
+                                                  "--allow-write", "dir/file")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(bodies, [])
+        self.assertEqual((out + err).count("overlaps an existing assignment"), 2)
+        self.assertNotIn('Replace "DIR/file"', out + err)
+
+    def test_interactive_access_replace_still_requires_visible_prior_read(self):
+        target = self.work / "note.txt"
+        target.write_text("original", encoding="utf-8")
+        self.install(profiles.profile("inspect_note", "return zarya.read{path='note.txt'}", args="{}") +
+                     profiles.profile("change_note", "return zarya.write{path='note.txt',content=a.content}", prompt=False))
+        replies = [agent.call("read", "inspect_note", {}),
+                   agent.call("write", "change_note", {"content": "changed"}), wire.answer("DONE")]
+        code, out, err, bodies = self.interactive(replies, "/access replace note.txt\nchange\n/exit\n",
+                                                  "--allow-write", "new.txt")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(target.read_text(encoding="utf-8"), "changed")
+        self.assertIn("original", profiles.tool_result(bodies[1], "read"))
+
+    def test_interactive_access_can_grant_after_revoking_last_file(self):
+        self.install(profiles.profile("counter", "return 'ok'", args="{}"))
+        code, out, err, bodies = self.interactive([], "/access -1\n/access replace other.txt\n/access\n/exit\n",
+                                                  "--allow-write", "old.txt")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(bodies, [])
+        self.assertIn('Replace "other.txt"', out + err)
+
     def test_profile_paths_and_permissions(self):
         script = profiles.profile("custom", "return 'safe'", args="{}")
         self.install(script)

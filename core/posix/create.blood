@@ -6,21 +6,39 @@ priv const POSIX_CREATE_PATHS: u64 = 128
 
 priv struct PosixCreate { path: str, content: str }
 
-// Only remove capabilities already granted at startup. Numbering is rebuilt
-// after every change, so it always describes the currently active grants.
-priv fn posix_access(mut settings: Options, arg: str, mut revoked: bool) -> str {
+// Only operator input reaches this function. Numbering is rebuilt after each
+// change; candidate grants are validated by the same rule as startup grants.
+priv fn posix_access(mut settings: Options, arg: str, can_grant: bool, mut changed: bool) -> str {
     let text = dialog_trim(arg)
     if text != "" {
-        if !text.starts_with("-") || text.len() < 2 { return "Use /access to list rights or /access -N to revoke one." }
-        let digits = text[1..].clone()
-        for i in 0..digits.len() {
-            if digits.byte(i) < '0' || digits.byte(i) > '9' { return "Use /access -N with a listed number." }
+        if text.starts_with("create ") || text.starts_with("replace ") {
+            if settings.read_only || !can_grant { return "File grants require a write-capable project session." }
+            let create = text.starts_with("create ")
+            let offset = if create { 7u64 } else { 8u64 }
+            let raw = dialog_trim(text[offset..].clone())
+            let name = posix_create_name(raw) ?? return "Invalid project-relative file path."
+            if settings.writable.len() + settings.editable.len() >= POSIX_CREATE_PATHS {
+                return "Too many file rights."
+            }
+            if create { settings.writable.push(name) } else { settings.editable.push(name) }
+            if posix_assignment(settings.writable.view_linear(), settings.editable.view_linear()) is .None {
+                if create { let _ = settings.writable.remove(settings.writable.len() - 1) ?? return "Cannot restore access." }
+                else { let _ = settings.editable.remove(settings.editable.len() - 1) ?? return "Cannot restore access." }
+                return "File right overlaps an existing assignment."
+            }
+            changed = true
+        } else {
+            if !text.starts_with("-") || text.len() < 2 { return "Use /access to list, /access -N to revoke, or /access create|replace PATH to grant." }
+            let digits = text[1..].clone()
+            for i in 0..digits.len() {
+                if digits.byte(i) < '0' || digits.byte(i) > '9' { return "Use /access -N with a listed number." }
+            }
+            let n = std.num.parse_u64(digits) ?? 0
+            if n == 0 || n > settings.writable.len() + settings.editable.len() { return "No such file right." }
+            if n <= settings.writable.len() { let _ = settings.writable.remove(n - 1) ?? return "Cannot revoke access." }
+            else { let _ = settings.editable.remove(n - settings.writable.len() - 1) ?? return "Cannot revoke access." }
+            changed = true
         }
-        let n = std.num.parse_u64(digits) ?? 0
-        if n == 0 || n > settings.writable.len() + settings.editable.len() { return "No such file right." }
-        if n <= settings.writable.len() { let _ = settings.writable.remove(n - 1) ?? return "Cannot revoke access." }
-        else { let _ = settings.editable.remove(n - settings.writable.len() - 1) ?? return "Cannot revoke access." }
-        revoked = true
     }
     let out = std.bytes.Bytes.new()
     out.push_str("Project reads: enabled within the existing project scope.\n")
@@ -80,7 +98,7 @@ priv fn posix_assignment(paths: [str], editable: [str]) -> Option<str> {
 // Reject the complete object before any filesystem operation, including
 // duplicate keys and extra fields. Empty content is a legitimate new file.
 priv fn posix_parse_create(row: std.json.DocNode, paths: [str]) -> Option<PosixCreate> {
-    // inspect_session validates the complete immutable assignment once.
+    // inspect_session validates the complete assignment at startup and after changes.
     if paths.len == 0 || paths.len > POSIX_CREATE_PATHS || row.raw_bytes().len > POSIX_CREATE_ARGS ||
        !replay_keys(row, ["path", "content", "preserve"]) { return .None }
     let raw = (row.get("path") ?? return .None).as_str() ?? return .None

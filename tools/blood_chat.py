@@ -323,7 +323,17 @@ def stage_sources(stage, library, agent=False, inspect=False):
                 continue
             if (stage / file.name).exists():
                 raise ValueError(f'Duplicate module {file.name}')
-            shutil.copy2(file, stage)
+            if inspect and source == 'standalone' and file.name == 'console.blood':
+                src = file.read_text(encoding='utf-8')
+                old = 'reader.next_line() catch { _ => fail ChatInputError {} }'
+                if src.count(old) != 1:
+                    raise ValueError('Unexpected standalone input adapter')
+                src = src.replace(old, 'posix_read_prompt(mut reader)?')
+                src = src.replace('needs { std.sys.Stdio } fails { ChatInputError }',
+                                  'needs { std.sys.Stdio, PosixEditor } fails { ChatInputError }')
+                (stage / file.name).write_text(src, encoding='utf-8')
+            else:
+                shutil.copy2(file, stage)
     stage_language(stage)
     if inspect:
         adapter = (CORE / 'native/plugin.lua').read_text(encoding='utf-8')
@@ -331,6 +341,27 @@ def stage_sources(stage, library, agent=False, inspect=False):
             f'priv const PLUGIN_ADAPTER: str = {literal(adapter)}\n', encoding='utf-8')
         for name in 'plugin events message replay_rows path_parts inspect grep glob ignore_rules context_fold changes reader_cli reader_view intent_rules draft_review interview index_lower'.split():
             shutil.copy2(CORE / 'native' / (name + '.blood'), stage)
+        # Thread the editor only through the known prompt call chain. Fail
+        # staging if a signature changes instead of silently missing a caller.
+        editor_calls = {
+            'conversation.blood': ('chat_control_console', 'converse', 'private_session'),
+            'draft_review.blood': ('draft_review_input',),
+            'intent_rules.blood': ('intent_decision',),
+            'interview.blood': ('interview_ask',),
+            'review.blood': ('posix_spec_decision',),
+            'main.blood': ('inspect_turn',),
+        }
+        for filename, names in editor_calls.items():
+            path = stage / filename
+            src = path.read_text(encoding='utf-8')
+            for name in names:
+                pattern = rf'(\bfn\s+{name}\s*\([^{{]*?\bneeds\s*\{{)([^{{}}]*)(\}})'
+                def editor_cap(match):
+                    return match.group(1) + match.group(2).rstrip() + ', PosixEditor ' + match.group(3)
+                src, count = re.subn(pattern, editor_cap, src, count=1)
+                if count != 1:
+                    raise ValueError(f'Unexpected POSIX prompt signature: {name}')
+            path.write_text(src, encoding='utf-8')
     if agent:
         from blood_themes import stage_themes
         stage_themes(stage)

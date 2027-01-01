@@ -283,6 +283,51 @@ static int replace_open_dir(int root, int parent) {
     return fd;
 }
 
+// Compare an explicitly named retained file with a current project file.
+// This cannot establish that the copy came from that file or task: old
+// stores have no authenticated index and may also contain staging files.
+// -1 means unavailable or changed during inspection, 0 equal, 1 different.
+int32_t zarya_recovery_compare(int32_t root, const uint8_t *path, uint64_t path_len,
+                               const uint8_t *backup, uint64_t backup_len) {
+    if (!backup || backup_len!=43 || memcmp(backup,".zarya-",7) || memcmp(backup+39,".tmp",4)) return -1;
+    for (size_t i=7;i<39;i++) if (!((backup[i]>='0' && backup[i]<='9') || (backup[i]>='a' && backup[i]<='f'))) return -1;
+    char name[44], leaf[256]; memcpy(name,backup,43); name[43]=0;
+    struct policy p; struct walk w={0}; int dir=-1, current=-1, saved=-1, result=-1;
+    struct stat a,b,aa,bb;
+    if (!replace_parent(root,path,path_len,&p,&w,leaf)) goto done;
+    int parent=w.fd[w.count-1];
+    current=open_child(root,parent,leaf,0);
+    if (current<0 || !policy_fd(&p,current)) goto done;
+    dir=openat(parent,".zarya-recovery",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (dir<0 || !mount_ok(root,dir) || !replace_dir_ok(parent,dir) || !replace_gitignore(dir,0)) goto done;
+    saved=open_child(root,dir,name,0);
+    if (saved<0 || fstat(current,&a) || fstat(saved,&b) || a.st_uid!=geteuid() || b.st_uid!=geteuid() ||
+        a.st_size<0 || b.st_size<0 || (uint64_t)a.st_size>Z_PUBLISH_LIMIT || (uint64_t)b.st_size>Z_PUBLISH_LIMIT ||
+        (a.st_mode & (S_ISUID|S_ISGID|S_ISVTX)) || (b.st_mode & (S_ISUID|S_ISGID|S_ISVTX)) ||
+        !replace_attrs_clear(current) || !replace_attrs_clear(saved)) goto done;
+    unsigned char x[8192], y[8192];
+    uint64_t limit=(uint64_t)(a.st_size>b.st_size?a.st_size:b.st_size);
+    int different=a.st_size!=b.st_size;
+    for (uint64_t at=0; at<limit; at+=sizeof x) {
+        size_t nx=at<(uint64_t)a.st_size ? (size_t)(((uint64_t)a.st_size-at)<sizeof x ? (uint64_t)a.st_size-at : sizeof x) : 0;
+        size_t ny=at<(uint64_t)b.st_size ? (size_t)(((uint64_t)b.st_size-at)<sizeof y ? (uint64_t)b.st_size-at : sizeof y) : 0;
+        if ((nx && pread(current,x,nx,(off_t)at)!=(ssize_t)nx) || (ny && pread(saved,y,ny,(off_t)at)!=(ssize_t)ny)) goto done;
+        if (nx==ny && nx && memcmp(x,y,nx)) different=1;
+    }
+    if (fstat(current,&aa) || fstat(saved,&bb) || !unchanged(&a,&aa) || !unchanged(&b,&bb) ||
+        a.st_uid!=aa.st_uid || a.st_gid!=aa.st_gid || b.st_uid!=bb.st_uid || b.st_gid!=bb.st_gid ||
+        !replace_attrs_clear(current) || !replace_attrs_clear(saved) || !walk_ok(&w) || !policy_fd(&p,current) ||
+        !publish_same_entry(parent,leaf,current) || !replace_dir_ok(parent,dir) || !replace_gitignore(dir,0) ||
+        !publish_same_entry(dir,name,saved)) goto done;
+    result=different;
+done:
+    if (saved>=0) close(saved);
+    if (current>=0) close(current);
+    if (dir>=0) close(dir);
+    close_walk(&w);
+    return result;
+}
+
 static int replace_exchange(int parent, const char *leaf, int dir, const char *stage) {
 #ifdef __APPLE__
     return renameatx_np(parent,leaf,dir,stage,RENAME_SWAP)==0;

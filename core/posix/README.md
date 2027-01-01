@@ -23,7 +23,7 @@ ZARYA_LUA="$HOME/zarya-tools" zarya-posix --read-only --json -p "Summarize my no
 
 Use trusted directories owned by your account. Symlinks, hard-linked scripts and group- or world-writable profiles are rejected. The client loads up to 32 text files ending in .lua in bytewise name order within each directory, with a limit of 128 KiB per file and 512 KiB in total. The shared LuaJIT adapter limits memory and instruction count. Operations use the same read, ls, find, grep, write and edit checks as direct calls. Grant creation or replacement explicitly. Only a full read returned directly to the model in a previous request can authorize replacement.
 
-Each interactive task starts a fresh profile VM. The client stops if the loaded profile's prompt or schema changes during the conversation. Private chat ignores ZARYA_LUA. Journals, filters, builds, `/spec`, `/interview` and `/intent` are unavailable with a profile. A plugin error can occur after a successful file operation. Inspect the project and recovery copies before retrying.
+Each interactive task starts a fresh profile VM from the source bytes loaded at the start of the session. Restart the session to load profile changes. Private chat ignores ZARYA_LUA. Journals, filters, builds, `/spec`, `/interview` and `/intent` are unavailable with a profile. A plugin error can occur after a successful file operation. Inspect the project and recovery copies before retrying.
 
 ## Build
 
@@ -128,6 +128,8 @@ cd /path/to/trusted/project
 
 Use `-p` for one task. For an ongoing read-only conversation, start at a terminal without `-p` or pass `--interactive` for line-based input. Each line starts a task. The project history includes past answers and tool results. It lasts until `/new`, `/clear` or exit. Use `/effort low`, `medium`, `high` or `xhigh` to adjust reasoning effort.
 
+On a terminal, Left and Right move through the input, Home and End jump to its ends, and Backspace and Delete remove characters. Up and Down browse up to 32 earlier lines in memory and preserve the current draft. Each edited line holds up to 4,096 Unicode characters; the terminal beeps at the limit. Project and private input histories are separate, and private input history is erased on return. Redirected input keeps its existing line protocol. A `TERM=dumb` terminal uses the system's normal line input.
+
 Use `/private` or `/incognito` for a separate conversation without tools or project messages. Inside it, `/new` and `/clear` clear only private history. Use `/back` to discard that conversation and return to the previous project and effort setting. Use `/exit` to leave the client. Lines starting with a slash are treated as local commands in both parts of this interactive project session.
 
 In interactive project chat the first attempt to write, edit or run a sandbox build pauses the whole batch. The model can inspect files and propose a plan. Type feedback to revise it, `/approve` to allow fresh calls for this task, or `/cancel` to discard the proposal. Approval never expands the command-line grants. Use `/intent TASK` to start with a proposal or `/build TASK` to skip review for one task. Single requests with `-p` run directly. A terminal discards queued input before each proposal prompt. An explicit `--interactive` pipe trusts the input script, so keep model output out of that pipe.
@@ -140,7 +142,7 @@ By default the approved document stays in the conversation. An opt-in saved sess
 
 An interactive terminal shows elapsed time and the current response phase. Without token counts from the server the indicator reports chunks. While the project assistant answers, the status line shows the latest text that fits beside the counters. Use /thoughts open to preview reasoning there and /thoughts fold to hide it. The setting lasts for the current process. Private chat shows counters only. Redirected output and single requests omit this status line.
 
-Press Ctrl+C while waiting for a model response to cancel the current task. The client closes the socket, drops the partial reply and returns to interactive input. In single-task mode it exits with code 130. Read-only and private conversations return to the previous completed turn. If a write or edit tool has run, earlier file operations remain in effect and their results stay in memory with a cancellation notice. Check those changes before retrying. Ctrl+C at idle exits the client. With the unified launcher, a second Ctrl+C during the same stalled server request stops the application.
+Press Ctrl+C while waiting for a model response to cancel the current task. The client closes the socket, drops the partial reply and returns to interactive input. In single-task mode it exits with code 130. Read-only and private conversations return to the previous completed turn. If a write or edit tool has run, earlier file operations remain in effect and their results stay in memory with a cancellation notice. Check those changes before retrying. At an edited prompt Ctrl+C discards the draft and queued terminal input; Ctrl+D on an empty prompt exits. With the unified launcher, a second Ctrl+C during the same stalled server request stops the application.
 
 The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid response or an unexpected network failure ends the session. Linux can optionally run fixed filters or isolated build commands as described below. The client has no downloads or managed inference. Only single project requests support external Lua tool profiles.
 
@@ -176,6 +178,8 @@ Edits require an ordinary writable file owned by the current user, with one link
 
 The previous file stays under `.zarya-recovery/` beside the target. The client prints its name to standard error. This per-directory store is private to the owner, contains its own `.gitignore`, and is inaccessible to the project tools. It holds real file contents, including writes made later through an editor's already-open handle. Review both files before restoring or deleting a copy. Versions are retained until you remove them. A failed attempt can leave an unused staged file there. Do not commit or distribute this directory.
 
+In an interactive project session, `/recovery PATH BACKUP-NAME` compares the current file with one explicitly named `.zarya-…tmp` copy in its sibling recovery directory. It reports whether their contents matched during inspection; it does not show either file to the model or modify them. The copy name does not prove which file or task produced it, or that a swap completed. Copies can change after inspection, so review them before any manual action.
+
 The exchange is atomic for a pair of names. The surrounding checks cannot prevent another process from modifying or moving files at the same time. If a post-exchange check fails, the original may be in the recovery directory and the destination may already have changed. The client stops without automatically retrying the write.
 
 ## Saving project conversations
@@ -195,7 +199,7 @@ File locks are advisory. Keep the state directory away from other writers. An in
 
 ## File access
 
-In an interactive project conversation, `/access` lists startup file grants and `/access -N` revokes the numbered grant for this process. Revocation starts a new in-memory conversation so earlier tool calls and instructions cannot carry a stale assignment. It does not revoke filter or isolated-build permissions. Restart with different startup flags to change those permissions or grant another file.
+In an interactive project conversation, `/access` lists file grants and `/access -N` revokes the numbered grant for this process. A session started with at least one file grant can add a project-relative file with `/access create PATH` or `/access replace PATH`; read-only and sandbox-only sessions cannot add file grants. Every change starts a new in-memory conversation so earlier tool calls and instructions cannot carry a stale assignment. These commands do not change filter or isolated-build permissions.
 
 * Start in an ordinary, visible project directory. The filesystem root, home directories and their parents, hidden directories and configured credential locations are unsuitable. Relative or unresolvable credential overrides can deny access.
 * Use portable relative paths. Both platforms share conservative Windows filename restrictions, including reserved device names and backslash separators. Symbolic links, multiply linked files, special files and mount crossings are refused. File size is limited to 8 MiB.

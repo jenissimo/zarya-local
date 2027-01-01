@@ -338,8 +338,9 @@ priv fn inspect_banner(file: PosixLog, read_only: bool, can_edit: bool, sandbox:
 }
 
 priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
-    needs { ModelAccess, std.sys.Env, std.sys.Stdio, std.sys.Clock, PluginApi, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ReaderOS, ApprovalOS, std.Unsafe }
+    needs { ModelAccess, std.sys.Env, std.sys.Stdio, std.sys.Clock, PluginApi, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ReaderOS, ApprovalOS, PosixEditor, std.Unsafe }
 {
+    let can_grant_files = !settings.read_only && (settings.writable.len() + settings.editable.len() != 0)
     if std.sys.Env.var("ZARYA_LUA") is .Some(_) &&
        (settings.flags.pick || settings.record_as != "" || settings.sandbox || settings.filters.len() != 0) {
         return fail_chat("ZARYA_LUA needs a project without journals, filters or builds.")
@@ -409,7 +410,6 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
     if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
     loop {
         let line: Option<str> = if enter_private { .Some("/private") } else {
-            if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) && !posix_status("> ") { return 1 }
             read_prompt(mut reader) catch { ChatInputError { .. } => return fail_chat("Invalid or oversized input.") }
         }
         enter_private = false
@@ -455,6 +455,10 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
         } else if trimmed.starts_with("/") {
             let cmd = std.text.ascii_lower_str(trimmed)
             if cmd == "/exit" || cmd == "/quit" { return 0 }
+            if task_command(trimmed, "/recovery") {
+                if !say(posix_recovery_report(project, trimmed[9..].clone()), true) { return 1 }
+                continue
+            }
             if task_command(trimmed, "/stats") {
                 if cmd != "/stats" {
                     if !say("Use /stats without arguments.", true) { return 1 }
@@ -468,9 +472,9 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 continue
             }
             if task_command(trimmed, "/access") {
-                let revoked = false
-                let message = posix_access(mut settings, trimmed[7..].clone(), mut revoked)
-                if revoked {
+                let changed = false
+                let message = posix_access(mut settings, trimmed[7..].clone(), can_grant_files, mut changed)
+                if changed {
                     // Do not carry a stale assignment, schema or earlier tool
                     // calls into a conversation after rights have changed.
                     schema = posix_schema(settings)
@@ -485,7 +489,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                     }
                     posix_log_close(mut file)
                     memory = chat_memory(config.system)
-                    if !say("Access revoked. Started a new in-memory conversation.", true) { return 1 }
+                    if !say("File access changed. Started a new in-memory conversation.", true) { return 1 }
                 }
                 if !say(message, true) { return 1 }
                 continue
@@ -554,14 +558,17 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
                 let chat = chat_config(PROMPT_SOURCE, settings.model, config.effort, 98304)
                     ?? return fail_chat("Invalid private prompt or model settings.")
                 let back = false
+                posix_input_private(true)
                 let result = converse(settings.address, settings.model, chat, settings.limit, .None, mut reader, true, mut back, controls.language)
+                posix_input_private(false)
                 if result != 0 || !back { return result }
                 if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
                 continue
             }
             if cmd == "/help" {
+                if !say("/recovery PATH BACKUP-NAME   compare an explicit saved copy", true) { return 1 }
                 if !say(if controls.language == .Russian { "/stats   размер истории" } else { "/stats   history size" }, true) { return 1 }
-                if !say("/access   list file rights   /access -N   revoke a listed file right", true) { return 1 }
+                if !say("/access   list file rights   /access -N   revoke   /access create|replace PATH   grant", true) { return 1 }
                 if !say(if controls.language == .Russian { "//ТЕКСТ   отправить задачу, начинающуюся с /" }
                        else { "//TEXT   send a task beginning with /" }, true) { return 1 }
                 if !say(if controls.language == .Russian { "/interview ЗАДАЧА   сначала задать вопросы" }
@@ -613,7 +620,7 @@ priv fn inspect_session(mut settings: Options, project: ProjectRoot) -> u8
 pub fn main() -> u8 {
     provide { std.Unsafe } {
         provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live,
-                  std.sys.Clock.Live, ChatLua, DetachedSse, ExternalAccess, ForegroundSignal, PosixLine, ReaderOS, ApprovalOS } {
+                  std.sys.Clock.Live, ChatLua, DetachedSse, ExternalAccess, ForegroundSignal, PosixLine, ReaderOS, ApprovalOS, PosixEditor } {
             let args = std.os.args()
             if args.len() == 1 && args[0] == "--reader-diff" { return reader_cli(false) }
             if args.len() == 1 && args[0] == "--reader-blocks" { return reader_cli(true) }
