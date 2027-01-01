@@ -160,17 +160,21 @@ def regression(exe, *, kernel=None, bwrap=None):
     if sys.flags.optimize:
         raise ValueError('Run the regression without Python optimization')
     root = Path(__file__).resolve().parents[1]
-    cases = [('files', [])] + [(name, [str(exe)]) for name in ('project', 'sessions', 'create', 'replace', 'interrupt')]
+    cases = [('posix_files', [])] + [(name, [str(exe)]) for name in (
+        'posix_project', 'posix_sessions', 'posix_create', 'posix_replace', 'posix_interrupt',
+        'posix_reader', 'native_reader', 'native_blocks')]
     if sys.platform == 'linux':
-        cases += [('sandbox', []), ('filter', [str(exe)]),
-                  ('build', [str(exe)] + (['--bwrap', str(bwrap)] if bwrap else []))]
+        cases += [('posix_sandbox', []), ('posix_filter', [str(exe)]),
+                  ('posix_build', [str(exe)] + (['--bwrap', str(bwrap)] if bwrap else []))]
         if kernel:
-            cases.append(('sandbox', ['--kernel', str(kernel), '--client', str(exe)]))
+            cases.append(('posix_sandbox', ['--kernel', str(kernel), '--client', str(exe)]))
+    env = dict(os.environ)
+    env.pop('ZARYA_RUST_ORACLE', None)
     for case, args in cases:
-        script = root / 'core/test' / f'posix_{case}.py'
+        script = root / 'core/test' / f'{case}.py'
         print(f'POSIX Blood regression · {script.name}', flush=True)
         subprocess.run([sys.executable, '-B', '-X', 'utf8', str(script), *args],
-                       cwd=root, check=True, timeout=300, stdin=subprocess.DEVNULL)
+                       cwd=root, env=env, check=True, timeout=300, stdin=subprocess.DEVNULL)
 
 
 def check(action, options):

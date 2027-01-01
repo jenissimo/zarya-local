@@ -38,13 +38,13 @@ priv fn reader_diff_batch(root: std.json.DocNode, mut out: std.bytes.Bytes) -> b
         out.push_str(",\"added\":")
         reader_ranges(mut out, diff.added)
         out.push_str(",\"readable\":")
-        out.push_str(audit_bool(diff.readable))
+        out.push_str(if diff.readable { "true" } else { "false" })
         out.push_str(",\"mark\":[")
         out.push_u64(range.from.to_u64())
         out.push_byte(',')
         out.push_u64(range.to.to_u64())
         out.push_byte(',')
-        out.push_str(audit_bool(range.found))
+        out.push_str(if range.found { "true" } else { "false" })
         out.push_str("]}")
     }
     out.push_byte(']')
@@ -94,7 +94,7 @@ priv fn reader_block_batch(root: std.json.DocNode, mut out: std.bytes.Bytes) -> 
             out.push_byte('[')
             out.push_u64(hit.index)
             out.push_byte(',')
-            out.push_str(audit_bool(hit.exact))
+            out.push_str(if hit.exact { "true" } else { "false" })
             out.push_byte(']')
         } else { out.push_str("null") }
     }
@@ -104,7 +104,7 @@ priv fn reader_block_batch(root: std.json.DocNode, mut out: std.bytes.Bytes) -> 
 
 priv fn reader_cli(blocks: bool) -> u8 needs { std.sys.Stdio, SseHost } {
     let issue = "Invalid reader request. Check the UTF-8 byte offsets, fields and input limits."
-    let data = std.sys.Stdio.read_all_bytes(INVENTORY_MANIFEST) catch { std.sys.IoError { .. } => return fail_chat(issue) }
+    let data = std.sys.Stdio.read_all_bytes(4 * 1024 * 1024) catch { std.sys.IoError { .. } => return fail_chat(issue) }
     let doc = std.json.Doc.new()
     if decode(mut doc, data.view_of(), detached_sink()) != .Ok { return fail_chat(issue) }
     let out = std.bytes.Bytes.new()

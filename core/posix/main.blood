@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-priv const POSIX_HELP: str = "zarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [-p TEXT | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
+priv const POSIX_HELP: str = "zarya-posix --reader FILE | --reader-diff | --reader-blocks\nzarya-posix (--read-only [--save-session NAME | --resume NAME] | --allow-write NEW_FILE ... | --allow-edit EXISTING_FILE ...) [-p TEXT | --interactive] [-m model] [--effort level]\nSet ZARYA_URL to a loopback HTTP server. Project tools use the current directory. Each --allow-write grants creation of one new file only. Each --allow-edit grants replacement of one existing file after a full read. Replacements leave originals in .zarya-recovery beside the file. Linux only: --sandbox [--build-input FILE ...] [--bwrap /absolute/path] enables disposable offline builds. --allow-filter /usr/bin/PROGRAM [--filter-arg VALUE ...] grants a fixed stdin filter. Use -p - for stdin. In-memory history by default. Use --private for tool-free chat."
 
 priv struct ProjectCall {
     id: str
@@ -213,7 +213,7 @@ priv fn inspect_banner(file: PosixLog, read_only: bool, can_edit: bool, sandbox:
 }
 
 priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
-    needs { ModelAccess, std.sys.Stdio, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore }
+    needs { ModelAccess, std.sys.Stdio, LineRequest, SseHost, ProjectFs, ChatLua, PosixStore, ReaderOS, ApprovalOS, std.Unsafe }
 {
     let schema = posix_schema(settings)
     let prompt = if settings.read_only || (settings.writable.len() == 0 && settings.editable.len() == 0) { INSPECT_PROMPT } else if settings.editable.len() != 0 { REPLACE_PROMPT } else { CREATE_PROMPT }
@@ -264,6 +264,15 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
         if trimmed.starts_with("/") {
             let cmd = std.text.ascii_lower_str(trimmed)
             if cmd == "/exit" || cmd == "/quit" { return 0 }
+            if cmd == "/reader" || cmd.starts_with("/reader ") {
+                let path = dialog_trim(trimmed[7..].clone())
+                let fatal = false
+                if path == "" || !reader_project_at(project, path, mut fatal) {
+                    if fatal { return fail_chat("Cannot restore the terminal after reading.") }
+                    if !say(READER_ISSUE, true) { return 1 }
+                }
+                continue
+            }
             if cmd == "/new" || cmd == "/clear" {
                 posix_log_close(mut file)
                 memory = chat_memory(config.system)
@@ -296,6 +305,8 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
                 continue
             }
             if cmd == "/help" {
+                if !say(if controls.language == .Russian { "/reader ПУТЬ   открыть файл проекта без обращения к модели" }
+                       else { "/reader PATH   read a project file offline" }, true) { return 1 }
                 if !say(ui_help(controls.language, "/lang          interface language"), true) { return 1 }
                 if !inspect_banner(file, settings.read_only, settings.editable.len() != 0, settings.sandbox, controls.language) { return 1 }
                 continue
@@ -324,7 +335,19 @@ priv fn inspect_session(settings: Options, project: ProjectRoot) -> u8
 pub fn main() -> u8 {
     provide { std.Unsafe } {
         provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live,
-                  std.sys.Clock.Live, ChatLua, DetachedSse, ExternalAccess, ForegroundSignal, PosixLine } {
+                  std.sys.Clock.Live, ChatLua, DetachedSse, ExternalAccess, ForegroundSignal, PosixLine, ReaderOS, ApprovalOS } {
+            let args = std.os.args()
+            if args.len() == 1 && args[0] == "--reader-diff" { return reader_cli(false) }
+            if args.len() == 1 && args[0] == "--reader-blocks" { return reader_cli(true) }
+            if args.len() == 2 && args[0] == "--reader" {
+                provide { ProjectFs } {
+                    let root = project_root() ?? return fail_chat(READER_ISSUE)
+                    defer { let _ = project_close(root) }
+                    let fatal = false
+                    if !reader_project_at(root, args[1], mut fatal) { return fail_chat(READER_ISSUE) }
+                    return 0
+                }
+            }
             let settings = options("zarya-posix", POSIX_HELP, false) catch { Exit { code } => return code }
             if settings.address == "" || settings.flags.events || settings.flags.trust_project ||
                settings.flags.last || (settings.flags.pick && (!settings.read_only || settings.resume == "")) { return fail_chat(POSIX_HELP) }

@@ -100,6 +100,22 @@ Press Ctrl+C while waiting for a model response to cancel the current task. The 
 
 The model can request multiple batches per task, up to 128 calls. Repeated identical inspections stop the task. Large tool messages can be shortened in the model context. An invalid response or an unexpected network failure ends the session. Linux can optionally run fixed filters or isolated build commands as described below. The client has no downloads, managed inference or project plug-ins.
 
+## Reading a project document offline
+
+Run `/absolute/path/to/zarya-posix --reader README.md` from a project, or use
+`python3 /path/to/zarya.py reader --preview --prefix /trusted/preview README.md`.
+Both commands work without a model or server. In a project conversation use
+`/reader README.md`. The viewer uses the file tools' project and credential
+checks and accepts UTF-8 documents up to 1 MiB. Opening a document sends
+no model request and creates no session entry.
+
+Use the arrow keys or PgUp/PgDn to move, `[` and `]` to jump between headings,
+`/` to search, `n` and `N` to repeat, `v` to switch to the source, `l` to
+inspect internal links and `b` to go back. Press `q` or Esc to close the
+viewer. Ctrl+C also exits while searching. Redirecting any standard stream
+selects the plain text rendering. The offline `--reader-diff` and
+`--reader-blocks` interfaces use the same JSON protocol as Windows.
+
 ## Creating and editing assigned files
 
 Give one `--allow-write` option per new project-relative filename. The parent directory must exist. The model may create an assigned UTF-8 file with mode 0600 once. A later write to the same name is refused. The read-only profile rejects all writes.

@@ -226,17 +226,10 @@ priv fn reader_show_checked(file: str, text: str, review: bool, mut notes: Reade
     shown
 }
 
-priv fn reader_project(file: str) -> bool
-    needs { ProjectFs, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+// Borrow the same project root and credential restrictions as file tools.
+priv fn reader_project_at(project: ProjectRoot, file: str, mut fatal: bool) -> bool
+    needs { ProjectFs, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
 {
-    let fatal = false
-    reader_project_checked(file, mut fatal)
-}
-
-priv fn reader_project_checked(file: str, mut fatal: bool) -> bool
-    needs { ProjectFs, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
-{
-    let project = project_root() ?? return false
     let maybe = project_read(project, file) catch { ProjectLimit {} => return false }
     let bytes = maybe ?? return false
     if bytes.len() > READER_MD_BYTES { return false }

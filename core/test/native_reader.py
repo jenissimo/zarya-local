@@ -160,7 +160,7 @@ class NativeReader(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if os.name != "nt" or len(sys.argv) != 2:
+    if len(sys.argv) != 2:
         sys.exit(__doc__)
     NativeReader.exe = Path(sys.argv[1]).resolve(strict=True)
     unittest.main(argv=sys.argv[:1])

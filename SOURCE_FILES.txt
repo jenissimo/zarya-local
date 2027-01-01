@@ -181,6 +181,7 @@ core/native/quick_lua.blood
 core/native/quick_prompt.blood
 core/native/quick_wire.blood
 core/native/reader_cli.blood
+core/native/reader_project.blood
 core/native/reader_terminal.blood
 core/native/reader_view.blood
 core/native/recovery.blood
@@ -252,6 +253,8 @@ core/posix/interrupt.c
 core/posix/main.blood
 core/posix/package.blood
 core/posix/project_publish.c
+core/posix/reader_tty.blood
+core/posix/reader_tty.c
 core/posix/replace.blood
 core/posix/sandbox_linux.c
 core/posix/sandbox_linux.h
@@ -476,6 +479,7 @@ core/test/posix_filter_vm.c
 core/test/posix_interrupt.py
 core/test/posix_project.py
 core/test/posix_publish.c
+core/test/posix_reader.py
 core/test/posix_replace.py
 core/test/posix_sandbox.c
 core/test/posix_sandbox.py

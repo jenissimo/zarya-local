@@ -29,6 +29,7 @@ USAGE = """Zarya — local source preview
   python zarya.py setup --preview --help     Install a Blood project client on Linux or macOS
   python zarya.py setup --download           Build the client and provision the selected model
   python zarya.py app [--prefix DIR] [--check]   Windows first run for an installed client
+  python zarya.py reader [--preview] [--prefix DIR] FILE   Read a project document offline
   python zarya.py check --preview --prefix DIR --offline   Check a POSIX Blood client
   python zarya.py run --preview --prefix DIR -- --read-only   Start a POSIX Blood client
   python zarya.py check --offline            Check an installed client
@@ -250,6 +251,19 @@ def main(argv):
         print(USAGE)
         return 0
     action,*options=argv
+    if action == "reader":
+        parser = argparse.ArgumentParser(prog="zarya.py reader", allow_abbrev=False)
+        parser.add_argument("--preview", action="store_true")
+        parser.add_argument("--prefix", type=Path)
+        parser.add_argument("file")
+        args = parser.parse_args(options)
+        if args.preview and args.prefix is None:
+            parser.error("--preview requires --prefix pointing to a trusted installation")
+        if not args.preview and not windows_native():
+            parser.error("Use --preview --prefix DIR for the POSIX project client")
+        exe = client_executable((args.prefix or CLIENT).expanduser(), preview=args.preview)
+        with preview_interrupts(args.preview):
+            return subprocess.call([str(exe), "--reader", args.file])
     if action == "setup" and "--preview" in options:
         import posix_setup
         return posix_setup.main(options)

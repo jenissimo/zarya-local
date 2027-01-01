@@ -63,14 +63,16 @@ class PreviewSetup(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 setup.check('check', ['--preview', '--prefix', str(self.prefix), '--offline', '--full'])
                 smoke.assert_called_once_with(exe)
-                expected = ['files', 'project', 'sessions', 'create', 'replace', 'interrupt']
+                expected = ['posix_files', 'posix_project', 'posix_sessions', 'posix_create', 'posix_replace',
+                            'posix_interrupt', 'posix_reader', 'native_reader', 'native_blocks']
                 if system == 'linux':
-                    expected += ['sandbox', 'filter', 'build']
+                    expected += ['posix_sandbox', 'posix_filter', 'posix_build']
                 self.assertEqual(len(run.call_args_list), len(expected))
                 for case, call in zip(expected, run.call_args_list):
                     cmd = call.args[0]
-                    self.assertEqual(Path(cmd[4]).name, f'posix_{case}.py')
-                    self.assertEqual(cmd[5:], [] if case in ('files', 'sandbox') else [str(exe)])
+                    self.assertEqual(Path(cmd[4]).name, f'{case}.py')
+                    self.assertNotIn('ZARYA_RUST_ORACLE', call.kwargs['env'])
+                    self.assertEqual(cmd[5:], [] if case in ('posix_files', 'posix_sandbox') else [str(exe)])
                     self.assertTrue(call.kwargs['check'])
                     self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
 
@@ -92,7 +94,7 @@ class PreviewSetup(unittest.TestCase):
             cases = [call.args[0][5:] for call in run.call_args_list]
             self.assertEqual(cases[-2], [str(exe), '--bwrap', str(self.archive)])
             self.assertEqual(cases[-1], ['--kernel', str(self.source), '--client', str(exe)])
-            self.assertEqual(cases[6], [])
+            self.assertEqual(cases[-4], [])
 
     def test_full_regression_stops_on_a_failed_suite(self):
         with patch.object(setup.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'cc')) as run, \

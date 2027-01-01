@@ -33,6 +33,8 @@ REQUIRED = set(PINS) | {
     "tools/launcher/main.blood", "core/native/main.blood", "core/standalone/main.blood",
     "core/posix/main.blood", "core/posix/files.c", "core/posix/session_store.c",
     "core/posix/interrupt.blood", "core/posix/interrupt.c",
+    "core/posix/reader_tty.blood", "core/posix/reader_tty.c", "core/native/reader_view.blood",
+    "core/native/reader_project.blood", "core/native/reader_cli.blood",
     "core/posix/build.blood", "core/posix/build.c", "core/posix/build_cgroup.h", "core/posix/build_seccomp.h",
     "core/posix/filter.blood", "core/posix/filter.c", "core/posix/sandbox_linux.c",
     "core/posix/sandbox_linux.h", "core/posix/supervise_linux.c", "core/posix/supervise_linux.h",

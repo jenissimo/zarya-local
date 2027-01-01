@@ -107,6 +107,18 @@ class Unified(unittest.TestCase):
             signal.raise_signal(signal.SIGINT)
         self.assertIs(signal.getsignal(signal.SIGINT), previous)
 
+    def test_reader_uses_trusted_client_without_engine_or_model_selection(self):
+        with patch.object(z, 'client_executable', return_value=Path('client')) as resolve, \
+             patch.object(z, 'windows_native', return_value=True), patch.object(z, 'select') as select, \
+             patch.object(z, 'Server') as server, patch.object(z.subprocess, 'call', return_value=0) as launch:
+            for preview in (True, False):
+                params = ['--preview'] if preview else []
+                self.assertEqual(z.main(['reader', *params, '--prefix', 'trusted', 'папка/a b.md']), 0)
+                resolve.assert_called_with(Path('trusted'), preview=preview)
+                launch.assert_called_with(['client', '--reader', 'папка/a b.md'])
+            select.assert_not_called()
+            server.assert_not_called()
+
     def test_blood_export_never_invokes_missing_posix_reference_build(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(z, "ROOT", Path(tmp)), \
              patch.object(z, "windows_native", return_value=False), \

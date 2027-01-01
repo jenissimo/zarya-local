@@ -324,7 +324,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
             shutil.copy2(file, stage)
     stage_language(stage)
     if inspect:
-        for name in 'message replay_rows path_parts inspect grep glob ignore_rules context_fold changes'.split():
+        for name in 'message replay_rows path_parts inspect grep glob ignore_rules context_fold changes reader_cli reader_view'.split():
             shutil.copy2(CORE / 'native' / (name + '.blood'), stage)
     if agent:
         from blood_themes import stage_themes
@@ -339,6 +339,7 @@ def stage_sources(stage, library, agent=False, inspect=False):
         (stage / 'ui_sources.blood').write_text(
             f'priv const UI_DISPATCH: str = {literal(adapter)}\n'
             f'priv const UI_RHYTHM: str = {literal(rhythm)}\n', encoding='utf-8')
+    if agent or inspect:
         for file in (ROOT / 'reader/blood').glob('reader_*.blood'):
             if (stage / file.name).exists():
                 raise ValueError(f'Duplicate reader module {file.name}')

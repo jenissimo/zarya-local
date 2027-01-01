@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+priv fn reader_project(file: str) -> bool
+    needs { ProjectFs, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    let fatal = false
+    reader_project_checked(file, mut fatal)
+}
+
+priv fn reader_project_checked(file: str, mut fatal: bool) -> bool
+    needs { ProjectFs, std.sys.Env, ReaderOS, ApprovalOS, std.sys.Stdio, std.Unsafe }
+{
+    let project = project_root() ?? return false
+    reader_project_at(project, file, mut fatal)
+}
