@@ -70,6 +70,36 @@ priv fn cached_input(stream: ChatStream) -> Option<u64> {
     .None
 }
 
+priv fn inference_error(stream: ChatStream, received: bool, complete: bool) -> str {
+    if complete { return "" }
+    if stream.status == .Link { return "link" }
+    if !(stream.answer.failure is .None) { return "unread" }
+    if !received && stream.status == .More { "link" } else { "unread" }
+}
+
+// A failed response can contain tool arguments, model text or a local
+// service's error message. Emit only fixed codes selected by the decoder.
+priv fn inference_failure(stream: ChatStream) -> str {
+    match stream.answer.failure {
+        .ServerError => "server-error",
+        .MissingFinish => "missing-finish",
+        .IncompleteCall => "incomplete-call",
+        .InvalidJson => "invalid-json",
+        .InvalidArguments => "invalid-arguments",
+        .InvalidCall => "invalid-call",
+        .InvalidEvent => "invalid-event",
+        .InvalidFinish => "invalid-finish",
+        .EventLimit => "event-limit",
+        .StreamLimit => "stream-limit",
+        .Repetition => "repetition",
+        .ThoughtLimit => "thought-limit",
+        .None => if stream.answer.draft.len() != 0 { "partial-draft" }
+                 else if stream.answer.finish != "" && stream.answer.finish != "stop" &&
+                         stream.answer.finish != "tool_calls" { "invalid-finish" }
+                 else { "incomplete-stream" },
+    }
+}
+
 priv fn inference_event(mut head: Head, stream: ChatStream, start: u64, finish: u64, error: str) -> bool
     needs { std.sys.Stdio }
 {
@@ -92,6 +122,10 @@ priv fn inference_event(mut head: Head, stream: ChatStream, start: u64, finish: 
     event_value(mut line, a.finish)
     line.push_str(",\"error\":")
     event_value(mut line, error)
+    if error == "unread" || (error == "link" && !(stream.answer.failure is .None)) {
+        line.push_str(",\"failure_kind\":")
+        event_value(mut line, inference_failure(stream))
+    }
     line.push_str(",\"prompt_tokens\":")
     event_count(mut line, a.now.has_prompt, a.now.prompt)
     line.push_str(",\"completion_tokens\":")

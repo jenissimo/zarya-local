@@ -55,7 +55,15 @@ priv struct SseCall {
     args: std.bytes.Bytes
 }
 
+// Never use the peer's error message as a machine-readable diagnostic.
+@derive(Copy)
+priv enum StreamFailure {
+    None, ServerError, MissingFinish, IncompleteCall, InvalidJson, InvalidArguments,
+    InvalidCall, InvalidEvent, InvalidFinish, EventLimit, StreamLimit, Repetition, ThoughtLimit,
+}
+
 priv struct Answer {
+    failure: StreamFailure = .None
     think: std.bytes.Bytes
     text: std.bytes.Bytes
     draft: std.bytes.Bytes
@@ -134,7 +142,13 @@ priv fn decode(mut doc: std.json.Doc, data: [u8], t: Transport) -> SseStatus nee
     .Ok
 }
 
-priv fn unread(mut a: Answer, message: str) -> SseStatus {
+priv fn broken_stream(mut a: Answer, kind: StreamFailure) -> SseStatus {
+    a.failure = kind
+    .Broken
+}
+
+priv fn unread(mut a: Answer, kind: StreamFailure, message: str) -> SseStatus {
+    a.failure = kind
     a.why = message.clone()
     .Unread
 }
@@ -142,25 +156,25 @@ priv fn unread(mut a: Answer, message: str) -> SseStatus {
 // Never commit a partial batch. A single call with malformed arguments is
 // still handed to the tool so it can produce its more specific diagnostic.
 priv fn complete_answer(mut a: Answer, t: Transport) -> SseStatus needs { SseHost } {
-    if a.finish == "" { return .Broken }
+    if a.finish == "" { return broken_stream(mut a, .MissingFinish) }
     if a.finish == "length" { return .Ok }
     if a.draft.len() != 0 || (a.finish == "tool_calls" && a.calls.len() == 0) {
-        return unread(mut a, "Incomplete tool call")
+        return unread(mut a, .IncompleteCall, "Incomplete tool call")
     }
     let ids = Map.new<str, bool>()
     let doc = std.json.Doc.new()
     for i in 0..a.calls.len() {
         if (a.finish != "tool_calls" && a.finish != "stop") || blank(a.calls[i].name.view_of()) {
-            return unread(mut a, "Incomplete tool call")
+            return unread(mut a, .IncompleteCall, "Incomplete tool call")
         }
         let id = a.calls[i].id
-        if blank(id) || ids.contains(id) { return unread(mut a, "Missing or duplicate tool call ID") }
+        if blank(id) || ids.contains(id) { return unread(mut a, .InvalidCall, "Missing or duplicate tool call ID") }
         ids.insert(id.clone(), true)
         if a.calls.len() > 1 && !blank(a.calls[i].args.view_of()) {
             let status = decode(mut doc, a.calls[i].args.view_of(), t)
             if status == .Interrupted { return status }
             if status != .Ok || !doc.root().is_object() {
-                return unread(mut a, "Invalid arguments in a tool call batch")
+                return unread(mut a, .InvalidArguments, "Invalid arguments in a tool call batch")
             }
         }
     }
@@ -203,8 +217,8 @@ priv fn append_call(mut a: Answer, t: Transport, part: std.json.DocNode, missing
     a.draft.clear()
     let at = a.calls.len()
     if part.get("index") is .Some(idx) {
-        at = idx.as_u64() ?? return unread(mut a, "Invalid tool call index")
-        if at > a.calls.len() { return unread(mut a, "Invalid tool call index") }
+        at = idx.as_u64() ?? return unread(mut a, .InvalidCall, "Invalid tool call index")
+        if at > a.calls.len() { return unread(mut a, .InvalidCall, "Invalid tool call index") }
     }
     let f = part.get("function") ?? missing
     let args = (f.get("arguments") ?? missing).as_str_bytes() ?? ""
@@ -212,15 +226,16 @@ priv fn append_call(mut a: Answer, t: Transport, part: std.json.DocNode, missing
     // A standalone client buffers calls locally. Bound each fragment before
     // allocating a slot, even for many calls packed into a single SSE event.
     if t.detached {
-        if at >= 32 || !part.is_object() { return .Broken }
-        if part.get("type") is .Some(kind) && kind.as_str() != .Some("function") { return .Broken }
-        if part.get("id") is .Some(key) && (!key.is_str() || (key.as_str_bytes() ?? "").len() > 512) { return .Broken }
-        if part.get("function") is .Some(fun) && !fun.is_object() { return .Broken }
-        if f.get("arguments") is .Some(raw) && !raw.is_str() { return .Broken }
-        if f.get("name") is .Some(label) && !label.is_str() { return .Broken }
+        if at >= 32 { return broken_stream(mut a, .StreamLimit) }
+        if !part.is_object() { return broken_stream(mut a, .InvalidCall) }
+        if part.get("type") is .Some(kind) && kind.as_str() != .Some("function") { return broken_stream(mut a, .InvalidCall) }
+        if part.get("id") is .Some(key) && (!key.is_str() || (key.as_str_bytes() ?? "").len() > 512) { return broken_stream(mut a, .InvalidCall) }
+        if part.get("function") is .Some(fun) && !fun.is_object() { return broken_stream(mut a, .InvalidCall) }
+        if f.get("arguments") is .Some(raw) && !raw.is_str() { return broken_stream(mut a, .InvalidCall) }
+        if f.get("name") is .Some(label) && !label.is_str() { return broken_stream(mut a, .InvalidCall) }
         let old_name = if at < a.calls.len() { a.calls[at].name.len() } else { 0u64 }
         let old_args = if at < a.calls.len() { a.calls[at].args.len() } else { 0u64 }
-        if old_name + name.len() > 128 || old_args + args.len() > t.argument_limit { return .Broken }
+        if old_name + name.len() > 128 || old_args + args.len() > t.argument_limit { return broken_stream(mut a, .StreamLimit) }
     }
     if at == a.calls.len() {
         a.calls.push(SseCall { name: std.bytes.Bytes.new(), args: std.bytes.Bytes.new() })
@@ -229,7 +244,7 @@ priv fn append_call(mut a: Answer, t: Transport, part: std.json.DocNode, missing
         let id = key.as_str() ?? ""
         if id != "" {
             if a.calls[at].id != "" && a.calls[at].id != id {
-                return unread(mut a, "Conflicting IDs for the same tool call")
+                return unread(mut a, .InvalidCall, "Conflicting IDs for the same tool call")
             }
             a.calls[at].id = id
         }
@@ -270,12 +285,13 @@ priv fn stop_loop(mut a: Answer) -> bool {
         a.think.truncate(end)
     }
     if a.looped.len() == 0 { return false }
+    a.failure = .Repetition
     a.finish = "loop"
     true
 }
 
 priv fn consume(mut a: Answer, t: Transport, event: std.json.DocNode, missing: std.json.DocNode, budget: u64) -> SseStatus needs { SseHost } {
-    if !event.is_object() { return unread(mut a, "Invalid SSE event") }
+    if !event.is_object() { return unread(mut a, .InvalidEvent, "Invalid SSE event") }
     if a.id == "" && event.get("id") is .Some(id) { a.id = id.as_str() ?? "" }
     let usage = event.get("usage") ?? missing
     if number(usage.get("prompt_tokens")) is .Some(v) {
@@ -299,6 +315,7 @@ priv fn consume(mut a: Answer, t: Transport, event: std.json.DocNode, missing: s
     }
     if event.get("error") is .Some(err) {
         if !err.is_null() {
+            a.failure = .ServerError
             let message = err.get("message")
             if message is .Some(m) && m.is_str() {
                 a.why = m.as_str() ?? ""
@@ -315,13 +332,13 @@ priv fn consume(mut a: Answer, t: Transport, event: std.json.DocNode, missing: s
     let delta = node ?? missing
     let finish = choice.get("finish_reason")
     if present(choice.get("error")) || present(delta.get("error")) {
-        return unread(mut a, "Error in streamed choice")
+        return unread(mut a, .ServerError, "Error in streamed choice")
     }
     if a.finish != "" {
-        if present(finish) { return unread(mut a, "Unexpected data after the finish reason") }
+        if present(finish) { return unread(mut a, .InvalidFinish, "Unexpected data after the finish reason") }
         if node is .Some(d) {
             if !d.is_null() && (!d.is_object() || d.len() != 0) {
-                return unread(mut a, "Unexpected data after the finish reason")
+                return unread(mut a, .InvalidFinish, "Unexpected data after the finish reason")
             }
         }
     }
@@ -356,7 +373,7 @@ priv fn consume(mut a: Answer, t: Transport, event: std.json.DocNode, missing: s
         if !report(t, packet, (draft.get("name") ?? missing).as_str_bytes() ?? "", "", "") { return .Interrupted }
     }
     if delta.get("tool_calls") is .Some(batch) {
-        if !batch.is_null() && !batch.is_array() { return unread(mut a, "Invalid tool call batch") }
+        if !batch.is_null() && !batch.is_array() { return unread(mut a, .InvalidCall, "Invalid tool call batch") }
         let parts = batch.elems()
         while parts.next(batch) is .Some(part) {
             let status = append_call(mut a, t, part, missing)
@@ -376,6 +393,7 @@ priv fn consume(mut a: Answer, t: Transport, event: std.json.DocNode, missing: s
     }
     if a.stream.inspect && stop_loop(mut a) { return .Ok }
     if a.stream.over_budget && a.draft.len() == 0 && blank(a.text.view_of()) {
+        a.failure = .ThoughtLimit
         a.finish = "thoughts"
         return .Ok
     }
@@ -397,7 +415,7 @@ priv fn sse_line(mut a: Answer, t: Transport, mut doc: std.json.Doc, missing: st
         return complete_answer(mut a, t)
     }
     let decoded = decode(mut doc, data, t)
-    if decoded != .Ok { return decoded }
+    if decoded != .Ok { a.failure = .InvalidJson; return decoded }
     consume(mut a, t, doc.root(), missing, budget)
 }
 

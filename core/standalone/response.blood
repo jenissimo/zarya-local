@@ -68,8 +68,12 @@ priv fn detached_sink() -> Transport {
 }
 
 priv fn chat_event(mut stream: ChatStream, line: [u8]) -> bool needs { SseHost } {
-    if !std.bytes.is_valid_utf8(line) { return false }
-    if stream.status == .Ok { return blank(line) }
+    if !std.bytes.is_valid_utf8(line) { stream.answer.failure = .InvalidEvent; return false }
+    if stream.status == .Ok {
+        if blank(line) { return true }
+        stream.answer.failure = .InvalidFinish
+        return false
+    }
     let end = line.len
     if end > 0 && line[end - 1] == 13 { end -= 1 }
     let missing = std.json.Doc.new()
@@ -101,7 +105,7 @@ priv fn chat_chunk(mut stream: ChatStream, part: [u8]) -> bool needs { SseHost }
     let i = 0u64
     while i < part.len {
         let end = std.bytes.find_byte(part, i, part.len, 10)
-        if stream.line.len() + end - i > CHAT_EVENT_LIMIT { return false }
+        if stream.line.len() + end - i > CHAT_EVENT_LIMIT { stream.answer.failure = .EventLimit; return false }
         if end == part.len {
             stream.line.push_bytes(part[i..])
             break

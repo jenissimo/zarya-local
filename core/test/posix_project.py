@@ -516,6 +516,24 @@ class PosixProject(unittest.TestCase):
         self.assertIn("no progress", err)
         self.assertLess(len(requests), len(replies))
 
+    def test_failure_kind_never_echoes_server_detail_or_dispatches_a_partial_batch(self):
+        first = agent.function(0, "read-id", "read", json.dumps({"path": self.doc}))
+        pending = wire.event({"tool_calls": [first]})
+        detail = json.dumps({"error": {"message": SECRET}}).encode()
+        for reason, trailer in [
+            ("server-error", b"data: " + detail + b"\n\n"),
+            ("invalid-json", b"data: {bad}\n\n"),
+            ("missing-finish", wire.DONE),
+            ("incomplete-stream", agent.TOOL_END),
+        ]:
+            with self.subTest(reason=reason):
+                code, out, err, bodies = self.run_task([pending + trailer], "--read-only", "--json")
+                self.assertEqual((code, len(bodies)), (1, 1), err)
+                rows = [json.loads(line) for line in out.splitlines()]
+                self.assertEqual([r["type"] for r in rows], ["inference", "end"])
+                self.assertEqual(rows[0]["error"], "unread")
+                self.assertEqual(rows[0]["failure_kind"], reason)
+
     def test_malformed_sse_batch_fails_closed(self):
         first = agent.function(0, "read-id", "read", json.dumps({"path": self.doc}))
         bad_cases = [

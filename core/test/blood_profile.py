@@ -225,6 +225,14 @@ def terminal_status(events, returncode):
         if last.get('error') == 'link':
             return 'inference-link'
         if last.get('error') == 'unread':
+            kind = last.get('failure_kind')
+            if isinstance(kind, str) and kind in {
+                'server-error', 'missing-finish', 'incomplete-call', 'invalid-json',
+                'invalid-arguments', 'invalid-call', 'invalid-event', 'invalid-finish',
+                'event-limit', 'incomplete-stream', 'partial-draft', 'stream-limit',
+                'repetition', 'thought-limit',
+            }:
+                return 'inference-' + kind
             return 'inference-unread'
     return status
 

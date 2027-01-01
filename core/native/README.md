@@ -471,7 +471,7 @@ To exercise the optional real runner tests, set `ZARYA_TEST_BUN` to a trusted Bu
 
 ## Project events
 
-With `--json`, each stdout line contains one UTF-8 JSON object. A turn emits `inference` followed by `answer` and any `call` and `result` pairs in order. The last `end` has a null `trouble` on success. Errors during a task also end the stream with a diagnostic and a nonzero exit code. Startup failures can produce only stderr. Treat a missing end or failed exit as an incomplete task. A failed tool can be retried in a later turn. Invalid JSON arguments are represented by null.
+With `--json`, each stdout line contains one UTF-8 JSON object. A turn emits `inference` followed by `answer` and any `call` and `result` pairs in order. The last `end` has a null `trouble` on success. Errors during a task also end the stream with a diagnostic and a nonzero exit code. Startup failures can produce only stderr. Treat a missing end or failed exit as an incomplete task. A failed inference can include a fixed `failure_kind` code describing a decoder error, a local generation limit or a server error. This field never contains the server message or a tool argument. A failed tool can be retried in a later turn. Invalid JSON arguments are represented by null.
 
 **Tool arguments and results can contain project data.** Only send stdout to a trusted reader. The client omits private reasoning and raw stream fragments. Timing fields accept numbers, booleans and the mode string, with at most 128 names of up to 128 bytes and values up to 256 bytes. Unknown usage counts are null. The private chat modes reject `--json` in this build.
 

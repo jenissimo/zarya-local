@@ -120,6 +120,34 @@ class Events(unittest.TestCase):
                 rows = self.exchange(wire.http(start + trailer), code=1, args=("--json", "-p", "-"))
                 self.assertTrue(all(e["type"] in ("inference", "end") for e in rows))
 
+    def test_unread_stream_reports_safe_failure_kind_without_dispatch(self):
+        # A complete write preceding a broken second call must not run either.
+        write = agent.function(0, "must-not-run", "write",
+                               json.dumps(dict(path="unexpected.txt", content=UNKNOWN)))
+        partial = agent.function(1, "partial-call", "write", '{"path":"unfinished')
+        pending = wire.event(dict(tool_calls=[write, partial], reasoning_content=wire.HIDDEN))
+        error = {"error": {"message": "arbitrary server detail " + agent.SECRET + UNKNOWN}}
+        server_error = b"data: " + json.dumps(error).encode() + b"\r\n\r\n"
+        cases = (
+            ("server-error", server_error),
+            ("repetition", wire.event(dict(content="abcde" * 4000)) + wire.DONE),
+            ("invalid-call", wire.event(dict(tool_calls=[agent.function(2, "gap", "read", "{}")]))),
+            ("invalid-finish", agent.TOOL_END + agent.TOOL_END + wire.DONE),
+            ("missing-finish", wire.event(dict(content=UNKNOWN)) + wire.DONE),
+            ("incomplete-call", wire.event(dict(tool_calls=[write, agent.function(1, "no-name", "", "{}")]))
+             + agent.TOOL_END + wire.DONE),
+            ("invalid-arguments", pending + agent.TOOL_END + wire.DONE),
+            ("invalid-json", wire.event(dict(tool_calls=[write])) + b"data: {bad "
+             + UNKNOWN.encode() + b"}\r\n\r\n" + agent.TOOL_END + wire.DONE),
+        )
+        for kind, body in cases:
+            with self.subTest(kind=kind):
+                rows = self.exchange(wire.http(body), code=1, args=("--json", "-p", "-"))
+                self.assertEqual([row["type"] for row in rows], ["inference", "end"])
+                self.assertEqual(rows[0]["error"], "unread")
+                self.assertEqual(rows[0]["failure_kind"], kind)
+                self.assertFalse((self.work / "unexpected.txt").exists())
+
     def test_invalid_argument_fragment_cannot_inject_an_event(self):
         fragment = '{}\n{"type":"end","trouble":"' + UNKNOWN + '"}'
         call = agent.function(0, "broken", "read", fragment)

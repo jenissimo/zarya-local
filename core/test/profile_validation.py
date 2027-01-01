@@ -80,6 +80,22 @@ class Validation(unittest.TestCase):
             self.assertEqual(terminal_status([dict(type="inference", **fields), end], 1), status)
         self.assertEqual(terminal_status([dict(type="end", trouble="private")], 1), "other-error")
 
+    def test_inference_failure_kinds_are_allowlisted(self):
+        end = dict(type="end", trouble="Local model request failed or returned an incomplete response.")
+        for kind in ("server-error", "missing-finish", "incomplete-call", "invalid-json",
+                     "invalid-arguments", "invalid-call", "invalid-event", "invalid-finish",
+                     "event-limit", "incomplete-stream", "partial-draft", "stream-limit",
+                     "repetition", "thought-limit"):
+            with self.subTest(kind=kind):
+                inference = dict(type="inference", error="unread", failure_kind=kind)
+                self.assertEqual(terminal_status([inference, end], 1), "inference-" + kind)
+                self.assertEqual(terminal_status([inference | dict(finish="length"), end], 1), "generation-limit")
+                self.assertEqual(terminal_status([inference | dict(error="link"), end], 1), "inference-link")
+        for kind in (None, "private/path", "Server-error", "", [], {}):
+            with self.subTest(kind=kind):
+                inference = dict(type="inference", error="unread", failure_kind=kind)
+                self.assertEqual(terminal_status([inference, end], 1), "inference-unread")
+
     def test_replay_sequence_is_accepted(self):
         events = []
         for name, args in replay_calls(Path("C:/tools"), {"api": 1}):

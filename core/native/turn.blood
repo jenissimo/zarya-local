@@ -461,8 +461,7 @@ priv fn project_loop(settings: Options, config: ChatConfig, task: str, mut head:
             if !say("  $tokens tokens", true) { return "Cannot write the task status." }
         }
         if head.events {
-            let reason = if complete { "" } else if stream.status == .Link { "link" }
-                else if !received && stream.status == .More { "link" } else { "unread" }
+            let reason = inference_error(stream, received, complete)
             if !inference_event(mut head, stream, start, std.sys.Clock.now(), reason) { return "Cannot write the task output." }
         }
         if !complete {

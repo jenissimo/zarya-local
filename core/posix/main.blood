@@ -159,7 +159,7 @@ priv fn inspect_turn(settings: Options, config: ChatConfig, project: ProjectRoot
         }
         let complete = received && finish_stream(mut stream)
         if head.events {
-            let reason = if complete { "" } else if !received { "link" } else { "unread" }
+            let reason = inference_error(stream, received, complete)
             if !inference_event(mut head, stream, start_ns, std.sys.Clock.now(), reason) { return 1 }
         }
         if !complete { return project_end(mut head, "Incomplete project response.") }
