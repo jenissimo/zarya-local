@@ -1,6 +1,7 @@
 // C API of the Glimmer engine for the server (contract: server/qe_capi.h, types: server/engine.py). Called from one thread, except where
 // noted. Every call returns with its result; the drafts of the next step are computed while the server handles the last tokens.
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -183,16 +184,30 @@ API int qe_logit_bias(void* p, int i, const int* ids, const float* vals, int n) 
 }
 
 // ---- prompts
-static int start(Handle* h, const int* ids, int n, int hint, int job) {
+static int start(Handle* h, const int* ids, int n, int hint, int job, const Sampling* isolated = nullptr) {
     if (n >= h->max_context) return -3;
     if (!h->concurrent && h->current >= 0 && h->s->running(h->current)) h->s->release(h->current);
-    const int i = h->s->begin(ids, n, hint, h->steer(), h->smp, job);
+    const int i = isolated ? h->s->begin(ids, n, 0, {}, *isolated, 0, true)
+                           : h->s->begin(ids, n, hint, h->steer(), h->smp, job);
     if (i < 0) return -1;
     h->current = h->newest = i, h->reused = h->s->reused(i), h->prio[i] = 1;
     return i;
 }
 API int qe_start_begin(void* p, const int* ids, int n, int, unsigned long long, int hint, const void* img, int, const int*, int) {
     return guard("start of a prompt", -1, [&] { return img || !valid(ids, n) ? -2 : start(H(p), ids, n, hint, 0); });
+}
+
+API int ze_glimmer_start_isolated(void* p, const int* ids, int n, float temperature,
+                                  float top_p, int top_k, float min_p, unsigned long long seed) {
+    return guard("start isolated prompt", -1, [&] {
+        Handle* h = H(p);
+        if (!h->concurrent || !ids || n <= 0 || !std::isfinite(temperature) || temperature < 0.f || temperature > 5.f ||
+            !(top_p > 0.f && top_p <= 1.f) || top_k < 0 || top_k > VOCAB || !(min_p >= 0.f && min_p <= 1.f)) return -2;
+        if (n >= h->max_context) return -3;
+        if (!valid(ids, n)) return -2;
+        const Sampling sample{temperature, top_p, min_p, top_k, seed};
+        return start(h, ids, n, 0, 0, &sample);
+    });
 }
 // ---- images: the server sends pixels, the engine owns the tower (qe_capi.h, tier 9b). Calls that take no H(p) come from any thread
 API int qe_vision_init(void* p, int max_tokens) { return guard("images", 0, [&] { return H(p)->e->images_init(max_tokens) ? 1 : 0; }); }

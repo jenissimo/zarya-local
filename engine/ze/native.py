@@ -35,6 +35,7 @@ class Config:
     vector_meta: Path | None = None
     vision: bool = False
     library_sha256: str | None = None
+    slots: int = 1
 
 
 def digest(path):
@@ -59,11 +60,13 @@ def checked_environment(cfg):
         raise ValueError("Unsupported native combination")
     if not (4096 <= cfg.context <= 1048576 and 0 <= cfg.index < 64 and 64 <= cfg.pool_mb <= 24000):
         raise ValueError("Invalid device, context or pool size")
+    if not 1 <= cfg.slots <= 16 or (cfg.slots > 1 and (cfg.vision or cfg.vector or cfg.vector_meta)):
+        raise ValueError("Batched native inference supports 2–16 text-only slots without steering")
     if (cfg.target_path is None) != (cfg.target == "INT4"):
         raise ValueError("Set a GGUF target path only for GSQ")
     if not cfg.draft and cfg.draft_path:
         raise ValueError("Draft path supplied with drafting off")
-    env = dict(GLIMMER_POOL_GB=str(cfg.pool_mb / 1000), GLIMMER_SLOTS="1", GLIMMER_HOST_GB="0",
+    env = dict(GLIMMER_POOL_GB=str(cfg.pool_mb / 1000), GLIMMER_SLOTS=str(cfg.slots), GLIMMER_HOST_GB="0",
                GLIMMER_BG_REARM="0", QE_STEER_DEFAULT="off", CUDA_VISIBLE_DEVICES=str(cfg.index),
                CUDA_DEVICE_ORDER="PCI_BUS_ID", GLIMMER_DRAFTER="off")
     fingerprint = {"target": cfg.target, "draft": cfg.draft, "vision": cfg.vision}
@@ -170,14 +173,17 @@ def open_native(cfg):
         lib = C.CDLL(str(path))
         bind(lib)
         # Verification can last seconds. A second workload may have started in the meantime.
-        from .plan import detect, estimate
+        from .plan import detect, estimate, mib, native_pool_mb
         device = detect(cfg.index)
         if hasattr(lib, "ze_cuda_archs"):
             lib.ze_cuda_archs.restype = S
             if lib.ze_abi() != 1 or device.arch not in lib.ze_cuda_archs().decode().split(","):
                 raise RuntimeError("Native ABI or device architecture does not match")
         plan = estimate(device, "native", cfg.target, cfg.draft, cfg.context, cfg.vision)
-        if not plan.fits or plan.peak_device_mib + max(0, cfg.pool_mb - plan.pool_mb) > device.gpu_free:
+        if cfg.slots > 1 and cfg.pool_mb < native_pool_mb(cfg.context, cfg.draft, cfg.slots):
+            raise ValueError("KV pool is too small for the requested slots")
+        additional_kv = max(0, mib(cfg.pool_mb * 10**6) - plan.kv_mib)
+        if not plan.fits or plan.peak_device_mib + additional_kv > device.gpu_free:
             raise RuntimeError("Insufficient free memory after file verification")
         folder = cfg.target_path if cfg.target == "W2" else cfg.model
         handle = lib.qe_create(os.fsencode(folder.resolve()), b"0", cfg.context, None)
@@ -195,8 +201,8 @@ class Native:
         self.lib, self.h, self.cfg, self.fingerprint = lib, handle, cfg, fingerprint
         self.owner = threading.get_ident()
         self.context = lib.qe_max_context(handle)
-        if lib.qe_vocab(handle) != VOCAB or lib.qe_num_slots(handle) != 1:
-            raise RuntimeError("Expected one Glimmer slot")
+        if lib.qe_vocab(handle) != VOCAB or lib.qe_num_slots(handle) != cfg.slots:
+            raise RuntimeError("Native vocabulary or number of Glimmer slots differs from the configuration")
         variant = lib.glimmer_gsq_variant(handle) if hasattr(lib, "glimmer_gsq_variant") else None
         if (variant or b"INT4").decode() != ("INT4" if cfg.target == "W2" else cfg.target):
             raise RuntimeError("Native target does not match the selected profile")
@@ -247,6 +253,8 @@ class Native:
     def generate(self, ids, limit, *, temp=0., top_p=1., top_k=0, min_p=0., seed=0,
                  presence=0., frequency=0., capture=False, images=None, trace=False):
         self.check()
+        if self.cfg.slots != 1:
+            raise RuntimeError("Use the batch scheduler for a multi-slot engine")
         count = len(ids)
         if not 0 < count < self.context or not 0 < limit <= self.context - count:
             raise ValueError("Invalid prompt or completion length for context")

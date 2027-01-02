@@ -2,8 +2,11 @@
 import contextlib
 import http.server
 import json
+import select
 import socket
+from socketserver import ThreadingMixIn
 import sys
+from threading import BoundedSemaphore, Thread
 import urllib.parse
 
 from . import MODEL, __version__
@@ -48,7 +51,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(403,{"error":"Local requests only"})
         s=self.server.session
         if self.path=="/health":
-            return self.respond(200,s.describe())
+            return self.respond(200,self.server.health())
         if self.path=="/v1/models":
             row=dict(id=MODEL,object="model",owned_by="zarya",max_model_len=s.plan.context)
             return self.respond(200,dict(object="list",data=[row]))
@@ -59,7 +62,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.respond(403,{"error":"Local requests only"})
         if self.path!="/v1/chat/completions":
             return self.respond(404,{"error":"Unknown route"})
-        s=self.server.session
+        s=self.server.request_session(self.connection)
         streaming=False
         try:
             n=int(self.headers.get("Content-Length","0"))
@@ -111,3 +114,67 @@ class Server(http.server.HTTPServer):
 
     def handle_error(self,*args):
         print("Disconnected client",file=sys.stderr)
+
+    def request_session(self, connection):
+        return self.session
+
+    def health(self):
+        return self.session.describe()
+
+
+class BatchServer(ThreadingMixIn, Server):
+    daemon_threads = True
+
+    def __init__(self, scheduler, port):
+        self.scheduler = scheduler
+        self.connections = BoundedSemaphore(scheduler.capacity * 2)
+        super().__init__(scheduler.new_session(lambda: False), port)
+
+    def process_request(self, request, client_address):
+        if not self.connections.acquire(blocking=False):
+            try:
+                request.settimeout(.05)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connections.release()
+
+    def request_session(self, connection):
+        def disconnected():
+            try:
+                readable, _, _ = select.select([connection], [], [], 0)
+                return bool(readable) and not connection.recv(1, socket.MSG_PEEK)
+            except OSError:
+                return True
+
+        return self.scheduler.new_session(disconnected)
+
+    def health(self):
+        return dict(super().health(), slots=self.scheduler.capacity, requests=self.scheduler.completed)
+
+    def run_on_owner_thread(self):
+        acceptor = Thread(target=self.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
+        acceptor.start()
+        try:
+            while acceptor.is_alive():
+                self.scheduler.tick()
+            raise RuntimeError("HTTP acceptor stopped")
+        finally:
+            try:
+                self.scheduler.close()
+            finally:
+                self.shutdown()
+                acceptor.join()

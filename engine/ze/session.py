@@ -69,14 +69,14 @@ class Prefix:
 
 
 class Session:
-    def __init__(self, backend, plan, *, reuse=True):
+    def __init__(self, backend, plan, *, reuse=True, formatter=None):
         self.backend, self.plan, self.reuse = backend, plan, reuse
         self.native = plan.backend=="native"
         # Direct backends yield token IDs into the same in-process Glimmer
         # protocol.  CUDA constructs its formatter from the Meta directory;
         # Apple uses the tokenizer of the selected GGUF or TCQ model.
         self.token_backend = self.native or bool(getattr(backend,"token_backend",False))
-        self.fmt = (Glimmer(backend.cfg.model) if self.native else
+        self.fmt = ((formatter or Glimmer(backend.cfg.model)) if self.native else
                     backend.formatter if self.token_backend else None)
         self.prefix = Prefix()
         self.stats = []

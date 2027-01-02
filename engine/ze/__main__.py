@@ -11,7 +11,7 @@ from . import plan, portable, native, metal
 from .gguf import profile
 from .measure import Monitor, exercise
 from .bench import TASKS
-from .server import Server
+from .server import BatchServer, Server
 from .session import Session
 
 
@@ -127,6 +127,8 @@ def parser():
     p.add_argument("--vector-meta",type=Path)
     p.add_argument("--device",type=int,default=0)
     p.add_argument("--port",type=int,default=18198)
+    p.add_argument("--slots", type=int, default=1, metavar="N",
+                   help="Serve up to 16 isolated native text requests with batched decoding")
     p.add_argument("--no-reuse",action="store_true")
     p.add_argument("--prefix",type=Path,help="Installed Zarya folder with zarya.exe or zarya")
     p.add_argument("--task",action="append",choices=TASKS)
@@ -151,7 +153,7 @@ def native_config(a, p):
         return path
     return native.Config(a.library,a.model,p.target,p.draft,get(p.target,a.target_path),
                          get(p.draft,a.draft_path),p.context,p.pool_mb,a.device,a.vector,
-                         a.vector_meta,a.vision,a.library_sha256)
+                         a.vector_meta,a.vision,a.library_sha256,slots=a.slots)
 
 
 def validate_tcq_options(a):
@@ -217,6 +219,10 @@ def run(a):
     options = validate_tcq_options(a)
     if a.device<0 or a.device>63 or not (1<=a.cycles<=50 and 1<=a.seconds<=3600):
         raise ValueError("Invalid device, cycle count or time limit")
+    if not 1 <= a.slots <= 16 or (a.slots > 1 and (
+        a.action != "serve" or a.backend != "native" or a.vision or a.vector or a.vector_meta
+    )):
+        raise ValueError("--slots 2..16 requires native serve with text and no steering")
     if a.action=="bench":
         if not a.prefix or not a.out or a.out.exists() or not a.out.parent.is_dir():
             raise ValueError("Use --prefix and a new --out path under an existing directory")
@@ -233,7 +239,15 @@ def run(a):
                   context=a.context,vision=a.vision,native_available=bool(a.library and a.model),
                   gpu_layers=a.gpu_layers)
     p = tcq_placement(a, p)
+    if a.slots > 1:
+        pool = plan.native_pool_mb(p.context, p.draft, a.slots)
+        kv = plan.mib(pool * 10**6)
+        p = replace(p, pool_mb=pool, kv_mib=kv, peak_device_mib=p.peak_device_mib + kv - p.kv_mib)
+        if not p.fits:
+            raise ValueError("Insufficient free memory for the requested native slots")
     details = p.json(draft_block=options.get("draft_block", 0))
+    if a.slots > 1:
+        details["slots"] = a.slots
     if p.backend == "tcq":
         details.update(options)
         if options["tcq_cache"]:
@@ -265,6 +279,13 @@ def run(a):
         manager=portable.serve(cfg,download=a.download,before_start=lambda:guard(p))
     with (Monitor(device) if a.action=="bench" else contextlib.nullcontext()) as monitor:
         with manager as backend:
+            if a.slots > 1:
+                from .batch import Scheduler
+                with BatchServer(Scheduler(backend, p), a.port) as server:
+                    print(json.dumps(server.health()), flush=True)
+                    print(f"Zarya Engine {__version__}  http://127.0.0.1:{server.server_port}/v1", flush=True)
+                    server.run_on_owner_thread()
+                return 0
             session=Session(backend,p,reuse=not a.no_reuse)
             print(json.dumps(session.describe()),flush=True)
             if a.action=="serve":

@@ -233,6 +233,12 @@ def _portable_kv(context, draft):
     return mib(row * (13 * context * 2 + 39 * sliding * 2 + (5 * sliding * 8 if draft else 0)))
 
 
+def native_pool_mb(context, draft, slots=1):
+    # Two KV heads. One page per window ring and two pages per 512 tokens.
+    pages = (118 if draft else 78) + 2 * (math.ceil(context / 512) + 2)
+    return max(400, math.ceil((PAGE_BYTES * pages * slots + 96 * MIB) / 1e6))
+
+
 @dataclass(frozen=True)
 class Plan:
     device: Device
@@ -365,9 +371,7 @@ def estimate(device,backend,target,draft,context,vision=False,reasons=(),gpu_lay
         selector = 198 if draft else 0
         if draft in ("L3", "Q4_K"):
             conversion += 16  # temporary GSQ buffer for GGUF drafter projection packing
-        # One card, 2 KV heads. One page per window ring, 2 pages per 512 tokens.
-        min_pool = PAGE_BYTES*((118 if draft else 78)+2*(math.ceil(context/512)+2))
-        pool = max(400,math.ceil((min_pool+96*MIB)/1e6))
+        pool = native_pool_mb(context, draft)
         kv = mib(pool*10**6)
         # Calibrated against whole-device peak minus baseline. Includes runtime overhead.
         scratch = 2752 if target in ("INT4","W2") else 1900

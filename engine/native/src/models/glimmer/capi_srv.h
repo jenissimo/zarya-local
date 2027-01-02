@@ -82,6 +82,7 @@ struct Conv {
     int64_t line = 0;                                         // the same for all that went on from each other's last prompts
     int turn() const { return std::max(0, prompt - 2); }      // the kept point of the last prompt, in front of the reply's header: a side request puts another turn there
     bool busy = false;                                        // a prompt or a reply is running
+    bool isolated = false;                                    // this request is never a prefix source or kept after release
 };
 
 struct ImageRun { int pos, n, row; };                          // positions of an image in a prompt; its first row, once it is there
@@ -125,7 +126,8 @@ public:
     // A prompt: returns its slot, -1: no room now. reused(slot): positions taken from K/V
     // job: of its images; the i-th run of ids from IMG_TOKEN on is image i. Such ids name the content and are compared as tokens are. The prompt holds
     // the job until its rows are read; begin() refuses with -1 only for want of room
-    int begin(const int* ids, int n, int system_end, const SteerRow& steer, const Sampling& s, int job = 0);
+    int begin(const int* ids, int n, int system_end, const SteerRow& steer, const Sampling& s,
+              int job = 0, bool isolated = false);
     int reused(int slot) const { return reused_.at(slot); }
     int prefill(int slot, int budget);                        // up to `budget` prompt tokens; 1: done, 0: more to do, -1: the pool is full, -3: its images failed
     // One forward over several prompts, in the order of their priority, up to `budget` tokens together. done[i] as prefill's result, with

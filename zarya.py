@@ -338,6 +338,8 @@ def mac_check(options):
 
 
 def run(a, args):
+    if a.slots != 1:
+        raise ValueError("Use serve --slots to start a batched engine")
     # Resolve the selected installation before downloads or model loading.
     client_executable(a.prefix, preview=a.preview)
     if a.preview and not args:

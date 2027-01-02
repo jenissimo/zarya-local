@@ -9,6 +9,25 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
+
+
+def loopback_endpoint(value):
+    try:
+        url = urlsplit(value)
+        if (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1") and url.port
+                and not (url.username is not None or url.query or url.fragment) and url.path == "/v1"):
+            return value
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Use an HTTP loopback endpoint with an explicit port and /v1 path")
+
+
+def configure_endpoint(env, endpoint, model):
+    if endpoint is not None:
+        env["ZARYA_URL"] = loopback_endpoint(endpoint)
+    if model is not None:
+        env["ZARYA_MODEL"] = model
 
 
 def cases():
@@ -53,6 +72,7 @@ def run(args, case, window, keeper):
                k in ("ZARYA_URL", "ZARYA_MODEL", "ZARYA_BASH", "ZARYA_INSTALL", "ZARYA_RELEASE", "ZARYA_REQUIRE_SANDBOX")}
         env.update(ZARYA_HOME=str(home), ZARYA_CONTEXT=str(window),
                    ZARYA_LUA=os.pathsep.join([str(args.prefix / "lua"), str(overlay)]))
+        configure_endpoint(env, args.endpoint, args.model)
         prompt = (f"Read input.txt. {task} Save only the answer in result.txt. "
                   "Use read or grep with an explicit path, write or edit result.txt, then run exactly bash check.sh "
                   "to check the output size. No other commands. Reply briefly and stop.")
@@ -88,6 +108,8 @@ if __name__ == "__main__":
     parser.add_argument("--prefix", type=Path, required=True)
     parser.add_argument("--windows", nargs="+", type=int, default=[4096, 8192, 32768])
     parser.add_argument("--seconds", type=int, default=120)
+    parser.add_argument("--endpoint", type=loopback_endpoint, help="Loopback OpenAI-compatible /v1 endpoint")
+    parser.add_argument("--model", help="Model ID to send to the endpoint")
     parser.add_argument("--case", choices=[c[0] for c in cases()])
     parser.add_argument("--keeper", choices=("on", "off", "both"), default="on")
     args = parser.parse_args()

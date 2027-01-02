@@ -213,6 +213,15 @@ def verify_session(home):
         for e in map(json.loads, records[0].read_bytes().splitlines()))
 
 
+def native_blood(client):
+    marker = client.parent / "native-blood.txt"
+    if not marker.exists() and not marker.is_symlink():
+        return False
+    if not regular(marker) or marker.stat().st_size != len(BLOOD_MARKER) or marker.read_bytes() != BLOOD_MARKER:
+        raise ValueError("Invalid native Blood installation marker")
+    return True
+
+
 def outer_completed(events):
     end = next((event for event in reversed(events)
                 if event.get("type") == "end" and event.get("inner") is not True), None)
@@ -467,15 +476,10 @@ def main():
                 or address.path != "/v1" or address.query or address.fragment or address.username is not None):
             cli.error("Use the local server's explicit HTTP loopback /v1 endpoint")
     args.clients = [p.resolve(strict=True) for p in args.clients]
-    args.blood = []
-    for client in args.clients:
-        marker = client.parent / "native-blood.txt"
-        if marker.exists() or marker.is_symlink():
-            if not regular(marker) or marker.stat().st_size != len(BLOOD_MARKER) or marker.read_bytes() != BLOOD_MARKER:
-                cli.error("Invalid native Blood installation marker")
-            args.blood.append(True)
-        else:
-            args.blood.append(False)
+    try:
+        args.blood = [native_blood(client) for client in args.clients]
+    except ValueError as exc:
+        cli.error(str(exc))
     args.utilities = args.utilities.resolve(strict=True)
     if args.shared_lua:
         args.shared_lua = args.shared_lua.resolve(strict=True)

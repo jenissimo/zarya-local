@@ -523,6 +523,7 @@ engine/docs/MEMORY.md
 engine/docs/METAL.md
 engine/docs/PORTABLE.md
 engine/docs/RESULTS.md
+engine/docs/rtx3090-experiments.json
 engine/licenses/QEngine.txt
 engine/licenses/Strata-ggml.txt
 engine/licenses/Sushi.txt
@@ -644,6 +645,7 @@ engine/native/tools/glimmer/gsq_product.cpp
 engine/native/upstream.json
 engine/requirements.txt
 engine/tests/test_apple_vision.py
+engine/tests/test_batch.py
 engine/tests/test_bench.py
 engine/tests/test_chat.py
 engine/tests/test_gguf.py
@@ -666,6 +668,7 @@ engine/ze/__init__.py
 engine/ze/__main__.py
 engine/ze/apple_split.py
 engine/ze/apple_vision.py
+engine/ze/batch.py
 engine/ze/bench.py
 engine/ze/catalog/draft.json
 engine/ze/catalog/target.json

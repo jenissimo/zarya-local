@@ -33,6 +33,25 @@ The Blood clients accept a plaintext HTTP loopback endpoint with an explicit por
 
 Use `ZARYA_CONTEXT` to lower the context limit to the actual server capacity. Check sampling on the server. The direct external path does not force the managed profile's sampling or steering. The recommended starting values for Muse Glimmer 1.5 are `xhigh` effort, temperature 1, top-p 0.95 and top-k 64. [Meta model card](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) · [Evaluation methodology](https://research.meta.ai/static/muse-glimmer-1-5-evaluation-methodology)
 
+## Tundra for large repositories
+
+The Windows Blood client can use Tundra 0.3.1 as a loopback OpenAI-compatible endpoint. The measured RTX 3090 profile used Qwen4-35B-A3B FROST3.5, INT8 KV, DFlash2 and a server context of 131072. Prepare the text-only Tundra profile with those settings and configure it to bind to `127.0.0.1`. From the Tundra installation directory, start the profile you prepared.
+
+~~~powershell
+.\bin\tundra.cmd serve --config qwen4-bench.json --host 127.0.0.1 --port 29682
+~~~
+
+In a dedicated PowerShell session, open the project with the installed Blood client. `ZARYA_CONTEXT` should match the Tundra profile's context capacity.
+
+~~~powershell
+$env:ZARYA_URL = 'http://127.0.0.1:29682/v1'
+$env:ZARYA_MODEL = 'qwen4-35b-a3b-frost3.5'
+$env:ZARYA_CONTEXT = '131072'
+zarya
+~~~
+
+The same endpoint can be selected in `tools/context_bench.py` with `--endpoint` and `--model`. In two paired repository edits on the RTX 3090, Tundra read 101309 input tokens and passed both external checks. Median time to the passing check was 21.32 seconds for Tundra and 28.61 seconds for Glimmer using its shortened history. Median time to process exit was 22.31 and 48.28 seconds respectively. Peak task VRAM was 22377 MiB for Tundra and 16970 MiB for Glimmer. Run one of these profiles at a time on the 24 GiB card.
+
 ## Reference deployment
 
 The development machine uses QEngine on a 24 GiB RTX 3090. Model artifacts are external. For traceability these are the model repositories and revisions recorded for that installation.

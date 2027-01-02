@@ -88,12 +88,13 @@ static int common(const std::vector<int>& a, const int* b, int most) {
     return l;
 }
 Sessions::Match Sessions::best(const int* ids, int n, const SteerRow& steer, const Conv* self) const {
+    if (self && self->isolated) return {};
     Match m;
     int worth = 0;
     auto take = [&](const Match& x, int w) { if (w > worth) m = x, worth = w; };
     for (const auto& p : convs_) {
         Conv& c = *p;
-        if (&c == self || !same(c.steer, steer)) continue;
+        if (c.isolated || &c == self || !same(c.steer, steer)) continue;
         const int l = common(c.ids, ids, std::min({n - 1, c.done, (int)c.ids.size()}));
         if (c.holds(l)) {
             if (!c.busy && l >= c.done) take({&c, l, false, nullptr}, 2 * l + 1);   // rather in place than as a branch
@@ -178,7 +179,7 @@ Units Sessions::host_take(int units, const Conv* except, Host how) {
     return Units(new HostBlock{host_, std::move(out)});
 }
 bool Sessions::keep(Conv& c, int pos, Host how) {
-    if (pos <= 0 || !c.holds(pos)) return false;
+    if (c.isolated || pos <= 0 || !c.holds(pos)) return false;
     for (const Kept& k : c.kept) if (k.pos == pos) return true;
     Kept k{pos, host_take(Engine::WIN_UNITS, &c, how)};
     // free host memory is short: the last prompt's end and the reply's end are worth more than the newest message's begin
@@ -200,6 +201,7 @@ bool Sessions::keep(Conv& c, int pos, Host how) {
     return true;
 }
 int Sessions::save_pages(Conv& c, int most, Host how) {
+    if (c.isolated) return 0;
     int made = 0;
     for (int i = 0; c.slot >= 0 && i * PAGE < c.done && made < most; i++) {
         const int n = std::min(PAGE, c.done - i * PAGE);
@@ -304,8 +306,9 @@ void Sessions::thin(const Conv& c) {
     }
 }
 Conv* Sessions::ahead(const Conv& c) const {
+    if (c.isolated) return nullptr;
     for (const auto& r : replies_) {
-        if (!r || r->computed || r->c == &c || !same(r->c->steer, c.steer)) continue;
+        if (!r || r->computed || r->c->isolated || r->c == &c || !same(r->c->steer, c.steer)) continue;
         Conv& o = *r->c;
         if (o.done < c.done || (o.done == c.done && o.born > c.born)) continue;   // a strict order: of two prompts one is ahead, never both
         const int l = common(o.ids, c.ids.data(), (int)std::min(o.ids.size(), c.ids.size()) - 1);
@@ -314,7 +317,8 @@ Conv* Sessions::ahead(const Conv& c) const {
     return nullptr;
 }
 
-int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer, const Sampling& s, int job) {
+int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer, const Sampling& s,
+                    int job, bool isolated) {
     if (n < 1) return -1;
     collect();                                                // pages may move below: no pass may read them
     Match m;
@@ -325,7 +329,7 @@ int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer
     int slot = -1;
     Units window;                                             // of a prompt that takes a conversation's place at a kept point
     for (bool again = false;; again = true) {
-        m = best(ids, n, steer), source_ = m.c;
+        m = isolated ? Match{} : best(ids, n, steer), source_ = m.c;
         if (m.c && !m.branch) { if (room(needs(m.c, n), m.c)) break; return -1; }
         slot = free_slot(m.c);
         if (slot >= 0 && room(needs(nullptr, n) - (m.c && m.c->slot >= 0 ? m.pos / PAGE : 0), m.c)) break;
@@ -346,6 +350,7 @@ int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer
     } else {
         convs_.push_back(std::make_unique<Conv>());
         c = convs_.back().get();
+        c->isolated = isolated;
         c->slot = slot, c->steer = steer, c->born = c->line = ++clock_, slots_[slot] = c, counters[0]++;
         c->ids.assign(ids, ids + n), c->system = system_end > 0 && system_end < n ? system_end : 0, c->head = newest(c->ids, n);
         if (m.c && !branch(m, *c)) m.pos = 0;
@@ -355,7 +360,7 @@ int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer
     if (!c->born) c->born = ++clock_;
     c->busy = true, c->left = false, c->used = ++clock_, c->system = system_end > 0 && system_end < n ? system_end : 0, c->prompt = n, c->start = at, c->head = newest(c->ids, n);
     const auto beside = [&](int pos) { return pos <= c->head && c->head - pos <= CLOSE_BY; };
-    c->mark = c->head > at && !(c->system && beside(c->system)) && std::none_of(c->kept.begin(), c->kept.end(), [&](const Kept& k) { return beside(k.pos); });
+    c->mark = !c->isolated && c->head > at && !(c->system && beside(c->system)) && std::none_of(c->kept.begin(), c->kept.end(), [&](const Kept& k) { return beside(k.pos); });
     thin(*c);
     replies_[c->slot] = std::make_unique<Reply>();
     replies_[c->slot]->c = c, replies_[c->slot]->smp = s, replies_[c->slot]->io = io(c->slot);
@@ -775,7 +780,7 @@ void Sessions::release(int slot) {
     if (r.job > 0) e_.sync(), image_done(r);                  // dropped before its first token: a step may still read the rows
     for (int& d : drafting_) if (d == slot) d = -1;           // its drafts are for nobody (the slot may start another reply before they are read)
     replies_[slot].reset();
-    if (!c.done) { drop(&c); return; }
+    if (c.isolated || !c.done) { drop(&c); return; }
     // copies behind the reply, into host memory that is free: when the slot is needed for another conversation, nothing is left to copy
     keep(c, c.done, SPARE_ONLY), save_pages(c, 1 << 30, SPARE_ONLY);
 }
